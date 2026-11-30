@@ -35,6 +35,14 @@ fn run_entry(
     expectation: &Expectation,
 ) {
     let mut scenario = TestScenario::new().expect("scenario").setup_space("reach");
+    #[cfg(feature = "fulltext")]
+    if feature_enabled("fulltext") {
+        scenario = scenario.with_fulltext_indexes();
+    }
+    #[cfg(feature = "vector")]
+    if feature_enabled("vector") {
+        scenario = scenario.with_vector_indexes();
+    }
     for ddl in ddl_setup {
         scenario = scenario.exec_ddl(ddl).assert_success();
     }

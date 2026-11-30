@@ -68,13 +68,13 @@ fn test_fulltext_index_id_format() {
     use linkrs::search::IndexKey;
 
     let test_cases = vec![
-        (1, "Article", "content", "space_ft_1_Article_content"),
-        (42, "User", "email", "space_ft_42_User_email"),
+        (1, "Article", "content", "space_ft_1_7_Article_7_content"),
+        (42, "User", "email", "space_ft_42_4_User_5_email"),
         (
             999,
             "Product",
             "description",
-            "space_ft_999_Product_description",
+            "space_ft_999_7_Product_11_description",
         ),
     ];
 
@@ -352,7 +352,7 @@ fn test_space_with_zero_id() {
     let key = IndexKey::new(0, "Test", "field");
     let index_id = key.to_index_id();
 
-    assert_eq!(index_id, "space_ft_0_Test_field");
+    assert_eq!(index_id, "space_ft_0_4_Test_5_field");
 }
 
 /// Test custom path auto-creation
@@ -411,7 +411,7 @@ async fn test_index_metadata_space_info() {
     assert_eq!(metadata.space_id, space_id);
     assert_eq!(metadata.tag_name, tag_name);
     assert_eq!(metadata.field_name, field_name);
-    assert_eq!(metadata.index_id, "space_ft_42_Article_content");
+    assert_eq!(metadata.index_id, "space_ft_42_7_Article_7_content");
 }
 
 /// Test listing space indexes returns correct metadata

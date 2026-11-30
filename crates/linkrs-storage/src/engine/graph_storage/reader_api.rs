@@ -255,14 +255,7 @@ impl StorageReader for GraphStorage {
         binding: Option<&HandleCountBinding>,
     ) -> Result<Option<crate::PackedHandleCounts>, StorageError> {
         reader::packed_handle_counts_batch(
-            &self.ctx,
-            space,
-            parents,
-            handles,
-            direction,
-            edge_types,
-            schema,
-            binding,
+            &self.ctx, space, parents, handles, direction, edge_types, schema, binding,
         )
     }
 
@@ -281,10 +274,9 @@ impl StorageReader for GraphStorage {
         _tag: &str,
         handles: &[Option<(u32, LabelId)>],
     ) -> Result<Option<Vec<Option<i64>>>, StorageError> {
-        Ok(self.ctx.external_i64_ids_by_internal_handles(
-            handles,
-            self.ctx.get_read_timestamp(),
-        ))
+        Ok(self
+            .ctx
+            .external_i64_ids_by_internal_handles(handles, self.ctx.get_read_timestamp()))
     }
 
     fn get_vertices_batch(

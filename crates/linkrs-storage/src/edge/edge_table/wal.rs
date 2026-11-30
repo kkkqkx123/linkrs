@@ -146,10 +146,18 @@ pub(crate) fn sync_file(dir: &Path) -> StorageResult<()> {
     if !path.exists() {
         return Ok(());
     }
-    let file = std::fs::OpenOptions::new()
-        .append(true)
-        .open(&path)
-        .map_err(|e| StorageError::io_error(format!("Failed to open edge WAL: {}", e)))?;
+    let file = match std::fs::OpenOptions::new().append(true).open(&path) {
+        Ok(file) => file,
+        // A checkpoint can truncate the WAL between the existence check and
+        // this open. The checkpoint's own durability barrier already covers
+        // the entries, so there is nothing left for this sync to flush.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(StorageError::io_error(format!(
+                "Failed to open edge WAL: {error}"
+            )));
+        }
+    };
     // Append-only redo log: only the data needs a durability barrier, not
     // file metadata, so `sync_data` avoids the extra metadata flush that
     // `sync_all` would pay on every commit.

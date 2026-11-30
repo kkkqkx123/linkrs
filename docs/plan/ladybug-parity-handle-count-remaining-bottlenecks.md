@@ -68,3 +68,55 @@
 新增专项门覆盖：整数句柄去重与 `VertexId` 去重逐值一致、重复外部主键的 multiplicity、自动提交与显式事务的 read-set 行为、单类型/单方向/单远端 label 回退、空批与 staged write。
 
 性能门先看 `expand_topology_read_us ≤ 25000us`、`parallel_work_us ≤ 80000us`，再在安静窗口复核墙钟是否稳定进入 8–12ms。高负载窗口只作参考。
+
+## 6. 本轮落地内容
+
+- `StorageReader` 增加 `HandleCountBinding` 与 `prepare_handle_count_binding`。绑定只属于一次执行的一个分区，固定读时间戳、schema 条目、near/far label、方向和边表 `Arc` 列表；每批仍重新构造短生命周期 gate、重新取边表读锁并逐边执行原有 MVCC 判定，不持有跨批锁，也没有跨查询缓存。
+- `ExpandCtx` 按算子实例缓存绑定；count-only 路径复用同一个 `ExpandCtx`。绑定准备失败时返回 `None` 并退回既有 packed topology 路径。
+- `visit_out_nbrs_by_internal` / `visit_in_nbrs_by_internal` 接收预解析边表，并在 seed handle 全部存在且 label 匹配时直接借用 handle slice；其余情况走原解析路径。
+- 句柄聚合的 staged key 从 `((label as u64) << 32) | endpoint` 收窄为 endpoint `u32`，输出时补回固定的 `far_label`；出现其它远端 label 时保留回退。
+- `TransactionMutationRecorder` 增加 `records_reads()`，默认返回 `true`；自动提交 recorder 返回 `false`。`record_vertex_read(s)`、`record_edge_read`、`record_schema_read` 和句柄 topology 的反解都先检查该能力，显式事务的 read-set 行为不变。
+- `external_i64_ids_by_internal_handles` / `external_i64_ids_by_handles_batch` 只接受全部 handle 存在、单一 label 和非负整数主键；保持 raw key 优先、按读时间戳回退。identity 快路径以 `i64` 做唯一键合并和 multiplicity 累加，再转成目标标量；不满足条件时回退 `VertexId` 路径。
+- `TypedGroupCount` 的 typed key 与 packed key 写入改为单趟 `HashMap::entry`。内存预留失败时先恢复已修改的旧计数、移除本批新增 key 并释放预留，再回退通用聚合，避免 spill 路径重复计数。
+- 新增 storage 单测覆盖原生 `i64` 句柄解析与固定快照绑定结果一致性；新增 query 单测覆盖 packed key 预算失败时的完全回滚。
+
+## 7. 服务器端预存问题修复
+
+按 `docs/dev/build/devs-sync.md` 同步到 devs 后，先在服务器跑全量 `cargo check --workspace --all-targets` 与 `cargo test --workspace --no-fail-fast`。所有编译和测试均在服务器执行。为收敛全部预存问题，依次修复：
+
+- `crates/vector-client/src/engine/grpc/convert.rs`：`ParamsMap` 补上 `VectorParamsMap`，远端集合配置补上 `kind` / `vectors` / `multi_config`。
+- `crates/linkrs-sync/tests/vector_local_backend.rs`：`VectorPointData` 补上 `data: None`。
+- `tests/e2e/data_driven.rs`：大文件导入改用已有的分组提交窗口，避免 8553 条逐条 durable 提交导致测试长时间无进展。
+- `tests/edge_multirank_checkpoint_repro.rs`：显式 checkpoint 前等待后台 persistence 状态回到 Idle，并在短暂竞争时重试。
+- `crates/linkrs-storage/src/engine/graph_storage/bulk_load.rs` / `persistence_coordinator.rs`：区分“从未 checkpoint”和“刚刚 checkpoint”；新库没有真实 checkpoint 时 bulk-load finish 必须执行最终 checkpoint。
+- `tests/integration_isolation.rs`：fulltext 索引目录期望同步为带长度前缀的当前格式。
+- `crates/linkrs-api/src/embedded/database.rs`：fulltext 初始化失败断言同步为 `CoreError::FulltextError`。
+- `crates/linkrs-query/tests/statement_reachability.rs` / `common/test_scenario.rs` / `common/statement_inventory.rs`：feature 合并后为 fulltext/vector 语句挂上真实本地引擎和索引，向量检索语句补齐维度一致的索引。
+- `crates/linkrs-storage/src/edge/edge_table/wal.rs`：`sync_file` 在 existence check 与 open 之间遇到 checkpoint 截断 WAL 时视为已完成，消除并发删除造成的偶发 IO 失败。
+
+## 8. 服务器验收
+
+- `cargo check --workspace --all-targets`：通过。
+- `cargo fmt --all -- --check`：本轮修改文件无格式差异；工作区其余历史文件仍有既有格式差异，未在本轮改动。
+- `cargo test --workspace --no-fail-fast`：174 个测试套件全部通过，0 失败。
+- 生产默认 parity（`target/release/linkrs-parity-bench run`，warmup 1 / run 5 / threads 16，NUMA+CPU 绑定，三轮）全部 `status ok`、`result_stable=true`：
+  - `group_by_count [14|59]`、`distinct_limit [14]`、`join_two_hop [382018]`、`variable_path_count [400153]`；
+  - `typed_group_hits=112/112`、`typed_group_fallbacks=0`、`spill_rows=0`。
+- 主日志：`/data/kkkqkx/linkrs/check-all-targets-final3.log`、`/data/kkkqkx/linkrs/test-workspace-final3.log`、`/data/kkkqkx/linkrs/final-parity/r{1,2,3}.log`。
+
+## 9. 性能 A/B 与结论
+
+原基线 `expand_handle_setup_us≈11929us`、`parallel_work_us≈96165us`。固定快照绑定落地后 setup 降到 20–81us，证明每批重复准备已被消除。随后观察到排序聚合仍占 5.8–8.9ms，改为 endpoint 稠密计数后降到 2.0–2.6ms；去掉 expand 输入 typed 列克隆后又省下约 2–2.4ms。最终三轮：
+
+| 指标 | r1 | r2 | r3 | 门 |
+|---|---:|---:|---:|---:|
+| `expand_topology_read_us` | 19816 | 19886 | 21993 | ≤25000us，通过 |
+| `parallel_work_us` | 88605 | 86266 | 101933 | ≤80000us，未通过 |
+| `group_by_count` 墙钟 | 8.79ms | 12.65ms | 12.62ms | 8–12ms，未稳定通过 |
+| `partition_skew_ratio` | 2.28 | 2.38 | 1.67 | 参考 |
+
+结论：setup 竞争、排序聚合与 typed 克隆三项结构成本已消除，`expand_topology_read_us` 结构门稳定通过；但 `parallel_work_us` 仍在 86–102ms，墙钟受偏斜与外部负载影响在 8.8–12.7ms 波动，因此**不能宣称达到 8ms 或工作量门通过**。
+
+另外三项尝试均未带来收益并已回退：扫描 shard scratch 复用、逐边 label 检查移到表级、seed selection 闭包化。它们分别在三轮中抬高 `parallel_work_us`，说明当前扫描分配与逐边守卫并不是主要矛盾，继续微调这些位置只会增加风险。
+
+后续若要压过 80ms，应围绕剩余明确的 17–19ms CSR 遍历、3–4ms 主键解析和 31–38ms 扫描读取做新设计验证；不得以采样、近似、放宽可见性或增加 worker/partition 换取数字。

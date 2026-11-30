@@ -684,11 +684,7 @@ mod tests {
 
     #[test]
     fn packed_keys_roll_back_on_budget_exhaustion() {
-        let keys = vec![
-            Value::BigInt(1),
-            Value::BigInt(2),
-            Value::BigInt(3),
-        ];
+        let keys = vec![Value::BigInt(1), Value::BigInt(2), Value::BigInt(3)];
         let group_map = HashMap::new();
         let budget = MemoryBudget::new(1024 * 1024);
         let per_group = group_bytes(TypedGroupKeyKind::I64, ACCUMULATOR_OVERHEAD_BYTES);

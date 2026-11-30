@@ -18,6 +18,7 @@
 //! sessions inside a multi-statement script share the amortization instead
 //! of flushing the whole dataset once per statement.
 
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -89,8 +90,10 @@ impl BulkLoadSession {
         // Recent checkpoint means the dataset is already anchored; another
         // full flush would rewrite it for no recovery benefit.
         const MIN_FINAL_CHECKPOINT_INTERVAL: Duration = Duration::from_secs(60);
-        let checkpointed_recently = persistence.read().last_checkpoint_time.read().elapsed()
-            < MIN_FINAL_CHECKPOINT_INTERVAL;
+        let coordinator = persistence.read();
+        let checkpointed_recently = coordinator.has_checkpointed.load(Ordering::Acquire)
+            && coordinator.last_checkpoint_time.read().elapsed() < MIN_FINAL_CHECKPOINT_INTERVAL;
+        drop(coordinator);
         if checkpointed_recently {
             return Ok(None);
         }

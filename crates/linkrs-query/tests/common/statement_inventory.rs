@@ -62,6 +62,11 @@ const FT_INDEX: &str = "CREATE FULLTEXT INDEX idx_article_content ON article(con
 const TAG_DOC: &str = "CREATE TAG doc(name STRING)";
 const VI_INDEX: &str =
     "CREATE VECTOR INDEX idx_doc_embedding ON doc(embedding) WITH (vector_size=4)";
+const TAG_PRODUCT: &str = "CREATE TAG product(name STRING)";
+const VI_PRODUCT_INDEX: &str =
+    "CREATE VECTOR INDEX idx_product_embedding ON product(embedding) WITH (vector_size=3)";
+const VI_PERSON_INDEX: &str =
+    "CREATE VECTOR INDEX idx_person_embedding ON Person(embedding) WITH (vector_size=2)";
 
 const FT_OFF: Expectation = Expectation::Rejected {
     guidance: &["not enabled"],
@@ -71,6 +76,9 @@ const VECTOR_SEARCH_OFF: Expectation = Expectation::Rejected {
 };
 const VECTOR_DDL_OFF: Expectation = Expectation::Rejected {
     guidance: &["requires the", "vector"],
+};
+const VECTOR_DDL_MISSING_INDEX_OFF: Expectation = Expectation::Rejected {
+    guidance: &["Index not found"],
 };
 
 /// Every `Stmt` variant, in enum declaration order.
@@ -739,12 +747,12 @@ pub const INVENTORY: &[InventoryEntry] = &[
         category: "DDL",
         expectation: Expectation::Executable { columns: None, min_rows: 0 },
         feature: Some("vector"),
-        without_feature: Some(VECTOR_DDL_OFF),
+        without_feature: Some(VECTOR_DDL_MISSING_INDEX_OFF),
     },
     InventoryEntry {
         variant: "SearchVector",
         sql: "SEARCH VECTOR idx_product_embedding WITH vector=[0.1, 0.2, 0.3] LIMIT 10",
-        ddl_setup: &[],
+        ddl_setup: &[TAG_PRODUCT, VI_PRODUCT_INDEX],
         dml_setup: &[],
         kind: "SEARCH VECTOR",
         category: "SEARCH",
@@ -754,8 +762,8 @@ pub const INVENTORY: &[InventoryEntry] = &[
     },
     InventoryEntry {
         variant: "LookupVector",
-        sql: "LOOKUP VECTOR basketball idx_product_embedding WITH vector=[0.1, 0.2] YIELD product_id LIMIT 5",
-        ddl_setup: &[],
+        sql: "LOOKUP VECTOR basketball idx_product_embedding WITH vector=[0.1, 0.2, 0.3] YIELD product_id LIMIT 5",
+        ddl_setup: &[TAG_PRODUCT, VI_PRODUCT_INDEX],
         dml_setup: &[],
         kind: "LOOKUP VECTOR",
         category: "SEARCH",
@@ -766,7 +774,7 @@ pub const INVENTORY: &[InventoryEntry] = &[
     InventoryEntry {
         variant: "MatchVector",
         sql: "MATCH VECTOR \"(n:Person)\" WHERE embedding vector=[0.1, 0.2] THRESHOLD 0.8",
-        ddl_setup: &[],
+        ddl_setup: &[TAG_PERSON, VI_PERSON_INDEX],
         dml_setup: &[],
         kind: "MATCH VECTOR",
         category: "SEARCH",

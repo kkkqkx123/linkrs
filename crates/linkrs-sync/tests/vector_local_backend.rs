@@ -40,6 +40,7 @@ fn change_ctx(
     let data = VectorPointData {
         id: id.to_string(),
         vector,
+        data: None,
         payload: HashMap::new(),
     };
     VectorChangeContext::new(space_id, tag_name, field_name, change_type, data)

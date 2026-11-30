@@ -183,25 +183,27 @@ impl GraphStorageContext {
                     .expect("handles were validated above")
             })
             .collect();
-        self.persistent.data_store.with_vertex_tables(|vertex_tables| {
-            let Some(table) = vertex_tables.get(&label) else {
-                return Some(vec![None; handles.len()]);
-            };
-            let mut keys: Vec<Option<crate::vertex::IdKey>> = Vec::new();
-            table.get_external_ids_raw(&ids, &mut keys);
-            Some(
-                keys.into_iter()
-                    .zip(ids.iter())
-                    .map(|(key, id)| {
-                        key.or_else(|| table.get_external_id(*id, ts))
-                            .and_then(|key| match key {
-                                crate::vertex::IdKey::Int(value) if value >= 0 => Some(value),
-                                _ => None,
-                            })
-                    })
-                    .collect(),
-            )
-        })
+        self.persistent
+            .data_store
+            .with_vertex_tables(|vertex_tables| {
+                let Some(table) = vertex_tables.get(&label) else {
+                    return Some(vec![None; handles.len()]);
+                };
+                let mut keys: Vec<Option<crate::vertex::IdKey>> = Vec::new();
+                table.get_external_ids_raw(&ids, &mut keys);
+                Some(
+                    keys.into_iter()
+                        .zip(ids.iter())
+                        .map(|(key, id)| {
+                            key.or_else(|| table.get_external_id(*id, ts))
+                                .and_then(|key| match key {
+                                    crate::vertex::IdKey::Int(value) if value >= 0 => Some(value),
+                                    _ => None,
+                                })
+                        })
+                        .collect(),
+                )
+            })
     }
 
     /// Resolve many internal row ids under one vertex-table lock.

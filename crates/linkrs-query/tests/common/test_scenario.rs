@@ -26,6 +26,10 @@ pub struct TestScenario {
     /// attached a manager.
     #[cfg(feature = "fulltext")]
     fulltext_dir: Option<tempfile::TempDir>,
+    /// Owns the temporary vector engine directory and runtime used by
+    /// [`TestScenario::with_vector_indexes`].
+    #[cfg(feature = "vector")]
+    vector_state: Option<(tempfile::TempDir, tokio::runtime::Runtime)>,
 }
 
 impl TestScenario {
@@ -58,6 +62,8 @@ impl TestScenario {
             current_space: None,
             #[cfg(feature = "fulltext")]
             fulltext_dir: None,
+            #[cfg(feature = "vector")]
+            vector_state: None,
         })
     }
 
@@ -76,15 +82,34 @@ impl TestScenario {
             index_path: dir.path().join("fulltext"),
             ..linkrs_fulltext::FulltextConfig::default()
         };
-        let manager =
-            linkrs_fulltext::FulltextIndexManager::new(config).expect("fulltext manager");
-        let coordinator =
-            linkrs_sync::FulltextSyncCoordinator::new(Arc::new(manager));
+        let manager = linkrs_fulltext::FulltextIndexManager::new(config).expect("fulltext manager");
+        let coordinator = linkrs_sync::FulltextSyncCoordinator::new(Arc::new(manager));
         self.pipeline = self
             .pipeline
             .with_fulltext_manager(coordinator.fulltext_manager().clone())
             .with_fulltext_coordinator(Arc::new(coordinator));
         self.fulltext_dir = Some(dir);
+        self
+    }
+
+    /// Attach a local vector coordinator so vector DDL and search statements
+    /// reach their real management path instead of failing on a missing
+    /// engine. The temporary directory and runtime stay alive with the
+    /// scenario because the coordinator borrows both.
+    #[cfg(feature = "vector")]
+    pub fn with_vector_indexes(mut self) -> Self {
+        let dir = tempfile::tempdir().expect("vector temp dir");
+        let engine = Arc::new(
+            simvec::LocalVectorEngine::open(dir.path().join("vector")).expect("vector engine"),
+        );
+        let runtime = tokio::runtime::Runtime::new().expect("vector runtime");
+        let backend = linkrs_sync::VectorBackend::from_local_arc(engine);
+        let coordinator = Arc::new(linkrs_sync::VectorSyncCoordinator::new_without_embedding(
+            backend,
+            runtime.handle().clone(),
+        ));
+        self.pipeline = self.pipeline.with_vector_coordinator(coordinator);
+        self.vector_state = Some((dir, runtime));
         self
     }
 

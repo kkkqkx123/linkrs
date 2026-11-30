@@ -729,12 +729,7 @@ fn packed_handle_counts_match_topology_multiplicity() {
     actual.sort_unstable();
     assert_eq!(actual, vec![(2, 2), (3, 1)]);
 
-    let handles = counts
-        .handles
-        .iter()
-        .copied()
-        .map(Some)
-        .collect::<Vec<_>>();
+    let handles = counts.handles.iter().copied().map(Some).collect::<Vec<_>>();
     let int_ids = storage
         .external_i64_ids_by_handles_batch("test_space", "Person", &handles)
         .expect("integer handle resolution")

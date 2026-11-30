@@ -1,4 +1,6 @@
 use std::collections::HashMap;
+use std::thread;
+use std::time::Duration;
 
 use linkrs::core::types::{EdgeTypeInfo, PropertyDef, SpaceInfo, TagInfo, VertexId};
 use linkrs::core::vertex_edge_path::Tag;
@@ -6,6 +8,26 @@ use linkrs::core::{DataType, Edge, Value, Vertex};
 use linkrs::storage::{
     GraphStorage, StoragePersistenceOps, StorageReader, StorageSchemaOps, StorageWriter,
 };
+
+fn checkpoint_after_background(storage: &GraphStorage) {
+    for attempt in 0..1000 {
+        let busy = storage
+            .persistence_diagnostics()
+            .is_some_and(|diag| format!("{:?}", diag.state) != "Idle");
+        if !busy {
+            match storage.create_checkpoint() {
+                Ok(_) => return,
+                Err(_) if attempt < 999 => {
+                    thread::sleep(Duration::from_millis(10));
+                    continue;
+                }
+                Err(error) => panic!("explicit checkpoint failed: {error}"),
+            }
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    panic!("background checkpoint did not finish");
+}
 
 fn build(path: std::path::PathBuf, nverts: usize, nedges: usize, multi_rank: bool) {
     build_chunked(path, nverts, nedges, multi_rank, 5000)
@@ -151,7 +173,7 @@ fn repro_matrix() {
             .collect();
         storage.batch_insert_edges("s", tail).expect("tail");
         storage.flush().expect("sync");
-        storage.create_checkpoint().expect("checkpoint2");
+        checkpoint_after_background(&storage);
         drop(storage);
         match GraphStorage::open(path) {
             Ok(reopened) => match reopened.scan_edges_by_type("s", "L") {

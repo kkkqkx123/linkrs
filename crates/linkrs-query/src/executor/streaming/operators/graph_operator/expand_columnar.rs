@@ -434,8 +434,7 @@ fn expand_handle_counts_identity(
     let keys: Vec<Value>;
     let mut merged_weights: Vec<u64> = Vec::with_capacity(weights.len());
     if let Some(resolved_ints) = native_ints {
-        if resolved_ints.len() != unique_handles.len()
-            || resolved_ints.iter().any(Option::is_none)
+        if resolved_ints.len() != unique_handles.len() || resolved_ints.iter().any(Option::is_none)
         {
             return Ok(None);
         }
@@ -764,13 +763,9 @@ pub(super) fn expand_single_step_columnar(
         .typed_columns
         .as_ref()
         .is_some_and(|cols| cols.len() >= seed_width);
-    let clone_started = std::time::Instant::now();
-    let input_typed = chunk.typed_columns.clone();
+    let input_typed = chunk.typed_columns.as_ref();
     let stats: Option<std::sync::Arc<ColumnarStats>> =
         ctx.runtime.as_ref().map(|runtime| runtime.columnar_stats());
-    if let Some(stats) = &stats {
-        stats.record_expand_typed_clone_us(clone_started.elapsed().as_micros() as u64);
-    }
     let seed_started = std::time::Instant::now();
     let (seed_vids, seed_rows, seed_positions) =
         parse_seeds(chunk, seed_slot, &src_vids, !rowless || !typed_complete);
@@ -1100,7 +1095,7 @@ pub(super) fn expand_single_step_columnar(
         let mut typed: Vec<TypedColumn> =
             Vec::with_capacity(seed_width + 2 + edge_bypass.len() + dst_bypass.len());
         for slot in 0..seed_width {
-            if let Some(ref cols) = input_typed {
+            if let Some(cols) = input_typed {
                 if let Some(col) = cols.get(slot) {
                     typed.push(gather_typed_column(col, &gather_indices));
                     continue;
@@ -1246,7 +1241,7 @@ pub(super) fn expand_single_step_columnar(
     let mut typed: Vec<TypedColumn> =
         Vec::with_capacity(seed_width + 2 + edge_bypass.len() + dst_bypass.len());
     for slot in 0..seed_width {
-        if let Some(ref cols) = input_typed {
+        if let Some(cols) = input_typed {
             if let Some(col) = cols.get(slot) {
                 typed.push(gather_typed_column(col, &gather_indices));
                 continue;

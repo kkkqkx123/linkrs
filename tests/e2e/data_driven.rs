@@ -127,7 +127,7 @@ fn test_social_network_go_traversal() {
 #[test]
 fn test_ecommerce_vertex_counts() {
     let mut db = create_test_db();
-    load_gql_file(&mut db, &format!("{}/ecommerce_data.gql", DATA_DIR))
+    load_gql_file_grouped(&mut db, &format!("{}/ecommerce_data.gql", DATA_DIR), 500)
         .expect("Failed to load ecommerce_data.gql");
 
     assert_count_eq(&mut db, "MATCH (u:user) RETURN count(u)", 100, "user count");
@@ -152,7 +152,7 @@ fn test_ecommerce_vertex_counts() {
 #[test]
 fn test_geography_vertex_counts() {
     let mut db = create_test_db();
-    load_gql_file(&mut db, &format!("{}/geography_data.gql", DATA_DIR))
+    load_gql_file_grouped(&mut db, &format!("{}/geography_data.gql", DATA_DIR), 500)
         .expect("Failed to load geography_data.gql");
 
     assert_count_eq(&mut db, "MATCH (c:city) RETURN count(c)", 10, "city count");
@@ -494,7 +494,7 @@ fn test_read_streaming_plan_cache_hit() {
 #[test]
 fn test_vector_vertex_count() {
     let mut db = create_test_db();
-    load_gql_file(&mut db, &format!("{}/vector_data.gql", DATA_DIR))
+    load_gql_file_grouped(&mut db, &format!("{}/vector_data.gql", DATA_DIR), 500)
         .expect("Failed to load vector_data.gql");
 
     assert_count_eq(

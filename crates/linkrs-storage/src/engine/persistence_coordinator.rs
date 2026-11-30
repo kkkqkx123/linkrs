@@ -30,7 +30,7 @@
 
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Instant, SystemTime};
 
@@ -114,6 +114,10 @@ pub struct PersistenceCoordinator {
     pub(crate) snapshot_manager: Option<Arc<SnapshotManager>>,
     pub(crate) manifest_manager: CheckpointManifestManager,
     pub(crate) last_checkpoint_time: RwLock<Instant>,
+    /// Whether a checkpoint has actually completed since the coordinator
+    /// opened. `last_checkpoint_time` starts at open time only to avoid a
+    /// spurious time-based trigger on a fresh database.
+    pub(crate) has_checkpointed: AtomicBool,
     pub(crate) last_flush_time: RwLock<Instant>,
     pub(crate) last_checkpoint_lsn: RwLock<Lsn>,
     pub(crate) last_flush_lsn: RwLock<Lsn>,
@@ -279,6 +283,7 @@ impl PersistenceCoordinator {
             snapshot_manager,
             manifest_manager,
             last_checkpoint_time: RwLock::new(Instant::now()),
+            has_checkpointed: AtomicBool::new(false),
             last_flush_time: RwLock::new(Instant::now()),
             last_checkpoint_lsn: RwLock::new(Lsn::ZERO),
             last_flush_lsn: RwLock::new(Lsn::ZERO),

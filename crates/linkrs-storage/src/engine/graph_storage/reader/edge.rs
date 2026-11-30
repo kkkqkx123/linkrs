@@ -796,7 +796,13 @@ pub(crate) fn packed_handle_counts_batch(
         };
         record_schema_read(ctx, space);
         let arcs = ctx.handle_count_arcs(entry.edge_label, near_label, outward);
-        (near_label, far_label, outward, ts, HandleCountArcs::Owned(arcs))
+        (
+            near_label,
+            far_label,
+            outward,
+            ts,
+            HandleCountArcs::Owned(arcs),
+        )
     };
 
     if ctx
@@ -823,6 +829,7 @@ pub(crate) fn packed_handle_counts_batch(
         }
     }
     let mut staged: Vec<u32> = Vec::with_capacity(parents.len().saturating_mul(16));
+    let mut max_endpoint = 0u32;
     let mut foreign_label = false;
     let mut aggregate = |label: LabelId, hot: crate::edge::HotNbr| {
         if label != far_label {
@@ -830,6 +837,7 @@ pub(crate) fn packed_handle_counts_batch(
             return;
         }
         staged.push(hot.endpoint);
+        max_endpoint = max_endpoint.max(hot.endpoint);
     };
     let visit_started = std::time::Instant::now();
     let setup_us = visit_started.duration_since(setup_started).as_micros() as u64;
@@ -863,19 +871,39 @@ pub(crate) fn packed_handle_counts_batch(
         parents: parents.to_vec(),
         ..PackedHandleCounts::default()
     };
-    // The far label is fixed by the shape proof, so sorting internal
-    // endpoints is equivalent to sorting full handle keys.
-    staged.sort_unstable();
-    let mut previous = None;
-    for key in staged {
-        if Some(key) == previous {
-            let last = result.counts.len() - 1;
-            result.counts[last] += 1;
-            continue;
+    // The far label is fixed by the shape proof, so ordering internal
+    // endpoints is equivalent to ordering full handle keys. A dense counter
+    // avoids sorting when the endpoint domain stays close to the batch size;
+    // sparse id ranges keep the exact sort-and-run path.
+    let dense_limit = staged
+        .len()
+        .saturating_mul(8)
+        .saturating_add(1024)
+        .min(1 << 20);
+    if !staged.is_empty() && (max_endpoint as usize) < dense_limit {
+        let mut counts = vec![0u64; max_endpoint as usize + 1];
+        for endpoint in &staged {
+            counts[*endpoint as usize] += 1;
         }
-        result.handles.push((key, far_label));
-        result.counts.push(1);
-        previous = Some(key);
+        for (endpoint, count) in counts.into_iter().enumerate() {
+            if count != 0 {
+                result.handles.push((endpoint as u32, far_label));
+                result.counts.push(count);
+            }
+        }
+    } else {
+        staged.sort_unstable();
+        let mut previous = None;
+        for key in staged {
+            if Some(key) == previous {
+                let last = result.counts.len() - 1;
+                result.counts[last] += 1;
+                continue;
+            }
+            result.handles.push((key, far_label));
+            result.counts.push(1);
+            previous = Some(key);
+        }
     }
     result.setup_us = setup_us;
     result.traverse_us = traverse_us;

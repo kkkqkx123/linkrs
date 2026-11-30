@@ -1,3 +1,5 @@
+use std::sync::atomic::Ordering;
+
 use linkrs_core::{StorageError, StorageResult};
 use linkrs_transaction::wal::Lsn;
 
@@ -180,6 +182,7 @@ impl crate::engine::persistence_coordinator::PersistenceCoordinator {
     pub fn mark_checkpointed(&self, lsn: Lsn) {
         *self.last_checkpoint_lsn.write() = lsn;
         *self.last_checkpoint_time.write() = std::time::Instant::now();
+        self.has_checkpointed.store(true, Ordering::Release);
         *self.last_flush_lsn.write() = lsn;
         *self.last_flush_time.write() = std::time::Instant::now();
     }

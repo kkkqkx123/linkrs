@@ -256,7 +256,9 @@ pub fn collection_config_to_create(
     let vectors_config = if sparse {
         proto::VectorsConfig {
             config: Some(proto::vectors_config::Config::ParamsMap(
-                std::collections::HashMap::new(),
+                proto::VectorParamsMap {
+                    map: std::collections::HashMap::new(),
+                },
             )),
         }
     } else {
@@ -639,6 +641,9 @@ pub fn collection_info_from_proto(
     let config = CollectionConfig {
         vector_size,
         distance,
+        kind: VectorKind::Dense,
+        vectors: VectorsConfig::Single,
+        multi_config: None,
         index,
         quantization_config: quantization_config_from_proto(
             proto_config.and_then(|c| c.quantization_config.as_ref()),

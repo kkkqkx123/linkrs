@@ -1109,8 +1109,8 @@ mod tests {
             .err()
             .expect("invalid index path must fail the setup");
         assert!(
-            matches!(err, CoreError::Internal(ref msg) if !msg.is_empty()),
-            "setup failure must surface as an internal error: {err}"
+            matches!(err, CoreError::FulltextError(ref msg) if !msg.is_empty()),
+            "setup failure must surface as a fulltext error: {err}"
         );
     }
 
