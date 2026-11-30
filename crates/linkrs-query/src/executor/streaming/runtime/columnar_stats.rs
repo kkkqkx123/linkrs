@@ -133,6 +133,15 @@ pub struct ColumnarStats {
     pub typed_group_hits: AtomicU64,
     /// Chunks that matched the aggregate shape but could not use typed state.
     pub typed_group_fallbacks: AtomicU64,
+    /// Wall-clock microseconds consuming input chunks in partial aggregation,
+    /// excluding time blocked waiting for the upstream operator.
+    pub aggregate_accumulate_us: AtomicU64,
+    /// Wall-clock microseconds blocked in the partial aggregate input pull.
+    pub aggregate_input_wait_us: AtomicU64,
+    /// Wall-clock microseconds building the final aggregate result batch.
+    pub aggregate_finish_us: AtomicU64,
+    /// Wall-clock microseconds emitting aggregate result slices.
+    pub aggregate_emit_us: AtomicU64,
     /// Wall-clock microseconds spent in storage scan batch reads.
     pub scan_read_us: AtomicU64,
     /// Candidate enumeration inside a storage scan batch read.
@@ -255,6 +264,10 @@ impl Default for ColumnarStats {
             columnar_wasted_builds: AtomicU64::new(0),
             typed_group_hits: AtomicU64::new(0),
             typed_group_fallbacks: AtomicU64::new(0),
+            aggregate_accumulate_us: AtomicU64::new(0),
+            aggregate_input_wait_us: AtomicU64::new(0),
+            aggregate_finish_us: AtomicU64::new(0),
+            aggregate_emit_us: AtomicU64::new(0),
             scan_read_us: AtomicU64::new(0),
             scan_enumerate_us: AtomicU64::new(0),
             scan_table_load_us: AtomicU64::new(0),
@@ -347,6 +360,23 @@ impl ColumnarStats {
     /// Record a chunk that fell back from typed group counting.
     pub fn record_typed_group_fallback(&self) {
         self.typed_group_fallbacks.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Add the disjoint partial-aggregate phases for one operator.
+    pub fn record_aggregate_phases(
+        &self,
+        accumulate_us: u64,
+        input_wait_us: u64,
+        finish_us: u64,
+        emit_us: u64,
+    ) {
+        self.aggregate_accumulate_us
+            .fetch_add(accumulate_us, Ordering::Relaxed);
+        self.aggregate_input_wait_us
+            .fetch_add(input_wait_us, Ordering::Relaxed);
+        self.aggregate_finish_us
+            .fetch_add(finish_us, Ordering::Relaxed);
+        self.aggregate_emit_us.fetch_add(emit_us, Ordering::Relaxed);
     }
 
     /// Add storage scan read time for one batch.
@@ -646,6 +676,10 @@ pub struct ColumnarStatsSnapshot {
     pub columnar_wasted_builds: u64,
     pub typed_group_hits: u64,
     pub typed_group_fallbacks: u64,
+    pub aggregate_accumulate_us: u64,
+    pub aggregate_input_wait_us: u64,
+    pub aggregate_finish_us: u64,
+    pub aggregate_emit_us: u64,
     pub scan_read_us: u64,
     pub scan_enumerate_us: u64,
     pub scan_table_load_us: u64,
@@ -718,6 +752,10 @@ impl ColumnarStatsSnapshot {
             columnar_wasted_builds: stats.columnar_wasted_builds.load(Ordering::Relaxed),
             typed_group_hits: stats.typed_group_hits.load(Ordering::Relaxed),
             typed_group_fallbacks: stats.typed_group_fallbacks.load(Ordering::Relaxed),
+            aggregate_accumulate_us: stats.aggregate_accumulate_us.load(Ordering::Relaxed),
+            aggregate_input_wait_us: stats.aggregate_input_wait_us.load(Ordering::Relaxed),
+            aggregate_finish_us: stats.aggregate_finish_us.load(Ordering::Relaxed),
+            aggregate_emit_us: stats.aggregate_emit_us.load(Ordering::Relaxed),
             scan_read_us: stats.scan_read_us.load(Ordering::Relaxed),
             scan_enumerate_us: stats.scan_enumerate_us.load(Ordering::Relaxed),
             scan_table_load_us: stats.scan_table_load_us.load(Ordering::Relaxed),
@@ -815,7 +853,7 @@ impl ColumnarStatsSnapshot {
     /// Human-readable one-line summary for PROFILE output.
     pub fn summary(&self) -> String {
         format!(
-            "columnar_hits={}, misses={}, hit_rate={:.3}, typed_hit_rate={:.3}, b_path_hits={}, wasted_builds={}, typed_group_hits={}, typed_group_fallbacks={}, scan_read_us={}, scan_enumerate_us={}, scan_table_load_us={}, scan_window_filter_us={}, scan_merge_us={}, scan_visibility_us={}, scan_decode_us={}, scan_assemble_us={}, scan_predicate_us={}, scan_chunk_build_us={}, expand_read_us={}, expand_topology_read_us={}, expand_destination_read_us={}, expand_tag_resolve_us={}, expand_handle_setup_us={}, expand_handle_visit_us={}, expand_handle_aggregate_us={}, expand_handle_traverse_us={}, expand_key_resolve_us={}, expand_weight_us={}, expand_seed_us={}, expand_typed_clone_us={}, expand_guard_us={}, expand_step_us={}, partition_open_us={}, partition_advance_us={}, partition_send_us={}, partition_close_us={}, expand_view_us={}, expand_output_us={}, expand_parent_batches={}, expand_parents={}, expand_events={}, expand_unique_destinations={}, expand_missing_destinations={}, dangling_exist_skips={}, frontier_first_hop_us={}, frontier_sort_us={}, frontier_resolve_us={}, frontier_tail_us={}, expand_output_rows={}, ordered_existence_candidates={}, ordered_existence_matches={}, ordered_existence_output_rows={}, ordered_existence_drift={}, ordered_existence_cursor_us={}, ordered_existence_gate_us={}, ordered_existence_open_us={}, ordered_existence_opens={}, ordered_existence_contract_violations={}, ordered_existence_contract_discarded={}, selection_attached={}, selection_materialized={}, selection_pushed={}, column_block_hits={}, multiplicity_expanded={}, spill_rows={}, spill_bytes={}, spill_runs={}, batch_outlets={}",
+            "columnar_hits={}, misses={}, hit_rate={:.3}, typed_hit_rate={:.3}, b_path_hits={}, wasted_builds={}, typed_group_hits={}, typed_group_fallbacks={}, aggregate_accumulate_us={}, aggregate_input_wait_us={}, aggregate_finish_us={}, aggregate_emit_us={}, scan_read_us={}, scan_enumerate_us={}, scan_table_load_us={}, scan_window_filter_us={}, scan_merge_us={}, scan_visibility_us={}, scan_decode_us={}, scan_assemble_us={}, scan_predicate_us={}, scan_chunk_build_us={}, expand_read_us={}, expand_topology_read_us={}, expand_destination_read_us={}, expand_tag_resolve_us={}, expand_handle_setup_us={}, expand_handle_visit_us={}, expand_handle_aggregate_us={}, expand_handle_traverse_us={}, expand_key_resolve_us={}, expand_weight_us={}, expand_seed_us={}, expand_typed_clone_us={}, expand_guard_us={}, expand_step_us={}, partition_open_us={}, partition_advance_us={}, partition_send_us={}, partition_close_us={}, expand_view_us={}, expand_output_us={}, expand_parent_batches={}, expand_parents={}, expand_events={}, expand_unique_destinations={}, expand_missing_destinations={}, dangling_exist_skips={}, frontier_first_hop_us={}, frontier_sort_us={}, frontier_resolve_us={}, frontier_tail_us={}, expand_output_rows={}, ordered_existence_candidates={}, ordered_existence_matches={}, ordered_existence_output_rows={}, ordered_existence_drift={}, ordered_existence_cursor_us={}, ordered_existence_gate_us={}, ordered_existence_open_us={}, ordered_existence_opens={}, ordered_existence_contract_violations={}, ordered_existence_contract_discarded={}, selection_attached={}, selection_materialized={}, selection_pushed={}, column_block_hits={}, multiplicity_expanded={}, spill_rows={}, spill_bytes={}, spill_runs={}, batch_outlets={}",
             self.columnar_hits,
             self.columnar_misses,
             self.hit_rate(),
@@ -824,6 +862,10 @@ impl ColumnarStatsSnapshot {
             self.columnar_wasted_builds,
             self.typed_group_hits,
             self.typed_group_fallbacks,
+            self.aggregate_accumulate_us,
+            self.aggregate_input_wait_us,
+            self.aggregate_finish_us,
+            self.aggregate_emit_us,
             self.scan_read_us,
             self.scan_enumerate_us,
             self.scan_table_load_us,

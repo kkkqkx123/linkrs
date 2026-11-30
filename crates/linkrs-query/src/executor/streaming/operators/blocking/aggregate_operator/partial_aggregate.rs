@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::time::Instant;
 
 use linkrs_core::columnar::MaterializedBatch;
 use linkrs_core::error::QueryError;
@@ -41,18 +42,32 @@ pub(crate) fn next_partial_aggregate(
     input: &mut StreamingExecutor,
 ) -> Result<Option<DataChunk>, QueryError> {
     if state.emitted_offset < state.result_batch.num_rows() {
-        return Ok(Some(emit_batch_slice(
-            &state.result_batch,
-            &mut state.emitted_offset,
-            ctx,
-        )));
+        let started = Instant::now();
+        let chunk = emit_batch_slice(&state.result_batch, &mut state.emitted_offset, ctx);
+        if let Some(rt) = ctx.runtime.as_ref() {
+            rt.columnar_stats().record_aggregate_phases(
+                0,
+                0,
+                0,
+                started.elapsed().as_micros() as u64,
+            );
+        }
+        return Ok(Some(chunk));
     }
     if state.emitted_offset > 0 {
         return Ok(None);
     }
 
+    let loop_started = Instant::now();
+    let mut input_wait_us = 0u64;
     let mut col_names: Vec<String> = vec![];
-    while let Some(mut chunk) = input.advance()? {
+    loop {
+        let wait_started = Instant::now();
+        let Some(mut chunk) = input.advance()? else {
+            input_wait_us += wait_started.elapsed().as_micros() as u64;
+            break;
+        };
+        input_wait_us += wait_started.elapsed().as_micros() as u64;
         if let Some(rt) = ctx.runtime.as_ref() {
             rt.ensure_not_cancelled()?;
         }
@@ -201,7 +216,10 @@ pub(crate) fn next_partial_aggregate(
             }
         }
     }
+    let loop_us = loop_started.elapsed().as_micros() as u64;
+    let accumulate_us = loop_us.saturating_sub(input_wait_us);
 
+    let finish_started = Instant::now();
     deopt(&mut state.typed_group_count, &mut state.group_map);
 
     let mut result_rows: Vec<Vec<Value>> = Vec::new();
@@ -228,7 +246,9 @@ pub(crate) fn next_partial_aggregate(
         state.result_batch.append_row(row);
     }
 
-    if state.result_batch.is_empty() {
+    let finish_us = finish_started.elapsed().as_micros() as u64;
+    let emit_started = Instant::now();
+    let result = if state.result_batch.is_empty() {
         Ok(None)
     } else {
         Ok(Some(emit_batch_slice(
@@ -236,7 +256,17 @@ pub(crate) fn next_partial_aggregate(
             &mut state.emitted_offset,
             ctx,
         )))
+    };
+    let emit_us = emit_started.elapsed().as_micros() as u64;
+    if let Some(rt) = ctx.runtime.as_ref() {
+        rt.columnar_stats().record_aggregate_phases(
+            accumulate_us,
+            input_wait_us,
+            finish_us,
+            emit_us,
+        );
     }
+    result
 }
 
 pub(crate) fn close_partial_aggregate(state: &mut Option<PartialAggregateState>) {

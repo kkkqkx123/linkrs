@@ -120,3 +120,23 @@
 另外三项尝试均未带来收益并已回退：扫描 shard scratch 复用、逐边 label 检查移到表级、seed selection 闭包化。它们分别在三轮中抬高 `parallel_work_us`，说明当前扫描分配与逐边守卫并不是主要矛盾，继续微调这些位置只会增加风险。
 
 后续若要压过 80ms，应围绕剩余明确的 17–19ms CSR 遍历、3–4ms 主键解析和 31–38ms 扫描读取做新设计验证；不得以采样、近似、放宽可见性或增加 worker/partition 换取数字。
+
+## 10. 聚合阶段拆分与瓶颈归因
+
+为解释 `parallel_work_us` 中尚未归属的部分，在 `ColumnarStats` 增加四个聚合阶段计时并通过 EXPLAIN / parity JSON 输出：`aggregate_accumulate_us`（真正处理输入 chunk 的 CPU 时间）、`aggregate_input_wait_us`（阻塞在上游 `advance()` 的墙钟时间）、`aggregate_finish_us`（deopt 与结果批构造）、`aggregate_emit_us`（结果切片的发出）。首版把整段循环墙钟记为 accumulate，得到约 60–65ms 的假象；区分上游等待后确认那不是聚合开销。
+
+服务器两轮生产默认复测（`/data/kkkqkx/linkrs/aggregate-timing-v2/r{1,2}.log`）：
+
+| 阶段 | r1 | r2 |
+|---|---:|---:|
+| `parallel_work_us` | 76325 | 82612 |
+| `aggregate_accumulate_us` | 3768 | 3932 |
+| `aggregate_input_wait_us` | 62163 | 66967 |
+| `aggregate_finish_us` | 7054 | 8056 |
+| `aggregate_emit_us` | 1219 | 1352 |
+| `scan_read_us` + `scan_chunk_build_us` | 34577 | 35101 |
+| `expand_step_us` | 26777 | 31023 |
+
+扣除等待后的主要 CPU 归属约为：扫描 34–35ms、expand 27–31ms、聚合累计 3.8–3.9ms、结果构造 7–8ms、发出 1.2–1.4ms；合计 73–80ms，与 `parallel_work_us` 基本吻合。
+
+结论：当前主要瓶颈不是聚合去重、不是 read recording，也不是 setup，而是流水线的上游等待/背压；`parallel_work_us` 是 worker 的墙钟工作量，包含 62–67ms 阻塞在聚合输入队列上的时间。上游 CPU 侧最大的单块是扫描（约 35ms），其次是 expand（约 27–31ms）。后续应围绕扫描与 expand 的 CPU 成本或两者之间的流水重叠做设计验证，聚合本身已不是值得继续压缩的热点。

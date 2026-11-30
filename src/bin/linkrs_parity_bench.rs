@@ -114,6 +114,10 @@ struct QueryDiagnostics {
     reclaim_failures: u64,
     typed_group_hits: u64,
     typed_group_fallbacks: u64,
+    aggregate_accumulate_us: u64,
+    aggregate_input_wait_us: u64,
+    aggregate_finish_us: u64,
+    aggregate_emit_us: u64,
     partition_skew_ratio: f64,
     parallel_wall_us: u64,
     parallel_work_us: u64,
@@ -1195,6 +1199,13 @@ fn cmd_run(args: &[String]) {
                 typed_group_hits: explain_metric(&explain_text, "typed_group_hits").unwrap_or(0),
                 typed_group_fallbacks: explain_metric(&explain_text, "typed_group_fallbacks")
                     .unwrap_or(0),
+                aggregate_accumulate_us: explain_metric(&explain_text, "aggregate_accumulate_us")
+                    .unwrap_or(0),
+                aggregate_input_wait_us: explain_metric(&explain_text, "aggregate_input_wait_us")
+                    .unwrap_or(0),
+                aggregate_finish_us: explain_metric(&explain_text, "aggregate_finish_us")
+                    .unwrap_or(0),
+                aggregate_emit_us: explain_metric(&explain_text, "aggregate_emit_us").unwrap_or(0),
                 partition_skew_ratio: partition_skew_ratio(&explain_text),
                 parallel_wall_us: explain_metric_us(&explain_text, "wall_time").unwrap_or(0),
                 parallel_work_us: explain_metric_us(&explain_text, "work_time").unwrap_or(0),
@@ -1358,6 +1369,26 @@ fn patch_resource_result(
         &mut text,
         "typed_group_fallbacks",
         diagnostics.typed_group_fallbacks,
+    );
+    set_json_u64(
+        &mut text,
+        "aggregate_accumulate_us",
+        diagnostics.aggregate_accumulate_us,
+    );
+    set_json_u64(
+        &mut text,
+        "aggregate_input_wait_us",
+        diagnostics.aggregate_input_wait_us,
+    );
+    set_json_u64(
+        &mut text,
+        "aggregate_finish_us",
+        diagnostics.aggregate_finish_us,
+    );
+    set_json_u64(
+        &mut text,
+        "aggregate_emit_us",
+        diagnostics.aggregate_emit_us,
     );
     set_json_f64(
         &mut text,
@@ -1748,6 +1779,10 @@ fn write_run_result(
     );
     json.push_str("  \"typed_group_hits\": 0,\n");
     json.push_str("  \"typed_group_fallbacks\": 0,\n");
+    json.push_str("  \"aggregate_accumulate_us\": 0,\n");
+    json.push_str("  \"aggregate_input_wait_us\": 0,\n");
+    json.push_str("  \"aggregate_finish_us\": 0,\n");
+    json.push_str("  \"aggregate_emit_us\": 0,\n");
     json.push_str("  \"partition_skew_ratio\": 0.0,\n");
     json.push_str("  \"parallel_wall_us\": 0,\n");
     json.push_str("  \"parallel_work_us\": 0,\n");
