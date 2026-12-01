@@ -1,0 +1,4 @@
+----name
+ldbc-sf100/ldbc_snb_is/q33
+----query
+MATCH (p:Person) WHERE p.id = 933 RETURN p.firstName, p.lastName, p.birthday, p.locationIP, p.browserUsed, p.gender, p.creationDate

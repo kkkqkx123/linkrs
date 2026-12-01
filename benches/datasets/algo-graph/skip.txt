@@ -1,0 +1,7 @@
+# dataset/group/name reason | unlock condition
+# Only the first token is the benchmark name. The rest is documentation.
+algo/kcore Linkrs has no k-core function; approximating it with another algorithm is forbidden | implement k-core then include
+algo/scc Linkrs has no strongly connected components function | implement SCC then include
+algo/scc-ko Linkrs has no Kosaraju SCC variant | implement SCC then include
+algo/louvain Linkrs has no Louvain community function | implement Louvain then include
+algo/project_graph Linkrs has no projected-graph API; algo datasets run on the full person/knows graph instead | add projection API then include multi-label projection queries

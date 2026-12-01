@@ -1,0 +1,7 @@
+# dataset/group/name reason | unlock condition
+# Only the first token is the benchmark name. The rest is documentation.
+ldbc-sf100/filter/zonemap-node Linkrs has no zone map; Ladybug-only micro benchmark | implement zone maps then include
+ldbc-sf100/filter/zonemap-node-lhs-cast Linkrs has no zone map; Ladybug-only micro benchmark | implement zone maps then include
+ldbc-sf100/filter/zonemap-node-null Linkrs has no zone map; Ladybug-only micro benchmark | implement zone maps then include
+ldbc-sf100/filter/zonemap-rel Linkrs has no zone map; Ladybug-only micro benchmark | implement zone maps then include
+ldbc-sf100/shortest_path_ldbc100/*_wshortest Ladybug ALL WSHORTEST spelling differs from Linkrs FIND SHORTEST PATH WEIGHT | extend adapters/dialect.py weighted-path rule then include

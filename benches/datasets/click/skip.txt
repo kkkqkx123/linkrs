@@ -1,0 +1,6 @@
+# dataset/group/name reason | unlock condition
+# Only the first token is the benchmark name. The rest is documentation.
+click/click/q4 INT128 UserID averaging needs integer arithmetic; schema maps INT128 to STRING | implement 128-bit integer type then include
+click/click/q5 INT128 UserID distinct count over STRING text is exact but Ladybug compares integer semantics | implement 128-bit integer type then re-verify
+click/click/q28 SIZE and REGEXP_REPLACE dialect probe; include after adapters/dialect.py covers it | extend dialect string-function rules then include
+click/click/q29_q43_quoted_newline hits.csv quoted newlines need preprocessing or single-thread small-batch COPY | land preprocessing step in report then include

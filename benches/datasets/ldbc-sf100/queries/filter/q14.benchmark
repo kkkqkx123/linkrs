@@ -1,0 +1,4 @@
+----name
+ldbc-sf100/filter/q14
+----query
+MATCH (p:Person) WHERE p.firstName = 'John' RETURN count(*)

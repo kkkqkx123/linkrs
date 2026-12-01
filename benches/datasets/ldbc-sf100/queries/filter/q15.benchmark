@@ -1,0 +1,4 @@
+----name
+ldbc-sf100/filter/q15
+----query
+MATCH (c:Comment_) WHERE c.length < 150 RETURN count(*)

@@ -1,0 +1,6 @@
+----name
+algo/pr
+----query
+RETURN pagerank()
+----compare
+float

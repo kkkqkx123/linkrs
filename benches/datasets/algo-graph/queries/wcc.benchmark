@@ -1,0 +1,4 @@
+----name
+algo/wcc
+----query
+RETURN connected_components()

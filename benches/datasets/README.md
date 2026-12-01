@@ -6,9 +6,13 @@
 
 ## 目录
 
-- `lsqb/queries/` — 与上游 `.benchmark` 同构的查询文件（`operators/` 算子组 + `q1..q9`）
-- `lsqb/schema/` — DDL + COPY 脚本（`linkrs-bench copy` 消费）
-- `lsqb/skip.txt` — 无法语义对齐、对比表标 N/A 的查询清单
+- `lsqb/` — LSQB projected-fk：`schema/lsqb.cypher` + `queries/q1..q9 + operators/` + `skip.txt`
+- `ldbc-sf100/` — LDBC SNB：`schema/ldbc.cypher` + `queries/filter + ldbc_snb_is/` + `skip.txt`（zonemap/加权拼写 skip）
+- `click/` — ClickBench：`schema/click.cypher`（INT128 映为 STRING，热路径子集）+ `queries/` + `skip.txt`
+- `algo-graph/` — 算法图：`schema/algo.cypher` + `queries/pr,wcc,weighted` + `skip.txt`（k-core/SCC/Louvain skip）
+- `adapters/dialect.py` — Ladybug → Linkrs 机械翻译（保留字、加权最短路、函数名）
+- `compare.py` — 双边 JSON → markdown 对比表（离线，不上报）
+- `runner.py` — 单数据集编排：copy → run → compare
 
 ## 用法
 
@@ -32,6 +36,21 @@ cargo run --release --features embedded --bin linkrs-bench -- run \
 
 `--no-snapshots` 关闭当次运行的快照创建（复测口径保持库体积稳定）；
 `--no-dangling-proof` 跳过证明，用于显式度量回退路径。
+
+```shell
+# 一键编排（仍调 linkrs-bench 二进制）+ 离线对比
+python benches/datasets/runner.py --dataset lsqb-sf0.1 \
+  --csv-dir graphdb-ben/data/social-network-sf0.1-projected-fk \
+  --script benches/datasets/lsqb/schema/lsqb.cypher \
+  --db /tmp/linkrs-bench/lsqb-sf0.1/db --space lsqb \
+  --benchmark-dir benches/datasets/lsqb/queries --out /tmp/linkrs-bench/results/lsqb-sf0.1
+python benches/datasets/compare.py --linkrs-dir /tmp/linkrs-bench/results/lsqb-sf0.1 \
+  --other /tmp/lbug.json --skip-file benches/datasets/lsqb/skip.txt \
+  --dataset lsqb-sf0.1 --out docs/archive/perf/parity/lsqb-sf0.1.md
+```
+
+快速门：`scripts/ci/parity-quick.sh` 只跑 LSQB-sf0.1 全量 + LDBC filter 冒烟；
+全量 sf100/Click/算法图保持手动独占机器运行。
 
 ## 查询文件格式
 

@@ -1,0 +1,6 @@
+----name
+click/click/q4
+----query
+MATCH (h:hits) RETURN AVG(h.UserID)
+----compare
+float

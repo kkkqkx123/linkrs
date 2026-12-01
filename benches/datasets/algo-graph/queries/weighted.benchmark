@@ -1,0 +1,4 @@
+----name
+algo/weighted
+----query
+FIND SHORTEST PATH FROM 6 TO 10 OVER knows_weighted WEIGHT weight

@@ -28,17 +28,18 @@
 ```
 benches/datasets/
 ├── README.md
-└── lsqb/
-    ├── schema/
-    │   └── lsqb.cypher            # LSQB projected-fk 的 DDL + COPY 脚本
-    ├── queries/
-    │   └── q1..q9.benchmark       # 与上游 .benchmark 同构
-    └── skip.txt                   # dataset/group/name  reason
+├── adapters/dialect.py          # Ladybug Cypher → Linkrs 方言（仅机械替换）
+├── compare.py                   # 双边 JSON → markdown 对比表（离线）
+├── runner.py                    # copy → run → compare 单数据集编排
+├── lsqb/schemalsqb.cypher + queries/q1..q9 + operators/ + skip.txt
+├── ldbc-sf100/schema/ldbc.cypher + queries/filter + ldbc_snb_is/ + skip.txt
+├── click/schema/click.cypher + queries/ + skip.txt
+└── algo-graph/schema/algo.cypher + queries/pr,wcc,weighted + skip.txt
 ```
 
 执行器是根 crate 的 binary `linkrs-bench`（`harness = false` 的手写循环，不用 Criterion——公开数据集是分钟级，Criterion 的固定窗口不适用）。
 
-Python 编排（下载、compare.py 对比表）后置到规模放大阶段；v1 用 Rust 二进制完成 header 改写 + COPY + 跑查询的完整闭环。
+Python 层只做编排与对比（`runner.py` 串起 copy → run → compare，`compare.py` 输出离线 markdown）；header 改写 + COPY + 跑查询仍由 Rust 二进制完成。
 
 ---
 
@@ -93,7 +94,7 @@ LSQB/LDBC projected-fk 数据集是 Neo4j admin-import 风格表头，Linkrs COP
 1. `CREATE SPACE IF NOT EXISTS` + `USE`。
 2. CREATE TAG/EDGE 全部 DDL。
 3. 先 COPY 全部顶点，再 COPY 边（端点必须先存在）。
-4. `BATCH_SIZE` 控制单次提交量。**注意**：参考方案提出的 `begin_bulk_load` 会话位于 `linkrs_storage::GraphStorage`，embedded `GraphDatabase` 尚未暴露该入口；v1 依赖 COPY 自身的批量提交，embedded API 暴露 bulk-load 会话后再切换（避免逐批 checkpoint 的 O(n²)）。
+4. `BATCH_SIZE` 控制单次提交量（COPY 默认 10000，可按表调优）。`GraphStorage::begin_bulk_load` 是存储内部的 checkpoint 合并优化，COPY 已按批提交因此不存在逐批 checkpoint 的 O(n²)；embedded 入口保持 `GraphDatabase + COPY` 即可，不再要求暴露 bulk 会话。
 
 ### 4.4 持久化约束（LSQB-sf0.1 冒烟实测）
 
@@ -134,7 +135,7 @@ MATCH (n:Person) RETURN count(n.id)
 
 ## 6. 计时与正确性细则
 
-- **v1 只报总时长**（parse+bind+plan+execute+物化，`Instant` 包住 `session.execute` 并 drain 全部行）。参考方案提出的 compiling/executing 拆分依赖 `query_stage_bench` 的阶段计时，但该拆分在 query crate 内部管线里，embedded `session.execute` 未暴露阶段耗时；v1 保持 embedded 对等口径，只报总时长，阶段拆分后置（需要 embedded API 暴露 metadata，或明确改走 query-crate 直连口径并写进报告）。
+- 报总时长与阶段拆分：`Instant` 包住 `session.execute` 并 drain 全部行得到总时长；compiling/executing 拆分取自结果 metadata（`compile_time` 覆盖 parse 到 optimize，`execute_time` 覆盖执行阶段），与 Ladybug 上报口径对齐。
 - 结果必须物化全部行，禁止只取第一行。
 - COUNT 必须精确相等；浮点（PageRank 等）相对误差 1e-3。
 - LSQB 样本处理与 Ladybug `lsqb/benchmark_runner.py` 逐行对齐：warmup 1 次 + 3 次，3 次中去 max 再平均。
@@ -149,12 +150,12 @@ MATCH (n:Person) RETURN count(n.id)
    warmup=1、run=3 中位 1.0–1300 ms；结果与 COPY 日志归档在
    `perf-data/parity/lsqb-sf0.1-smoke/`（本地，不检入）。
 2. `lsqb-sf1`（本地已有 projected-fk）放大验证。
-3. LDBC sf10/sf100 算子组（54 queries，需下载数据）。
-4. ClickBench（105 列宽表，INT128 探针，quoted-newline 预处理）、算法图（PageRank/WCC/加权最短路，k-core/SCC/Louvain skip）。
+3. LDBC sf10/sf100：schema 与代表查询已落地（`ldbc-sf100/`），全量 54 条经 `adapters/dialect.py` 翻译后跑，zonemap/加权拼写差异见该目录 `skip.txt`。
+4. ClickBench：`click/` 已落地热路径子集 schema（INT128 映为 STRING，见该目录 `skip.txt` 与 schema 注释），quoted-newline 需先预处理；全 105 列按相同映射扩展。算法图：`algo-graph/` 已落地 `person/knows` 投影、PageRank/WCC/加权最短路可跑，k-core/SCC/Louvain 按规则 skip。
 
 ## 8. 对比产物
 
-`compare.py`（后置）读两边 JSON，输出 markdown 对比表：
+`compare.py`（已落地 `benches/datasets/compare.py`）读两边 JSON，输出 markdown 对比表：
 
 ```
 | group | query | ladybug exec ms (median) | linkrs exec ms (median) | ratio | rows match |
@@ -178,11 +179,11 @@ MATCH (n:Person) RETURN count(n.id)
 | 参考方案 | 现状核实结果 |
 |----------|--------------|
 | COPY 语法 `WITH (HEADER true, DELIMITER '\|', BATCH_SIZE n)` | 正确，`docs/release/statements/02_dml_data_manipulation.md` 确认选项可放括号内 |
-| `storage.begin_bulk_load()` 作为导入第 3 步 | 该会话在 `linkrs_storage::GraphStorage` 上，embedded `GraphDatabase` 未暴露；v1 降级为 COPY 自带批量提交，暴露后再切换 |
-| compiling/executing 拆分接入 `query_stage_bench` | 阶段计时在 query crate 内部管线，embedded API 不暴露；v1 只报总时长 |
+| `storage.begin_bulk_load()` 作为导入第 3 步 | COPY 已按 `BATCH_SIZE`（默认 10000）批量提交，不存在逐批 checkpoint 的 O(n²)；bulk 会话只是存储内部优化，不要求 embedded 暴露 |
+| compiling/executing 拆分接入 `query_stage_bench` | 已解决：结果 metadata 直接给出 `compile_time/execute_time`，`linkrs-bench run` 双列上报 |
 | 边 CSV 改写 header 为 `src\|dst` | 正确且必须；具体化：projected-fk 数据集是 `:START_ID(X)\|:END_ID(X)`，属性头带 `:type` 后缀，均需改写 |
 | 边类型可省略端点声明、多条 CSV 折进同一边类型 | 不成立：`FROM/TO` 是 checkpoint 恢复注册边表的必要条件；`ALTER EDGE ADD FROM` 不注册物理表 → 每个端点对一个边类型（见 4.4） |
 | `CREATE TAG Person()` 空属性列表可行 | 不成立：顶点 tag 必须声明主键列 `id`（见 4.4） |
 | 导入后进程直接退出即可 | 不成立：COPY 边表 WAL 由后台线程延迟刷盘，必须 `checkpoint_on_close` + 显式 `close()`（见 4.4） |
-| Python 编排（serialize.py/runner.py）先行 | 后置；v1 编排内置于 Rust 二进制，减少一步依赖 |
-| 第 2 步即 LDBC-sf10 | 本地仅有 sf0.1/sf1 数据；先做 LSQB-sf0.1 → sf1，LDBC 待下载后追加 |
+| Python 编排（serialize.py/runner.py）先行 | 已落地精简版：Rust 二进制仍是执行器，`runner.py` 只编排、`compare.py` 只对比、`adapters/dialect.py` 只做机械翻译 |
+| 第 2 步即 LDBC-sf10 | schema、代表查询、skip 清单已落地；全量数据待下载后按相同脚本追加，无需改 JSON 格式 |

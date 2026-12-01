@@ -543,17 +543,42 @@ fn second_ident(lowered: &str) -> String {
         .to_string()
 }
 
+/// Whether the statement expects a header row. The parser defaults to a
+/// header, so only an explicit `HEADER false` or `NO HEADER` spelling
+/// opts out; headerless files resolve against the CSV directory directly
+/// with no sidecar rewrite applied.
+fn statement_has_header(stmt: &str) -> bool {
+    let lowered = stmt.to_ascii_lowercase();
+    if lowered.contains("no header") {
+        return false;
+    }
+    let Some(pos) = lowered.find("header") else {
+        return true;
+    };
+    let rest = lowered[pos + "header".len()..].trim_start_matches([' ', '\t', '=', '\'', '"', '(']);
+    let token: String = rest.chars().take_while(|c| c.is_alphanumeric()).collect();
+    !matches!(token.as_str(), "false" | "0" | "off" | "no")
+}
+
 /// Rewrite `FROM '<path>'` targets to sidecar CSVs with Linkrs-compatible
 /// headers; the original files are never modified.
 fn prepare_copy_statement(stmt: &str, csv_dir: &Path, prepare_dir: &Path) -> String {
     let delimiter = statement_delimiter(stmt);
     let mut out = stmt.to_string();
+    let rewrite = statement_has_header(stmt);
     for original in quoted_paths_after_from(stmt) {
         let src_path = if Path::new(&original).is_absolute() {
             PathBuf::from(&original)
         } else {
             csv_dir.join(&original)
         };
+        if !rewrite {
+            out = out.replace(
+                &format!("'{original}'"),
+                &format!("'{}'", src_path.display()),
+            );
+            continue;
+        }
         let rewritten = rewrite_csv_header(&src_path, prepare_dir, delimiter)
             .unwrap_or_else(|e| die(format!("prepare {}: {e}", src_path.display())));
         out = out.replace(

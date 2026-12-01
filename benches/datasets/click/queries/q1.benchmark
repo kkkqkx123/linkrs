@@ -1,0 +1,4 @@
+----name
+click/click/q1
+----query
+MATCH (h:hits) RETURN COUNT(*)
