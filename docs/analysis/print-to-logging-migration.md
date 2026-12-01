@@ -1,7 +1,7 @@
 # 生产代码直接 print 审查与日志系统迁移（已实施）
 
 > 范围：`linkrs` 主 workspace 的生产源码（`src/`、`crates/linkrs-*/src/`、`crates/vector-client/src/`）。
-> 不含第三方子模块（`gpui-kit`/`tantivy`/`simvec`/`llm-suite`/`graphdb-ben`）、`tests/`、`benches/`、`examples/`、`build.rs`、`src/bin/linkrs_parity_bench.rs`、`src/test_utils/`。
+> 不含第三方子模块（`gpui-kit`/`tantivy`/`simvec`/`llm-suite`/`graphdb-ben`）、`tests/`、`benches/`、`examples/`、`build.rs`、`src/bin/linkrs_bench.rs`、`src/test_utils/`。
 > 依据：`AGENTS.md` 第 9–13 行（代码/注释/日志/错误信息用英文，文档用中文）、第 101–105 行（编码规范）。
 
 ## 0. 结论与落地状态

@@ -5,7 +5,7 @@
 **上游依据**:
 
 - `graphdb-ben/docs/linkrs-ladybug-parity-benchmark.md`（三流水线方法论）
-- `docs/release/benchmark/parity-benchmark.md`（Linkrs 侧权威口径，`linkrs-parity-bench` 现状）
+- `docs/release/benchmark/dataset-benchmark.md`（Linkrs 侧权威口径，`linkrs-bench` 现状）
 - `docs/dev/build/devs-sync.md`（linkrs 代码同步规范）
 - `graphdb-ben/docs/spec/sync-plan.md`（基准数据同步规范）
 - `docs/tests/remote_bench_server_design.md`（devs 绑核与隔离手段）
@@ -18,7 +18,7 @@
 
 - `graphdb-ben`（submodule，`https://github.com/kkkqkx123/graphdb-ben`）：`lbug-ben`  vendored 套件（上游 `ladybugdb/benchmarks@42dd288`）、`scripts/kron` 图生成器、已落地数据集。
 - 数据集：LSQB sf0.1（52MB）、sf1（562MB）、Neug SF1 标准包（1.1GB，阿里云 OSS 北京 endpoint 获取）、Snap 双数据集（LiveJournal 1.1GB、Pokec 约 1.2GB 转换后）、graph500-27 仅 schema（40GB 级数据从不在本地生成）。
-- `linkrs-parity-bench`（根 crate binary）：`copy`（表头改写 sidecar + version.txt 跳过）与 `run`（warmup + N 次 run，LSQB 口径）闭环已打通 LSQB-sf0.1；查询覆盖目前只有 `benches/parity/queries/lsqb/q1..q9`。
+- `linkrs-bench`（根 crate binary）：`copy`（表头改写 sidecar + version.txt 跳过）与 `run`（warmup + N 次 run，LSQB 口径）闭环已打通 LSQB-sf0.1；查询覆盖目前只有 `benches/datasets/lsqb/queries/q1..q9`。
 - PyPI 可用版本（本地已验证可下载）：`ladybug==0.22.3`（约 10MB wheel）、`neug==0.3.1`（约 18MB wheel）。
 
 ### 1.2 devs 已具备
@@ -91,7 +91,7 @@ vendored `lbug-ben/lsqb/*.py` 现用 `import lbug as lb`（见 `VENDORED.md`）�
 
 - 本地 `data/social_network-sf1-CsvComposite-StringDateFormatter` 即 Neug 官方 LDBC SNB SF1 包（北京 endpoint 直链），devs 同样走压缩包同步，不在 devs 重新下载。
 - neug 内置 `datasets` 仅含 `modern_graph/tinysnb/ogbn_mag_small`，**不含 LSQB**；LSQB 对比仍用 projected-fk CSV + 手写 schema（与 Ladybug `serializer.convert()` 的 bidirectional/message 派生逻辑对齐，不自创第二份转换）。
-- neug 的 `COPY` 与类型方言与 Ladybug 接近（`CREATE NODE/REL TABLE`、`COPY ... FROM`），schema 翻译复用 `benches/parity/schema/lsqb.cypher` 的端点对拆分经验（每个端点对一个边类型）。
+- neug 的 `COPY` 与类型方言与 Ladybug 接近（`CREATE NODE/REL TABLE`、`COPY ... FROM`），schema 翻译复用 `benches/datasets/lsqb/schema/lsqb.cypher` 的端点对拆分经验（每个端点对一个边类型）。
 
 ### 5.3 计时手段
 
@@ -151,7 +151,7 @@ sf0.1 已在 devs，無需重传。
 
 | 引擎 | LSQB-sf0.1 执行方式 | 计时来源 |
 |------|--------------------|----------|
-| Linkrs | `linkrs-parity-bench run --benchmark-dir benches/parity/queries/lsqb --warmup 1 --run 3` | 内计时（去 max 平均，与 LSQB runner 同实现） |
+| Linkrs | `linkrs-bench run --benchmark-dir benches/datasets/lsqb/queries --warmup 1 --run 3` | 内计时（去 max 平均，与 LSQB runner 同实现） |
 | lbug | `lsqb/benchmark_runner.py`（`DRY_RUN=true`，`SCALE_FACTOR=0.1`，`SERIALIZED_DIR` 指向 devs 数据） | `get_execution_time`，warmup 1 + run 3 去 max 平均 |
 | neug | 新增 `neug_runner.py`（COPY + q1–q9，warmup 1 + run 3 去 max 平均，结果全物化） | 外部 wall-clock（5.3），物化策略与 Linkrs 一致 |
 

@@ -3,7 +3,7 @@
 -- key (the storage layer rejects an empty property list for vertex tags) and
 -- edge types use empty `()` lists. CSVs are pipe-delimited; the COPY header
 -- rewrite keeps vid/src/dst and strips the `:type` suffixes of property
--- columns. See docs/release/benchmark/parity-benchmark.md.
+-- columns. See docs/release/benchmark/dataset-benchmark.md.
 --
 -- Dialect rules (Linkrs-specific):
 --   * `Comment` collides with the reserved word COMMENT -> `Comment_`.

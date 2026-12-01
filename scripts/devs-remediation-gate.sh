@@ -15,12 +15,12 @@ OUT_NAME="${GATE_OUT:-remediation-gate}"
 OUT="$ROOT/$OUT_NAME"
 mkdir -p "$OUT"
 
-echo "=== build parity bench ==="
-cargo build --release --features embedded --bin linkrs-parity-bench > "$OUT/build.log" 2>&1
+echo "=== build dataset bench ==="
+cargo build --release --features embedded --bin linkrs-bench > "$OUT/build.log" 2>&1
 BUILD_EXIT=$?
 echo "BUILD_EXIT=$BUILD_EXIT"
 tail -n 15 "$OUT/build.log"
-if [ "$BUILD_EXIT" -ne 0 ] || [ ! -x target/release/linkrs-parity-bench ]; then
+if [ "$BUILD_EXIT" -ne 0 ] || [ ! -x target/release/linkrs-bench ]; then
   echo "BUILD_FAILED"
   echo "REMEDIATION_GATE_DONE"
   exit 1
@@ -50,20 +50,19 @@ run_test column_batch cargo test -p linkrs-storage --test column_batch_test
 run_test api_lib cargo test -p linkrs-api --lib
 
 DB="$ROOT/parity/lsqb-sf0.1-v4/db"
-BIN=target/release/linkrs-parity-bench
+BIN=target/release/linkrs-bench
 SKIP="$OUT/skip-gate.txt"
 printf '%s\n' \
   'lsqb/operators/shortest_path Linkrs-only dialect is rejected by Ladybug and Neug' \
   > "$SKIP"
 
-echo "=== fixed gate (explicit benchmark parallelism + count frontier + proof) ==="
+echo "=== fixed gate (explicit benchmark parallelism + count frontier, proof is default) ==="
 for round in 1 2; do
   $BIND "$BIN" run \
     --db "$DB" --space lsqb \
-    --benchmark-dir benches/parity/queries/lsqb \
+    --benchmark-dir benches/datasets/lsqb/queries \
     --warmup 1 --run 5 --threads 16 --parallel-workers 16 --max-partitions 10 \
     --ordered-parallel-expand on --count-frontier on \
-    --prove-dangling-free lsqb \
     --require-parallel-explain lsqb/operators/group_by_count,lsqb/operators/distinct_limit \
     --no-snapshots --skip-file "$SKIP" \
     --explain-dir "$OUT/explain$round" --profile-runs 1 \
@@ -72,23 +71,23 @@ for round in 1 2; do
   awk '/group_by_count|distinct_limit|join_two_hop|variable_path_count|resources:|dangling_proof/' "$OUT/round$round.log"
 done
 
-echo "=== production default gate with proof ==="
+echo "=== production default gate (proof is default) ==="
 $BIND "$BIN" run \
   --db "$DB" --space lsqb \
-  --benchmark-dir benches/parity/queries/lsqb \
+  --benchmark-dir benches/datasets/lsqb/queries \
   --warmup 1 --run 5 --threads 16 \
-  --prove-dangling-free lsqb \
   --no-snapshots --skip-file "$SKIP" \
   --explain-dir "$OUT/explain-prod" --profile-runs 1 \
   --out "$OUT/prod" > "$OUT/prod.log" 2>&1
 echo "PROD_EXIT=$?"
 awk '/group_by_count|distinct_limit|join_two_hop|variable_path_count|resources:|dangling_proof/' "$OUT/prod.log"
 
-echo "=== production default gate without proof (old path A/B) ==="
+echo "=== production default gate with explicit fallback A/B ==="
 $BIND "$BIN" run \
   --db "$DB" --space lsqb \
-  --benchmark-dir benches/parity/queries/lsqb \
+  --benchmark-dir benches/datasets/lsqb/queries \
   --warmup 1 --run 5 --threads 16 \
+  --no-dangling-proof \
   --no-snapshots --skip-file "$SKIP" \
   --explain-dir "$OUT/explain-prod-off" --profile-runs 1 \
   --out "$OUT/prod_off" > "$OUT/prod_off.log" 2>&1

@@ -1,4 +1,4 @@
-//! linkrs-parity-bench: executor for the Ladybug parity benchmark suite.
+//! linkrs-bench: executor for the public-dataset benchmark suite.
 //!
 //! Two subcommands:
 //! - `copy`: run a schema + COPY script against a CSV dataset, rewriting
@@ -6,11 +6,14 @@
 //!   `:END_ID(X)`, `prop:type`) into Linkrs COPY headers (`vid`, `src`,
 //!   `dst`, bare property names) via sidecar files.
 //! - `run`: execute `.benchmark` files (warmup + N timed runs) against a
-//!   serialized database and write JSON results comparable with Ladybug logs.
-//!   Per-run compile/execute split comes from result metadata; `--skip-file`
-//!   takes a skip list (`dataset/group/name` per line, `#` comments).
+//!   serialized database and write JSON results comparable with external
+//!   runner logs. Per-run compile/execute split comes from result metadata;
+//!   `--skip-file` takes a skip list (`dataset/group/name` per line, `#`
+//!   comments). The dangling-free proof runs by default from `--space`
+//!   (see below); `--no-dangling-proof` skips it to measure the fallback
+//!   path explicitly.
 //!
-//! See `docs/release/guides/parity-benchmark.md` for the full methodology.
+//! See `docs/release/benchmark/dataset-benchmark.md` for the full methodology.
 
 use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
@@ -30,15 +33,15 @@ fn main() {
         Some("run") => cmd_run(&args[1..]),
         _ => {
             eprintln!(
-                "usage:\n  linkrs-parity-bench copy --dataset <name> --csv-dir <dir> \
+                "usage:\n  linkrs-bench copy --dataset <name> --csv-dir <dir> \
                  --script <file.cypher> --db <path> [--force]\n  \
-                 linkrs-parity-bench run --db <path> --space <name> --benchmark-dir <dir> \
+                 linkrs-bench run --db <path> --space <name> --benchmark-dir <dir> \
                  [--warmup N] [--run N] [--out <dir>] [--threads N]
                  [--parallel-workers N] [--min-rows-per-partition N] [--max-partitions N]
                  [--count-frontier on|off] [--ordered-parallel-expand on|off]
                  [--require-parallel-explain name,name] [--explain-dir <dir>]
                  [--profile-runs N] [--no-checkpoint] [--no-snapshots]
-                 [--prove-dangling-free <space>] [--skip-file <path>]"
+                 [--no-dangling-proof] [--skip-file <path>]"
             );
             std::process::exit(2);
         }
@@ -450,7 +453,7 @@ fn required(args: &[String], flag: &str) -> String {
 }
 
 fn die(msg: impl std::fmt::Display) -> ! {
-    eprintln!("linkrs-parity-bench: {msg}");
+    eprintln!("linkrs-bench: {msg}");
     std::process::exit(2);
 }
 
@@ -897,9 +900,8 @@ fn cmd_run(args: &[String]) {
     let db = PathBuf::from(required(args, "--db"));
     let space = required(args, "--space");
     let bench_dir = PathBuf::from(required(args, "--benchmark-dir"));
-    let out_dir = PathBuf::from(
-        opt_value(args, "--out").unwrap_or_else(|| "/tmp/linkrs_parity_bench".into()),
-    );
+    let out_dir =
+        PathBuf::from(opt_value(args, "--out").unwrap_or_else(|| "/tmp/linkrs_bench".into()));
     let warmup: usize = opt_value(args, "--warmup")
         .and_then(|v| v.parse().ok())
         .unwrap_or(1);
@@ -971,12 +973,17 @@ fn cmd_run(args: &[String]) {
     }
     let database = GraphDatabase::<GraphStorage>::open_with_config(db_config)
         .unwrap_or_else(|e| die(format!("open db {}: {e}", db.display())));
-    // One-time read-only proof for dangling-free fast paths: on a clean
-    // import the repair finds nothing (no writes) and marks the space
-    // proven in this process. A non-zero repair means the database was
-    // dirty, so the numbers are not comparable: fail loudly instead.
+    // Dangling-free proof for the fast paths, established by default from
+    // the run space: unproven numbers are not comparable across runs. On a
+    // clean import the repair finds nothing (no writes) and only marks the
+    // space proven in this process. A non-zero repair means the database
+    // was dirty, so the numbers are not comparable: fail loudly instead.
+    // `--no-dangling-proof` skips the proof to measure the fallback path
+    // explicitly.
     let mut dangling_repaired = 0u64;
-    if let Some(space) = opt_value(args, "--prove-dangling-free") {
+    if args.iter().any(|a| a == "--no-dangling-proof") {
+        println!("[run] dangling_proof: space={space} proof=skipped");
+    } else {
         let repaired = database
             .storage_mut()
             .repair_dangling_edges(&space)
@@ -1600,7 +1607,7 @@ fn median(values: &[f64]) -> f64 {
 }
 
 /// Load a skip list (`dataset/group/name` per line, `#` comments, blank
-/// lines ignored) as used by `benches/parity/skip.txt`.
+/// lines ignored) as used by `benches/datasets/lsqb/skip.txt`.
 fn skip_entry(line: &str) -> Option<String> {
     let trimmed = line.trim();
     if trimmed.is_empty() || trimmed.starts_with('#') {
@@ -1630,7 +1637,7 @@ fn rss_peak_kb() -> Option<u64> {
     })
 }
 
-/// LSQB sample processing (docs/release/benchmark/parity-benchmark.md §6):
+/// LSQB sample processing (docs/release/benchmark/dataset-benchmark.md §6):
 /// drop the slowest run and average the rest; a single run degenerates to it.
 fn trimmed_mean(values: &[f64]) -> f64 {
     if values.is_empty() {
@@ -1844,7 +1851,7 @@ mod tests {
 
     fn benchmark_path(name: &str) -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("benches/parity/queries/lsqb")
+            .join("benches/datasets/lsqb/queries")
             .join(name)
     }
 
@@ -1876,7 +1883,7 @@ mod tests {
 
     #[test]
     fn discovers_benchmark_files_in_nested_groups() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("benches/parity/queries/lsqb");
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("benches/datasets/lsqb/queries");
         let files = collect_benchmark_files(&root);
         assert!(
             files

@@ -83,7 +83,9 @@
 
 2.1-2.3 均已落地，均只改原模块，无新增替代模块。
 服务器复测口径与前序一致：生产默认，warmup 1 / run 5 / threads 16，
-NUMA+CPU 绑定，三轮，另加 `--prove-dangling-free` 与 `--no-snapshots`。
+NUMA+CPU 绑定，三轮，`run` 默认即做 dangling-free 证明（当时仍用显式
+`--prove-dangling-free`，现已改为默认行为，`--no-dangling-proof` 用于显式度量回退路径），
+另加 `--no-snapshots`。
 `cargo check --workspace --all-targets` 通过，本轮修改文件无格式差异；
 `cargo test --workspace --no-fail-fast` 全部通过，零失败。
 三轮结果门稳定：`group_by_count [14|59]`、`distinct_limit [14]`、

@@ -206,8 +206,8 @@ path = "src/main.rs"
 required-features = ["server"]
 
 [[bin]]
-name = "linkrs-parity-bench"
-path = "src/bin/linkrs_parity_bench.rs"
+name = "linkrs-bench"
+path = "src/bin/linkrs_bench.rs"
 required-features = ["embedded"]
 
 [dependencies]

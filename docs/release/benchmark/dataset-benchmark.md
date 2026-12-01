@@ -1,10 +1,10 @@
-# Linkrs 对等 Ladybug 公开数据集基准
+# Linkrs 公开数据集基准
 
 **日期**: 2026-11-11
 **参考方案**: `graphdb-ben/docs/linkrs-ladybug-parity-benchmark.md`（初步设计，本文为准）
 **对照仓库**: `https://github.com/ladybugdb/benchmarks`
 
-目标：用同一批源 CSV、同一组查询语义、同一套计时口径，在 Linkrs 上复现 Ladybug 的基准流水线，使两边数字可以直接并排。
+目标：用同一批源 CSV、同一组查询语义、同一套计时口径，在 Linkrs 上复现外部 runner 的基准流水线，使多方数字可以直接并排。
 
 本文已按仓库现状核实并修正参考方案，差异见第 10 节。
 
@@ -19,44 +19,49 @@
 5. **Embedded 路径**。Linkrs 走 `GraphDatabase::open` + `session.execute`，不走 HTTP/gRPC，不把传输层算进查询时间。
 6. **导入单独成组**。COPY 耗时单独上报，与查询时间拆开。
 
-做不到语义对齐的查询进 skip 清单（`benches/parity/skip.txt`），对比表标 `N/A`。
+做不到语义对齐的查询进 skip 清单（`benches/datasets/lsqb/skip.txt`），对比表标 `N/A`。
 
 ---
 
 ## 2. 目录布局
 
 ```
-benches/parity/
+benches/datasets/
 ├── README.md
-├── schema/
-│   └── lsqb.cypher            # LSQB projected-fk 的 DDL + COPY 脚本
-├── queries/
-│   └── lsqb/q1..q9.benchmark  # 与 Ladybug .benchmark 同构
-└── skip.txt                   # dataset/group/name  reason
+└── lsqb/
+    ├── schema/
+    │   └── lsqb.cypher            # LSQB projected-fk 的 DDL + COPY 脚本
+    ├── queries/
+    │   └── q1..q9.benchmark       # 与上游 .benchmark 同构
+    └── skip.txt                   # dataset/group/name  reason
 ```
 
-执行器是根 crate 的 binary `linkrs-parity-bench`（`harness = false` 的手写循环，不用 Criterion——公开数据集是分钟级，Criterion 的固定窗口不适用）。
+执行器是根 crate 的 binary `linkrs-bench`（`harness = false` 的手写循环，不用 Criterion——公开数据集是分钟级，Criterion 的固定窗口不适用）。
 
 Python 编排（下载、compare.py 对比表）后置到规模放大阶段；v1 用 Rust 二进制完成 header 改写 + COPY + 跑查询的完整闭环。
 
 ---
 
-## 3. 执行器 `linkrs-parity-bench`
+## 3. 执行器 `linkrs-bench`
 
 ```
-linkrs-parity-bench copy \
+linkrs-bench copy \
   --dataset lsqb-sf0.1 \
   --csv-dir <CSV 目录> \
-  --script benches/parity/schema/lsqb.cypher \
+  --script benches/datasets/lsqb/schema/lsqb.cypher \
   --db <SERIALIZED_DIR>/linkrs-lsqb-sf0.1-serialized/db \
   --threads N
 
-linkrs-parity-bench run \
+linkrs-bench run \
   --db <同上> \
-  --benchmark-dir benches/parity/queries/lsqb \
+  --space lsqb \
+  --benchmark-dir benches/datasets/lsqb/queries \
   --warmup 1 --run 3 \
   --out <输出 JSON 目录>
 ```
+
+`run` 默认对 `--space` 做 dangling-free 证明（脏库直接失败，保证跨轮可比）；
+`--no-dangling-proof` 跳过证明，用于显式度量回退路径。
 
 - `copy`：执行脚本内语句（按 `;` 切分，支持 `--` 注释），逐条计时，输出每张表的 COPY 秒数；结束时以 `checkpoint_on_close` 显式关闭数据库（见 4.4），`version.txt` 记录 git HEAD，版本一致跳过导入（`--force` 强制重导）。
 - `run`：对目录下每个 `.benchmark` warmup N 次后跑 N 次，物化全部行，写 JSON（与 Ladybug log 字段对齐：`Status` / `Compiling time` / `Execution time` / 行数）。
