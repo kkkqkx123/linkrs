@@ -424,6 +424,28 @@ pub(crate) fn deopt(
     }
 }
 
+/// Drain typed counts directly into partial result rows without passing
+/// through the generic accumulator map. The encoding matches the
+/// `deopt` plus `accumulator_to_value` path exactly, so callers observe
+/// identical partial values with fewer intermediate copies. Returns `None`
+/// when no typed state is present, leaving the caller on the generic path.
+pub(crate) fn take_typed_partial_rows(
+    state: &mut Option<TypedGroupCount>,
+) -> Option<Vec<Vec<Value>>> {
+    let fast = state.take()?;
+    let mode = fast.mode;
+    let mut rows = Vec::with_capacity(fast.counts.len());
+    for (key, count) in fast.counts {
+        let group_value = key.into_value();
+        let partial_value = match mode {
+            TypedAggregateMode::Count => Value::BigInt(count as i64),
+            TypedAggregateMode::SumExpandCount => Value::Double(count as f64),
+        };
+        rows.push(vec![group_value, partial_value]);
+    }
+    Some(rows)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -720,6 +742,49 @@ mod tests {
             &mut tracker,
             &mut chunk
         ));
+        assert!(typed.is_none());
+    }
+
+    #[test]
+    fn typed_partial_rows_match_deopt_encoding() {
+        let mut typed = None;
+        let group_map = HashMap::new();
+        let mut tracker = MemoryTracker::new(MemoryBudget::new(1024 * 1024));
+        let mut chunk = typed_chunk(
+            vec![
+                TypedColumn::I64(vec![1, 2, 1]),
+                TypedColumn::I64(vec![1, 1, 1]),
+            ],
+            &["k", "c"],
+        );
+        assert!(accumulate(&mut typed, &group_map, &mut tracker, &mut chunk));
+        let mut via_deopt = HashMap::new();
+        // Clone the counts through deopt for the expected encoding without
+        // consuming the state under test twice.
+        let expected = {
+            let fast = typed.as_ref().expect("typed state");
+            let mut rows: Vec<Vec<Value>> = fast
+                .counts
+                .iter()
+                .map(|(key, count)| vec![key.into_value(), Value::BigInt(*count as i64)])
+                .collect();
+            rows.sort_by(|a, b| format!("{:?}", a).cmp(&format!("{:?}", b)));
+            rows
+        };
+        deopt(&mut typed, &mut via_deopt);
+        assert_eq!(via_deopt.len(), 2);
+        let mut typed = None;
+        let mut chunk = typed_chunk(
+            vec![
+                TypedColumn::I64(vec![1, 2, 1]),
+                TypedColumn::I64(vec![1, 1, 1]),
+            ],
+            &["k", "c"],
+        );
+        assert!(accumulate(&mut typed, &group_map, &mut tracker, &mut chunk));
+        let mut direct = take_typed_partial_rows(&mut typed).expect("direct rows");
+        direct.sort_by(|a, b| format!("{:?}", a).cmp(&format!("{:?}", b)));
+        assert_eq!(direct, expected);
         assert!(typed.is_none());
     }
 }

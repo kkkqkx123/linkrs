@@ -103,6 +103,26 @@ impl EdgeStore {
         });
     }
 
+    /// Plain visibility traversal for quiescent snapshots. The caller proves
+    /// no foreign pending write can hide inside the snapshot, so the plain
+    /// authority check matches the gated check without per-edge slot probes.
+    pub(crate) fn visit_visible_plain<F>(
+        &self,
+        csr: &CsrShardSet,
+        src: u32,
+        ts: Timestamp,
+        mut f: F,
+    ) where
+        F: FnMut(HotNbr),
+    {
+        csr.visit_hot(src, |hot| {
+            if self.is_visible(hot.edge_id, ts) {
+                f(hot);
+            }
+            true
+        });
+    }
+
     /// Out-direction visit without allocation, for traversal fan-out.
     /// Single-direction tables without the out leg report empty: the leg
     /// stores nothing, so callers observe an empty adjacency, not an error.
@@ -144,6 +164,29 @@ impl EdgeStore {
             return;
         }
         self.visit_visible_with_gate(&self.in_csr, dst, ts, gate, f);
+    }
+
+    /// Out-direction plain visit for quiescent snapshots. The caller proves
+    /// the plain authority check matches the gated check, so no gate is taken.
+    pub(crate) fn visit_out_plain<F>(&self, src: u32, ts: Timestamp, f: F)
+    where
+        F: FnMut(HotNbr),
+    {
+        if !self.schema.has_out() {
+            return;
+        }
+        self.visit_visible_plain(&self.out_csr, src, ts, f);
+    }
+
+    /// In-direction plain visit for quiescent snapshots.
+    pub(crate) fn visit_in_plain<F>(&self, dst: u32, ts: Timestamp, f: F)
+    where
+        F: FnMut(HotNbr),
+    {
+        if !self.schema.has_in() {
+            return;
+        }
+        self.visit_visible_plain(&self.in_csr, dst, ts, f);
     }
 
     /// Collect visible hot neighbors of one row through the pending gate.

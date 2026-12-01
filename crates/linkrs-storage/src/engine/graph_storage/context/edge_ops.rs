@@ -1002,6 +1002,120 @@ impl GraphStorageContext {
         }
     }
 
+    /// Quiescence proof for the handle-count plain traversal. Plain authority
+    /// matches the gated check when the reader owns no write and no foreign
+    /// pending write exists. Timestamps are monotonic, so a proof taken at
+    /// binding time stays valid for the fixed snapshot of this execution.
+    pub(crate) fn handle_count_plain_ok(&self) -> bool {
+        let own_write = self
+            .operation_context
+            .as_ref()
+            .and_then(|context| context.write_timestamp);
+        own_write.is_none() && !self.has_pending_writes()
+    }
+
+    /// Plain out-neighbor traversal for quiescent snapshots. Handle
+    /// resolution is identical to the gated path; only the per-edge
+    /// visibility check drops the slot probes.
+    pub(crate) fn visit_out_nbrs_by_internal_plain<F>(
+        &self,
+        arcs: &[Arc<RwLock<EdgeStore>>],
+        near_label: LabelId,
+        parents: &[VertexId],
+        handles: Option<&[Option<(u32, LabelId)>]>,
+        ts: Timestamp,
+        mut f: F,
+    ) where
+        F: FnMut(LabelId, HotNbr),
+    {
+        if !self.persistent.is_open.load(Ordering::Acquire) {
+            return;
+        }
+        let borrowed = handles.filter(|handles| {
+            handles.len() == parents.len()
+                && handles
+                    .iter()
+                    .all(|handle| matches!(handle, Some((_, label)) if *label == near_label))
+        });
+        let owned: Vec<Option<(u32, LabelId)>>;
+        let handles: &[Option<(u32, LabelId)>] = if let Some(borrowed) = borrowed {
+            borrowed
+        } else {
+            owned = match handles {
+                Some(handles) if handles.len() == parents.len() => handles
+                    .iter()
+                    .zip(parents.iter())
+                    .map(|(&handle, &id)| match handle {
+                        Some((internal, label)) if label == near_label => Some((internal, label)),
+                        _ => self.resolve_node_endpoint(near_label, id, ts),
+                    })
+                    .collect(),
+                _ => self.resolve_node_endpoints(near_label, parents, ts),
+            };
+            &owned
+        };
+        for arc in arcs {
+            let table = self.persistent.data_store.read_edge_table(arc);
+            let far_label = table.dst_label();
+            for handle in handles {
+                let Some((src_internal, _)) = *handle else {
+                    continue;
+                };
+                table.visit_out_plain(src_internal, ts, |nbr| f(far_label, nbr));
+            }
+        }
+    }
+
+    /// Plain in-neighbor traversal for quiescent snapshots.
+    pub(crate) fn visit_in_nbrs_by_internal_plain<F>(
+        &self,
+        arcs: &[Arc<RwLock<EdgeStore>>],
+        near_label: LabelId,
+        parents: &[VertexId],
+        handles: Option<&[Option<(u32, LabelId)>]>,
+        ts: Timestamp,
+        mut f: F,
+    ) where
+        F: FnMut(LabelId, HotNbr),
+    {
+        if !self.persistent.is_open.load(Ordering::Acquire) {
+            return;
+        }
+        let borrowed = handles.filter(|handles| {
+            handles.len() == parents.len()
+                && handles
+                    .iter()
+                    .all(|handle| matches!(handle, Some((_, label)) if *label == near_label))
+        });
+        let owned: Vec<Option<(u32, LabelId)>>;
+        let handles: &[Option<(u32, LabelId)>] = if let Some(borrowed) = borrowed {
+            borrowed
+        } else {
+            owned = match handles {
+                Some(handles) if handles.len() == parents.len() => handles
+                    .iter()
+                    .zip(parents.iter())
+                    .map(|(&handle, &id)| match handle {
+                        Some((internal, label)) if label == near_label => Some((internal, label)),
+                        _ => self.resolve_node_endpoint(near_label, id, ts),
+                    })
+                    .collect(),
+                _ => self.resolve_node_endpoints(near_label, parents, ts),
+            };
+            &owned
+        };
+        for arc in arcs {
+            let table = self.persistent.data_store.read_edge_table(arc);
+            let far_label = table.src_label();
+            for handle in handles {
+                let Some((dst_internal, _)) = *handle else {
+                    continue;
+                };
+                table.visit_in_plain(dst_internal, ts, |nbr| f(far_label, nbr));
+            }
+        }
+    }
+
     /// Count visible out-edges for already resolved internal row ids.
     ///
     /// Used by the fused two-hop count after the first adjacency pass has

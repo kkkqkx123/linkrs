@@ -199,6 +199,11 @@ pub struct ScanOptions {
     /// repair tooling set this; miscounting expired rows as live would
     /// silently corrupt query results.
     pub include_expired: bool,
+    /// Omit per-row tag names in a handle-only topology batch. The query
+    /// layer sets this when it skips the row view, so only `vids` and
+    /// handle columns are consumed. Batches keep `vids` length semantics;
+    /// `tag_names` stays empty in this mode.
+    pub omit_tag_names: bool,
 }
 
 /// One slice of every shard's local-id space, selected by partition index.

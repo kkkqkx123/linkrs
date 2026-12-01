@@ -95,6 +95,9 @@ pub(crate) struct GraphVertexCursor {
     /// Enabled only for an int-keyed, non-TTL topology scan over shard
     /// slices, where no external-id range can be requested.
     handle_only: bool,
+    /// Omit per-row tag names in handle-only topology batches. Set from
+    /// `ScanOptions` when the query layer skips the row view.
+    omit_tag_names: bool,
     /// External key shape of the scanned space, resolved once at open.
     /// Every table in the space shares it because writes normalize ids.
     key_kind: ExternalKeyKind,
@@ -262,6 +265,7 @@ impl GraphVertexCursor {
                 && options.vertex_id_range.is_none()
                 && key_kind == ExternalKeyKind::Int
                 && !tag_ttl_active,
+            omit_tag_names: options.omit_tag_names,
             key_kind,
             scratch: ScanScratch::default(),
             predicate: options.predicate.clone().unwrap_or_default(),
@@ -506,7 +510,9 @@ impl GraphVertexCursor {
                     row.vid
                 }
             }));
-            tag_names.extend(std::iter::repeat_n(tag_name.to_string(), run_rows));
+            if !self.omit_tag_names {
+                tag_names.extend(std::iter::repeat_n(tag_name.to_string(), run_rows));
+            }
             return;
         }
         let mut decoded_names: Vec<std::sync::Arc<str>> = Vec::new();
@@ -852,7 +858,9 @@ impl GraphVertexCursor {
                         kept += 1;
                     }
                     label_ids.extend(std::iter::repeat_n(self.current_label, kept));
-                    tag_names.extend(std::iter::repeat_n(tag_name.to_string(), kept));
+                    if !self.omit_tag_names {
+                        tag_names.extend(std::iter::repeat_n(tag_name.to_string(), kept));
+                    }
                     continue;
                 }
 

@@ -841,8 +841,29 @@ pub(crate) fn packed_handle_counts_batch(
     };
     let visit_started = std::time::Instant::now();
     let setup_us = visit_started.duration_since(setup_started).as_micros() as u64;
+    let plain_ok = ctx.handle_count_plain_ok();
     if outward {
-        ctx.visit_out_nbrs_by_internal(
+        if plain_ok {
+            ctx.visit_out_nbrs_by_internal_plain(
+                arcs.as_ref(),
+                near_label,
+                parents,
+                handles,
+                ts,
+                &mut aggregate,
+            );
+        } else {
+            ctx.visit_out_nbrs_by_internal(
+                arcs.as_ref(),
+                near_label,
+                parents,
+                handles,
+                ts,
+                &mut aggregate,
+            );
+        }
+    } else if plain_ok {
+        ctx.visit_in_nbrs_by_internal_plain(
             arcs.as_ref(),
             near_label,
             parents,

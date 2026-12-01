@@ -19,7 +19,8 @@ use super::super::aggregate::PartialAggregateState;
 use super::super::helpers::{aggregate_arg_field_name, emit_batch_slice, BlockingContext};
 use super::shared::eval_group_key;
 use super::typed_group_count::{
-    accumulate_packed_keys, deopt, try_accumulate, ACCUMULATOR_OVERHEAD_BYTES,
+    accumulate_packed_keys, deopt, take_typed_partial_rows, try_accumulate,
+    ACCUMULATOR_OVERHEAD_BYTES,
 };
 
 pub(crate) fn open_partial_aggregate(state: &mut Option<PartialAggregateState>) {
@@ -220,30 +221,43 @@ pub(crate) fn next_partial_aggregate(
     let accumulate_us = loop_us.saturating_sub(input_wait_us);
 
     let finish_started = Instant::now();
-    deopt(&mut state.typed_group_count, &mut state.group_map);
-
-    let mut result_rows: Vec<Vec<Value>> = Vec::new();
-    let num_group_keys = group_by_expressions.len();
-    for (group_key, accs) in std::mem::take(&mut state.group_map) {
-        let mut row = if num_group_keys == 0 {
-            vec![]
-        } else {
-            group_key
-        };
-        for (i, _func) in aggregate_functions.iter().enumerate() {
-            if let Some(acc) = accs.get(i) {
-                row.push(accumulator_to_value(acc));
-            } else {
-                row.push(Value::Null(NullType::Null));
-            }
+    let direct_rows = if state.group_map.is_empty() {
+        take_typed_partial_rows(&mut state.typed_group_count)
+    } else {
+        None
+    };
+    if let Some(rows) = direct_rows {
+        state.result_batch.clear();
+        state.emitted_offset = 0;
+        for row in rows {
+            state.result_batch.append_row(row);
         }
-        result_rows.push(row);
-    }
+    } else {
+        deopt(&mut state.typed_group_count, &mut state.group_map);
 
-    state.result_batch.clear();
-    state.emitted_offset = 0;
-    for row in result_rows {
-        state.result_batch.append_row(row);
+        let mut result_rows: Vec<Vec<Value>> = Vec::new();
+        let num_group_keys = group_by_expressions.len();
+        for (group_key, accs) in std::mem::take(&mut state.group_map) {
+            let mut row = if num_group_keys == 0 {
+                vec![]
+            } else {
+                group_key
+            };
+            for (i, _func) in aggregate_functions.iter().enumerate() {
+                if let Some(acc) = accs.get(i) {
+                    row.push(accumulator_to_value(acc));
+                } else {
+                    row.push(Value::Null(NullType::Null));
+                }
+            }
+            result_rows.push(row);
+        }
+
+        state.result_batch.clear();
+        state.emitted_offset = 0;
+        for row in result_rows {
+            state.result_batch.append_row(row);
+        }
     }
 
     let finish_us = finish_started.elapsed().as_micros() as u64;
