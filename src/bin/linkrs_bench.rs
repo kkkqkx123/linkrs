@@ -37,6 +37,7 @@ fn main() {
                  --script <file.cypher> --db <path> [--force]\n  \
                  linkrs-bench run --db <path> --space <name> --benchmark-dir <dir> \
                  [--warmup N] [--run N] [--out <dir>] [--threads N]
+                 [--max-memory-mb N]
                  [--parallel-workers N] [--min-rows-per-partition N] [--max-partitions N]
                  [--count-frontier on|off] [--ordered-parallel-expand on|off]
                  [--require-parallel-explain name,name] [--explain-dir <dir>]
@@ -46,6 +47,14 @@ fn main() {
             std::process::exit(2);
         }
     }
+}
+
+fn opt_memory_budget_mb(args: &[String]) -> Option<usize> {
+    opt_value(args, "--max-memory-mb").map(|value| {
+        value
+            .parse::<usize>()
+            .unwrap_or_else(|_| die(format!("invalid --max-memory-mb {value}")))
+    })
 }
 
 fn opt_value(args: &[String], flag: &str) -> Option<String> {
@@ -342,7 +351,10 @@ fn cmd_copy(args: &[String]) {
     // checkpoint_on_close quiesces the background flush threads and persists
     // one final checkpoint; without an explicit close the edge WAL can be
     // lost on process exit (verified on the LSQB sf0.1 smoke run).
-    let config = DatabaseConfig::file(&db).with_checkpoint_on_close(true);
+    let mut config = DatabaseConfig::file(&db).with_checkpoint_on_close(true);
+    if let Some(budget_mb) = opt_memory_budget_mb(args) {
+        config = config.with_memory_budget_mb(budget_mb);
+    }
     let database = GraphDatabase::<GraphStorage>::open_with_config(config)
         .unwrap_or_else(|e| die(format!("open db {}: {e}", db.display())));
     let session = database
@@ -982,6 +994,9 @@ fn cmd_run(args: &[String]) {
     let mut db_config = DatabaseConfig::file(&db)
         .with_checkpoint_on_close(checkpoint_on_close)
         .with_snapshots(enable_snapshots);
+    if let Some(budget_mb) = opt_memory_budget_mb(args) {
+        db_config = db_config.with_memory_budget_mb(budget_mb);
+    }
     let buffer_pool_bytes = (db_config.cache_size_mb as u64).saturating_mul(1024 * 1024);
     if parallel_workers > 1 {
         let mut parallel_config = linkrs::config::ParallelConfig {

@@ -435,6 +435,9 @@ fn build_column_mapping(
 ) -> Result<ColumnMapping, QueryError> {
     if !has_header {
         // Positional layout: key column(s) first, then properties in schema order.
+        // The mandatory `id` property aliases the vertex key itself (mirroring
+        // the header branch, where the vid column is excluded from properties),
+        // so a key-only schema consumes no extra column.
         let schema_props = schema_props.ok_or_else(|| {
             QueryError::execution(
                 "COPY FROM without HEADER requires the target tag / edge type to \
@@ -446,17 +449,22 @@ fn build_column_mapping(
             KeyLayout::Vertex => 1usize,
             KeyLayout::Edge => 2,
         };
-        let property_indices: Vec<(usize, String)> = schema_props
-            .iter()
-            .enumerate()
-            .map(|(i, name)| (key_count + i, name.clone()))
-            .collect();
+        let mut property_indices: Vec<(usize, String)> =
+            Vec::with_capacity(schema_props.len());
+        let mut next_index = key_count;
+        for name in schema_props {
+            if layout == KeyLayout::Vertex && name.eq_ignore_ascii_case("id") {
+                continue;
+            }
+            property_indices.push((next_index, name.clone()));
+            next_index += 1;
+        }
         return Ok(ColumnMapping {
             vid_index: 0,
             src_index: 0,
             dst_index: 1,
             property_indices,
-            expected_width: key_count + schema_props.len(),
+            expected_width: next_index,
         });
     }
 
@@ -637,6 +645,16 @@ mod tests {
             vec![(1, "name".to_string()), (2, "age".to_string())]
         );
         assert_eq!(m.expected_width, 3);
+    }
+
+    #[test]
+    fn positional_layout_key_only_schema_consumes_no_extra_column() {
+        let schema = vec!["id".to_string()];
+        let m =
+            build_column_mapping(&[], false, Some(&schema), KeyLayout::Vertex).expect("mapping");
+        assert_eq!(m.vid_index, 0);
+        assert_eq!(m.property_indices, Vec::new());
+        assert_eq!(m.expected_width, 1);
     }
 
     #[test]

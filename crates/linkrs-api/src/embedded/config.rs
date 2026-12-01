@@ -60,6 +60,9 @@ pub struct DatabaseConfig {
     pub ordered_existence_batch_limit: usize,
     /// Query memory and spill limits applied to every statement.
     pub query_resources: QueryResourceConfig,
+    /// Storage engine memory budget (MB). Unset keeps engine defaults;
+    /// large bulk imports on machines with ample RAM raise this.
+    pub memory_budget_mb: Option<usize>,
 }
 
 /// Vector subsystem configuration for the embedded database.
@@ -166,6 +169,7 @@ impl DatabaseConfig {
             parallel: ParallelConfig::default(),
             ordered_existence_batch_limit: 16,
             query_resources: QueryResourceConfig::default(),
+            memory_budget_mb: None,
         }
     }
 
@@ -186,6 +190,7 @@ impl DatabaseConfig {
             parallel: ParallelConfig::default(),
             ordered_existence_batch_limit: 16,
             query_resources: QueryResourceConfig::default(),
+            memory_budget_mb: None,
         }
     }
 
@@ -251,6 +256,12 @@ impl DatabaseConfig {
     /// Apply query-internal parallel execution settings.
     pub fn with_parallel_config(mut self, parallel: ParallelConfig) -> Self {
         self.parallel = parallel;
+        self
+    }
+
+    /// Override the storage engine memory budget (MB). Applies on next open.
+    pub fn with_memory_budget_mb(mut self, size_mb: usize) -> Self {
+        self.memory_budget_mb = Some(size_mb);
         self
     }
 

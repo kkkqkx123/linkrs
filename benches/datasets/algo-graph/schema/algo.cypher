@@ -21,3 +21,10 @@ COPY EDGE knows FROM 'knows.csv' WITH (HEADER false, DELIMITER ',');
 
 -- Weighted import (WSHORTEST). CSV shape: src,dst,weight, headerless.
 -- COPY EDGE knows_weighted FROM 'knows_weighted.csv' WITH (HEADER false, DELIMITER ',');
+--
+-- Large imports: keep each COPY statement under the transaction staging
+-- limit and the engine memory budget. Proven devs-machine sizes are 700K
+-- rows per vertex chunk and 200K rows per edge chunk; split bigger CSVs
+-- and list one COPY per chunk, vertices before edges. Imports needing more
+-- headroom pass --max-memory-mb to linkrs-bench (default keeps engine
+-- defaults). Snap-derived LiveJournal needs ~1400 chunks at these sizes.

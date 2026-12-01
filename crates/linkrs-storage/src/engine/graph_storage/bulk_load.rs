@@ -68,7 +68,9 @@ impl BulkLoadSession {
     /// share the amortization instead of flushing the whole dataset once
     /// per statement.
     ///
-    /// The checkpoint is skipped only when the previous one landed recently.
+    /// The checkpoint is skipped only when the previous one landed recently,
+    /// or when overlapping persistence work landed while waiting for the
+    /// state to settle.
     /// Durability is unaffected: group commit already synced the WAL and
     /// replay recovers everything, while the hard `max_wal_size` valve stays
     /// active throughout and bounds the unanchored tail. A migration landing
@@ -90,15 +92,45 @@ impl BulkLoadSession {
         // Recent checkpoint means the dataset is already anchored; another
         // full flush would rewrite it for no recovery benefit.
         const MIN_FINAL_CHECKPOINT_INTERVAL: Duration = Duration::from_secs(60);
-        let coordinator = persistence.read();
-        let checkpointed_recently = coordinator.has_checkpointed.load(Ordering::Acquire)
-            && coordinator.last_checkpoint_time.read().elapsed() < MIN_FINAL_CHECKPOINT_INTERVAL;
-        drop(coordinator);
-        if checkpointed_recently {
+        let checkpointed_recently = || {
+            let coordinator = persistence.read();
+            coordinator.has_checkpointed.load(Ordering::Acquire)
+                && coordinator.last_checkpoint_time.read().elapsed()
+                    < MIN_FINAL_CHECKPOINT_INTERVAL
+        };
+        if checkpointed_recently() {
             return Ok(None);
         }
-        drop(persistence);
-        crate::engine::graph_storage::persistence::create_checkpoint(&self.ctx)
+        // A background persistence operation (e.g. the max-WAL-size valve
+        // firing mid-script) may still hold the state when a back-to-back
+        // COPY finishes. Failing the import here would abort a long load over
+        // a transient overlap, so wait for the operation to settle and re-run
+        // the recency check: work that landed while waiting already anchors
+        // the committed data. The wait is bounded; an operation that never
+        // settles still surfaces loudly instead of hanging the load.
+        const SETTLE_INTERVAL: Duration = Duration::from_millis(100);
+        const SETTLE_TIMEOUT: Duration = Duration::from_secs(600);
+        let deadline = std::time::Instant::now() + SETTLE_TIMEOUT;
+        loop {
+            match persistence.read().try_enter_checkpoint() {
+                Ok(guard) => {
+                    return crate::engine::graph_storage::persistence::create_checkpoint_with_guard(
+                        &self.ctx,
+                        guard,
+                        linkrs_metrics::CheckpointTriggerReason::Explicit,
+                    );
+                }
+                Err(e) => {
+                    if std::time::Instant::now() >= deadline {
+                        return Err(e);
+                    }
+                    if checkpointed_recently() {
+                        return Ok(None);
+                    }
+                    std::thread::sleep(SETTLE_INTERVAL);
+                }
+            }
+        }
     }
 
     /// Lift this session's suspension reference without running the final
