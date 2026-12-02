@@ -63,6 +63,22 @@ pub struct DatabaseConfig {
     /// Storage engine memory budget (MB). Unset keeps engine defaults;
     /// large bulk imports on machines with ample RAM raise this.
     pub memory_budget_mb: Option<usize>,
+    /// WAL bytes that trigger an automatic checkpoint. Unset keeps the
+    /// engine default; bulk import sets this very high so intermediate
+    /// checkpoints do not rewrite the whole database per statement.
+    /// Durability during import still comes from the WAL, and the final
+    /// state lands via checkpoint-on-close.
+    pub checkpoint_threshold_bytes: Option<u64>,
+    /// Interval between automatic checkpoints. Unset keeps the engine
+    /// default; bulk import stretches this so time alone cannot trigger
+    /// an intermediate full rewrite either.
+    pub auto_checkpoint_interval: Option<Duration>,
+    /// Hard cap on WAL bytes that forces a checkpoint even inside a bulk
+    /// session. Unset keeps the engine default (100MB); bulk import raises
+    /// this far above the run's total WAL so the forced checkpoint never
+    /// fires mid-import (its interaction with the suspended session wedges).
+    /// Explicit CHECKPOINT statements in the script truncate the WAL instead.
+    pub max_wal_bytes: Option<u64>,
 }
 
 /// Vector subsystem configuration for the embedded database.
@@ -170,6 +186,9 @@ impl DatabaseConfig {
             ordered_existence_batch_limit: 16,
             query_resources: QueryResourceConfig::default(),
             memory_budget_mb: None,
+            checkpoint_threshold_bytes: None,
+            auto_checkpoint_interval: None,
+            max_wal_bytes: None,
         }
     }
 
@@ -191,6 +210,9 @@ impl DatabaseConfig {
             ordered_existence_batch_limit: 16,
             query_resources: QueryResourceConfig::default(),
             memory_budget_mb: None,
+            checkpoint_threshold_bytes: None,
+            auto_checkpoint_interval: None,
+            max_wal_bytes: None,
         }
     }
 
@@ -262,6 +284,25 @@ impl DatabaseConfig {
     /// Override the storage engine memory budget (MB). Applies on next open.
     pub fn with_memory_budget_mb(mut self, size_mb: usize) -> Self {
         self.memory_budget_mb = Some(size_mb);
+        self
+    }
+
+    /// Override the WAL-bytes threshold that triggers an automatic checkpoint.
+    /// Applies on next open.
+    pub fn with_checkpoint_threshold_bytes(mut self, bytes: u64) -> Self {
+        self.checkpoint_threshold_bytes = Some(bytes);
+        self
+    }
+
+    /// Override the interval between automatic checkpoints. Applies on next open.
+    pub fn with_auto_checkpoint_interval(mut self, interval: Duration) -> Self {
+        self.auto_checkpoint_interval = Some(interval);
+        self
+    }
+
+    /// Override the hard WAL-bytes cap that forces a checkpoint. Applies on next open.
+    pub fn with_max_wal_bytes(mut self, bytes: u64) -> Self {
+        self.max_wal_bytes = Some(bytes);
         self
     }
 

@@ -21,7 +21,7 @@ use std::fs;
 use std::io::{BufRead, BufReader, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::Command as Process;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use linkrs::api::embedded::{DatabaseConfig, GraphDatabase, QueryResult};
 use linkrs::storage::{GraphStorage, StorageAdmin, StorageReader, StorageSchemaOps};
@@ -348,10 +348,19 @@ fn cmd_copy(args: &[String]) {
     let prepare_dir = sidecar_dir.join("prepare");
     fs::create_dir_all(&prepare_dir).unwrap_or_else(|e| die(format!("create prepare dir: {e}")));
 
-    // checkpoint_on_close quiesces the background flush threads and persists
-    // one final checkpoint; without an explicit close the edge WAL can be
-    // lost on process exit (verified on the LSQB sf0.1 smoke run).
-    let mut config = DatabaseConfig::file(&db).with_checkpoint_on_close(true);
+    // Bulk-import mode: intermediate automatic checkpoints are deferred to
+    // close. Every statement beyond the WAL threshold would otherwise trigger
+    // a full-database rewrite (time quadratic in statements, memory linear in
+    // database size), which OOM-killed a 12M-row LDBC import. Durability
+    // during the run still comes from the WAL; checkpoint_on_close persists
+    // the single final state. Snapshots of a half-built database are useless
+    // and double every rewrite, so they stay off here; `run` takes its own.
+    let mut config = DatabaseConfig::file(&db)
+        .with_checkpoint_on_close(true)
+        .with_checkpoint_threshold_bytes(u64::MAX)
+        .with_auto_checkpoint_interval(Duration::from_secs(24 * 3600))
+        .with_max_wal_bytes(100 * 1024 * 1024 * 1024)
+        .with_snapshots(false);
     if let Some(budget_mb) = opt_memory_budget_mb(args) {
         config = config.with_memory_budget_mb(budget_mb);
     }
@@ -379,6 +388,10 @@ fn cmd_copy(args: &[String]) {
                 // COPY statements return a summary row [op, affected_count].
                 let rows = affected_count(&res);
                 println!("[copy] {kind}: {elapsed:.1} ms, {rows} row(s)");
+                // Long scripts run for hours under redirection (block-buffered
+                // stdout); flush every line so monitoring sees stalls live.
+                use std::io::Write as _;
+                let _ = std::io::stdout().flush();
                 stats.push(CopyStats {
                     statement: stmt.clone(),
                     kind,

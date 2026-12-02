@@ -291,6 +291,15 @@ impl GraphDatabase<GraphStorage> {
             persistence_config.checkpoint_on_close = config.checkpoint_on_close;
             persistence_config.enable_snapshots = config.enable_snapshots;
             persistence_config.snapshot_retention_count = config.snapshot_retention_count;
+            if let Some(threshold) = config.checkpoint_threshold_bytes {
+                persistence_config.checkpoint_threshold = threshold;
+            }
+            if let Some(interval) = config.auto_checkpoint_interval {
+                persistence_config.auto_checkpoint_interval = interval;
+            }
+            if let Some(cap) = config.max_wal_bytes {
+                persistence_config.max_wal_size = cap;
+            }
             if let Some(budget_mb) = config.memory_budget_mb {
                 let max_memory_bytes =
                     (budget_mb as u64).saturating_mul(1024 * 1024).max(64 * 1024 * 1024);
