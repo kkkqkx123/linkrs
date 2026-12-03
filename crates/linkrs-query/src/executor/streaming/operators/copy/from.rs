@@ -24,6 +24,16 @@ use super::source::MergedCsvSource;
 /// path commits one chunk atomically.
 const DEFAULT_BATCH_SIZE: usize = 10_000;
 
+/// Rows committed per group window before rotating to a fresh window.
+///
+/// A whole COPY statement used to share one window, so staging grew with
+/// the file and an 8M-row statement blew the memory budget after 49
+/// minutes. Rotating bounds in-flight staging to this many rows no matter
+/// how large the file is. Committed chunks stay committed: a later chunk
+/// failure rolls back only its own window. This bounds memory, not total
+/// flush work; making flush incremental is separate work.
+const DEFAULT_COMMIT_ROWS: u64 = 500_000;
+
 /// Execute a COPY FROM statement and return the number of rows inserted.
 #[allow(clippy::too_many_arguments)]
 pub fn execute_copy_from(
@@ -173,16 +183,24 @@ fn run_import(
         )?,
     };
 
-    // All batches share one auto-commit group window: a single write gate,
-    // a shared undo log, and one commit point at the end, so a failure in
-    // any batch rolls back the whole import.
+    // Batches share rotating auto-commit group windows: one write gate at
+    // a time, and a commit point every DEFAULT_COMMIT_ROWS rows. A failure
+    // rolls back only the open chunk; earlier chunks stay committed, so
+    // staging stays bounded no matter how large the import is.
     // The group window and bound writers use interior locking, so a read
     // guard is sufficient for the whole import.
     let guard = storage_lock.read();
     let storage: &dyn QueryStorage = &*guard;
-    let window = storage.begin_auto_commit_group().map_err(|e| {
-        QueryError::execution(format!("COPY FROM failed to open write window: {e}"))
-    })?;
+    let open_window = || -> Result<_, QueryError> {
+        let window = storage.begin_auto_commit_group().map_err(|e| {
+            QueryError::execution(format!("COPY FROM failed to open write window: {e}"))
+        })?;
+        let writer = storage.bind_auto_commit_writer(&window).map_err(|e| {
+            QueryError::execution(format!("COPY FROM failed to bind writer: {e}"))
+        })?;
+        Ok((window, writer))
+    };
+    let (mut window, mut writer) = open_window()?;
     // Bulk-load session around the group window: threshold/time-based
     // checkpoints and flushes stay suspended for the import's duration
     // (the hard max-WAL-size valve stays active), and one final checkpoint
@@ -204,16 +222,10 @@ fn run_import(
     let phases_on = log::log_enabled!(log::Level::Debug);
     let result = (|| -> Result<(u64, u128, u128), QueryError> {
         let mut total: u64 = 0;
+        let mut chunk_rows: u64 = 0;
         let mut skipped = 0u64;
         let mut read_us: u128 = 0;
         let mut write_us: u128 = 0;
-
-        // One writer for the whole import: every batch joins the same group
-        // window (shared timestamp and transaction), so rebinding per batch
-        // only repeats the bind setup without changing semantics.
-        let mut writer = storage
-            .bind_auto_commit_writer(&window)
-            .map_err(|e| QueryError::execution(format!("COPY FROM failed to bind writer: {e}")))?;
 
         while !merged.is_eof() {
             if let Some(rt) = &runtime {
@@ -242,6 +254,24 @@ fn run_import(
                 write_us += start.elapsed().as_micros();
             }
             total += inserted;
+            chunk_rows += inserted;
+            // Rotate the commit point so staging never holds more than
+            // one chunk: without this, staging grows with the file and a
+            // large single-file import exhausts the memory budget.
+            if chunk_rows >= DEFAULT_COMMIT_ROWS {
+                storage
+                    .finalize_auto_commit_group(
+                        &window,
+                        linkrs_core::types::DurabilityLevel::Sync,
+                    )
+                    .map_err(|e| {
+                        QueryError::execution(format!("COPY FROM chunk commit failed: {e}"))
+                    })?;
+                let (next_window, next_writer) = open_window()?;
+                window = next_window;
+                writer = next_writer;
+                chunk_rows = 0;
+            }
         }
 
         if skipped > 0 {
@@ -281,6 +311,8 @@ fn run_import(
             Ok(total)
         }
         Err(error) => {
+            // Only the open chunk rolls back; earlier chunks already
+            // committed stay in the database.
             if let Err(rollback_error) = storage.rollback_auto_commit_group(&window) {
                 log::error!("COPY FROM rollback failed: {rollback_error}");
             }

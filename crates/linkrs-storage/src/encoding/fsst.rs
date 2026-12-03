@@ -196,6 +196,13 @@ impl FsstEncoder {
         self.encode_bytes(s.as_bytes())
     }
 
+    /// Escape code for literal bytes. Code 0 is never assigned to a symbol
+    /// (`insert` rejects it), so a zero byte unambiguously starts a two-byte
+    /// escape sequence. Without this, a literal byte equal to an assigned
+    /// code decodes to the wrong symbol once the table grows past the byte's
+    /// value — the parity-dataset string corruption.
+    const ESCAPE: u8 = 0;
+
     pub fn encode_bytes(&self, bytes: &[u8]) -> Vec<u8> {
         if bytes.is_empty() {
             return Vec::new();
@@ -222,7 +229,11 @@ impl FsstEncoder {
             }
 
             if !found {
-                result.push(bytes[i]);
+                let byte = bytes[i];
+                if byte == Self::ESCAPE || self.table.get_by_code(byte).is_some() {
+                    result.push(Self::ESCAPE);
+                }
+                result.push(byte);
                 i += 1;
             }
         }
@@ -236,8 +247,20 @@ impl FsstEncoder {
         }
 
         let mut result = Vec::with_capacity(encoded.len() * 2);
-
-        for &code in encoded {
+        let mut i = 0;
+        while i < encoded.len() {
+            let code = encoded[i];
+            i += 1;
+            if code == Self::ESCAPE {
+                match encoded.get(i) {
+                    Some(&literal) => {
+                        result.push(literal);
+                        i += 1;
+                    }
+                    None => result.push(code),
+                }
+                continue;
+            }
             if let Some(symbol) = self.table.get_by_code(code) {
                 result.extend_from_slice(symbol);
             } else {
@@ -668,6 +691,32 @@ mod tests {
             .collect();
         let long_refs: Vec<&str> = long_strings.iter().map(|s| s.as_str()).collect();
         assert!(select_fsst(&long_refs));
+    }
+
+    #[test]
+    fn test_fsst_roundtrip_high_cardinality_ip() {
+        // IP-like corpus shares octet ngrams, filling the symbol table.
+        // Without an escape code, literal bytes collide with assigned codes
+        // and decode to the wrong symbols (parity-dataset string corruption).
+        let strings: Vec<String> = (0..2000)
+            .map(|i| {
+                format!(
+                    "{}.{}.{}.{}",
+                    10 + (i % 200),
+                    i % 256,
+                    (i * 7) % 256,
+                    (i * 13) % 256
+                )
+            })
+            .collect();
+        let refs: Vec<&str> = strings.iter().map(|s| s.as_str()).collect();
+        let encoder = FsstEncoder::train(&refs, 255);
+        assert!(encoder.symbol_count() > 128);
+        for s in &refs {
+            let encoded = encoder.encode(s);
+            let decoded = encoder.decode_to_string(&encoded);
+            assert_eq!(decoded.as_deref(), Some(*s), "roundtrip failed for {s}");
+        }
     }
 
     #[test]

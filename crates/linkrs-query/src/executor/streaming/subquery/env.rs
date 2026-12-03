@@ -6,6 +6,7 @@ use std::sync::Arc;
 use linkrs_core::Value;
 
 use super::executor::SubqueryExecutor;
+use crate::executor::expression::evaluation_context::graph_storage::GraphStorageRef;
 
 /// Bundle of per-evaluation-environment state threaded into batch expression
 /// evaluation. Replaces the old standalone `params` argument so
@@ -22,6 +23,10 @@ pub struct EvalEnv {
     /// Sequence catalog manager for `curr_val` / `next_val`, shared
     /// engine-wide. Populated from the execution runtime at operator open.
     pub sequence_manager: Option<Arc<linkrs_core::metadata::SequenceManager>>,
+    /// Graph storage handle for global graph functions (pagerank,
+    /// connected components, ...). Populated from the execution runtime
+    /// at operator open; absent contexts keep the old behavior.
+    pub storage: Option<GraphStorageRef>,
 }
 
 impl EvalEnv {
@@ -32,6 +37,7 @@ impl EvalEnv {
             session_variables: None,
             subquery_executor: None,
             sequence_manager: None,
+            storage: None,
         }
     }
 }

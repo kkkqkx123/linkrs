@@ -5,6 +5,7 @@
 //! at runtime is prohibited — all Variable references are resolved through
 //! the layout.
 
+use crate::executor::expression::evaluation_context::graph_storage::GraphStorageRef;
 use crate::executor::expression::evaluator::traits::ExpressionContext;
 use crate::executor::expression::ExpressionError;
 use crate::executor::streaming::slot::{SlotId, SlotLayout};
@@ -35,6 +36,9 @@ pub struct ValueRowContext {
     subquery_executor: Option<Arc<SubqueryExecutor>>,
     /// Sequence catalog manager for `curr_val` / `next_val`.
     sequence_manager: Option<Arc<linkrs_core::metadata::SequenceManager>>,
+    /// Graph storage handle for global graph functions; cloned from the
+    /// evaluation environment by `with_env`, absent otherwise.
+    storage: Option<GraphStorageRef>,
 }
 
 impl ValueRowContext {
@@ -48,6 +52,7 @@ impl ValueRowContext {
             session_variables: None,
             subquery_executor: None,
             sequence_manager: None,
+            storage: None,
         }
     }
 
@@ -65,6 +70,7 @@ impl ValueRowContext {
             session_variables: None,
             subquery_executor: None,
             sequence_manager: None,
+            storage: None,
         }
     }
 
@@ -78,6 +84,7 @@ impl ValueRowContext {
             session_variables: env.session_variables.clone(),
             subquery_executor: env.subquery_executor.clone(),
             sequence_manager: env.sequence_manager.clone(),
+            storage: env.storage.clone(),
         }
     }
 
@@ -106,6 +113,10 @@ impl ValueRowContext {
 }
 
 impl ExpressionContext for ValueRowContext {
+    fn get_graph_storage(&self) -> Option<GraphStorageRef> {
+        self.storage.clone()
+    }
+
     fn get_variable(&self, name: &str) -> Option<Value> {
         // First check explicit variables (e.g. bindings from Apply)
         if let Some(value) = self.variables.get(name) {
@@ -205,6 +216,9 @@ pub struct BorrowedRowContext<'a> {
     subquery_executor: Option<Arc<SubqueryExecutor>>,
     /// Sequence catalog manager for `curr_val` / `next_val`.
     sequence_manager: Option<Arc<linkrs_core::metadata::SequenceManager>>,
+    /// Graph storage handle for global graph functions; cloned from the
+    /// evaluation environment by `with_env`, absent otherwise.
+    storage: Option<GraphStorageRef>,
 }
 
 impl<'a> BorrowedRowContext<'a> {
@@ -217,6 +231,7 @@ impl<'a> BorrowedRowContext<'a> {
             session_variables: None,
             subquery_executor: None,
             sequence_manager: None,
+            storage: None,
         }
     }
 
@@ -234,6 +249,7 @@ impl<'a> BorrowedRowContext<'a> {
             session_variables: None,
             subquery_executor: None,
             sequence_manager: None,
+            storage: None,
         }
     }
 
@@ -248,6 +264,7 @@ impl<'a> BorrowedRowContext<'a> {
             session_variables: env.session_variables.clone(),
             subquery_executor: env.subquery_executor.clone(),
             sequence_manager: env.sequence_manager.clone(),
+            storage: env.storage.clone(),
         }
     }
 
@@ -262,6 +279,10 @@ impl<'a> BorrowedRowContext<'a> {
 }
 
 impl ExpressionContext for BorrowedRowContext<'_> {
+    fn get_graph_storage(&self) -> Option<GraphStorageRef> {
+        self.storage.clone()
+    }
+
     fn get_variable(&self, name: &str) -> Option<Value> {
         if let Some(value) = self.variables.get(name) {
             return Some(value.clone());
@@ -360,6 +381,9 @@ pub struct SplitRowContext<'a> {
     subquery_executor: Option<Arc<SubqueryExecutor>>,
     /// Sequence catalog manager for `curr_val` / `next_val`.
     sequence_manager: Option<Arc<linkrs_core::metadata::SequenceManager>>,
+    /// Graph storage handle for global graph functions; cloned from the
+    /// evaluation environment by `with_env`, absent otherwise.
+    storage: Option<GraphStorageRef>,
 }
 
 impl<'a> SplitRowContext<'a> {
@@ -375,6 +399,7 @@ impl<'a> SplitRowContext<'a> {
             session_variables: None,
             subquery_executor: None,
             sequence_manager: None,
+            storage: None,
         }
     }
 
@@ -397,11 +422,16 @@ impl<'a> SplitRowContext<'a> {
             session_variables: env.session_variables.clone(),
             subquery_executor: env.subquery_executor.clone(),
             sequence_manager: env.sequence_manager.clone(),
+            storage: env.storage.clone(),
         }
     }
 }
 
 impl ExpressionContext for SplitRowContext<'_> {
+    fn get_graph_storage(&self) -> Option<GraphStorageRef> {
+        self.storage.clone()
+    }
+
     fn get_variable(&self, name: &str) -> Option<Value> {
         if let Some(value) = self.variables.get(name) {
             return Some(value.clone());

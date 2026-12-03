@@ -470,3 +470,66 @@ fn test_cleanup_spaces() {
         let _ = db.execute_query(&format!("DROP SPACE IF EXISTS {}", space));
     }
 }
+
+/// FSST string round-trip regression (parity-dataset corruption).
+///
+/// High-cardinality IP-like strings fill the FSST symbol table; without an
+/// escape code, literal bytes collide with assigned codes and decode to
+/// garbage (correct prefix, corrupt suffix). Long multi-address emails hit
+/// the same path. Every value inserted here must read back byte-exact.
+#[test]
+fn test_high_cardinality_string_roundtrip() {
+    use linkrs::core::Value;
+    use std::collections::HashMap;
+
+    let mut db = create_test_db();
+    setup_test_space(
+        &mut db,
+        "e2e_string_roundtrip",
+        &["CREATE TAG person(person_id: STRING NOT NULL, ip: STRING, email: STRING)"],
+        &[],
+    )
+    .expect("Failed to setup test space");
+
+    // 600 rows of IP-like values sharing octet ngrams plus long emails.
+    let mut expected: HashMap<String, (String, String)> = HashMap::new();
+    for i in 0..600 {
+        let id = format!("p{i}");
+        let ip = format!(
+            "{}.{}.{}.{}",
+            10 + (i % 200),
+            i % 256,
+            (i * 7) % 256,
+            (i * 13) % 256
+        );
+        let email = format!("user{i}@example.com;user{i}@mail.com");
+        db.execute_query(&format!(
+            "INSERT VERTEX person(person_id, ip, email) VALUES '{id}': ('{id}', '{ip}', '{email}')"
+        ))
+        .expect("INSERT VERTEX should succeed");
+        expected.insert(id, (ip, email));
+    }
+
+    let result = db
+        .execute_query("MATCH (p:person) RETURN p.person_id, p.ip, p.email")
+        .expect("MATCH should succeed");
+    let rows = result.rows();
+    assert_eq!(rows.len(), 600, "all inserted rows must come back");
+    for row in rows {
+        let id = match row.get(0) {
+            Some(Value::String(s)) => s.as_str().to_string(),
+            other => panic!("person_id must be a string, got {other:?}"),
+        };
+        let (ip, email) = expected
+            .get(id.as_str())
+            .unwrap_or_else(|| panic!("unexpected id {id}"));
+        match row.get(1) {
+            Some(Value::String(s)) => assert_eq!(s.as_str(), ip, "ip of {id}"),
+            other => panic!("ip must be a string, got {other:?}"),
+        }
+        match row.get(2) {
+            Some(Value::String(s)) => assert_eq!(s.as_str(), email, "email of {id}"),
+            other => panic!("email must be a string, got {other:?}"),
+        }
+    }
+}

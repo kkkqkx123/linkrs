@@ -453,9 +453,20 @@ impl CompiledExpr {
                 for arg in args {
                     arg_values.push(arg.evaluate(row, layout.clone(), env)?);
                 }
-                match func {
-                    Some(f) => f.execute(&arg_values),
-                    None => global_registry().read().execute(name, &arg_values),
+                // Storage-backed execution takes precedence exactly like
+                // the scalar interpreter: global graph functions need the
+                // graph handle, every other builtin falls back to `execute`.
+                match env.and_then(|e| e.storage.as_ref()) {
+                    Some(graph) => match func {
+                        Some(f) => f.execute_with_storage(&arg_values, graph),
+                        None => global_registry()
+                            .read()
+                            .execute_with_storage(name, &arg_values, graph),
+                    },
+                    None => match func {
+                        Some(f) => f.execute(&arg_values),
+                        None => global_registry().read().execute(name, &arg_values),
+                    },
                 }
             }
 
@@ -868,6 +879,7 @@ mod tests {
             session_variables: None,
             subquery_executor: None,
             sequence_manager: None,
+            storage: None,
         };
         let batch = compiled
             .evaluate_batch(&rows, layout, Some(&env), None)

@@ -327,6 +327,18 @@ impl UnaryOperator {
                 state.env.params = params;
                 state.env.session_variables = session_variables;
                 state.env.sequence_manager = sequence_manager;
+                // Global graph functions (pagerank, ...) read the graph
+                // through the evaluation context; without this they always
+                // fail with "requires graph storage access".
+                state.env.storage = storage.clone().and_then(|s| {
+                    self.runtime.as_ref().and_then(|rt| {
+                        rt.query_id().space_name.clone().map(|space| {
+                            crate::executor::expression::evaluation_context::graph_storage::GraphStorageRef::new(
+                                s, space,
+                            )
+                        })
+                    })
+                });
             }
             _ => {}
         }

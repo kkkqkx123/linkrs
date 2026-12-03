@@ -1,16 +1,29 @@
-use crate::storage::StorageReader;
+use crate::storage::QueryStorage;
 use linkrs_core::types::VertexId;
 use linkrs_core::{Edge, Vertex};
 use parking_lot::RwLock;
 use std::sync::Arc;
 
+/// Storage handle threaded into expression evaluation so global graph
+/// functions (pagerank, connected components, bfs, ...) can read the
+/// graph. Holds the query-level storage trait: every reader method the
+/// builtins need resolves through its supertraits.
+#[derive(Clone)]
 pub struct GraphStorageRef {
-    pub storage: Arc<RwLock<dyn StorageReader>>,
+    pub storage: Arc<RwLock<dyn QueryStorage>>,
     pub space: String,
 }
 
+impl std::fmt::Debug for GraphStorageRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GraphStorageRef")
+            .field("space", &self.space)
+            .finish_non_exhaustive()
+    }
+}
+
 impl GraphStorageRef {
-    pub fn new(storage: Arc<RwLock<dyn StorageReader>>, space: String) -> Self {
+    pub fn new(storage: Arc<RwLock<dyn QueryStorage>>, space: String) -> Self {
         Self { storage, space }
     }
 

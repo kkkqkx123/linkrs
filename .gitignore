@@ -23,3 +23,8 @@ docs/archive/perf/raw-*/
 crates/linkrs-grammar/outputs/
 # Raw performance test data (parity/benchmark outputs; reports stay in docs)
 perf-data/
+# Parity raw outputs must live in perf-data/, never in docs (only *.md reports
+# are checked in under docs/archive/perf/parity/)
+docs/archive/perf/parity/**/*.json
+docs/archive/perf/parity/**/*-linkrs/
+docs/archive/perf/parity/**/*-linkrs*/

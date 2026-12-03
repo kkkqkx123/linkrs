@@ -7,7 +7,7 @@
 
 use crate::executor::expression::evaluation_context::graph_storage::GraphStorageRef;
 use crate::executor::expression::functions::global_registry_ref;
-use crate::storage::StorageReader;
+use crate::storage::QueryStorage;
 use linkrs_core::Value;
 use parking_lot::RwLock;
 use std::collections::HashMap;
@@ -32,7 +32,7 @@ pub struct DefaultExpressionContext {
     /// `Expression::SessionVariable`).
     session_variables: Option<Arc<HashMap<String, Value>>>,
     /// Optional graph storage for graph algorithm functions
-    storage: Option<Arc<RwLock<dyn StorageReader>>>,
+    storage: Option<Arc<RwLock<dyn QueryStorage>>>,
     /// Space name for graph storage access
     space: String,
     /// Sequence catalog manager for `curr_val` / `next_val`.
@@ -53,7 +53,7 @@ impl DefaultExpressionContext {
     }
 
     /// Create a new context with graph storage access.
-    pub fn with_storage(storage: Arc<RwLock<dyn StorageReader>>, space: String) -> Self {
+    pub fn with_storage(storage: Arc<RwLock<dyn QueryStorage>>, space: String) -> Self {
         Self {
             variables: HashMap::new(),
             parameters: None,

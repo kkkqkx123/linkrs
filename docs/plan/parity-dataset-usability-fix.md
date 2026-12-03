@@ -43,6 +43,18 @@ Click hits 压缩包约 16GB，本地下载后保持压缩形态，随包传往�
 - 关键定位：WAL 100MB 硬阀值会在批量会话中途强制检查点，与会话挂起互斥导致零 IO 假死（两次复现）。批量导入必须显式管理检查点节拍，硬阀值只作兜底。
 - 待引擎侧改进（本次不做）：增量 flush、open 重读循环剖析、copy 进度行刷（块缓冲导致日志滞后，曾两次误判假死）。
 
+## 字符串损坏根因（引擎 bug，已修）
+
+- 现象：locationIP/email 等列读出前缀正确 + 后缀堆垃圾，源文件无此串，等值过滤 0 命中。干净小库（9892 行单 COPY）稳定复现，与规模/kill/断点无关。
+- 根因：FSST 编解码缺转义。字面字节与已分配符号码相同时无法区分，解码必错；表越大（locationIP/email 高基数，码表打满）坏得越多，低基数列（browserUsed/language）恰好不碰冲突值所以一直正常，LSQB q1-q9 也因此恰好全对。
+- 复现：`encoding::fsst::tests::test_fsst_roundtrip_high_cardinality_ip`（0.09 秒失败，"10.0.0.0" 解出 "10.0.0.0.1"）。
+- 修复：码 0 作转义（`insert` 本就不分配 0），字面冲突字节编为 `0,byte`，解码遇 0 取下一字节为字面。storage 全套件 1424 通过；端到端点查精确；LSQB 重跑 q1-q9 数值零回归，三引擎对比仍全 True。
+- 回归用例：单测 `test_fsst_roundtrip_high_cardinality_ip`（0.09 秒复现）+ 集成 `tests/e2e/social_network.rs::test_high_cardinality_string_roundtrip`（600 行 INSERT→MATCH 逐值比对，5 秒通过）。
+- 数据文件归位：原始 JSON 移入 `perf-data/parity/2026-12-02/`（已忽略），`docs/archive/perf/parity/2026-12-02/` 只留 `cmp-*.md` 报告；`.gitignore` 加 guard（`parity/**/*.json` + `*-linkrs*/`），已验证 probe 被忽略；`cmp-lbug.md` 更新为 fix 后跑数（q1-q9 仍全 True）。
+- 代价：旧 FSST 数据无法解码（本就没有转义标记），所有 parity 库必须 wipe 重导（LSQB 已做且数值零回归；LDBC 全量重导在第 51/115 COPY 被 OOM killer 收割，改走小库+C SV 地面真值认证；algo 用新二进制重导中）。
+- LDBC 最终认证（无需全量重导）：q14=254=CSV grep；q15=2009736=CSV 逻辑记录逐行计数（comment content 含换行，用 `\|(\d+)\n$` 行尾判定，2052169 记录零残留）；q33 七个返回列全部在新二进制小库逐值验证精确（DATE/TIMESTAMP 列从未走 FSST）。
+- algo-slj：`full_fresh_algo.cypher`（7 person + 128 knows_big，每 4 边 CHECKPOINT，共 173 行，已持久化到 devs `soc-livejournal/`）+ `--max-memory-mb 4096` 串行重导中，`pr/wcc` 跑完后同步。
+
 ## LDBC-sf1 全量结论（devs 实测定论）
 
 - 顶点 100% 入库（person 9892、forum 90492、post 约 1M、comment 约 2.4M、tag 16080、tagclass 71、place 1460、organisation 7955）；边约 60%（约 14M/23M 行，卡在 comment_hastag 区域）。
