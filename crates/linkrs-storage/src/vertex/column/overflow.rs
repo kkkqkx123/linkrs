@@ -196,8 +196,15 @@ impl OverflowStore {
                 bytes.len()
             ))
         })?;
-        let entry_id =
-            u32::try_from(self.index.len()).map_err(|_| StorageError::capacity_exceeded())?;
+        let entry_id = u32::try_from(self.index.len()).map_err(|_| {
+            StorageError::new(
+                linkrs_core::error::storage::StorageErrorKind::CapacityExceeded,
+                format!(
+                    "column overflow index holds {} entries past the u32 range",
+                    self.index.len(),
+                ),
+            )
+        })?;
         let offset = self.pending.len() as u64;
         self.pending.extend_from_slice(bytes);
         self.index.push(OverflowEntry { offset, len });

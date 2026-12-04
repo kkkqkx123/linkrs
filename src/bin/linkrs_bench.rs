@@ -57,6 +57,20 @@ fn opt_memory_budget_mb(args: &[String]) -> Option<usize> {
     })
 }
 
+/// Refuse a run whose database directory already exceeds the memory
+/// budget: the data has to be resident (mmap plus page cache) before a
+/// single row is read, so starting would only OOM mid-run.
+fn check_run_budget(dir_size_bytes: u64, budget_mb: usize) -> Result<(), String> {
+    let budget_bytes = budget_mb as u64 * 1024 * 1024;
+    if dir_size_bytes > budget_bytes {
+        return Err(format!(
+            "database ({dir_size_bytes} bytes on disk) exceeds --max-memory-mb {budget_mb}: \
+             raise the budget or run on a smaller database; continuing would OOM mid-run"
+        ));
+    }
+    Ok(())
+}
+
 fn opt_value(args: &[String], flag: &str) -> Option<String> {
     args.iter()
         .position(|a| a == flag)
@@ -316,6 +330,10 @@ struct CopyStats {
 }
 
 fn cmd_copy(args: &[String]) {
+    // Imports own the machine: mmap, page cache, WAL and allocator overhead
+    // all sit outside the accounted budget, so two concurrent copies stack
+    // their caps and wedge the box. Exactly one copy runs at a time.
+    let _copy_guard = acquire_copy_lock();
     let dataset = opt_value(args, "--dataset").unwrap_or_else(|| "dataset".into());
     let csv_dir = PathBuf::from(required(args, "--csv-dir"));
     let script = PathBuf::from(required(args, "--script"));
@@ -475,6 +493,60 @@ fn cmd_copy(args: &[String]) {
 
 fn required(args: &[String], flag: &str) -> String {
     opt_value(args, flag).unwrap_or_else(|| die(format!("{flag} is required")))
+}
+
+/// Global exclusive lock for `copy`: one import per machine.
+///
+/// The lock is a directory (creation is atomic, std-only, no deps).
+/// The holder pid is recorded so a lock surviving `kill -9` is reclaimed
+/// when the pid is gone instead of blocking imports forever.
+#[derive(Debug)]
+struct CopyLock {
+    dir: PathBuf,
+}
+
+impl Drop for CopyLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(self.dir.join("pid"));
+        let _ = fs::remove_dir(&self.dir);
+    }
+}
+
+fn acquire_copy_lock() -> CopyLock {
+    let dir = std::env::temp_dir().join("linkrs-bench-copy.lock");
+    match acquire_copy_lock_in(&dir) {
+        Ok(lock) => lock,
+        Err(holder) => die(format!(
+            "another linkrs-bench copy (pid {holder}) is running; \
+             concurrent imports stack memory caps and wedge the machine"
+        )),
+    }
+}
+
+/// Acquire the copy lock in `dir`. `Ok` holds the lock; `Err(pid)` names
+/// the live holder. A stale holder (pid gone) is reclaimed.
+fn acquire_copy_lock_in(dir: &Path) -> Result<CopyLock, u32> {
+    match fs::create_dir(dir) {
+        Ok(()) => {}
+        Err(_) => {
+            let pid = fs::read_to_string(dir.join("pid"))
+                .unwrap_or_default()
+                .trim()
+                .parse::<u32>()
+                .unwrap_or(0);
+            let alive = pid != 0 && Path::new(&format!("/proc/{pid}")).exists();
+            if alive {
+                return Err(pid);
+            }
+            let _ = fs::remove_file(dir.join("pid"));
+            let _ = fs::remove_dir(dir);
+            fs::create_dir(dir).map_err(|_| pid)?;
+        }
+    }
+    let _ = fs::write(dir.join("pid"), std::process::id().to_string());
+    Ok(CopyLock {
+        dir: dir.to_path_buf(),
+    })
 }
 
 fn die(msg: impl std::fmt::Display) -> ! {
@@ -1004,6 +1076,19 @@ fn cmd_run(args: &[String]) {
     let skip_file = opt_value(args, "--skip-file");
     let skip_set = skip_file.as_deref().map(load_skip_file).unwrap_or_default();
 
+    // Startup budget check: the database directory approximates the lower
+    // bound of resident memory (mmap plus page cache follow the data).
+    // Refusing here turns a mid-run OOM-kill into a startup message with
+    // the fix attached.
+    if let Some(budget_mb) = opt_memory_budget_mb(args) {
+        let dir_size = directory_size_bytes(&db);
+        println!(
+            "[run] budget: db_size_bytes={dir_size} budget_mb={budget_mb}"
+        );
+        if let Err(hint) = check_run_budget(dir_size, budget_mb) {
+            die(hint);
+        }
+    }
     let mut db_config = DatabaseConfig::file(&db)
         .with_checkpoint_on_close(checkpoint_on_close)
         .with_snapshots(enable_snapshots);
@@ -1916,6 +2001,35 @@ mod tests {
         assert!(bench.query.contains("MATCH (n:Person)"));
         assert!(bench.prerun.is_empty());
         assert_eq!(bench.compare, CompareMode::Exact);
+    }
+
+    #[test]
+    fn copy_lock_reclaims_stale_holder_and_refuses_live_one() {
+        let base = std::env::temp_dir().join(format!("linkrs-lock-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        // Stale holder (no such pid) is reclaimed.
+        let stale = base.join("stale");
+        fs::create_dir_all(&stale).unwrap();
+        fs::write(stale.join("pid"), u32::MAX.to_string()).unwrap();
+        let lock = acquire_copy_lock_in(&stale).expect("stale lock reclaimed");
+        drop(lock);
+        assert!(!stale.exists());
+        // Live holder (our own pid) is refused with the pid named.
+        let live = base.join("live");
+        fs::create_dir_all(&live).unwrap();
+        fs::write(live.join("pid"), std::process::id().to_string()).unwrap();
+        assert_eq!(
+            acquire_copy_lock_in(&live).unwrap_err(),
+            std::process::id()
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn run_budget_refuses_oversized_database() {
+        assert!(check_run_budget(1 << 30, 2048).is_ok());
+        assert!(check_run_budget(3 << 30, 2048).is_err());
+        assert!(check_run_budget(0, 1).is_ok());
     }
 
     #[test]

@@ -5,3 +5,4 @@ algo/scc Linkrs has no strongly connected components function | implement SCC th
 algo/scc-ko Linkrs has no Kosaraju SCC variant | implement SCC then include
 algo/louvain Linkrs has no Louvain community function | implement Louvain then include
 algo/project_graph Linkrs has no projected-graph API; algo datasets run on the full person/knows graph instead | add projection API then include multi-label projection queries
+algo/weighted No knows_weighted CSV dataset exists and the edge type is absent from the schema; FIND SHORTEST PATH cannot resolve bare-id endpoints without it | provide knows_weighted.csv plus its import, then include

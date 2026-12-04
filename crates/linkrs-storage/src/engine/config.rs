@@ -372,6 +372,19 @@ impl PropertyGraphConfig {
         }
     }
 
+    /// Scale every budget-coupled knob from one total: the index and
+    /// cache slices take a quarter each, the freeze memory threshold a
+    /// quarter of the soft limit. Without this, any budget under ~320MB
+    /// fails validation on the defaults (128MB cache, 256MB freeze).
+    pub fn with_memory_budget(mut self, max_memory_bytes: u64) -> Self {
+        self.resources.max_memory_bytes = max_memory_bytes;
+        self.resources.index_memory_bytes = max_memory_bytes / 4;
+        self.cache_memory = (max_memory_bytes / 4) as usize;
+        let soft = (max_memory_bytes as f64 * self.resources.memory_soft_ratio).round() as u64;
+        self.freeze.delta_memory_threshold_bytes = (soft / 4).max(1 << 20);
+        self
+    }
+
     /// Create a production configuration for small systems
     pub fn production_small() -> Self {
         let freeze = FreezeConfig::production_small();

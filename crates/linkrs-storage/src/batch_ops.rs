@@ -69,4 +69,11 @@ pub trait AutoCommitGroupOps: Send + Sync {
     fn begin_bulk_load_session(&self) -> StorageResult<Option<BulkLoadSession>> {
         Ok(None)
     }
+    /// Staged bytes held by one group window plus the hard-limit budget
+    /// they count against. Loaders sample this per batch to size commit
+    /// chunks adaptively; `None` means the engine does not account group
+    /// staging (old fixed chunk sizes apply).
+    fn staging_memory_usage(&self, _window: &Arc<AutoCommitBatchWindow>) -> Option<(u64, u64)> {
+        None
+    }
 }

@@ -25,7 +25,7 @@ impl ExternalKeyKind {
     }
 }
 
-#[derive(Debug, Clone, Hash, Eq, PartialEq)]
+#[derive(Debug, Clone, Hash, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum IdKey {
     Int(i64),
     Text(String),

@@ -267,20 +267,52 @@ impl GraphStorageContext {
             ));
         }
         let snapshot = self.resource_snapshot();
+        // Bulk loads grow the committed tables past any heap budget by
+        // design: table bytes live in mmap and page cache, while heap is
+        // bounded separately by chunk rotation, staging spill and commit
+        // pieces. Rejecting bulk writes on committed-table size would cap
+        // every import at the budget, so bulk windows are admitted on the
+        // non-table categories only. OLTP keeps the full check.
+        let bulk_window = self.persistent.persistence.as_ref().is_some_and(|coordinator| {
+            coordinator.read().bulk_load_active()
+        });
         if snapshot.hard_limit_exceeded() {
             // Fixed priority chain: expired trim, index eviction, cache
             // shrink, compaction/retirement, then write rejection. Stops at
             // the first step that brings usage back below the hard limit.
             let relieved = self.relieve_memory_pressure(&snapshot);
             if relieved.hard_limit_exceeded() {
-                return Err(linkrs_core::StorageError::capacity_exceeded());
+                let non_table = relieved
+                    .total_current_bytes
+                    .saturating_sub(relieved.categories[MemoryCategory::Data as usize].current_bytes);
+                if !bulk_window || non_table >= relieved.budget.hard_limit_bytes {
+                    return Err(linkrs_core::StorageError::new(
+                        linkrs_core::error::storage::StorageErrorKind::CapacityExceeded,
+                        format!(
+                            "write admission refused: total {} bytes (non-table {} bytes) over hard limit {} bytes; bulk window {}",
+                            relieved.total_current_bytes,
+                            non_table,
+                            relieved.budget.hard_limit_bytes,
+                            bulk_window,
+                        ),
+                    ));
+                }
             }
         }
         let resources = &self.persistent.config.resources;
         if snapshot.tombstone_count >= resources.max_tombstones
             || snapshot.tombstone_memory_bytes >= resources.max_tombstone_bytes
         {
-            return Err(linkrs_core::StorageError::capacity_exceeded());
+            return Err(linkrs_core::StorageError::new(
+                linkrs_core::error::storage::StorageErrorKind::CapacityExceeded,
+                format!(
+                    "write admission refused: {} tombstones ({} bytes) over limits {} / {} bytes",
+                    snapshot.tombstone_count,
+                    snapshot.tombstone_memory_bytes,
+                    resources.max_tombstones,
+                    resources.max_tombstone_bytes,
+                ),
+            ));
         }
         if snapshot.soft_limit_exceeded() {
             log::debug!(
@@ -321,7 +353,13 @@ impl GraphStorageContext {
         let tracker = self.persistent.version_manager.snapshot_tracker();
         let active = tracker.active_count();
         if active >= self.persistent.config.resources.max_active_snapshots {
-            return Err(linkrs_core::StorageError::capacity_exceeded());
+            return Err(linkrs_core::StorageError::new(
+                linkrs_core::error::storage::StorageErrorKind::CapacityExceeded,
+                format!(
+                    "snapshot admission refused: {} active snapshots over limit {}",
+                    active, self.persistent.config.resources.max_active_snapshots,
+                ),
+            ));
         }
         if let Some(age) = tracker.oldest_age() {
             if age >= self.persistent.config.resources.max_snapshot_age {

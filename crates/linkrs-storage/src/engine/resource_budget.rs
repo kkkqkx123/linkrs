@@ -313,8 +313,11 @@ impl MemoryAccounting {
                 return Err(StorageError::new(
                     StorageErrorKind::CapacityExceeded,
                     format!(
-                        "total memory hard limit exceeded: requested {} bytes",
-                        bytes
+                        "total memory hard limit exceeded: current {} bytes + requested {} bytes > hard limit {} bytes (soft {} bytes)",
+                        current,
+                        bytes,
+                        self.budget.hard_limit_bytes,
+                        self.budget.soft_limit_bytes,
                     ),
                 ));
             }

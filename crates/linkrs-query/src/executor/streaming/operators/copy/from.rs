@@ -34,6 +34,26 @@ const DEFAULT_BATCH_SIZE: usize = 10_000;
 /// flush work; making flush incremental is separate work.
 const DEFAULT_COMMIT_ROWS: u64 = 500_000;
 
+/// Smallest chunk that still amortizes one group commit.
+const MIN_COMMIT_ROWS: u64 = 10_000;
+
+/// Commit-chunk rows from observed staging: one quarter of the hard
+/// limit divided by the observed per-row bytes, clamped to
+/// `[MIN_COMMIT_ROWS, DEFAULT_COMMIT_ROWS]`. Unknown staging or an
+/// empty chunk keeps the fixed cap; the 64-byte floor keeps degenerate
+/// averages from exploding the chunk.
+pub(crate) fn adaptive_commit_threshold(
+    staged_bytes: u64,
+    chunk_rows: u64,
+    hard_limit: u64,
+) -> u64 {
+    if chunk_rows == 0 {
+        return DEFAULT_COMMIT_ROWS;
+    }
+    let avg_row = (staged_bytes / chunk_rows).max(64);
+    (hard_limit / 4 / avg_row).clamp(MIN_COMMIT_ROWS, DEFAULT_COMMIT_ROWS)
+}
+
 /// Execute a COPY FROM statement and return the number of rows inserted.
 #[allow(clippy::too_many_arguments)]
 pub fn execute_copy_from(
@@ -257,8 +277,18 @@ fn run_import(
             chunk_rows += inserted;
             // Rotate the commit point so staging never holds more than
             // one chunk: without this, staging grows with the file and a
-            // large single-file import exhausts the memory budget.
-            if chunk_rows >= DEFAULT_COMMIT_ROWS {
+            // large single-file import exhausts the memory budget. The
+            // chunk size is adaptive: one quarter of the hard limit
+            // divided by the observed per-row bytes, so wide rows and a
+            // growing database shrink chunks instead of dying on a fixed
+            // threshold. The fixed constant stays as the upper cap.
+            let commit_threshold = match storage.staging_memory_usage(&window) {
+                Some((staged_bytes, hard_limit)) => {
+                    adaptive_commit_threshold(staged_bytes, chunk_rows, hard_limit)
+                }
+                _ => DEFAULT_COMMIT_ROWS,
+            };
+            if chunk_rows >= commit_threshold {
                 storage
                     .finalize_auto_commit_group(
                         &window,
@@ -699,5 +729,26 @@ mod tests {
         assert_eq!(parse_copy_value("42"), Value::BigInt(42));
         assert_eq!(parse_copy_value("4.5"), Value::Double(4.5));
         assert_eq!(parse_copy_value("hello"), Value::string("hello"));
+    }
+
+    #[test]
+    fn adaptive_threshold_clamps_and_scales() {
+        // Empty chunk keeps the fixed cap.
+        assert_eq!(adaptive_commit_threshold(0, 0, 1 << 30), DEFAULT_COMMIT_ROWS);
+        // 1KB rows under a 1GB hard limit: quarter/1KB = 262144 rows.
+        assert_eq!(
+            adaptive_commit_threshold(500_000 * 1024, 500_000, 1 << 30),
+            262_144
+        );
+        // Tiny rows clamp to the fixed cap, never above it.
+        assert_eq!(
+            adaptive_commit_threshold(500_000 * 8, 500_000, 1 << 40),
+            DEFAULT_COMMIT_ROWS
+        );
+        // Huge rows clamp to the floor, never below it.
+        assert_eq!(
+            adaptive_commit_threshold(500_000 * (1 << 30), 500_000, 1 << 30),
+            MIN_COMMIT_ROWS
+        );
     }
 }

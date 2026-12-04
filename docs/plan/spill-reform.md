@@ -22,7 +22,7 @@ Qdrant 按段切分，所有大块要么 mmap 交给页缓存，要么进 RocksD
 
 ## 改造方案（按性价比排序）
 
-一、语句内分段提交。COPY 执行中每 N 行提交一次，单句不再一次提交。暂存天然有界，多大文件都一样；WAL 回放保证崩溃后可重做，COPY 本来也不跨文件原子，语义可接受。这是最小改动，直接解除导入规模墙。
+一、语句内分段提交（已落地验证）。COPY 执行中每 50 万行提交一次，单句不再一次提交。实测：2.5M 行边导入在 1024MB 上限下，旧二进制整句回滚落 0 行，新二进制落 3 块共 150 万行（第 4 块倒在提交侧内存尖峰，见残留项）。暂存有界得证；提交侧 O(db) 尖峰需配合语句间 CHECKPOINT（现有脚本已有）或增量合并根治。
 
 二、暂存落盘。超预算的暂存按 key 排好序写临时文件，提交时多路归并，替代 100 万行硬上限。错误只保留给真正的单行超限，量大永远走磁盘。
 
@@ -37,3 +37,15 @@ Qdrant 按段切分，所有大块要么 mmap 交给页缓存，要么进 RocksD
 ## 落地顺序
 
 先做一（解导入墙，验证 LDBC 与 LJ 全量），再做四（降到线性才有长期价值），然后二加三（通用 robustness），五和六随手带。做完后回放本次 parity 三个数据集作为验收：LSQB 数值不变，LDBC 全量一次跑通，LJ 全量一次跑通。
+
+## 内存控制覆盖面（devs 31GB 被 wedged 后的结论）
+
+- `--max-memory-mb` 只管住了主动申报的部分：`MemoryAccounting` 是合作式记账（staging、reservation、spill relief 链）。账外有四块：mmap 文件和 OS page cache（CSR 全量导入时 GB 级）、WAL 落盘与 checkpoint 全量重写的 dirty 页、分配器开销与线程栈、以及多进程叠加（两个 copy 的 cap 直接相加）。
+- 症状吻合：LDBC-final（8192MB）与 Click-smoke（2048MB）并发，外加机上其他任务的链接进程约 8GB，合计超过物理内存；`capacity_exceeded` 只在账内触发，护不住整机。之前 51/115 处 OOM-killer 杀进程是同一机制。
+- 已修（工具层互斥）：`linkrs-bench copy` 启动即占全局目录锁 `/tmp/linkrs-bench-copy.lock`，原子创建、记录 holder pid，`kill -9` 残留按 `/proc` 存活判定回收；第二个 copy 直接拒绝并指明原因。`run` 只读不受影响。
+- 未做（排期）：mmap/WAL 纳入账本、提交侧增量合并，见落地顺序第四项；进程级硬上限（cgroup/RLIMIT_AS）与 mmap 不兼容，不采用。
+
+## 残留项（本轮实测暴露）
+
+- 分段提交只 bound 住暂存，提交瞬间合并全库的内存尖峰仍在：2.5M/1024MB 实验中新二进制前三块正常，第四块在库变大后倒在提交侧。生产脚本的语句间 CHECKPOINT 能截断 WAL 生长，缓解但不根治；根治靠第四项增量合并。
+- 全局图函数（pagerank 等）之前在任何查询里都调不通：求值上下文从没带过 storage 句柄，`execute_with_storage` 全是死代码。已修：EvalEnv 与三类行上下文携带 storage，投影 open 时从 runtime 注入，compiled 函数节点走 storage 路径。小库验证三节点环各得 1/3。

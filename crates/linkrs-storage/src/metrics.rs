@@ -156,6 +156,13 @@ impl<S: StorageClient + crate::AutoCommitGroupOps> crate::AutoCommitGroupOps for
     fn begin_bulk_load_session(&self) -> StorageResult<Option<crate::BulkLoadSession>> {
         self.inner.begin_bulk_load_session()
     }
+
+    fn staging_memory_usage(
+        &self,
+        window: &Arc<crate::AutoCommitBatchWindow>,
+    ) -> Option<(u64, u64)> {
+        self.inner.staging_memory_usage(window)
+    }
 }
 
 impl<S: StorageClient> StorageReader for MetricsStorage<S> {

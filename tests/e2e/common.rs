@@ -126,6 +126,34 @@ impl TestDb {
         let storage = Arc::new(RwLock::new(
             GraphStorage::open(db_path).expect("Failed to create storage"),
         ));
+        Self::from_storage(temp_dir, storage)
+    }
+
+    /// Create a file-backed test database with an explicit storage memory
+    /// budget in megabytes. Bulk-memory regression tests use a tight
+    /// budget to force staging spill and commit pieces at small scale.
+    pub fn new_with_memory_budget_mb(budget_mb: u64) -> Self {
+        use linkrs::storage::PropertyGraphConfig;
+        let temp_dir = tempfile::tempdir().expect("Failed to create temp dir");
+        let db_path = temp_dir.path().join("test.db");
+        let mut property_config = PropertyGraphConfig::default();
+        // Same scaling rule as production startup, but without its 64MB
+        // floor: tests deliberately run below it, and with_memory_budget
+        // keeps every coupled knob valid at any size.
+        let max_memory_bytes = budget_mb * 1024 * 1024;
+        let property_config =
+            PropertyGraphConfig::default().with_memory_budget(max_memory_bytes);
+        let storage = Arc::new(RwLock::new(
+            GraphStorage::open_with_config(db_path, property_config)
+                .expect("Failed to create storage"),
+        ));
+        Self::from_storage(temp_dir, storage)
+    }
+
+    fn from_storage(
+        temp_dir: tempfile::TempDir,
+        storage: Arc<RwLock<GraphStorage>>,
+    ) -> Self {
         let stats_manager = Arc::new(StatsManager::new());
         let schema_manager = storage
             .read()
@@ -221,6 +249,14 @@ impl TestDb {
     }
 
     /// Get a reference to the storage
+    /// Directory holding the file-backed test database.
+    pub fn db_dir(&self) -> &std::path::Path {
+        self.temp_dir
+            .as_ref()
+            .expect("file-backed test db")
+            .path()
+    }
+
     pub fn storage(&self) -> Arc<RwLock<GraphStorage>> {
         self.storage.clone()
     }

@@ -185,13 +185,26 @@ impl IdManager {
         }
 
         if core.keys.len() >= core.config.max_capacity {
-            return Err(StorageError::capacity_exceeded());
+            return Err(StorageError::new(
+                linkrs_core::error::storage::StorageErrorKind::CapacityExceeded,
+                format!(
+                    "id indexer holds {} keys at the {} capacity: split the import",
+                    core.keys.len(),
+                    core.config.max_capacity,
+                ),
+            ));
         }
 
         if core.keys.len() >= core.keys.capacity() {
             let current_capacity = core.keys.capacity();
             if current_capacity >= core.config.max_capacity {
-                return Err(StorageError::capacity_exceeded());
+                return Err(StorageError::new(
+                    linkrs_core::error::storage::StorageErrorKind::CapacityExceeded,
+                    format!(
+                        "id indexer capacity {} reached the {} maximum: split the import",
+                        current_capacity, core.config.max_capacity,
+                    ),
+                ));
             }
 
             let new_capacity = ((current_capacity as f64 * core.config.growth_factor) as usize)

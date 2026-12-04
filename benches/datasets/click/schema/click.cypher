@@ -26,6 +26,7 @@ CREATE SPACE IF NOT EXISTS click (vid_type=INT64);
 USE click;
 
 CREATE TAG IF NOT EXISTS hits(
+    RowId: INT64,
     WatchID: STRING,
     JavaEnable: INT,
     Title: STRING,

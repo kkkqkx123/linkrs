@@ -20,9 +20,11 @@
 //! read-only snapshot; the cache is valid only inside this transaction.
 
 use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
 
 use linkrs_core::error::storage::StorageErrorKind;
 use linkrs_core::types::{LabelId, Timestamp, TransactionId};
@@ -33,11 +35,46 @@ use crate::vertex::{IdKey, ShardedVertexTable, WriteScope};
 
 /// Upper bound for staged rows held by one transaction.
 ///
-/// Staging is memory-only with no spill: past this count a stage fails
-/// with `capacity_exceeded` instead of silently falling back to a direct
-/// write. The per-request bound in [`crate::vertex::MAX_WRITE_SCOPE_KEYS`]
-/// still applies inside a single statement.
+/// The count wall is the backstop; the primary bound is byte-based
+/// ([`TxnStaging::spill_threshold_bytes`]): insert-only buffers spill
+/// whole labels to disk runs past the byte threshold, so bulk loads are
+/// bounded by budget instead of row count. The per-request bound in
+/// [`crate::vertex::MAX_WRITE_SCOPE_KEYS`] still applies inside a single
+/// statement.
 pub const MAX_TXN_STAGING_KEYS: usize = 1 << 20;
+
+/// Approximate in-memory bytes of one staged value. Overestimates on
+/// purpose: the byte bound is a trigger, and overshooting early only
+/// spills sooner, never later.
+pub(crate) fn estimated_value_bytes(value: &Value) -> u64 {
+    match value {
+        Value::Empty | Value::Null(_) | Value::Bool(_) => 8,
+        Value::SmallInt(_) => 8,
+        Value::Int(_) | Value::Float(_) => 16,
+        Value::BigInt(_) | Value::Double(_) => 16,
+        Value::Decimal128(_) => 24,
+        Value::String(s) => 32 + s.len() as u64,
+        Value::FixedString(s) => 32 + s.len() as u64,
+        Value::Blob(b) => 32 + b.len() as u64,
+        Value::Date(_) | Value::Time(_) => 16,
+        Value::DateTime(_) => 24,
+        Value::Vertex(_) | Value::Edge(_) | Value::Path(_) => 256,
+        Value::EdgeHeader(_) | Value::VertexId(_) | Value::EdgeId(_) => 48,
+        Value::List(_) | Value::Array(_) => 128,
+        Value::Map(_) | Value::Set(_) | Value::Struct(_) => 256,
+        Value::Geography(_) | Value::Vector(_) | Value::DataSet(_) => 256,
+        Value::Json(_) | Value::JsonB(_) => 256,
+        Value::Uuid(_) | Value::Interval(_) => 32,
+    }
+}
+
+/// Approximate in-memory bytes of one staged property row.
+pub(crate) fn estimated_row_bytes(row: &PropertyRowList) -> u64 {
+    row.iter()
+        .map(|(name, value)| 40 + name.len() as u64 + estimated_value_bytes(value))
+        .sum::<u64>()
+        .saturating_add(64)
+}
 
 type StagedKey = (LabelId, IdKey);
 type StagedInsertRow = (u32, PropertyRowList);
@@ -61,13 +98,46 @@ pub(crate) struct TxnStaging {
     resolved: HashMap<StagedKey, u32>,
     journal: Vec<UndoOp>,
     index_ops: Vec<StagedIndexOp>,
+    staged_bytes: u64,
+    spill_threshold_bytes: u64,
+    commit_piece_bytes: u64,
+    spilled_runs: Vec<SpilledRun>,
+    spill_dir: Option<PathBuf>,
+    spilled_int_ranges: HashMap<LabelId, Vec<(i64, i64)>>,
 }
+
+/// In-memory handle for one label's inserts evicted to disk, in spill
+/// order. Replay order is the spill order followed by the in-memory
+/// maps, which preserves folding for everything that stayed in memory.
+///
+/// Only insert-only labels spill: an update or delete touching a
+/// spilled-but-uncommitted key cannot fold, so mixed buffers keep the
+/// old count wall instead of silently misbehaving.
+#[derive(Debug)]
+pub(crate) struct SpilledRun {
+    label: LabelId,
+    path: PathBuf,
+    rows: usize,
+    bytes: u64,
+}
+
+/// On-disk form of one spill run: the rows plus every index op pending
+/// at spill time, so global replay order survives across runs.
+#[derive(Debug, Serialize, Deserialize)]
+struct SpilledRunFile {
+    label: LabelId,
+    rows: Vec<SpilledInsertRow>,
+    index_ops: Vec<StagedIndexOp>,
+}
+
+/// One spilled insert row: external key, reserved id, properties.
+type SpilledInsertRow = (IdKey, u32, PropertyRowList);
 
 /// Index maintenance recorded by an online writer and executed at commit
 /// apply, after the row bytes land. Replay in stage order reproduces exactly
 /// what statement-time maintenance would have written, so a rolled-back
 /// transaction leaves no index residue: its operations never ran.
-#[derive(Debug)]
+#[derive(Debug, Serialize, Deserialize)]
 pub(crate) enum StagedIndexOp {
     Insert {
         space_id: u64,
@@ -146,6 +216,17 @@ pub(crate) struct StagingRollback {
 
 impl TxnStaging {
     pub(crate) fn new(write_ts: Timestamp) -> Self {
+        Self::new_with_memory(write_ts, u64::MAX, 64 << 20)
+    }
+
+    /// Create with memory bounds: spill past `spill_threshold_bytes`,
+    /// commit in pieces of at most `commit_piece_bytes`. Buffers created
+    /// without accounting keep spill disabled and a fixed piece size.
+    pub(crate) fn new_with_memory(
+        write_ts: Timestamp,
+        spill_threshold_bytes: u64,
+        commit_piece_bytes: u64,
+    ) -> Self {
         Self {
             write_ts,
             inserts: HashMap::new(),
@@ -155,6 +236,40 @@ impl TxnStaging {
             resolved: HashMap::new(),
             journal: Vec::new(),
             index_ops: Vec::new(),
+            staged_bytes: 0,
+            spill_threshold_bytes,
+            commit_piece_bytes: commit_piece_bytes.max(1 << 20),
+            spilled_runs: Vec::new(),
+            spill_dir: None,
+            spilled_int_ranges: HashMap::new(),
+        }
+    }
+
+    /// Approximate staged bytes, including spilled runs already on disk.
+    pub(crate) fn staged_bytes(&self) -> u64 {
+        self.staged_bytes
+            + self.spilled_runs.iter().map(|run| run.bytes).sum::<u64>()
+    }
+
+    /// Piece budget for one commit apply step.
+    pub(crate) fn commit_piece_bytes(&self) -> u64 {
+        self.commit_piece_bytes
+    }
+
+    /// Disk paths of one label's spill runs, in spill order.
+    pub(crate) fn spilled_run_paths(&self, label: LabelId) -> Vec<PathBuf> {
+        self.spilled_runs
+            .iter()
+            .filter(|run| run.label == label)
+            .map(|run| run.path.clone())
+            .collect()
+    }
+
+    /// Drop the in-memory handle of a replayed run. The file itself is
+    /// deleted by the replayer right after a successful piece commit.
+    pub(crate) fn forget_spilled_run(&mut self, path: &Path) {
+        if let Some(index) = self.spilled_runs.iter().position(|run| run.path == path) {
+            self.spilled_runs.remove(index);
         }
     }
 
@@ -183,6 +298,7 @@ impl TxnStaging {
             && self.updates.is_empty()
             && self.deletes.is_empty()
             && self.property_deletes.is_empty()
+            && self.spilled_runs.is_empty()
     }
 
     // ── key resolution cache ──────────────────────────────────────────────
@@ -275,8 +391,177 @@ impl TxnStaging {
             .filter(|(held, _)| *held != reserved)
             .map(|(held, _)| *held);
         self.record_inserts(pair.clone());
+        self.staged_bytes = self.staged_bytes.saturating_add(
+            estimated_row_bytes(&properties).saturating_add(match &key {
+                IdKey::Int(_) => 16,
+                IdKey::Text(s) => 40 + s.len() as u64,
+            }),
+        );
         self.inserts.insert(pair, (reserved, properties));
+        self.spill_if_needed()?;
         Ok(superseded)
+    }
+
+    /// True when an integer key falls inside a range already spilled for
+    /// the label: the row lives on disk, uncommitted, and no in-memory
+    /// fold can reach it.
+    fn spilled_uncommitted(&self, label: LabelId, key: &IdKey) -> bool {
+        let IdKey::Int(n) = key else {
+            return false;
+        };
+        self.spilled_int_ranges
+            .get(&label)
+            .is_some_and(|ranges| ranges.iter().any(|(lo, hi)| *lo <= *n && *n <= *hi))
+    }
+
+    /// Updates, deletes and column deletions of a spilled-but-uncommitted
+    /// key cannot fold: fail loudly with the memory error instead of
+    /// applying against the wrong base row.
+    fn reject_spilled_key_mutation(&self, label: LabelId, key: &IdKey) -> StorageResult<()> {
+        if self.inserts.contains_key(&(label, key.clone())) {
+            return Ok(());
+        }
+        if self.spilled_uncommitted(label, key) {
+            return Err(StorageError::new(
+                StorageErrorKind::CapacityExceeded,
+                format!(
+                    "transaction staging spilled label {label} to disk: a mutation of \
+                     the spilled-but-uncommitted key {key:?} cannot fold; split the transaction",
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Spill whole integer-keyed labels to disk runs while the staged
+    /// bytes exceed the threshold. Only insert-only labels spill: any
+    /// pending update, delete or column deletion of the same label stays
+    /// in memory, and mixed buffers keep the count wall.
+    fn spill_if_needed(&mut self) -> StorageResult<()> {
+        while self.staged_bytes > self.spill_threshold_bytes {
+            let spelled = self
+                .inserts
+                .keys()
+                .map(|(label, _)| *label)
+                .collect::<HashSet<_>>();
+            let mut candidate: Option<LabelId> = None;
+            for label in spelled {
+                if self.updates.keys().any(|(l, _)| *l == label)
+                    || self.deletes.iter().any(|(l, _)| *l == label)
+                    || self.property_deletes.keys().any(|(l, _)| *l == label)
+                {
+                    continue;
+                }
+                candidate = Some(label);
+                break;
+            }
+            let Some(label) = candidate else {
+                return Ok(());
+            };
+            if !self.spill_label_to_disk(label)? {
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+
+    /// Lazily created directory holding this buffer's spill runs.
+    fn spill_dir(&mut self) -> StorageResult<PathBuf> {
+        if let Some(dir) = self.spill_dir.clone() {
+            return Ok(dir);
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "linkrs-spill-{}-{:x}",
+            std::process::id(),
+            self as *const Self as usize,
+        ));
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| StorageError::io_error(format!("staging spill dir failed: {e}")))?;
+        self.spill_dir = Some(dir.clone());
+        Ok(dir)
+    }
+
+    /// Move one integer-keyed label's inserts plus every pending index op
+    /// to a disk run. Index ops move wholesale per spill so global replay
+    /// order survives across runs. Returns false when the label cannot
+    /// spill (non-integer keys).
+    fn spill_label_to_disk(&mut self, label: LabelId) -> StorageResult<bool> {
+        let keys: Vec<IdKey> = self
+            .inserts
+            .keys()
+            .filter(|(l, _)| *l == label)
+            .map(|(_, k)| k.clone())
+            .collect();
+        if keys.is_empty() || keys.iter().any(|k| !matches!(k, IdKey::Int(_))) {
+            return Ok(false);
+        }
+        let mut rows: Vec<SpilledInsertRow> = Vec::with_capacity(keys.len());
+        let mut lo = i64::MAX;
+        let mut hi = i64::MIN;
+        let mut run_bytes = 0u64;
+        for key in keys {
+            let IdKey::Int(n) = key else {
+                return Ok(false);
+            };
+            lo = lo.min(n);
+            hi = hi.max(n);
+            let pair = (label, IdKey::Int(n));
+            let Some((reserved, properties)) = self.inserts.remove(&pair) else {
+                continue;
+            };
+            run_bytes = run_bytes
+                .saturating_add(estimated_row_bytes(&properties).saturating_add(16));
+            // Resolutions of spilled keys are dead weight: any later
+            // mutation of them is rejected, and apply replays the run
+            // with its own reserved ids.
+            self.resolved.remove(&pair);
+            rows.push((IdKey::Int(n), reserved, properties));
+        }
+        if rows.is_empty() {
+            return Ok(false);
+        }
+        rows.sort_by_key(|(key, _, _)| match key {
+            IdKey::Int(n) => *n,
+            IdKey::Text(_) => 0,
+        });
+        let index_ops = std::mem::take(&mut self.index_ops);
+        let file = SpilledRunFile {
+            label,
+            rows,
+            index_ops,
+        };
+        let bytes = postcard::to_allocvec(&file)
+            .map_err(|e| StorageError::serialize_error(e.to_string()))?;
+        let dir = self.spill_dir()?;
+        let path = dir.join(format!("run-{}-{}.spill", label, self.spilled_runs.len()));
+        std::fs::write(&path, &bytes).map_err(|e| {
+            StorageError::io_error(format!("staging spill write failed: {e}"))
+        })?;
+        let row_count = file.rows.len();
+        self.staged_bytes = self.staged_bytes.saturating_sub(run_bytes);
+        self.spilled_runs.push(SpilledRun {
+            label,
+            path,
+            rows: row_count,
+            bytes: run_bytes,
+        });
+        self.spilled_int_ranges
+            .entry(label)
+            .or_default()
+            .push((lo, hi));
+        Ok(true)
+    }
+
+    /// Remove every spill file of this buffer. Runs are deleted as they
+    /// are replayed; this covers rollback and drop paths.
+    fn drop_spill_files(&mut self) {
+        for run in self.spilled_runs.drain(..) {
+            let _ = std::fs::remove_file(&run.path);
+        }
+        self.spilled_int_ranges.clear();
+        if let Some(dir) = self.spill_dir.take() {
+            let _ = std::fs::remove_dir(&dir);
+        }
     }
 
     /// Fold staged column updates into the transaction buffer.
@@ -287,6 +572,7 @@ impl TxnStaging {
         columns: PropertyRowList,
     ) -> StorageResult<()> {
         let pair = (label, key.clone());
+        self.reject_spilled_key_mutation(label, &key)?;
         if self.inserts.contains_key(&pair) {
             // An update of a row this transaction inserted merges into the
             // staged insert row; the main table never sees the update.
@@ -346,6 +632,7 @@ impl TxnStaging {
             return Ok(());
         }
         let pair = (label, key.clone());
+        self.reject_spilled_key_mutation(label, &key)?;
         if self.inserts.contains_key(&pair) {
             self.record_inserts(pair.clone());
             let row = &mut self.inserts.get_mut(&pair).expect("checked").1;
@@ -391,6 +678,7 @@ impl TxnStaging {
         key: IdKey,
     ) -> StorageResult<Option<u32>> {
         let pair = (label, key.clone());
+        self.reject_spilled_key_mutation(label, &key)?;
         if self.inserts.contains_key(&pair) {
             // insert-then-delete cancels: the row never reaches the main
             // table, so its reservation leaves the buffer. The journal
@@ -605,10 +893,30 @@ impl TxnStaging {
             .chain(self.deletes.iter())
             .chain(self.property_deletes.keys())
             .map(|(label, _)| *label)
+            .chain(self.spilled_runs.iter().map(|run| run.label))
             .collect();
         labels.sort_unstable();
         labels.dedup();
         labels
+    }
+
+    /// Rows of one label still waiting, in memory or on disk.
+    fn label_pending_rows(&self, label: LabelId) -> usize {
+        let memory = self.inserts.keys().filter(|(l, _)| *l == label).count()
+            + self.updates.keys().filter(|(l, _)| *l == label).count()
+            + self.deletes.iter().filter(|(l, _)| *l == label).count()
+            + self
+                .property_deletes
+                .keys()
+                .filter(|(l, _)| *l == label)
+                .count();
+        let spilled: usize = self
+            .spilled_runs
+            .iter()
+            .filter(|run| run.label == label)
+            .map(|run| run.rows)
+            .sum();
+        memory.saturating_add(spilled)
     }
 
     /// Drain one label's staged rows into a [`WriteScope`] for the point
@@ -616,8 +924,21 @@ impl TxnStaging {
     /// column deletions and deletes require their cached internal ids; a
     /// missing resolution is a staging misuse.
     pub(crate) fn take_label_scope(&mut self, label: LabelId) -> StorageResult<WriteScope> {
+        self.take_label_scope_budgeted(label, usize::MAX)
+    }
+
+    /// Drain at most `max_inserts` insert rows of one label plus all of
+    /// its updates, deletes and column deletions. Bounded takes keep each
+    /// commit piece under the piece budget no matter how large the label
+    /// grows; the caller repeats until the label drains. Journal entries
+    /// of remaining rows are retained so statement rollback still works.
+    pub(crate) fn take_label_scope_budgeted(
+        &mut self,
+        label: LabelId,
+        max_inserts: usize,
+    ) -> StorageResult<WriteScope> {
         let mut scoped_inserts = HashMap::new();
-        for (key, entry) in self.inserts.extract_within(label) {
+        for (key, entry) in self.inserts.extract_within_limit(label, max_inserts) {
             scoped_inserts.insert((label, key), entry);
         }
         let mut scoped_updates = HashMap::new();
@@ -635,7 +956,26 @@ impl TxnStaging {
             let id = self.resolved_id(label, &key)?;
             scoped_deletes.insert((label, id));
         }
-        self.journal.clear();
+        // Partial takes keep the journal entries of rows that stay
+        // staged, so a later statement rollback still restores them.
+        // The retained set is small: only pairs still present in a map.
+        let remaining: HashSet<(LabelId, IdKey)> = self
+            .inserts
+            .keys()
+            .chain(self.updates.keys())
+            .chain(self.deletes.iter())
+            .chain(self.property_deletes.keys())
+            .cloned()
+            .collect();
+        self.journal.retain(|op| {
+            let pair = match op {
+                UndoOp::Inserts { pair, .. } => pair,
+                UndoOp::Updates { pair, .. } => pair,
+                UndoOp::Deletes { pair, .. } => pair,
+                UndoOp::PropertyDeletes { pair, .. } => pair,
+            };
+            remaining.contains(pair)
+        });
         Ok(WriteScope::from_staged_with_property_deletes(
             self.write_ts,
             scoped_inserts,
@@ -674,20 +1014,33 @@ impl TxnStaging {
         self.resolved.clear();
         self.journal.clear();
         self.index_ops.clear();
+        self.staged_bytes = 0;
+        self.drop_spill_files();
         reservations
+    }
+}
+
+impl Drop for TxnStaging {
+    fn drop(&mut self) {
+        self.drop_spill_files();
     }
 }
 
 /// Drain helpers scoped to one label for the staging maps and set.
 trait ExtractByLabel<V> {
     fn extract_within(&mut self, label: LabelId) -> Vec<(IdKey, V)>;
+    fn extract_within_limit(&mut self, label: LabelId, limit: usize) -> Vec<(IdKey, V)>;
 }
 
 impl<V> ExtractByLabel<V> for HashMap<(LabelId, IdKey), V> {
     fn extract_within(&mut self, label: LabelId) -> Vec<(IdKey, V)> {
+        self.extract_within_limit(label, usize::MAX)
+    }
+    fn extract_within_limit(&mut self, label: LabelId, limit: usize) -> Vec<(IdKey, V)> {
         let keys: Vec<(LabelId, IdKey)> = self
             .keys()
             .filter(|(entry_label, _)| *entry_label == label)
+            .take(limit)
             .cloned()
             .collect();
         let mut out = Vec::with_capacity(keys.len());
@@ -747,9 +1100,23 @@ impl super::GraphStorageContext {
                 StorageError::db_error("vertex staging requires a transaction-bound write context")
             })?;
         let buffers = self.txn_staging_buffers();
+        // Memory bounds come from the storage budget: spill past half the
+        // hard limit, commit in eighths. Buffers created without a budget
+        // keep the old unbounded behavior behind the count wall.
+        let hard_limit = self
+            .persistent
+            .resource_accounting
+            .budget()
+            .hard_limit_bytes;
         let buffer = buffers
             .entry(transaction_id)
-            .or_insert_with(|| Arc::new(Mutex::new(TxnStaging::new(write_ts))))
+            .or_insert_with(|| {
+                Arc::new(Mutex::new(TxnStaging::new_with_memory(
+                    write_ts,
+                    hard_limit / 2,
+                    hard_limit / 8,
+                )))
+            })
             .clone();
         buffer.lock().ensure_same_write_ts(write_ts)?;
         Ok(buffer)
@@ -1065,6 +1432,60 @@ impl super::GraphStorageContext {
     /// holds for the caller's abort cleanup. On success the buffer is
     /// removed and the applied `(label, ids)` mapping is returned so the
     /// caller can compensate a later durability failure.
+    /// Approximate bytes staged by one transaction, in memory and spilled.
+    /// Missing buffers stage nothing.
+    pub(crate) fn staging_bytes_for(&self, transaction_id: TransactionId) -> u64 {
+        self.persistent
+            .txn_staging
+            .get(&transaction_id)
+            .map(|entry| entry.lock().staged_bytes())
+            .unwrap_or(0)
+    }
+
+    /// Hard-limit budget bytes backing this context's staging bounds.
+    pub(crate) fn hard_limit_bytes(&self) -> u64 {
+        self.persistent.resource_accounting.budget().hard_limit_bytes
+    }
+
+    /// Approximate staged-WAL redo bytes held for one transaction. Edge
+    /// bulk loads stage here (their tables commit per batch), so the
+    /// group chunk sizer must see this alongside vertex staging.
+    pub(crate) fn staged_wal_bytes_for(&self, transaction_id: TransactionId) -> u64 {
+        // Overestimate per entry on purpose: the byte bound is a trigger,
+        // and overshooting early only spills or chunks sooner.
+        const BYTES_PER_REDO_ENTRY: u64 = 256;
+        self.staged_wal_len_for(transaction_id) as u64 * BYTES_PER_REDO_ENTRY
+    }
+
+    /// Per-piece commit bookkeeping shared by spilled-run replay and
+    /// memory pieces: record-cache insert (skipped inside bulk windows
+    /// where resolution bypasses it) plus id-domain observation.
+    fn record_commit_mapping(
+        &self,
+        label: LabelId,
+        commit: &crate::vertex::vertex_table::sharded::CommitApplied,
+        ts: Timestamp,
+    ) {
+        let bulk_window = self
+            .persistent
+            .persistence
+            .as_ref()
+            .is_some_and(|coordinator| coordinator.read().bulk_load_active());
+        for (key, id) in &commit.mapping {
+            if !bulk_window {
+                let external = match key {
+                    IdKey::Text(name) => name.as_str().to_string(),
+                    IdKey::Int(n) => n.to_string(),
+                };
+                self.cache_inserted_vertex_id(label, &external, *id, ts);
+            }
+            match key {
+                IdKey::Int(n) => self.observe_vertex_id_i64(label, *n),
+                IdKey::Text(_) => self.observe_vertex_id_string(label),
+            }
+        }
+    }
+
     pub(crate) fn apply_txn_staging(
         &self,
         transaction_id: TransactionId,
@@ -1081,86 +1502,129 @@ impl super::GraphStorageContext {
         // The guard must not outlive this statement: a `for` expression would
         // keep it alive across the loop body, which locks the buffer again.
         let labels = buffer.lock().labels();
+        // Piece sizing from the buffer's own byte estimate: each commit
+        // piece stays under the piece budget no matter how large the
+        // label grows, bounding the commit-merge spike that used to kill
+        // large single-label imports.
+        let (avg_row_bytes, piece_bytes) = {
+            let guard = buffer.lock();
+            let rows: usize = labels.iter().map(|l| guard.label_pending_rows(*l)).sum();
+            let avg = if rows == 0 {
+                256
+            } else {
+                (guard.staged_bytes() / rows as u64).max(64)
+            };
+            (avg, guard.commit_piece_bytes())
+        };
+        let piece_rows = ((piece_bytes / avg_row_bytes).max(1_000).min(500_000)) as usize;
         let mut applied: Vec<AppliedLabel> = Vec::new();
+        let mut spilled_index_ops: Vec<StagedIndexOp> = Vec::new();
         for label in labels {
-            // Cache bookkeeping must be collected before the drain erases
-            // the staged keys.
-            let invalidations: Vec<(IdKey, u32)> = {
-                let guard = buffer.lock();
-                let mut pairs = Vec::new();
-                for (key, _) in guard.update_rows(label) {
-                    if let Some(id) = guard.resolve(label, key) {
-                        pairs.push((key.clone(), id));
-                    }
-                }
-                for (key, _) in guard.property_delete_rows(label) {
-                    if let Some(id) = guard.resolve(label, key) {
-                        pairs.push((key.clone(), id));
-                    }
-                }
-                for key in guard.delete_keys(label) {
-                    if let Some(id) = guard.resolve(label, key) {
-                        pairs.push((key.clone(), id));
-                    }
-                }
-                pairs
-            };
-            let mut scope = match buffer.lock().take_label_scope(label) {
-                Ok(scope) => scope,
-                Err(error) => {
+            // Spilled runs replay first, in spill order, one commit piece
+            // per run. Memory drains after, in budgeted pieces.
+            let spilled_paths: Vec<PathBuf> = buffer
+                .lock()
+                .spilled_run_paths(label)
+                .into_iter()
+                .collect();
+            for path in spilled_paths {
+                let file_bytes = std::fs::read(&path).map_err(|e| {
                     self.undo_applied_staging(&applied);
-                    return Err(error);
+                    StorageError::io_error(format!("staging spill replay failed: {e}"))
+                })?;
+                let file: SpilledRunFile = postcard::from_bytes(&file_bytes).map_err(|e| {
+                    self.undo_applied_staging(&applied);
+                    StorageError::deserialize_error(format!("staging spill decode failed: {e}"))
+                })?;
+                let _ = std::fs::remove_file(&path);
+                buffer.lock().forget_spilled_run(&path);
+                let mut scope_inserts = HashMap::new();
+                for (key, reserved, properties) in file.rows {
+                    scope_inserts.insert((label, key), (reserved, properties));
                 }
-            };
-            if scope.is_empty() {
-                continue;
+                let mut scope = WriteScope::from_staged_with_property_deletes(
+                    ts,
+                    scope_inserts,
+                    HashMap::new(),
+                    HashSet::new(),
+                    HashMap::new(),
+                );
+                if scope.is_empty() {
+                    continue;
+                }
+                let commit = match self.commit_write_scope_tracked(label, &mut scope, ts) {
+                    Ok(commit) => commit,
+                    Err(error) => {
+                        self.undo_applied_staging(&applied);
+                        return Err(error);
+                    }
+                };
+                self.record_commit_mapping(label, &commit, ts);
+                self.mark_vertex_modified(label);
+                applied.push(AppliedLabel::from_commit(label, ts, commit));
+                spilled_index_ops.extend(file.index_ops);
             }
-            let commit = match self.commit_write_scope_tracked(label, &mut scope, ts) {
-                Ok(commit) => commit,
-                Err(error) => {
-                    self.undo_applied_staging(&applied);
-                    return Err(error);
+            loop {
+                // Invalidations are collected per piece: updates, deletes
+                // and column deletions drain fully in the first piece, so
+                // later pieces of the same label see empty maps.
+                let invalidations: Vec<(IdKey, u32)> = {
+                    let guard = buffer.lock();
+                    let mut pairs = Vec::new();
+                    for (key, _) in guard.update_rows(label) {
+                        if let Some(id) = guard.resolve(label, key) {
+                            pairs.push((key.clone(), id));
+                        }
+                    }
+                    for (key, _) in guard.property_delete_rows(label) {
+                        if let Some(id) = guard.resolve(label, key) {
+                            pairs.push((key.clone(), id));
+                        }
+                    }
+                    for key in guard.delete_keys(label) {
+                        if let Some(id) = guard.resolve(label, key) {
+                            pairs.push((key.clone(), id));
+                        }
+                    }
+                    pairs
+                };
+                let mut scope = match buffer.lock().take_label_scope_budgeted(label, piece_rows)
+                {
+                    Ok(scope) => scope,
+                    Err(error) => {
+                        self.undo_applied_staging(&applied);
+                        return Err(error);
+                    }
+                };
+                if scope.is_empty() {
+                    break;
                 }
-            };
-            // The record cache is write-only inside a bulk window: endpoint
-            // resolution, uniqueness checks and invalidation all bypass it,
-            // and later queries warm it themselves. Skip the per-row format
-            // and insert; domain evidence stays because planning reads it.
-            let bulk_window = self
-                .persistent
-                .persistence
-                .as_ref()
-                .is_some_and(|coordinator| coordinator.read().bulk_load_active());
-            for (key, id) in &commit.mapping {
-                if !bulk_window {
-                    let external = match key {
-                        IdKey::Text(name) => name.as_str().to_string(),
+                let commit = match self.commit_write_scope_tracked(label, &mut scope, ts) {
+                    Ok(commit) => commit,
+                    Err(error) => {
+                        self.undo_applied_staging(&applied);
+                        return Err(error);
+                    }
+                };
+                self.record_commit_mapping(label, &commit, ts);
+                for (key, id) in invalidations {
+                    let external = match &key {
+                        IdKey::Text(name) => name.clone(),
                         IdKey::Int(n) => n.to_string(),
                     };
-                    self.cache_inserted_vertex_id(label, &external, *id, ts);
+                    self.persistent
+                        .cache_manager
+                        .remove_cached_vertex_id(label, &external);
+                    self.persistent
+                        .cache_manager
+                        .remove_cached_vertex(label, id);
                 }
-                match key {
-                    IdKey::Int(n) => self.observe_vertex_id_i64(label, *n),
-                    IdKey::Text(_) => self.observe_vertex_id_string(label),
-                }
+                self.mark_vertex_modified(label);
+                applied.push(AppliedLabel::from_commit(label, ts, commit));
             }
-            for (key, id) in invalidations {
-                let external = match &key {
-                    IdKey::Text(name) => name.clone(),
-                    IdKey::Int(n) => n.to_string(),
-                };
-                self.persistent
-                    .cache_manager
-                    .remove_cached_vertex_id(label, &external);
-                self.persistent
-                    .cache_manager
-                    .remove_cached_vertex(label, id);
-            }
-            self.mark_vertex_modified(label);
-            applied.push(AppliedLabel::from_commit(label, ts, commit));
         }
-        let ops = buffer.lock().take_index_ops();
-        let maintenance = self.replay_staged_index_ops(ops, ts);
+        spilled_index_ops.extend(buffer.lock().take_index_ops());
+        let maintenance = self.replay_staged_index_ops(spilled_index_ops, ts);
         if let Err(error) = maintenance {
             self.undo_applied_staging(&applied);
             return Err(error);
@@ -1439,5 +1903,73 @@ mod tests {
     fn rejects_cross_timestamp_staging() {
         let staging = TxnStaging::new(10);
         assert!(staging.ensure_same_write_ts(11).is_err());
+    }
+
+    #[test]
+    fn budgeted_take_drains_label_in_pieces() {
+        let mut staging = TxnStaging::new(10);
+        for id in 0..5 {
+            staging.stage_insert(1, key(id), id as u32, props("a")).unwrap();
+        }
+        let mut scope = staging.take_label_scope_budgeted(1, 2).unwrap();
+        assert_eq!(scope.take_inserts_for_label(1).len(), 2);
+        assert!(staging.labels().contains(&1));
+        let mut scope = staging.take_label_scope_budgeted(1, 10).unwrap();
+        assert_eq!(scope.take_inserts_for_label(1).len(), 3);
+        assert!(!staging.labels().contains(&1));
+    }
+
+    #[test]
+    fn partial_take_keeps_statement_rollback_working() {
+        let mut staging = TxnStaging::new(10);
+        let mark = staging.mark();
+        for id in 0..3 {
+            staging.stage_insert(1, key(id), id as u32, props("a")).unwrap();
+        }
+        let mut scope = staging.take_label_scope_budgeted(1, 1).unwrap();
+        assert_eq!(scope.take_inserts_for_label(1).len(), 1);
+        let rollback = staging.rollback_to(mark);
+        assert!(staging.labels().iter().all(|l| *l != 1));
+        assert_eq!(rollback.released.len(), 2);
+    }
+
+    #[test]
+    fn byte_threshold_spills_integer_label_to_disk() {
+        let mut staging = TxnStaging::new_with_memory(10, 1, 1 << 20);
+        for id in 0..3 {
+            staging.stage_insert(1, key(id), id as u32, props("a")).unwrap();
+        }
+        // Threshold 1 spills on every insert; integer keys make the label
+        // eligible. All three rows end up on disk, none in memory.
+        assert_eq!(staging.spilled_runs.len(), 3);
+        assert!(staging.inserts.is_empty());
+        let total: usize = staging.spilled_runs.iter().map(|run| run.rows).sum();
+        assert_eq!(total, 3);
+        let paths = staging.spilled_run_paths(1);
+        assert_eq!(paths.len(), 3);
+        assert!(paths[0].exists());
+        let bytes = std::fs::read(&paths[0]).unwrap();
+        let file: SpilledRunFile = postcard::from_bytes(&bytes).unwrap();
+        assert_eq!(file.rows.len(), 1);
+        // Mutations of spilled-but-uncommitted keys fail loudly.
+        let err = staging.stage_update(1, key(0), props("b")).unwrap_err();
+        assert!(err.to_string().contains("spilled"));
+        // Updates of other keys still stage normally.
+        staging.cache_resolution(1, key(99), 42);
+        staging.stage_update(1, key(99), props("c")).unwrap();
+        // Rollback drops the spill files with the buffer.
+        let dir = staging.spill_dir.clone().unwrap();
+        drop(staging);
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn text_keyed_labels_keep_count_wall() {
+        let mut staging = TxnStaging::new_with_memory(10, 1, 1 << 20);
+        let tkey = IdKey::Text("n".to_string());
+        staging.stage_insert(1, tkey.clone(), 7, props("a")).unwrap();
+        // Text keys never spill: the range guard cannot cover them.
+        assert!(staging.spilled_runs.is_empty());
+        assert!(staging.pending_insert_row(1, &tkey).is_some());
     }
 }

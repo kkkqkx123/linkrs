@@ -303,9 +303,8 @@ impl GraphDatabase<GraphStorage> {
             if let Some(budget_mb) = config.memory_budget_mb {
                 let max_memory_bytes =
                     (budget_mb as u64).saturating_mul(1024 * 1024).max(64 * 1024 * 1024);
-                let mut property_config = PropertyGraphConfig::default();
-                property_config.resources.max_memory_bytes = max_memory_bytes;
-                property_config.resources.index_memory_bytes = max_memory_bytes / 4;
+                let property_config =
+                    PropertyGraphConfig::default().with_memory_budget(max_memory_bytes);
                 persistence_config =
                     persistence_config.with_property_graph_config(property_config);
             }

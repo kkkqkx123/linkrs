@@ -559,6 +559,20 @@ impl crate::AutoCommitGroupOps for GraphStorage {
     fn begin_bulk_load_session(&self) -> StorageResult<Option<bulk_load::BulkLoadSession>> {
         self.begin_bulk_load().map(Some)
     }
+
+    fn staging_memory_usage(
+        &self,
+        window: &Arc<context::AutoCommitBatchWindow>,
+    ) -> Option<(u64, u64)> {
+        let txid = *window.group_transaction_id.lock();
+        let staged = txid
+            .map(|id| {
+                self.ctx.staging_bytes_for(id) + self.ctx.staged_wal_bytes_for(id)
+            })
+            .unwrap_or(0);
+        let hard = self.ctx.hard_limit_bytes();
+        Some((staged, hard))
+    }
 }
 
 impl StorageAuthOps for GraphStorage {
