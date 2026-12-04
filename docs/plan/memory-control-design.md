@@ -137,9 +137,11 @@ Ladybug 与 Neug（ref/ladybug、ref/neug）的做法收敛到同一形状，与
 | 本轮 | 小预算配置收敛（`with_memory_budget` 缩放 cache/index/freeze） | 已修 | 32MB 预算下验证链全过；生产 bench 同 path |
 | 本轮 | 写准入 bulk 豁免（已提交表大小不再卡 bulk 导入）+ 全裸 capacity 错误补上下文 | 已修 | 集成 1M 行 @32MB：库超 hard 仍全量落库（268s）；资源账本错误自带 current/requested/limit |
 | 本轮 | 补充单测/集成/小 e2e（bulk_memory 3 个 + 锁/预算/阈值单测） | 已修 | devs：storage 1428 + query 2369 + e2e 3 + social 27 全过 |
-| 待验证 | LDBC-sf1 全量重跑（新二进制 + FSST 后数据） | 被中断 | 需重跑；自适应阈值+豁免已落地，8192MB 可再跑 |
-| 待验证 | Click 单块冒烟（10 万宽行 + q1） | 脚本就绪 | 未执行；在 work 区单跑 |
-| 待验证 | LJ 全量（64M 边） | 未开始 | 边侧合并尖峰未隔离；需中规模二分定位后再定 |
+| 待验证 | LDBC-sf1 全量重跑（新二进制 + FSST 后数据） | 复测中 | 8192MB 后台执行中（parity-ldbc-final.log） |
+| 已验证 | Click 单块冒烟（10 万宽行 ×106 列） | 通过 | 57s 落库；q1=100000 精确，q3 ok，q4 按 INT128 skip；另修 schema 首属性须叫 `id`（引擎镜像惯例） |
+| 已验证 | 边中规模二分（3×500K 独立语句 @1024MB） | 通过 | 16s/83s/49s 全落库；排除按批合并尖峰 |
+| 已验证 | 边单句 2.5M @1024MB（准入豁免回归） | 通过 | 347s 全落库，COUNT=2500000；旧二进制 0 行、豁免前 150 万行止步 |
+| 待验证 | LJ 全量（64M 边） | 未开始 | 2.5M 单句已通；64M 需整夜窗口，待排期 |
 | 永久 skip | k-core/SCC/Louvain、INT128、zonemap | 不做 | 引擎无对应能力，近似查询被禁止 |
 
 ## 六、devs 使用规范（本次纠正）
