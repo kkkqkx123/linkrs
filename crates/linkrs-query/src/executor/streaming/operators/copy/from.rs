@@ -237,22 +237,27 @@ fn run_import(
             .is_some_and(|session| session.active()),
     );
 
-    // Phase timing for import diagnosis is gated by the debug log level, so
-    // default runs stay byte-identical on output and pay no clock reads.
+    // Phase timing for import diagnosis is gated by the debug log level
+    // (or LINKRS_COPY_PHASES=1, which prints to stderr because the bench
+    // binaries do not install a logger), so default runs stay
+    // byte-identical on output and pay no clock reads.
     let phases_on = log::log_enabled!(log::Level::Debug);
-    let result = (|| -> Result<(u64, u128, u128), QueryError> {
+    let phases_stderr = std::env::var("LINKRS_COPY_PHASES").is_ok();
+    let phases_report = phases_on || phases_stderr;
+    let result = (|| -> Result<(u64, u128, u128, u128), QueryError> {
         let mut total: u64 = 0;
         let mut chunk_rows: u64 = 0;
         let mut skipped = 0u64;
         let mut read_us: u128 = 0;
         let mut write_us: u128 = 0;
+        let mut commit_us: u128 = 0;
 
         while !merged.is_eof() {
             if let Some(rt) = &runtime {
                 rt.ensure_not_cancelled()
                     .map_err(|e| QueryError::execution(e.to_string()))?;
             }
-            let read_start = phases_on.then(Instant::now);
+            let read_start = phases_report.then(Instant::now);
             let records = merged.next_batch(batch_size, &mapping, &mut skipped)?;
             if let Some(start) = read_start {
                 read_us += start.elapsed().as_micros();
@@ -261,7 +266,7 @@ fn run_import(
                 continue;
             }
 
-            let write_start = phases_on.then(Instant::now);
+            let write_start = phases_report.then(Instant::now);
             let inserted = match plan {
                 ImportPlan::Vertices { tag, .. } => {
                     flush_vertices(&mut *writer, space_name, tag, &mapping, &records)?
@@ -289,6 +294,7 @@ fn run_import(
                 _ => DEFAULT_COMMIT_ROWS,
             };
             if chunk_rows >= commit_threshold {
+                let commit_start = phases_report.then(Instant::now);
                 storage
                     .finalize_auto_commit_group(
                         &window,
@@ -297,6 +303,9 @@ fn run_import(
                     .map_err(|e| {
                         QueryError::execution(format!("COPY FROM chunk commit failed: {e}"))
                     })?;
+                if let Some(start) = commit_start {
+                    commit_us += start.elapsed().as_micros();
+                }
                 let (next_window, next_writer) = open_window()?;
                 window = next_window;
                 writer = next_writer;
@@ -311,32 +320,38 @@ fn run_import(
                 file_paths.join(", ")
             );
         }
-        Ok((total, read_us, write_us))
+        Ok((total, read_us, write_us, commit_us))
     })();
 
     match result {
-        Ok((total, read_us, write_us)) => {
-            let commit_start = phases_on.then(Instant::now);
+        Ok((total, read_us, write_us, mut commit_us)) => {
+            let commit_start = phases_report.then(Instant::now);
             storage
                 .finalize_auto_commit_group(&window, linkrs_core::types::DurabilityLevel::Sync)
                 .map_err(|e| QueryError::execution(format!("COPY FROM commit failed: {e}")))?;
-            let commit_us = commit_start.map(|s| s.elapsed().as_micros());
-            let checkpoint_start = phases_on.then(Instant::now);
+            if let Some(start) = commit_start {
+                commit_us += start.elapsed().as_micros();
+            }
+            let checkpoint_start = phases_report.then(Instant::now);
             if let Some(session) = bulk_session {
                 session.finish().map_err(|e| {
                     QueryError::execution(format!("COPY FROM final checkpoint failed: {e}"))
                 })?;
             }
-            if phases_on {
-                log::debug!(
+            if phases_report {
+                let line = format!(
                     "COPY phases '{}': read={:.1}ms write={:.1}ms commit={:.1}ms checkpoint={:.1}ms rows={total}",
                     file_paths.join(", "),
                     read_us as f64 / 1000.0,
                     write_us as f64 / 1000.0,
-                    commit_us.unwrap_or(0) as f64 / 1000.0,
+                    commit_us as f64 / 1000.0,
                     checkpoint_start.map(|s| s.elapsed().as_micros()).unwrap_or(0) as f64
                         / 1000.0,
                 );
+                log::debug!("{line}");
+                if phases_stderr {
+                    eprintln!("{line}");
+                }
             }
             Ok(total)
         }
@@ -393,6 +408,9 @@ fn flush_edges(
     mapping: &ColumnMapping,
     records: &[Vec<String>],
 ) -> Result<u64, QueryError> {
+    // TEMP-DIAG: flush sub-phase timing; remove after the slope is fixed.
+    let fdiag = std::env::var("LINKRS_COPY_PHASES").is_ok();
+    let ft0 = fdiag.then(std::time::Instant::now);
     let edges: Vec<Edge> = records
         .par_iter()
         .map(|rec| {
@@ -408,6 +426,13 @@ fn flush_edges(
             })
         })
         .collect::<Result<Vec<_>, QueryError>>()?;
+    if fdiag {
+        eprintln!(
+            "FLUSH-DIAG parse_collect={}us rows={}",
+            ft0.map(|t| t.elapsed().as_micros()).unwrap_or(0),
+            edges.len(),
+        );
+    }
     let count = edges.len() as u64;
     StorageWriter::batch_insert_edges(writer, space_name, edges)
         .map_err(|e| QueryError::execution(e.to_string()))?;

@@ -77,6 +77,19 @@ impl EdgeStore {
     /// unique and the value pass addresses one slot per leg); anything else
     /// stays on the staging path so inline values ride the value column.
     pub fn insert_edges_batch(&mut self, entries: &[BatchInsertEntry]) -> StorageResult<()> {
+        self.insert_edges_batch_with_sync(entries, true)
+    }
+
+    /// Batch insert with an explicit table-WAL durability choice.
+    /// `wal_sync = false` appends the redo without fsync; the caller owns
+    /// the barrier (the auto-commit finalize sweep fsyncs every armed
+    /// table log once per chunk). Pass false only when an outer commit
+    /// point guarantees the fsync before returning success.
+    pub fn insert_edges_batch_with_sync(
+        &mut self,
+        entries: &[BatchInsertEntry],
+        wal_sync: bool,
+    ) -> StorageResult<()> {
         if !self.is_open {
             return Err(StorageError::storage_not_open());
         }
@@ -95,7 +108,8 @@ impl EdgeStore {
         for (src, dst, rank, property_values, ts) in entries {
             batch.stage_insert(*src, *dst, *rank, property_values, *ts);
         }
-        self.commit_staging_batch(batch).map(|_| ())
+        self.commit_staging_batch_with_sync(batch, wal_sync)
+            .map(|_| ())
     }
 
     /// Whether the table is empty for a direct partitioned bulk import.

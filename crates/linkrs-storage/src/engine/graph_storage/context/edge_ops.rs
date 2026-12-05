@@ -209,6 +209,9 @@ impl GraphStorageContext {
         if params.edges.is_empty() {
             return Ok(());
         }
+        // TEMP-DIAG: sub-phase timing; remove after the slope is fixed.
+        let ddiag = std::env::var("LINKRS_COPY_PHASES").is_ok();
+        let dt0 = ddiag.then(std::time::Instant::now);
         let resolved: Vec<(u32, u32, LabelId, LabelId)> =
             self.persistent.data_store.with_vertex_tables(
                 |vertex_tables| -> StorageResult<Vec<(u32, u32, LabelId, LabelId)>> {
@@ -276,6 +279,12 @@ impl GraphStorageContext {
                 .or_default()
                 .push(index);
         }
+        if ddiag {
+            eprintln!(
+                "RESOLVE-DIAG resolve={}us",
+                dt0.map(|t| t.elapsed().as_micros()).unwrap_or(0),
+            );
+        }
         let mut partitions: Vec<((LabelId, LabelId), Vec<usize>)> =
             by_partition.into_iter().collect();
         partitions.sort_unstable_by_key(|(key, _)| *key);
@@ -314,7 +323,7 @@ impl GraphStorageContext {
                     Ok(table)
                 },
                 |edge_table| {
-                    edge_table.insert_edges_batch(&entries)?;
+                    edge_table.insert_edges_batch_with_sync(&entries, params.wal_sync)?;
                     Ok(edge_table.needs_background_maintenance())
                 },
             )?;

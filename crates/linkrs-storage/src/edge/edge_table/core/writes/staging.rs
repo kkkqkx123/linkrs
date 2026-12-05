@@ -65,7 +65,11 @@ impl EdgeStore {
                 "Cannot insert edge: table stores neither direction".to_string(),
             ));
         }
+        // TEMP-DIAG: commit sub-phase timing; remove after the slope is fixed.
+        let sdiag = std::env::var("LINKRS_COPY_PHASES").is_ok();
+        let st0 = sdiag.then(std::time::Instant::now);
         self.prevalidate_staging_batch(&batch)?;
+        let s_pre = st0.map(|t| t.elapsed().as_micros()).unwrap_or(0);
         let plan = self.staging_group_plan(&batch);
         if !plan.is_empty() {
             log::debug!(
@@ -106,6 +110,7 @@ impl EdgeStore {
             }
             wal::append_ops_with_sync(&dir, &ops, wal_sync)?;
         }
+        let s_wal = st0.map(|t| t.elapsed().as_micros()).unwrap_or(0) - s_pre;
         if order.is_empty() {
             return Ok(0);
         }
@@ -187,6 +192,14 @@ impl EdgeStore {
             }
         }
         self.commit_scratch = scratch;
+        if sdiag {
+            eprintln!(
+                "STAGE2-DIAG pre={}us wal={}us apply_post={}us",
+                s_pre,
+                s_wal,
+                st0.map(|t| t.elapsed().as_micros()).unwrap_or(0) - s_pre - s_wal,
+            );
+        }
         Ok(applied)
     }
 

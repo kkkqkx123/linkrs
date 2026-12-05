@@ -54,6 +54,11 @@ pub struct InsertEdgesBatchParams<'a> {
     pub dst_label: LabelId,
     pub edges: &'a [BatchEdgeInsert<'a>],
     pub ts: Timestamp,
+    /// Table-WAL fsync per staging batch. Group-bound writers pass false:
+    /// the group's finalize sweep fsyncs every armed table log once,
+    /// so N batches cost one barrier instead of N. Online writes pass
+    /// true: each committed batch must survive a crash on its own.
+    pub wal_sync: bool,
 }
 
 /// One edge key inside a batch delete: endpoints plus rank.

@@ -111,7 +111,16 @@ impl StorageWriter for GraphStorage {
     }
 
     fn batch_insert_edges(&mut self, space: &str, edges: Vec<Edge>) -> Result<(), StorageError> {
+        // TEMP-DIAG: admission timing; remove after the slope is fixed.
+        let adiag = std::env::var("LINKRS_COPY_PHASES").is_ok();
+        let at0 = adiag.then(std::time::Instant::now);
         self.ctx.check_write_admission()?;
+        if adiag {
+            eprintln!(
+                "ADMIT-DIAG admit={}us",
+                at0.map(|t| t.elapsed().as_micros()).unwrap_or(0),
+            );
+        }
         writer::batch_insert_edges(&self.ctx, space, edges)?;
         self.commit_auto_if_needed()
     }

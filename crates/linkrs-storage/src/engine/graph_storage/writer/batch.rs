@@ -166,6 +166,9 @@ pub(crate) fn batch_insert_edges(
 
     let ts = ctx.get_write_timestamp()?;
     let mut rollback = Vec::new();
+    // TEMP-DIAG: sub-phase timing; remove after the slope is fixed.
+    let bdiag = std::env::var("LINKRS_COPY_PHASES").is_ok();
+    let bt0 = bdiag.then(std::time::Instant::now);
     if let Err(e) = batch_insert_grouped(
         ctx,
         space,
@@ -180,6 +183,7 @@ pub(crate) fn batch_insert_edges(
         return Err(e);
     }
 
+    let rec_t = bdiag.then(std::time::Instant::now);
     for item in rollback.iter_mut() {
         if let Err(e) = super::edge::record_edge_insert(
             ctx,
@@ -199,11 +203,31 @@ pub(crate) fn batch_insert_edges(
         }
     }
 
+    if bdiag {
+        eprintln!(
+            "GROUPED-DIAG grouped={}us",
+            bt0.map(|t| t.elapsed().as_micros()).unwrap_or(0),
+        );
+    }
+
+    if bdiag {
+        eprintln!(
+            "RECORD-DIAG record={}us",
+            rec_t.map(|t| t.elapsed().as_micros()).unwrap_or(0),
+        );
+    }
+    let ts_t = bdiag.then(std::time::Instant::now);
     // Explicit transactions settle once at their commit point.
     if ctx.is_online_write() {
         return Ok(());
     }
     ctx.commit_write_timestamp_ordered(ts)?;
+    if bdiag {
+        eprintln!(
+            "TS-DIAG tscommit={}us",
+            ts_t.map(|t| t.elapsed().as_micros()).unwrap_or(0),
+        );
+    }
 
     Ok(())
 }
@@ -276,6 +300,9 @@ fn insert_one_type_batch(
         .map(|index| index.name)
         .collect();
 
+    // TEMP-DIAG phase timing; remove after the slope is fixed.
+    let bdiag = std::env::var("LINKRS_COPY_PHASES").is_ok();
+    let prep_t = bdiag.then(std::time::Instant::now);
     let mut prepared: Vec<(PropertyRowList, usize)> = Vec::with_capacity(positions.len());
     for &index in positions {
         let edge = &edges[index];
@@ -294,7 +321,14 @@ fn insert_one_type_batch(
         prepared.push((props, index));
     }
 
+    if bdiag {
+        eprintln!(
+            "PREP-DIAG prep={}us",
+            prep_t.map(|t| t.elapsed().as_micros()).unwrap_or(0),
+        );
+    }
     let mut wal_scratch = Vec::new();
+    let redo_t = bdiag.then(std::time::Instant::now);
     for (props, index) in &prepared {
         let edge = &edges[*index];
         let redo = InsertEdgeRedo {
@@ -323,6 +357,12 @@ fn insert_one_type_batch(
         });
     }
 
+    if bdiag {
+        eprintln!(
+            "REDO-DIAG redo={}us",
+            redo_t.map(|t| t.elapsed().as_micros()).unwrap_or(0),
+        );
+    }
     let batch_params: Vec<BatchEdgeInsert> = prepared
         .iter()
         .map(|(props, index)| {
@@ -341,6 +381,10 @@ fn insert_one_type_batch(
         dst_label: dst_label_id,
         edges: &batch_params,
         ts,
+        // Group-bound writers (COPY chunks, bulk windows) defer the
+        // per-batch table-WAL fsync to the finalize sweep; the chunk
+        // commit point still fsyncs before returning.
+        wal_sync: !ctx.is_group_bound(),
     })?;
 
     for (props, index) in &prepared {
