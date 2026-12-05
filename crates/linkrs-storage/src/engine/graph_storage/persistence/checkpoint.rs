@@ -40,6 +40,9 @@ pub(crate) fn create_checkpoint_with_reason(
     let stats = match result {
         Ok(stats) => {
             ctx.commit_write_timestamp_ordered(ts)?;
+            // The published snapshot now anchors every table: later
+            // checkpoints may carry over tables untouched since here.
+            ctx.clear_checkpoint_tracking();
             if let Some(mgr) = ctx.stats_manager().cloned() {
                 mgr.record_checkpoint_success(
                     stats.duration,
@@ -81,6 +84,7 @@ pub(crate) fn create_checkpoint_with_guard(
     match result {
         Ok(stats) => {
             ctx.commit_write_timestamp_ordered(ts)?;
+            ctx.clear_checkpoint_tracking();
             Ok(Some(stats))
         }
         Err(error) => {

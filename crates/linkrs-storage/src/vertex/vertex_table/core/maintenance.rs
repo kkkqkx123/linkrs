@@ -98,6 +98,15 @@ impl VertexTable {
     pub fn id_hole_stats(&self, ts: Timestamp) -> (usize, usize) {
         let allocated = self.next_local_id() as usize;
         let bound = self.id_indexer.len();
+        // Fast path: no tombstone ever recorded and no index holes
+        // outstanding, so the deletion scan is provably empty. Stale
+        // markers and outstanding free ids fall through to the exact walk
+        // below, which stays the sole source of truth then. Locks are
+        // taken sequentially, never nested, to respect the latch order.
+        if !self.timestamps.read().has_tombstones() && self.id_indexer.free_depth() == 0 {
+            let pending = self.timestamps.read().pending_len();
+            return (bound.saturating_sub(pending), allocated);
+        }
         let stamps = self.timestamps.read();
         let deleted = stamps.iter_deleted(ts).count();
         let pending = stamps.pending_len();

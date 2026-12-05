@@ -201,6 +201,19 @@ impl EdgeStore {
     pub(crate) fn observe_form_write(&self, props: &[(std::sync::Arc<str>, linkrs_core::Value)]) {
         use super::stats::estimate_props_bytes;
         let bytes = estimate_props_bytes(props);
+        self.observe_form_width(bytes);
+    }
+
+    /// Indexed counterpart of [`Self::observe_form_write`] for the commit
+    /// path that already moved staged values into column positions: width
+    /// estimation only reads values, so positions replace names losslessly.
+    pub(crate) fn observe_form_write_indexed(&self, props: &[(usize, linkrs_core::Value)]) {
+        use super::stats::estimate_value_bytes;
+        let bytes: u64 = props.iter().map(|(_, v)| estimate_value_bytes(v)).sum();
+        self.observe_form_width(bytes);
+    }
+
+    fn observe_form_width(&self, bytes: u64) {
         self.form_width_bytes.fetch_add(bytes, Ordering::Relaxed);
         self.form_width_samples.fetch_add(1, Ordering::Relaxed);
         self.form_writes.fetch_add(1, Ordering::Relaxed);

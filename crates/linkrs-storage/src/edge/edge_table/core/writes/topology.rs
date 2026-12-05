@@ -565,16 +565,19 @@ impl EdgeStore {
     ///
     /// Self-contained: a failure cleans up only this entry, so the batch
     /// rollback above only handles entries that fully applied.
+    ///
+    /// The property vector is owned: the caller moved it out of the WAL op,
+    /// so matching values transfer into the column store without cloning.
     pub(super) fn apply_staged_insert(
         &mut self,
         src: u32,
         dst: u32,
         rank: i64,
-        property_values: &[(std::sync::Arc<str>, Value)],
+        property_values: Vec<(std::sync::Arc<str>, Value)>,
         ts: Timestamp,
     ) -> StorageResult<EdgeId> {
         if self.is_bundled() {
-            return self.apply_staged_insert_bundled(src, dst, rank, property_values, ts);
+            return self.apply_staged_insert_bundled(src, dst, rank, &property_values, ts);
         }
         // Frozen groups reject inserts explicitly like deletes do: the edge
         // does not exist yet, only the layout refuses the write. Checking
@@ -587,7 +590,7 @@ impl EdgeStore {
                 src, dst, rank
             )));
         }
-        let converted_values = self.convert_property_values(property_values)?;
+        let converted_values = self.convert_property_values_owned(property_values)?;
         let edge_id = self.next_edge_id.fetch_add();
 
         // No existence re-check here by design. The batch prevalidation is
@@ -683,7 +686,7 @@ impl EdgeStore {
         self.edge_owner
             .insert(edge_id, self.owner_gid_for(src, dst));
         self.debug_assert_copies_consistent(edge_id);
-        self.observe_form_write(property_values);
+        self.observe_form_write_indexed(&converted_values);
         Ok(edge_id)
     }
 }

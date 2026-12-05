@@ -2051,6 +2051,8 @@ pub(crate) fn count_visible_edges(
     } else {
         dst_label_id
     };
+    // TEMP-DIAG: quiescence gate values; remove after the count slope is fixed.
+    let cdiag = std::env::var("LINKRS_COUNT_PHASES").is_ok();
     let (quiescent_full, live_ids) = ctx.data_store().with_vertex_tables(|vertex_tables| {
         let Some(table) = vertex_tables.get(&endpoint_label) else {
             // A missing endpoint table forces the exact walk, which then
@@ -2062,7 +2064,14 @@ pub(crate) fn count_visible_edges(
         // argument as the vertex count). A quiescent hole-free table needs
         // no per-edge liveness probe: every non-empty row key is live.
         let (live, allocated) = table.approximate_id_hole_stats(ts);
-        if table.max_start_ts() <= ts && live == allocated {
+        let max_start = table.max_start_ts();
+        if cdiag {
+            eprintln!(
+                "COUNT-DIAG vertex live={} allocated={} max_start={} ts={}",
+                live, allocated, max_start, ts
+            );
+        }
+        if max_start <= ts && live == allocated {
             return (true, Vec::new());
         }
         let mut ids = Vec::new();
@@ -2091,10 +2100,33 @@ pub(crate) fn count_visible_edges(
             let edge_quiescent = no_pending
                 && table.mvcc.total_tombstone_count() == 0
                 && table.mvcc.max_create_ts() <= ts;
+            // TEMP-DIAG: quiescence gate values; remove after the count slope is fixed.
+            if cdiag {
+                eprintln!(
+                    "COUNT-DIAG edge={} quiescent={} vertex_quiescent={} no_pending={} tomb={} max_create={} ts={}",
+                    edge_type,
+                    edge_quiescent,
+                    quiescent_full,
+                    no_pending,
+                    table.mvcc.total_tombstone_count(),
+                    table.mvcc.max_create_ts(),
+                    ts
+                );
+            }
             if edge_quiescent {
                 log::debug!("edge metadata count quiescent fast path: {edge_type} {direction:?}");
                 if quiescent_full {
-                    return Ok(leg.edge_count());
+                    // TEMP-DIAG: shard-sum cost; remove after the count slope is fixed.
+                    let t_count = cdiag.then(std::time::Instant::now);
+                    let count = leg.edge_count();
+                    if let Some(start) = t_count {
+                        eprintln!(
+                            "COUNT-DIAG edge={} leg_count_us={}",
+                            edge_type,
+                            start.elapsed().as_micros()
+                        );
+                    }
+                    return Ok(count);
                 }
                 return Ok(count_leg_seed_only(leg, &live_ids));
             }

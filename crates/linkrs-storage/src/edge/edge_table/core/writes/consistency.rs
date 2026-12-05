@@ -11,26 +11,28 @@ impl EdgeStore {
     /// success paths; error rollback paths keep the debug-only probe so
     /// the original failure stays visible.
     pub(crate) fn ensure_copies_consistent(&self, edge_id: EdgeId) -> StorageResult<()> {
-        if self.properties.get_row_for_edge(edge_id).is_some()
-            && !self.mvcc.edge_timestamps.contains_key(&edge_id)
-        {
-            return Err(StorageError::data_corruption(format!(
-                "property row mapping without authority entry for {:?}",
-                edge_id
-            )));
-        }
-        if !self.properties.is_inline_stub() {
-            if let Some(info) = self.mvcc.edge_timestamps.get(&edge_id) {
-                if let Some(row) = self.properties.get_row_for_edge(edge_id) {
-                    let expected_deleted = info.delete_ts != Timestamp::MAX;
-                    if self.properties.is_deleted_at_row(row) != expected_deleted {
-                        return Err(StorageError::data_corruption(format!(
-                            "property deleted-state drift from authority for {:?}",
-                            edge_id
-                        )));
-                    }
+        // Single authority lookup: the row index is a segment-array read
+        // and the deleted flag a vector index, so one map probe per edge
+        // is the whole table-size-dependent cost here.
+        let row = self.properties.get_row_for_edge(edge_id);
+        let authority = self.mvcc.edge_timestamps.get(&edge_id);
+        match (row, authority) {
+            (Some(_), None) => {
+                return Err(StorageError::data_corruption(format!(
+                    "property row mapping without authority entry for {:?}",
+                    edge_id
+                )));
+            }
+            (Some(row), Some(info)) if !self.properties.is_inline_stub() => {
+                let expected_deleted = info.delete_ts != Timestamp::MAX;
+                if self.properties.is_deleted_at_row(row) != expected_deleted {
+                    return Err(StorageError::data_corruption(format!(
+                        "property deleted-state drift from authority for {:?}",
+                        edge_id
+                    )));
                 }
             }
+            _ => {}
         }
         Ok(())
     }

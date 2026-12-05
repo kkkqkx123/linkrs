@@ -581,3 +581,138 @@ fn under_bound_stays_sidecar() {
     loaded.load(dir.path()).expect("load should succeed");
     assert_eq!(loaded.edge_count(), 2);
 }
+
+#[test]
+fn carryover_reuses_previous_files_for_clean_table() {
+    let mut table = make_table();
+    table
+        .insert_edge(0, 1, 0, &[("weight".into(), Value::Double(1.0))], 100)
+        .unwrap();
+    table
+        .insert_edge(2, 3, 0, &[("weight".into(), Value::Double(2.0))], 100)
+        .unwrap();
+    let prev = tempfile::tempdir().expect("previous checkpoint dir");
+    table
+        .flush(
+            prev.path(),
+            crate::compression::CompressionType::Zstd { level: 3 },
+        )
+        .expect("baseline flush should succeed");
+    assert!(
+        table.checkpoint_carryover_eligible(),
+        "flushed table with no new writes must be carryover eligible"
+    );
+    let next = tempfile::tempdir().expect("next checkpoint dir");
+    assert!(
+        table
+            .carryover_checkpoint_from(prev.path(), next.path())
+            .expect("carryover should succeed"),
+        "previous manifest exists so carryover must engage"
+    );
+    assert!(
+        !next.path().join("edge_wal.bin").exists(),
+        "the live redo log never travels with carried files"
+    );
+    let mut loaded = make_table();
+    loaded.load(next.path()).expect("carried directory loads");
+    assert!(loaded.audit_copy_drift().is_empty());
+    assert!(loaded.has_edge(0, 1, 0, 200));
+    assert!(loaded.has_edge(2, 3, 0, 200));
+    assert_eq!(loaded.edge_count(), 2);
+}
+
+#[test]
+fn carryover_links_instead_of_copying() {
+    let mut table = make_table();
+    table
+        .insert_edge(0, 1, 0, &[("weight".into(), Value::Double(1.0))], 100)
+        .unwrap();
+    let prev = tempfile::tempdir().expect("previous checkpoint dir");
+    table
+        .flush(
+            prev.path(),
+            crate::compression::CompressionType::Zstd { level: 3 },
+        )
+        .expect("baseline flush should succeed");
+    let next = tempfile::tempdir().expect("next checkpoint dir");
+    assert!(
+        table
+            .carryover_checkpoint_from(prev.path(), next.path())
+            .expect("carryover should succeed")
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let carried = next.path().join(out_group_file(0));
+        assert!(carried.exists());
+        let before = std::fs::metadata(prev.path().join(out_group_file(0))).unwrap();
+        let after = std::fs::metadata(&carried).unwrap();
+        assert_eq!(before.ino(), after.ino(), "carryover must link, not copy");
+        assert!(after.nlink() >= 2);
+    }
+}
+
+#[test]
+fn dirty_table_is_not_carryover_eligible() {
+    let mut table = make_table();
+    table
+        .insert_edge(0, 1, 0, &[("weight".into(), Value::Double(1.0))], 100)
+        .unwrap();
+    let prev = tempfile::tempdir().expect("previous checkpoint dir");
+    table
+        .flush(
+            prev.path(),
+            crate::compression::CompressionType::Zstd { level: 3 },
+        )
+        .expect("baseline flush should succeed");
+    assert!(table.checkpoint_carryover_eligible());
+    table
+        .insert_edge(4, 5, 0, &[("weight".into(), Value::Double(3.0))], 110)
+        .unwrap();
+    assert!(
+        !table.checkpoint_carryover_eligible(),
+        "a new insert must force a real flush"
+    );
+}
+
+#[test]
+fn carryover_refuses_without_previous_manifest() {
+    let mut table = make_table();
+    table
+        .insert_edge(0, 1, 0, &[("weight".into(), Value::Double(1.0))], 100)
+        .unwrap();
+    let prev = tempfile::tempdir().expect("previous checkpoint dir");
+    let next = tempfile::tempdir().expect("next checkpoint dir");
+    assert!(
+        !table
+            .carryover_checkpoint_from(prev.path(), next.path())
+            .expect("missing manifest must not error"),
+        "no previous manifest means a full flush"
+    );
+}
+
+#[test]
+fn carryover_skips_live_log_and_scratch_files() {
+    let mut table = make_table();
+    table
+        .insert_edge(0, 1, 0, &[("weight".into(), Value::Double(1.0))], 100)
+        .unwrap();
+    let prev = tempfile::tempdir().expect("previous checkpoint dir");
+    table
+        .flush(
+            prev.path(),
+            crate::compression::CompressionType::Zstd { level: 3 },
+        )
+        .expect("baseline flush should succeed");
+    std::fs::write(prev.path().join("edge_wal.bin"), b"live redo").unwrap();
+    std::fs::write(prev.path().join("stale.tmp"), b"scratch").unwrap();
+    let next = tempfile::tempdir().expect("next checkpoint dir");
+    assert!(
+        table
+            .carryover_checkpoint_from(prev.path(), next.path())
+            .expect("carryover should succeed")
+    );
+    assert!(!next.path().join("edge_wal.bin").exists());
+    assert!(!next.path().join("stale.tmp").exists());
+    assert!(next.path().join(out_group_file(0)).exists());
+}

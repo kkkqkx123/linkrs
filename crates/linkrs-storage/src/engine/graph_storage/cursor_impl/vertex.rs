@@ -864,12 +864,64 @@ impl GraphVertexCursor {
                     continue;
                 }
 
+                // Identity pre-pass for range/offset scans: resolve cheap
+                // identities first so range-excluded and offset-skipped rows
+                // never pay property decode. Scans without range or offset
+                // keep the single decode pass below unchanged.
+                let mut preselected = false;
+                if self.offset_remaining > 0 || self.id_range.is_some() {
+                    table.scan_topology(
+                        ids,
+                        &guard,
+                        provenance,
+                        &mut self.timings,
+                        &mut scratch.run_internal,
+                        &mut scratch.run_vids,
+                    );
+                    if scratch.run_internal.is_empty() {
+                        continue;
+                    }
+                    // The external-id range and offset skipping are applied
+                    // to the surviving rows, in scan order.
+                    scratch.selection.clear();
+                    for (row, vid) in scratch.run_vids.iter().enumerate() {
+                        if let Some(ref range) = self.id_range {
+                            match vid.as_int64() {
+                                Some(vid) if (range.start..range.end).contains(&vid) => {}
+                                _ => continue,
+                            }
+                        }
+                        if self.offset_remaining > 0 {
+                            self.offset_remaining -= 1;
+                            continue;
+                        }
+                        scratch.selection.push(row);
+                    }
+                    if scratch.selection.is_empty() {
+                        continue;
+                    }
+                    scratch.topology_ids.clear();
+                    scratch.topology_ids.extend(
+                        scratch.selection.iter().map(|&row| scratch.run_internal[row]),
+                    );
+                    preselected = true;
+                }
+
                 // Guarded decode: a property covered by a foreign uncommitted
                 // write is read at the version below it, so the scan never
                 // yields an uncommitted value. Rows with no visible version are
                 // dropped and the columns stay aligned with the surviving ids.
+                //
+                // A preselected run decodes only its surviving rows; the
+                // visibility gate already passed under the same guard, so
+                // every decoded row survives.
+                let decode_ids: &[u32] = if preselected {
+                    &scratch.topology_ids
+                } else {
+                    ids
+                };
                 let mut decoded = table.scan_columns(
-                    ids,
+                    decode_ids,
                     &guard,
                     &scratch.run_names,
                     provenance,
@@ -881,28 +933,30 @@ impl GraphVertexCursor {
                     continue;
                 }
 
-                // The external-id range and offset skipping are applied to the
-                // surviving rows, in scan order.
-                scratch.selection.clear();
-                for (row, vid) in scratch.run_vids.iter().enumerate() {
-                    if let Some(ref range) = self.id_range {
-                        match vid.as_int64() {
-                            Some(vid) if (range.start..range.end).contains(&vid) => {}
-                            _ => continue,
+                if !preselected {
+                    // The external-id range and offset skipping are applied to the
+                    // surviving rows, in scan order.
+                    scratch.selection.clear();
+                    for (row, vid) in scratch.run_vids.iter().enumerate() {
+                        if let Some(ref range) = self.id_range {
+                            match vid.as_int64() {
+                                Some(vid) if (range.start..range.end).contains(&vid) => {}
+                                _ => continue,
+                            }
                         }
+                        if self.offset_remaining > 0 {
+                            self.offset_remaining -= 1;
+                            continue;
+                        }
+                        scratch.selection.push(row);
                     }
-                    if self.offset_remaining > 0 {
-                        self.offset_remaining -= 1;
-                        continue;
-                    }
-                    scratch.selection.push(row);
+                    select_run(
+                        &mut decoded,
+                        &mut scratch.run_internal,
+                        &mut scratch.run_vids,
+                        &scratch.selection,
+                    );
                 }
-                select_run(
-                    &mut decoded,
-                    &mut scratch.run_internal,
-                    &mut scratch.run_vids,
-                    &scratch.selection,
-                );
                 let mut run_rows = scratch.run_internal.len();
                 if run_rows == 0 {
                     continue;

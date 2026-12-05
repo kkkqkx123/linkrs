@@ -578,16 +578,6 @@ impl Column {
         Ok(false)
     }
 
-    /// Whether the chunk layer routes this write (overlay or in-place chunk
-    /// encoding). Chunk encodings are authoritative once present, and an
-    /// evicted chunk still counts: promotion on the write path restores its
-    /// encoding, so the write must stay on the chunk-layer route.
-    pub(super) fn chunk_layer_routes(&self, chunks: &[ColumnChunk]) -> bool {
-        chunks
-            .iter()
-            .any(|c| c.evicted_encoding() != crate::encoding::EncodingType::None)
-    }
-
     /// Point-write protocol: grow coverage, promote the owner, then run the
     /// caller under the segment write latch. Steps 1-2 never run while a
     /// segment latch is held (container-before-member order).
@@ -655,11 +645,11 @@ impl Column {
         row_idx: usize,
         value: Option<&Value>,
     ) -> StorageResult<()> {
-        let use_chunk_layer = self.chunk_layer_routes(&self.chunks.read());
         let absorbed = self.with_resident_chunk(row_idx, |chunk, state| {
             // Fresh coverage has no side state yet; size visibility to the
             // window. Sparse chains allocate only on real history writes.
             state.visibility.ensure_len(chunk.row_count);
+            let use_chunk_layer = state.encoding.is_encoded();
             self.write_core(chunk, state, row_idx, value, use_chunk_layer)
         })?;
         let _ = absorbed;
@@ -684,7 +674,6 @@ impl Column {
                 return Err(StorageError::null_value_not_allowed(self.name.clone()));
             }
         }
-        let use_chunk_layer = self.chunk_layer_routes(&self.chunks.read());
         let absorbed = self.with_resident_chunk(row_idx, |chunk, state| {
             let local = row_idx - chunk.row_offset;
             state.visibility.ensure_len(chunk.row_count);
@@ -692,6 +681,7 @@ impl Column {
                 chains.remove(&local);
             }
             state.visibility.mark_created(local, 0);
+            let use_chunk_layer = state.encoding.is_encoded();
             self.write_core(chunk, state, row_idx, value, use_chunk_layer)
         })?;
         self.observe_write(row_idx, value);
@@ -722,7 +712,6 @@ impl Column {
                 return Err(StorageError::null_value_not_allowed(self.name.clone()));
             }
         }
-        let use_chunk_layer = self.chunk_layer_routes(&self.chunks.read());
         let absorbed = self.with_resident_chunk(row_idx, |chunk, state| {
             let local = row_idx - chunk.row_offset;
             state.visibility.ensure_len(chunk.row_count);
@@ -733,6 +722,7 @@ impl Column {
             // Set the correct creation timestamp
             state.visibility.mark_created(local, create_ts);
             // Write the value without generating a version chain entry
+            let use_chunk_layer = state.encoding.is_encoded();
             self.write_core(chunk, state, row_idx, value, use_chunk_layer)
         })?;
         self.observe_write(row_idx, value);

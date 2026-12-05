@@ -98,6 +98,24 @@ impl StatisticsCollector {
         hasher.finish()
     }
 
+    /// Upper bound on sampled cells (rows times columns) per tag or edge
+    /// type. Wide tables sample fewer rows so collection cost stays flat
+    /// in width; narrow tables keep the full row window. The floor keeps
+    /// tiny but non-empty windows for very wide schemas.
+    const MAX_SAMPLE_CELLS: usize = 100_000;
+    const MIN_SAMPLE_ROWS: usize = 100;
+
+    /// Cap the row window by column count so wide tables do not pay a
+    /// width-proportional sampling tax. Narrow tables are unaffected.
+    fn capped_sample_limit(sample_limit: usize, num_columns: usize) -> usize {
+        if num_columns == 0 {
+            return sample_limit;
+        }
+        Self::MIN_SAMPLE_ROWS.max(
+            sample_limit.min(Self::MAX_SAMPLE_CELLS / num_columns.max(1)),
+        )
+    }
+
     /// Deterministic offset into a total of `n` rows, given `sample_size`
     /// and a rotation seed.
     fn rotating_offset(n: usize, sample_size: usize, seed: u64) -> usize {
@@ -131,6 +149,9 @@ impl StatisticsCollector {
 
         let storage = storage.read();
 
+        // TEMP-DIAG: collection phase timing; remove after the stats tax is fixed.
+        let sdiag = std::env::var("LINKRS_STATS_PHASES").is_ok();
+        let t_tags = sdiag.then(std::time::Instant::now);
         let tags = Self::collect_tags(
             manager,
             &*storage,
@@ -139,6 +160,8 @@ impl StatisticsCollector {
             data_epoch,
             sample_limit,
         )?;
+        let s_tags = t_tags.map(|t| t.elapsed().as_micros()).unwrap_or(0);
+        let t_edges = sdiag.then(std::time::Instant::now);
         let edge_types = Self::collect_edge_types(
             manager,
             &*storage,
@@ -147,8 +170,17 @@ impl StatisticsCollector {
             data_epoch,
             sample_limit,
         )?;
+        let s_edges = t_edges.map(|t| t.elapsed().as_micros()).unwrap_or(0);
+        let t_props = sdiag.then(std::time::Instant::now);
         let properties =
             Self::collect_property_stats(manager, &*storage, space, data_epoch, sample_limit)?;
+        let s_props = t_props.map(|t| t.elapsed().as_micros()).unwrap_or(0);
+        if sdiag {
+            eprintln!(
+                "STATS-DIAG tags={}us edges={}us props={}us",
+                s_tags, s_edges, s_props
+            );
+        }
 
         manager.set_space_stamp(space, schema_version, data_epoch);
         // set_space_stamp drops unknown (zero) versions internally so a
@@ -172,6 +204,39 @@ impl StatisticsCollector {
         for tag_info in &tag_infos {
             manager.register_tag_id(space, tag_info.tag_id as i32, tag_info.tag_name.clone());
         }
+        // Tags no edge type touches carry no degrees: skip their degree
+        // sampling and sketches, recording only counts and snapshots. A
+        // failed edge-type listing leaves the incident set unknown, so
+        // sampling stays on rather than silently dropping join inputs.
+        let incident_tags: Option<std::collections::HashSet<String>> = storage
+            .list_edge_types(space)
+            .ok()
+            .and_then(|edge_infos| {
+                // An unnamed endpoint leaves the incident set unknown: an
+                // untyped edge type may touch any tag, so sampling stays on.
+                if edge_infos
+                    .iter()
+                    .any(|info| info.src_tag_name.is_empty() || info.dst_tag_name.is_empty())
+                {
+                    return None;
+                }
+                Some(
+                    edge_infos
+                        .iter()
+                        .flat_map(|info| {
+                            [
+                                info.src_tag_name.clone(),
+                                info.dst_tag_name.clone(),
+                            ]
+                        })
+                        .collect(),
+                )
+            });
+        let tag_has_edges = |tag_name: &str| -> bool {
+            incident_tags
+                .as_ref()
+                .is_none_or(|incident| incident.contains(tag_name))
+        };
 
         let mut collected = 0usize;
         for tag_info in &tag_infos {
@@ -184,22 +249,30 @@ impl StatisticsCollector {
                     )
                 })?;
 
-            let (avg_out_degree, avg_in_degree) = Self::sample_tag_degrees(
-                storage,
-                space,
-                &tag_info.tag_name,
-                sample_limit,
-                Self::vertex_tag_offset(
-                    vertex_count as usize,
-                    sample_limit,
-                    data_epoch,
+            let tag_sample_limit =
+                Self::capped_sample_limit(sample_limit, tag_info.properties.len());
+            let (avg_out_degree, avg_in_degree) = if tag_has_edges(&tag_info.tag_name) {
+                Self::sample_tag_degrees(
+                    storage,
+                    space,
                     &tag_info.tag_name,
-                ),
-            )?;
+                    tag_sample_limit,
+                    Self::vertex_tag_offset(
+                        vertex_count as usize,
+                        tag_sample_limit,
+                        data_epoch,
+                        &tag_info.tag_name,
+                    ),
+                )?
+            } else {
+                (0.0, 0.0)
+            };
 
-            let sketch =
-                Self::sample_degree_sketch(storage, space, &tag_info.tag_name, vertex_count);
-            manager.update_degree_sketch(space, &tag_info.tag_name, sketch);
+            if tag_has_edges(&tag_info.tag_name) {
+                let sketch =
+                    Self::sample_degree_sketch(storage, space, &tag_info.tag_name, vertex_count);
+                manager.update_degree_sketch(space, &tag_info.tag_name, sketch);
+            }
 
             let mut stats = TagStatistics::new(tag_info.tag_name.clone());
             stats.vertex_count = vertex_count;
@@ -395,14 +468,16 @@ impl StatisticsCollector {
                     )
                 })?;
 
+            let edge_sample_limit =
+                Self::capped_sample_limit(sample_limit, info.properties.len());
             let sample = Self::sample_edge_degrees(
                 storage,
                 space,
                 &info.edge_type_name,
-                sample_limit,
+                edge_sample_limit,
                 Self::edge_type_offset(
                     edge_count as usize,
-                    sample_limit,
+                    edge_sample_limit,
                     data_epoch,
                     &info.edge_type_name,
                 ),
@@ -666,11 +741,30 @@ impl StatisticsCollector {
         for tag_info in &tag_infos {
             let tag_name = &tag_info.tag_name;
             let total = storage.count_vertices_by_tag(space, tag_name).unwrap_or(0) as usize;
-            let offset = Self::vertex_tag_offset(total, sample_limit, data_epoch, tag_name);
+            let prop_sample_limit =
+                Self::capped_sample_limit(sample_limit, tag_info.properties.len());
+            let offset =
+                Self::vertex_tag_offset(total, prop_sample_limit, data_epoch, tag_name);
 
             // Sample a window of vertices for this tag (no full materialization).
-            let vertices =
-                Self::sample_vertices_by_tag(storage, space, tag_name, sample_limit, offset);
+            // TEMP-DIAG: sample timing; remove after the stats tax is fixed.
+            let pdiag = std::env::var("LINKRS_STATS_PHASES").is_ok();
+            let t_sample = pdiag.then(std::time::Instant::now);
+            let vertices = Self::sample_vertices_by_tag(
+                storage,
+                space,
+                tag_name,
+                prop_sample_limit,
+                offset,
+            );
+            if pdiag {
+                eprintln!(
+                    "STATS-DIAG tag={} sample_rows={} sample_us={}",
+                    tag_name,
+                    vertices.len(),
+                    t_sample.map(|t| t.elapsed().as_micros()).unwrap_or(0)
+                );
+            }
             if tag_info.properties.is_empty() {
                 continue;
             }
@@ -783,14 +877,25 @@ impl StatisticsCollector {
         for edge_info in &edge_infos {
             let edge_type = &edge_info.edge_type_name;
             let total = storage.count_edges_by_type(space, edge_type).unwrap_or(0) as usize;
-            let offset = Self::edge_type_offset(total, sample_limit, data_epoch, edge_type);
+            let edge_prop_sample_limit =
+                Self::capped_sample_limit(sample_limit, edge_info.properties.len());
+            let offset = Self::edge_type_offset(
+                total,
+                edge_prop_sample_limit,
+                data_epoch,
+                edge_type,
+            );
 
             let edges = storage
-                .scan_edges_by_type_paginated(space, edge_type, offset, sample_limit)
+                .scan_edges_by_type_paginated(space, edge_type, offset, edge_prop_sample_limit)
                 .or_else(|_| {
-                    storage
-                        .scan_edges_by_type(space, edge_type)
-                        .map(|edges| edges.into_iter().skip(offset).take(sample_limit).collect())
+                    storage.scan_edges_by_type(space, edge_type).map(|edges| {
+                        edges
+                            .into_iter()
+                            .skip(offset)
+                            .take(edge_prop_sample_limit)
+                            .collect()
+                    })
                 })
                 .unwrap_or_default();
             if edge_info.properties.is_empty() {

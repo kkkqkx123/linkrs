@@ -138,7 +138,6 @@ impl Column {
                 ));
             }
         }
-        let use_chunk_layer = self.chunk_layer_routes(&self.chunks.read());
         let pre_covered = {
             let chunks = self.chunks.read();
             let capacity = self.chunk_capacity().max(1);
@@ -231,6 +230,10 @@ impl Column {
                     }
                 }
             }
+            // Route on the owning chunk only: scanning every chunk costs
+            // O(chunks) per write and slopes with table size, while raw
+            // chunks converge to the same stored bytes either way.
+            let use_chunk_layer = state.encoding.is_encoded();
             let absorbed = self.write_core(chunk, state, row_idx, value, use_chunk_layer)?;
             state.visibility.mark_created(local, ts);
             Ok(absorbed)
@@ -534,7 +537,6 @@ impl Column {
         row_idx: usize,
         ts: Timestamp,
     ) -> linkrs_core::StorageResult<()> {
-        let use_chunk_layer = self.chunk_layer_routes(&self.chunks.read());
         self.with_resident_chunk(row_idx, |chunk, state| {
             let local = row_idx - chunk.row_offset;
             let tail_matches = state
@@ -561,6 +563,7 @@ impl Column {
             state.visibility.ensure_len(chunk.row_count);
             state.visibility.mark_created(local, entry.start_ts);
             let restore = entry.value.clone();
+            let use_chunk_layer = state.encoding.is_encoded();
             self.write_core(chunk, state, row_idx, restore.as_ref(), use_chunk_layer)?;
             Ok(())
         })

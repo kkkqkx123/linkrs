@@ -6,6 +6,7 @@ use linkrs_core::{StorageError, StorageResult};
 use std::collections::HashMap;
 
 impl EdgeStore {
+
     /// Create an empty staging batch for one atomic group of edge writes.
     pub fn staging_batch() -> EdgeStagingBatch {
         EdgeStagingBatch::new()
@@ -65,11 +66,7 @@ impl EdgeStore {
                 "Cannot insert edge: table stores neither direction".to_string(),
             ));
         }
-        // TEMP-DIAG: commit sub-phase timing; remove after the slope is fixed.
-        let sdiag = std::env::var("LINKRS_COPY_PHASES").is_ok();
-        let st0 = sdiag.then(std::time::Instant::now);
         self.prevalidate_staging_batch(&batch)?;
-        let s_pre = st0.map(|t| t.elapsed().as_micros()).unwrap_or(0);
         let plan = self.staging_group_plan(&batch);
         if !plan.is_empty() {
             log::debug!(
@@ -80,37 +77,36 @@ impl EdgeStore {
             );
         }
         let max_ts = batch.max_timestamp();
-        let inserts = batch.take_inserts();
+        let mut inserts = batch.take_inserts();
         let deletes = batch.take_deletes();
         let order = batch.take_order();
-        if let Some(dir) = self.wal_dir.clone() {
-            let mut ops = Vec::with_capacity(order.len());
-            for ord in &order {
-                if ord.is_insert {
-                    let ins = &inserts[ord.slot];
-                    // The redo owns a clone: taking the staged values here
-                    // would drain the insert before the apply loop below
-                    // reads them, silently storing defaults on WAL tables.
-                    ops.push(wal::EdgeWalOp::Insert {
-                        src: ins.src,
-                        dst: ins.dst,
-                        rank: ins.rank,
-                        properties: ins.properties.clone(),
-                        create_ts: ins.create_ts,
-                    });
-                } else {
-                    let del = &deletes[ord.slot];
-                    ops.push(wal::EdgeWalOp::Delete {
-                        src: del.src,
-                        dst: del.dst,
-                        rank: del.rank,
-                        delete_ts: del.delete_ts,
-                    });
-                }
+        // One owned property vector serves both the WAL redo and the apply:
+        // the redo serializes from the moved values and the apply below
+        // takes them back, so neither stage clones string payloads.
+        let mut ops = Vec::with_capacity(order.len());
+        for ord in &order {
+            if ord.is_insert {
+                let ins = &mut inserts[ord.slot];
+                ops.push(wal::EdgeWalOp::Insert {
+                    src: ins.src,
+                    dst: ins.dst,
+                    rank: ins.rank,
+                    properties: std::mem::take(&mut ins.properties),
+                    create_ts: ins.create_ts,
+                });
+            } else {
+                let del = &deletes[ord.slot];
+                ops.push(wal::EdgeWalOp::Delete {
+                    src: del.src,
+                    dst: del.dst,
+                    rank: del.rank,
+                    delete_ts: del.delete_ts,
+                });
             }
+        }
+        if let Some(dir) = self.wal_dir.clone() {
             wal::append_ops_with_sync(&dir, &ops, wal_sync)?;
         }
-        let s_wal = st0.map(|t| t.elapsed().as_micros()).unwrap_or(0) - s_pre;
         if order.is_empty() {
             return Ok(0);
         }
@@ -123,20 +119,39 @@ impl EdgeStore {
         let applied_inserts = &mut scratch.applied_inserts;
         let insert_by_key = &mut scratch.insert_by_key;
         let applied_deletes = &mut scratch.applied_deletes;
-        for ord in &order {
+        for (op_index, ord) in order.iter().enumerate() {
             if ord.is_insert {
-                let ins = &inserts[ord.slot];
-                match self.apply_staged_insert(
-                    ins.src,
-                    ins.dst,
-                    ins.rank,
-                    &ins.properties,
-                    ins.create_ts,
-                ) {
+                let (src, dst, rank, create_ts, properties) = match &mut ops[op_index] {
+                    wal::EdgeWalOp::Insert {
+                        src,
+                        dst,
+                        rank,
+                        properties,
+                        create_ts,
+                    } => (
+                        *src,
+                        *dst,
+                        *rank,
+                        *create_ts,
+                        std::mem::take(properties),
+                    ),
+                    _ => {
+                        let err = self.rollback_applied_batch(
+                            applied_deletes,
+                            applied_inserts,
+                            StorageError::db_error(
+                                "staging batch order diverged from WAL ops".to_string(),
+                            ),
+                        );
+                        self.commit_scratch = scratch;
+                        return Err(err);
+                    }
+                };
+                match self.apply_staged_insert(src, dst, rank, properties, create_ts) {
                     Ok(edge_id) => {
-                        let entry = (ins.src, ins.dst, ins.rank, edge_id, ins.create_ts);
+                        let entry = (src, dst, rank, edge_id, create_ts);
                         applied_inserts.push(entry);
-                        insert_by_key.insert((ins.src, ins.dst, ins.rank), entry);
+                        insert_by_key.insert((src, dst, rank), entry);
                     }
                     Err(e) => {
                         let err = self.rollback_applied_batch(applied_deletes, applied_inserts, e);
@@ -192,14 +207,6 @@ impl EdgeStore {
             }
         }
         self.commit_scratch = scratch;
-        if sdiag {
-            eprintln!(
-                "STAGE2-DIAG pre={}us wal={}us apply_post={}us",
-                s_pre,
-                s_wal,
-                st0.map(|t| t.elapsed().as_micros()).unwrap_or(0) - s_pre - s_wal,
-            );
-        }
         Ok(applied)
     }
 

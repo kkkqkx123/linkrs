@@ -694,9 +694,9 @@ impl GraphStorageContext {
     }
 
     pub fn mark_vertex_modified(&self, label: LabelId) {
-        self.persistent
-            .table_tracker
-            .mark_modified(TableId::vertex(label));
+        let id = TableId::vertex(label);
+        self.persistent.table_tracker.mark_modified(id);
+        self.persistent.table_tracker.mark_modified_since_checkpoint(id);
     }
 
     /// Record-cache bookkeeping for a freshly inserted vertex ID. Writer
@@ -715,9 +715,19 @@ impl GraphStorageContext {
     }
 
     pub fn mark_edge_modified(&self, label: LabelId) {
-        self.persistent
-            .table_tracker
-            .mark_modified(TableId::edge(label));
+        let id = TableId::edge(label);
+        self.persistent.table_tracker.mark_modified(id);
+        self.persistent.table_tracker.mark_modified_since_checkpoint(id);
+    }
+
+    /// Forget per-table checkpoint dirt after a checkpoint publishes.
+    ///
+    /// Callers run this only on the publish-success path: the published
+    /// snapshot anchors every table, so later checkpoints may carry over
+    /// tables untouched since here. Clearing on any earlier failure would
+    /// let a carryover skip data the published snapshot never anchored.
+    pub(crate) fn clear_checkpoint_tracking(&self) {
+        self.persistent.table_tracker.clear_checkpoint_tracking();
     }
 
     pub fn wal_metrics(&self) -> Option<crate::WalMetrics> {

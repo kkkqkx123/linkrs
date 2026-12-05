@@ -34,6 +34,36 @@ impl EdgeStore {
         Ok(converted_values)
     }
 
+    /// Owned counterpart of [`Self::convert_property_values`].
+    ///
+    /// The commit path moves staged values through the WAL op into the
+    /// apply, so type-matching values transfer without cloning; only a
+    /// genuine cast allocates. Borrowed callers (bulk import from caller
+    /// slices, record-form migration) keep the cloning variant.
+    pub(crate) fn convert_property_values_owned(
+        &self,
+        property_values: Vec<(std::sync::Arc<str>, Value)>,
+    ) -> StorageResult<Vec<(usize, Value)>> {
+        let mut converted_values: Vec<(usize, Value)> =
+            Vec::with_capacity(property_values.len());
+        for (name, value) in property_values {
+            let prop_idx = self
+                .property_index_cache
+                .get(&name)
+                .copied()
+                .ok_or_else(|| StorageError::column_not_found(name.to_string()))?;
+            let prop_def = &self.schema.properties[prop_idx];
+
+            if value.data_type() != prop_def.data_type {
+                let converted = value.try_cast_to(&prop_def.data_type)?;
+                converted_values.push((prop_idx, converted));
+            } else {
+                converted_values.push((prop_idx, value));
+            }
+        }
+        Ok(converted_values)
+    }
+
     pub(super) fn prevalidate_staging_batch(&self, batch: &EdgeStagingBatch) -> StorageResult<()> {
         // Timestamp reservation gate first: zero and the two top sentinels
         // never come from the allocator, and zero doubles as the free-row
@@ -188,7 +218,10 @@ impl EdgeStore {
     /// With no deletes in the batch, inserts cannot cancel each other, so
     /// intra-batch duplicates and Single-slot conflicts reduce to sorted
     /// adjacency checks. Existence and occupancy checks against committed
-    /// state are unchanged from the general path.
+    /// state are grouped by owning row and timestamp: one physical row scan
+    /// serves every insert of the group instead of one scan per insert, so
+    /// high-degree rows shared by a batch cost O(degree) once, not O(degree)
+    /// per insert.
     pub(super) fn prevalidate_inserts_sorted(&self, batch: &EdgeStagingBatch) -> StorageResult<()> {
         let inserts = batch.staged_inserts();
         for ins in inserts {
@@ -237,44 +270,112 @@ impl EdgeStore {
                 }
             }
         }
-        for ins in inserts {
-            if single_out {
-                let mut occupied = false;
-                self.out_csr.visit_physical(ins.src, |nbr| {
-                    if self.is_visible(nbr.edge_id, ins.create_ts) {
-                        occupied = true;
-                        return false;
-                    }
-                    true
-                });
-                if occupied {
-                    return Err(StorageError::conflict(format!(
-                        "Single out-edge strategy already holds a live edge for src={}",
-                        ins.src
-                    )));
+        if self.schema.has_out() {
+            self.prevalidate_sorted_out_leg(inserts, single_out)?;
+        }
+        // The in leg is probed for Single occupancy whenever it is stored;
+        // it answers existence only when the out leg is absent, mirroring
+        // `has_edge`. Both legs group by owning row, so each physical row is
+        // scanned once per timestamp no matter how many inserts share it.
+        if self.schema.has_in() && (single_in || !self.schema.has_out()) {
+            self.prevalidate_sorted_in_leg(inserts, single_in, !self.schema.has_out())?;
+        }
+        Ok(())
+    }
+
+    fn duplicate_edge(src: u32, dst: u32, rank: i64) -> StorageError {
+        StorageError::edge_already_exists(format!("{} -> {}@{}", src, dst, rank))
+    }
+
+    fn single_out_conflict(src: u32) -> StorageError {
+        StorageError::conflict(format!(
+            "Single out-edge strategy already holds a live edge for src={}",
+            src
+        ))
+    }
+
+    fn single_in_conflict(dst: u32) -> StorageError {
+        StorageError::conflict(format!(
+            "Single in-edge strategy already holds a live edge for dst={}",
+            dst
+        ))
+    }
+
+    /// Committed-state probe for the out leg, grouped by owning row.
+    ///
+    /// One physical scan per `(src, create_ts)` group collects every live
+    /// `(dst, rank)` key once; each insert then probes the set in O(1).
+    /// Predicates and error precedence match the per-insert path: Single
+    /// occupancy first, then key existence.
+    fn prevalidate_sorted_out_leg(
+        &self,
+        inserts: &[crate::edge::edge_table::staging::StagedInsert],
+        single_out: bool,
+    ) -> StorageResult<()> {
+        use std::collections::{HashMap, HashSet};
+        let mut groups: HashMap<(u32, linkrs_core::types::Timestamp), Vec<usize>> =
+            HashMap::new();
+        for (index, ins) in inserts.iter().enumerate() {
+            groups.entry((ins.src, ins.create_ts)).or_default().push(index);
+        }
+        for ((src, ts), members) in &groups {
+            let mut live: HashSet<(u32, i64)> = HashSet::new();
+            self.out_csr.visit_physical(*src, |nbr| {
+                if self.is_visible(nbr.edge_id, *ts) {
+                    live.insert((nbr.endpoint, nbr.rank));
+                }
+                true
+            });
+            if single_out && !live.is_empty() {
+                return Err(Self::single_out_conflict(*src));
+            }
+            for index in members {
+                let ins = &inserts[*index];
+                if live.contains(&(ins.dst, ins.rank)) {
+                    return Err(Self::duplicate_edge(ins.src, ins.dst, ins.rank));
                 }
             }
-            if single_in {
-                let mut occupied = false;
-                self.in_csr.visit_physical(ins.dst, |nbr| {
-                    if self.is_visible(nbr.edge_id, ins.create_ts) {
-                        occupied = true;
-                        return false;
-                    }
-                    true
-                });
-                if occupied {
-                    return Err(StorageError::conflict(format!(
-                        "Single in-edge strategy already holds a live edge for dst={}",
-                        ins.dst
-                    )));
+        }
+        Ok(())
+    }
+
+    /// Committed-state probe for the in leg, mirroring the out leg.
+    ///
+    /// Tables without the out leg answer from the stored in leg, so groups
+    /// form by `(dst, create_ts)` and keys compare `(src, rank)`. Existence
+    /// is checked only when the out leg is absent; occupancy follows the
+    /// configured strategy either way.
+    fn prevalidate_sorted_in_leg(
+        &self,
+        inserts: &[crate::edge::edge_table::staging::StagedInsert],
+        single_in: bool,
+        check_existence: bool,
+    ) -> StorageResult<()> {
+        use std::collections::{HashMap, HashSet};
+        let mut groups: HashMap<(u32, linkrs_core::types::Timestamp), Vec<usize>> =
+            HashMap::new();
+        for (index, ins) in inserts.iter().enumerate() {
+            groups.entry((ins.dst, ins.create_ts)).or_default().push(index);
+        }
+        for ((dst, ts), members) in &groups {
+            let mut live: HashSet<(u32, i64)> = HashSet::new();
+            self.in_csr.visit_physical(*dst, |nbr| {
+                if self.is_visible(nbr.edge_id, *ts) {
+                    live.insert((nbr.endpoint, nbr.rank));
                 }
+                true
+            });
+            if single_in && !live.is_empty() {
+                return Err(Self::single_in_conflict(*dst));
             }
-            if self.has_edge(ins.src, ins.dst, ins.rank, ins.create_ts) {
-                return Err(StorageError::edge_already_exists(format!(
-                    "{} -> {}@{}",
-                    ins.src, ins.dst, ins.rank
-                )));
+            if !check_existence {
+                continue;
+            }
+            for index in members {
+                let ins = &inserts[*index];
+                if live.contains(&(ins.src, ins.rank)) {
+                    return Err(Self::duplicate_edge(ins.src, ins.dst, ins.rank));
+                }
             }
         }
         Ok(())

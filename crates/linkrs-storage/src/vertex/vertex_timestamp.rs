@@ -48,6 +48,11 @@ pub struct VertexTimestamp {
     start_ts: Vec<Timestamp>,
     end_ts: Vec<Timestamp>,
     pending: std::collections::HashSet<u32>,
+    /// Monotonic tombstone marker: set on the first delete, never cleared
+    /// except by `clear`/`load`. A false value proves no tombstone exists
+    /// so deletion scans can be skipped; a true value only forces the
+    /// exact scan, never a wrong count.
+    has_tombstones: bool,
 }
 
 impl VertexTimestamp {
@@ -57,6 +62,7 @@ impl VertexTimestamp {
 
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
+            has_tombstones: false,
             start_ts: Vec::with_capacity(capacity),
             end_ts: Vec::with_capacity(capacity),
             pending: std::collections::HashSet::new(),
@@ -104,6 +110,7 @@ impl VertexTimestamp {
         let idx = index as usize;
         if idx < self.end_ts.len() {
             self.end_ts[idx] = ts;
+            self.has_tombstones = true;
         }
     }
 
@@ -207,6 +214,13 @@ impl VertexTimestamp {
         self.start_ts.clear();
         self.end_ts.clear();
         self.pending.clear();
+        self.has_tombstones = false;
+    }
+
+    /// Whether any tombstone was ever recorded. False proves deletion
+    /// scans are empty; true only forces the exact scan.
+    pub fn has_tombstones(&self) -> bool {
+        self.has_tombstones
     }
 
     pub fn dump(&self) -> Vec<Timestamp> {
@@ -228,6 +242,9 @@ impl VertexTimestamp {
             self.start_ts.push(data[i * 2]);
             self.end_ts.push(data[i * 2 + 1]);
         }
+        // One-time load scan restores the monotonic marker so recovered
+        // tables with tombstones keep exact deletion scans.
+        self.has_tombstones = self.end_ts.iter().any(|&end| end != MAX_TIMESTAMP);
     }
 
     pub fn memory_size(&self) -> usize {

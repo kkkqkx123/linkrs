@@ -2,7 +2,7 @@ use crate::edge::{EdgeSchema, EdgeStore};
 use crate::engine::data_store::EdgeTableKey;
 use crate::types::StoragePropertyDef;
 use linkrs_core::metadata::IndexMetadataManager;
-use linkrs_core::types::LabelId;
+use linkrs_core::types::{LabelId, TableId};
 use linkrs_core::{StorageError, StorageResult};
 use rayon::prelude::*;
 use std::path::Path;
@@ -509,6 +509,28 @@ impl GraphStorageContext {
         let edge_dir = data_dir.join("edges");
         fs::create_dir_all(&edge_dir)?;
 
+        // Previous published checkpoint for file carryover of untouched
+        // edge tables. Resolved once before the flush loop; a missing or
+        // unreadable manifest disables carryover and every table flushes
+        // normally. The current checkpoint is still unpublished here, so
+        // the latest published entry is exactly the carryover source.
+        let carryover_base: Option<std::path::PathBuf> = self
+            .persistent
+            .persistence
+            .as_ref()
+            .and_then(|p| {
+                let coord = p.read();
+                let manifest = coord.manifest_manager.load_latest().ok()??;
+                Some(
+                    coord
+                        .config
+                        .checkpoint_dir
+                        .join(format!("checkpoint_{}", manifest.checkpoint_id))
+                        .join("data")
+                        .join("edges"),
+                )
+            });
+
         {
             // Reuses the shared watermark captured before the vertex fold so
             // every table in this checkpoint observes the same cutoff.
@@ -526,10 +548,53 @@ impl GraphStorageContext {
                 .install(|| -> StorageResult<()> {
                     edge_tables.par_iter().try_for_each(
                         |(key, edge_table)| -> StorageResult<()> {
-                            let table_dir = edge_dir.join(format!(
+                            let table_name = format!(
                                 "{}_{}_{}",
                                 key.src_label, key.dst_label, key.edge_label
-                            ));
+                            );
+                            let table_dir = edge_dir.join(&table_name);
+                            // Untouched tables reuse the previous published
+                            // files instead of re-flushing: both the
+                            // table-local dirt and the table-level checkpoint
+                            // tracker must agree the table is clean, and the
+                            // previous table directory must carry its
+                            // manifest. Any failure falls back to a full
+                            // flush, never to a partial directory.
+                            if !self.persistent.table_tracker.is_modified_since_checkpoint(
+                                &TableId::edge(key.edge_label),
+                            ) {
+                                let mut table = edge_table.write();
+                                if table.checkpoint_carryover_eligible() {
+                                    if let Some(prev_root) = carryover_base.as_ref() {
+                                        match table.carryover_checkpoint_from(
+                                            &prev_root.join(&table_name),
+                                            &table_dir,
+                                        ) {
+                                            Ok(true) => {
+                                                log::info!(
+                                                    "Edge checkpoint carryover {}",
+                                                    table_name
+                                                );
+                                                if let Some(stats) =
+                                                    self.persistent.stats_manager.as_ref()
+                                                {
+                                                    stats.record_checkpoint_strategy_by_name(
+                                                        "incremental",
+                                                    );
+                                                }
+                                                return Ok(());
+                                            }
+                                            Ok(false) => {}
+                                            Err(e) => {
+                                                log::warn!(
+                                                    "edge checkpoint carryover failed for {}, falling back to flush: {}",
+                                                    table_name, e
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                             let mut table = edge_table.write();
                             table.maybe_compact_for_flush_with_watermarks(
                                 &wm,

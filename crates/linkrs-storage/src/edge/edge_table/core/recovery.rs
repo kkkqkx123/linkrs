@@ -2,8 +2,9 @@
 
 use super::EdgeStore;
 use linkrs_core::types::Timestamp;
-use linkrs_core::StorageResult;
+use linkrs_core::{StorageError, StorageResult};
 use std::collections::HashSet;
+use std::path::Path;
 
 /// WAL torn-tail policy for [`EdgeStore::load_with_wal_recovery`].
 ///
@@ -21,6 +22,80 @@ pub enum EdgeWalRecoveryMode {
 }
 
 impl EdgeStore {
+    /// Whether this table may skip the flush and reuse the previous
+    /// published checkpoint's files.
+    ///
+    /// Clean means no logical change since the last published checkpoint:
+    /// no pending record-form fence, no property dirt, and no topology or
+    /// column dirt in either direction. Representation-only maintenance
+    /// (freeze, compaction, version GC) may still have run; carried files
+    /// stay a consistent older snapshot with identical logical content, so
+    /// skipping them is safe. The checkpoint caller additionally gates on
+    /// the table-level checkpoint tracker, so a missed write-time mark on
+    /// either layer forces a full flush instead of a stale carryover.
+    pub(crate) fn checkpoint_carryover_eligible(&self) -> bool {
+        if self.migration_pending_checkpoint || self.properties_dirty {
+            return false;
+        }
+        self.out_csr.dirty_group_ids().is_empty()
+            && self.in_csr.dirty_group_ids().is_empty()
+            && self.out_csr.column_dirty_group_ids().is_empty()
+            && self.in_csr.column_dirty_group_ids().is_empty()
+    }
+
+    /// Carry the previous published checkpoint's files into a fresh table
+    /// directory without re-flushing.
+    ///
+    /// Hardlinks every regular file except the live write-ahead log, so the
+    /// new directory is a complete snapshot the unchanged restore path
+    /// reads directly. Returns `false` (the caller falls back to a full
+    /// flush) when the previous directory lacks the group manifest. Any
+    /// link failure errors so the caller flushes instead of publishing a
+    /// partial directory.
+    pub(crate) fn carryover_checkpoint_from(
+        &mut self,
+        prev_dir: &Path,
+        new_dir: &Path,
+    ) -> StorageResult<bool> {
+        use super::super::checkpoint::layout::GROUPS_MANIFEST_FILE;
+        if !prev_dir.join(GROUPS_MANIFEST_FILE).exists() {
+            return Ok(false);
+        }
+        std::fs::create_dir_all(new_dir)?;
+        let entries = std::fs::read_dir(prev_dir)?
+            .collect::<Result<Vec<_>, _>>()?;
+        for entry in entries {
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if name_str == "edge_wal.bin"
+                || name_str.ends_with(".tmp")
+                || name_str.starts_with('.')
+            {
+                continue;
+            }
+            if !entry.file_type()?.is_file() {
+                continue;
+            }
+            let target = new_dir.join(&name);
+            if target.exists() {
+                std::fs::remove_file(&target)?;
+            }
+            std::fs::hard_link(entry.path(), &target).map_err(|e| {
+                StorageError::io_error(format!(
+                    "checkpoint carryover link failed for {}: {e}",
+                    target.display()
+                ))
+            })?;
+        }
+        crate::compression::sync_dir(new_dir)?;
+        // Same post-flush tail as a real flush: live redo owns the new
+        // directory from here, and the previous directory keeps its own
+        // log untouched for the retained snapshot.
+        self.wal_dir = Some(new_dir.to_path_buf());
+        let _ = super::super::wal::truncate(new_dir);
+        Ok(true)
+    }
+
     pub fn flush<P: AsRef<std::path::Path>>(
         &mut self,
         path: P,
