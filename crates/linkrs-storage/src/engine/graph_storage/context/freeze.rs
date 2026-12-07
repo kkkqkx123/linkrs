@@ -110,6 +110,19 @@ impl GraphStorageContext {
     /// panic-safe execution, and timeout observation. No-op while a previous
     /// maintenance run is in flight or the cooldown has not elapsed.
     pub(crate) fn schedule_background_maintenance(&self) {
+        // Bulk-load suspension: a bulk session already defers threshold/time
+        // checkpoint and flush triggers to the final close checkpoint, and
+        // lock-holding background maintenance joins that suspension. Firing
+        // full-table compaction/reclaim mid-import stalls every foreground
+        // batch on the partition-table locks while reclaiming nothing (an
+        // insert-heavy bulk has no tombstones or old versions yet). Catch-up
+        // runs resume on the first post-bulk write through the normal budget
+        // gate, so deferral only shifts the work, never drops it.
+        if self.persistent.persistence.as_ref().is_some_and(|coordinator| {
+            coordinator.read().bulk_load_active()
+        }) {
+            return;
+        }
         // Throttle re-scheduling from the write path. Once the mutable-CSR
         // budget is crossed, `needs_background_maintenance()` stays true and the
         // per-edge insert hot path calls this on *every* edge. Without a

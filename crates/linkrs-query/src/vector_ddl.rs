@@ -100,7 +100,7 @@ pub fn build_collection_config(
                     "sparse vector indexes support only cosine or dot distance, got {distance:?}"
                 ));
             }
-            simvec::CollectionConfig::with_sparse(vector_size, distance)
+            simvec::CollectionConfig::with_sparse(distance)
         }
     };
 

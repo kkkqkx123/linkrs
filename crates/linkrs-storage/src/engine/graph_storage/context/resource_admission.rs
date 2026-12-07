@@ -38,9 +38,27 @@ impl GraphStorageContext {
     }
 
     pub fn resource_snapshot(&self) -> ResourceSnapshot {
-        self.persistent
-            .resource_accounting
-            .report_usage(MemoryCategory::Data, self.used_storage_size() as u64);
+        self.resource_snapshot_inner(true)
+    }
+
+    /// Admission variant: skips the table-bytes walk while a bulk session is
+    /// active. Walking every table per batch costs hundreds of milliseconds
+    /// at 10M+ rows, yet bulk admission ignores table bytes by design (only
+    /// the non-table categories gate bulk writes), so the walk buys nothing
+    /// there. Skipping leaves the last reported Data total in place while
+    /// all other categories still report fresh, keeping the non-table math
+    /// exact. The first post-bulk snapshot walks again; the public
+    /// [`Self::resource_snapshot`] stays exact at all times.
+    pub(crate) fn resource_snapshot_for_admission(&self, bulk_window: bool) -> ResourceSnapshot {
+        self.resource_snapshot_inner(!bulk_window)
+    }
+
+    fn resource_snapshot_inner(&self, include_tables: bool) -> ResourceSnapshot {
+        if include_tables {
+            self.persistent
+                .resource_accounting
+                .report_usage(MemoryCategory::Data, self.used_storage_size() as u64);
+        }
         let index_bytes = self
             .persistent
             .index_data_manager
@@ -266,7 +284,6 @@ impl GraphStorageContext {
                 "Read-only transaction cannot perform writes",
             ));
         }
-        let snapshot = self.resource_snapshot();
         // Bulk loads grow the committed tables past any heap budget by
         // design: table bytes live in mmap and page cache, while heap is
         // bounded separately by chunk rotation, staging spill and commit
@@ -276,6 +293,9 @@ impl GraphStorageContext {
         let bulk_window = self.persistent.persistence.as_ref().is_some_and(|coordinator| {
             coordinator.read().bulk_load_active()
         });
+        // The table-bytes walk scales with database size; bulk admission
+        // ignores that category, so bulk batches use the walk-free variant.
+        let snapshot = self.resource_snapshot_for_admission(bulk_window);
         if snapshot.hard_limit_exceeded() {
             // Fixed priority chain: expired trim, index eviction, cache
             // shrink, compaction/retirement, then write rejection. Stops at

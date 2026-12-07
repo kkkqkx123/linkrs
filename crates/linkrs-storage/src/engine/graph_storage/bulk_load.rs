@@ -18,7 +18,6 @@
 //! sessions inside a multi-statement script share the amortization instead
 //! of flushing the whole dataset once per statement.
 
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -89,16 +88,22 @@ impl BulkLoadSession {
             return Ok(None);
         };
         self.finished = true;
-        // Recent checkpoint means the dataset is already anchored; another
-        // full flush would rewrite it for no recovery benefit.
-        const MIN_FINAL_CHECKPOINT_INTERVAL: Duration = Duration::from_secs(60);
-        let checkpointed_recently = || {
+        // A bulk session's final checkpoint exists to bound crash-replay
+        // work, and replay cost scales with WAL bytes, not wall-clock time.
+        // A fixed time interval would fire after nearly every statement of a
+        // long script (each COPY takes minutes at scale), turning the bulk
+        // "one final checkpoint" design back into per-statement full
+        // rewrites. Checkpoint only when the unanchored WAL tail is big
+        // enough to justify a full rewrite; the close path always runs the
+        // final checkpoint, so skipping here only extends the WAL tail,
+        // which stays bounded by the max_wal_size valve.
+        let checkpoint_due = || {
             let coordinator = persistence.read();
-            coordinator.has_checkpointed.load(Ordering::Acquire)
-                && coordinator.last_checkpoint_time.read().elapsed()
-                    < MIN_FINAL_CHECKPOINT_INTERVAL
+            let tail =
+                coordinator.wal_bytes_since(*coordinator.last_checkpoint_lsn.read());
+            tail >= coordinator.config.max_wal_size / 4
         };
-        if checkpointed_recently() {
+        if !checkpoint_due() {
             return Ok(None);
         }
         // A background persistence operation (e.g. the max-WAL-size valve
@@ -124,7 +129,7 @@ impl BulkLoadSession {
                     if std::time::Instant::now() >= deadline {
                         return Err(e);
                     }
-                    if checkpointed_recently() {
+                    if !checkpoint_due() {
                         return Ok(None);
                     }
                     std::thread::sleep(SETTLE_INTERVAL);

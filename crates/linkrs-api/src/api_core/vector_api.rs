@@ -567,15 +567,14 @@ impl VectorApi {
 
 /// Convert an index point into the core value written to graph properties.
 fn point_core_value(point: &VectorPoint) -> linkrs_core::Value {
-    match &point.data {
+    match point.data() {
         Some(VectorData::Sparse { indices, values }) => linkrs_core::Value::Vector(
             linkrs_core::value::VectorValue::sparse(indices.clone(), values.clone()),
         ),
         Some(VectorData::Multi(vectors)) => {
-            let flattened = vectors.iter().flatten().copied().collect::<Vec<f32>>();
-            linkrs_core::Value::vector(flattened)
+            linkrs_core::Value::vector(vectors.flat.clone())
         }
         Some(VectorData::Dense(values)) => linkrs_core::Value::vector(values.clone()),
-        None => linkrs_core::Value::vector(point.vector.clone()),
+        None => linkrs_core::Value::vector(point.vector().to_vec()),
     }
 }

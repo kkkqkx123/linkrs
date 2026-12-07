@@ -649,14 +649,17 @@ pub async fn get_vector<
                 success: true,
                 point: Some(VectorPoint {
                     id: p.id.to_string(),
-                    vector: if p.vector.is_empty() {
+                    vector: if p.vector().is_empty() {
                         None
                     } else {
-                        Some(p.vector)
+                        Some(p.vector().to_vec())
                     },
-                    data: match p.data {
+                    data: match p.data() {
                         Some(simvec::VectorData::Sparse { indices, values }) => {
-                            Some(SparseVectorData { indices, values })
+                            Some(SparseVectorData {
+                                indices: indices.clone(),
+                                values: values.clone(),
+                            })
                         }
                         _ => None,
                     },
@@ -985,14 +988,17 @@ pub async fn scroll<
             .map(|p| VectorSearchResult {
                 doc_id: p.id.to_string(),
                 score: 0.0,
-                vector: if request.with_vector.unwrap_or(false) && !p.vector.is_empty() {
-                    Some(p.vector)
+                vector: if request.with_vector.unwrap_or(false) && !p.vector().is_empty() {
+                    Some(p.vector().to_vec())
                 } else {
                     None
                 },
-                data: match p.data {
+                data: match p.data() {
                     Some(simvec::VectorData::Sparse { indices, values }) => {
-                        Some(SparseVectorData { indices, values })
+                        Some(SparseVectorData {
+                            indices: indices.clone(),
+                            values: values.clone(),
+                        })
                     }
                     _ => None,
                 },
