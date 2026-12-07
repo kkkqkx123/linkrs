@@ -50,13 +50,7 @@ fn point(
             payload.insert(k, v);
         }
     }
-    VectorPoint {
-        id: PointId::Num(id),
-        vector,
-        data: None,
-        named: std::collections::BTreeMap::new(),
-        payload: Some(payload),
-    }
+    VectorPoint::new(PointId::Num(id), vector).with_payload(payload)
 }
 
 /// Boot a GraphService with the local vector engine and prepare

@@ -58,3 +58,9 @@ embedded = []
 linkrs-storage = { version = "0.1.0", path = "../linkrs-storage", features = ["test-support"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+
+# Diagnostic probe built on `embedded`; without the gate a default-feature
+# `cargo test` (which builds all examples) fails on the `embedded` import.
+[[example]]
+name = "explain_probe"
+required-features = ["embedded"]

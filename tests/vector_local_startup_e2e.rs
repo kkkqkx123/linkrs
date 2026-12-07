@@ -26,13 +26,7 @@ fn point(id: i64, vector: Vec<f32>, group_id: &str) -> VectorPoint {
         "group_id".to_string(),
         serde_json::Value::String(group_id.to_string()),
     );
-    VectorPoint {
-        id: PointId::Num(id as u64),
-        vector,
-        data: None,
-        named: std::collections::BTreeMap::new(),
-        payload: Some(payload),
-    }
+    VectorPoint::new(PointId::Num(id as u64), vector).with_payload(payload)
 }
 
 #[tokio::test]
@@ -86,7 +80,7 @@ async fn local_vector_engine_startup_e2e() {
         .await
         .expect("get_vector should succeed")
         .expect("point 2 should exist");
-    assert_eq!(got.vector, vec![0.0, 1.0, 0.0]);
+    assert_eq!(got.vector().to_vec(), vec![0.0, 1.0, 0.0]);
 
     let count = vector_api
         .count(1, "item", "vec")
@@ -181,7 +175,7 @@ async fn local_vector_engine_restart_consistency_e2e() {
             .await
             .expect("get_vector after restart should succeed")
             .expect("point 2 should survive the restart");
-        assert_eq!(got.vector, vec![0.0, 1.0]);
+        assert_eq!(got.vector().to_vec(), vec![0.0, 1.0]);
         assert!(vector_api
             .get_vector(1, "item", "vec", "3")
             .await
