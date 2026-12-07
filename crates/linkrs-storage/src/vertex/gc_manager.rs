@@ -269,33 +269,35 @@ impl VertexGcManager {
         // Snapshots are global to VersionManager; per-table pin counts are
         // always zero by design. Log the pass-wide active count once.
         let pass_active = diagnostics.active_snapshot_count;
-        if let Err(e) = self.data_store.with_vertex_tables_mut(|tables| {
-            for table in tables.values() {
-                match table.gc_detailed(cutoff) {
-                    Ok((reclaimed_vertices, version_entries)) => {
-                        total_removed += reclaimed_vertices + version_entries;
-                        if reclaimed_vertices > 0 {
-                            // Stable row ids keep live rows in place; cached
-                            // entries for reclaimed keys must still drop so
-                            // later reads miss instead of serving deletes.
-                            remapped_labels.push(table.label());
-                        }
-                        if reclaimed_vertices + version_entries > 0 && pass_active > 0 {
-                            log::debug!(
-                                "GC removed {} entries from vertex table with {} active snapshots",
-                                reclaimed_vertices + version_entries,
-                                pass_active,
-                            );
-                        }
+        // Handles are collected under the catalog read lock; reclamation
+        // runs per table under its own partition locks. The catalog write
+        // lock is reserved for registry mutations and never held here, so
+        // DDL and other labels proceed while one table reclaims.
+        let gc_targets: Vec<Arc<crate::vertex::vertex_table::ShardedVertexTable>> = self
+            .data_store
+            .with_vertex_tables(|tables| tables.values().cloned().collect());
+        for table in &gc_targets {
+            match table.gc_detailed(cutoff) {
+                Ok((reclaimed_vertices, version_entries)) => {
+                    total_removed += reclaimed_vertices + version_entries;
+                    if reclaimed_vertices > 0 {
+                        // Stable row ids keep live rows in place; cached
+                        // entries for reclaimed keys must still drop so
+                        // later reads miss instead of serving deletes.
+                        remapped_labels.push(table.label());
                     }
-                    Err(err) => {
-                        log::warn!("Vertex table GC failed: {}", err);
+                    if reclaimed_vertices + version_entries > 0 && pass_active > 0 {
+                        log::debug!(
+                            "GC removed {} entries from vertex table with {} active snapshots",
+                            reclaimed_vertices + version_entries,
+                            pass_active,
+                        );
                     }
                 }
+                Err(err) => {
+                    log::warn!("Vertex table GC failed: {}", err);
+                }
             }
-            Ok(())
-        }) {
-            log::warn!("Vertex table GC encountered error: {}", e);
         }
 
         if !remapped_labels.is_empty() {
