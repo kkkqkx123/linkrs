@@ -22,8 +22,8 @@ pub mod evidence;
 pub mod persistent;
 pub(crate) mod txn_staging;
 
+pub(crate) use autocommit::{AutoCommitAllLease, AutoCommitMutationRecorder, AutoCommitWriteLease};
 pub use autocommit::{AutoCommitBatchWindow, WriteGateStats};
-pub(crate) use autocommit::{AutoCommitMutationRecorder, AutoCommitWriteLease};
 pub(crate) use persistent::GraphStoragePersistent;
 pub(crate) use txn_staging::TxnStaging;
 
@@ -514,7 +514,7 @@ mod tests {
             let active = active.clone();
             let max_active = max_active.clone();
             handles.push(thread::spawn(move || {
-                let _lease = gate.acquire();
+                let _lease = gate.acquire_for_key(0);
                 let cur = active.fetch_add(1, AtomicOrdering::SeqCst) + 1;
                 max_active.fetch_max(cur, AtomicOrdering::SeqCst);
                 thread::sleep(std::time::Duration::from_millis(5));
@@ -527,8 +527,62 @@ mod tests {
         assert_eq!(
             max_active.load(AtomicOrdering::SeqCst),
             1,
-            "auto-commit write gate must never admit more than one writer"
+            "same-shard gate admissions must never overlap"
         );
+    }
+
+    #[test]
+    fn test_auto_commit_write_gate_shards_admit_concurrently() {
+        let gate = AutoCommitWriteGate::new();
+        let holder_ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let second_admitted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let holder_ready_clone = holder_ready.clone();
+        let second_admitted_clone = second_admitted.clone();
+        let gate_holder = gate.clone();
+        let holder = thread::spawn(move || {
+            let _lease = gate_holder.acquire_for_key(0);
+            holder_ready_clone.store(true, AtomicOrdering::SeqCst);
+            thread::sleep(std::time::Duration::from_millis(100));
+        });
+        while !holder_ready.load(AtomicOrdering::SeqCst) {
+            thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let gate_second = gate.clone();
+        let second = thread::spawn(move || {
+            let _lease = gate_second.acquire_for_key(1);
+            second_admitted_clone.store(true, AtomicOrdering::SeqCst);
+        });
+        thread::sleep(std::time::Duration::from_millis(50));
+        assert!(
+            second_admitted.load(AtomicOrdering::SeqCst),
+            "different shards must admit concurrently while the first shard is held"
+        );
+        second.join().unwrap();
+        holder.join().unwrap();
+    }
+
+    #[test]
+    fn test_auto_commit_write_gate_acquire_all_blocks_shards() {
+        let gate = AutoCommitWriteGate::new();
+        let shard_lease = gate.acquire_for_key(7);
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done_clone = done.clone();
+        let spawned = thread::spawn({
+            let gate = gate.clone();
+            move || {
+                let lease = gate.acquire_all();
+                done_clone.store(true, AtomicOrdering::SeqCst);
+                drop(lease);
+            }
+        });
+        thread::sleep(std::time::Duration::from_millis(50));
+        assert!(
+            !done.load(AtomicOrdering::SeqCst),
+            "acquire_all must wait while any shard is held"
+        );
+        drop(shard_lease);
+        spawned.join().unwrap();
+        assert!(done.load(AtomicOrdering::SeqCst));
     }
 
     #[test]
@@ -548,12 +602,13 @@ mod tests {
         // Regression: a statement-level auto-commit binding holds the gate
         // while a nested gated operation on the same thread (COPY FROM group
         // window) acquires it again. Non-reentrant admission self-deadlocked.
+        // Re-entrancy holds within one shard.
         let gate = AutoCommitWriteGate::new();
-        let outer = gate.acquire();
+        let outer = gate.acquire_for_key(3);
         {
             // Same-thread re-acquisition must not block.
-            let inner = gate.acquire();
-            let innermost = gate.acquire();
+            let inner = gate.acquire_for_key(3);
+            let innermost = gate.acquire_for_key(3);
             drop(inner);
             drop(innermost);
         }
@@ -562,7 +617,7 @@ mod tests {
         let spawned = thread::spawn({
             let gate = gate.clone();
             move || {
-                let lease = gate.acquire();
+                let lease = gate.acquire_for_key(3);
                 drop(lease);
                 true
             }

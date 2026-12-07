@@ -8,16 +8,16 @@ use super::resolve::ExternalRef;
 impl GraphStorageContext {
     /// Pre-allocate capacity for `additional` more vertices in the given label's table.
     /// Call before batch inserts to avoid repeated hash rehashing.
+    /// Catalog read only: the handle is cloned out of the registry first so
+    /// capacity reservation never holds a catalog write lock.
     pub fn reserve_vertex_capacity(&self, label: LabelId, additional: usize) {
-        let _ = self
+        if let Some(table) = self
             .persistent
             .data_store
-            .with_vertex_tables_mut(|vertex_tables| {
-                if let Some(table) = vertex_tables.get(&label) {
-                    table.reserve_id_capacity(additional);
-                }
-                Ok(())
-            });
+            .with_vertex_tables(|vertex_tables| vertex_tables.get(&label).cloned())
+        {
+            table.reserve_id_capacity(additional);
+        }
     }
 
     pub fn get_vertex(

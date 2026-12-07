@@ -95,6 +95,42 @@ impl GraphDataStore {
             .collect()
     }
 
+    /// Read-only sweep over all edge partitions, one shared lock per
+    /// partition. Commit-point durability fences (table-log fsync) use
+    /// this: they never mutate table state, so a write lock would needlessly
+    /// serialize foreground writes behind the fsync. Scatter-gather: keys
+    /// are collected under a brief catalog read lock, then each table is
+    /// read-locked individually outside the catalog.
+    pub(crate) fn for_all_edge_partitions<R: Send>(
+        &self,
+        operation: impl Fn(super::EdgeTableKey, &EdgeStore) -> StorageResult<R> + Sync,
+    ) -> StorageResult<Vec<R>> {
+        use rayon::prelude::*;
+
+        let keys: Vec<super::EdgeTableKey> = {
+            let index = self.read_edge_label_index();
+            index.values().flat_map(|v| v.iter()).copied().collect()
+        };
+        let arcs: Vec<(super::EdgeTableKey, Arc<RwLock<EdgeStore>>)> = keys
+            .into_iter()
+            .filter_map(|key| {
+                let arc = {
+                    let guard = self.edge_tables.read();
+                    guard.get(&key).cloned()
+                };
+                arc.map(|arc| (key, arc))
+            })
+            .collect();
+        arcs.par_iter()
+            .map(|(key, arc)| {
+                let started = Instant::now();
+                let table = arc.read();
+                self.table_lock_metrics.record(false, started);
+                operation(*key, &table)
+            })
+            .collect()
+    }
+
     /// Collect the live partition handles for one edge label.
     ///
     /// Scatter-gather entry for read fan-out: both the label index and the

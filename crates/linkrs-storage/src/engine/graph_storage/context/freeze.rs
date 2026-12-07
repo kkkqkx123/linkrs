@@ -8,6 +8,16 @@ use std::time::{Duration, Instant};
 
 use super::GraphStorageContext;
 
+/// Idle gap suppression as a multiple of the idle driver period.
+/// After a bulk-load session exits, the idle driver skips dispatches for
+/// this many periods, so statement gaps inside a multi-statement import
+/// script (COPY, DDL, next COPY) do not trigger full-table maintenance.
+/// Each COPY exit refreshes the clock, so a script stays suppressed no
+/// matter how many statements it holds as long as every gap is shorter
+/// than the window. Write-path scheduling is unaffected and resumes on
+/// the first post-bulk write.
+pub(crate) const BULK_GAP_SUPPRESSION_MULTIPLIER: u32 = 4;
+
 /// Idle fallback driver for CSR background maintenance.
 ///
 /// The write path already schedules maintenance on pressure; this loop
@@ -51,7 +61,7 @@ impl IdleMaintenanceDriver {
             thread_pool.spawn_periodic(running, quantum, Duration::from_millis(10), move || {
                 if last_dispatch.elapsed() >= interval {
                     last_dispatch = Instant::now();
-                    dispatch.schedule_background_maintenance();
+                    dispatch.schedule_idle_maintenance();
                 }
             });
         self.handle = Some(handle);
@@ -102,6 +112,57 @@ impl GraphStorageContext {
         true
     }
 
+    /// Idle-only maintenance entry for the periodic fallback driver.
+    /// Statement gaps inside a multi-statement import script suppress
+    /// dispatches for a multiple of the idle period after the last
+    /// bulk-load session exits. The write path keeps calling
+    /// `schedule_background_maintenance` directly, so catch-up resumes on
+    /// the first post-bulk write while idle gaps stay quiet.
+    pub(crate) fn schedule_idle_maintenance(&self) {
+        if self.should_suppress_idle_maintenance() {
+            log::debug!("Idle maintenance suppressed in bulk-load statement gap");
+            return;
+        }
+        self.schedule_background_maintenance();
+    }
+
+    /// Suppression window after a bulk-load session exits, derived from the
+    /// idle driver period. `None` disables gap suppression (no persistence
+    /// layer or idle loop disabled).
+    pub(crate) fn idle_gap_window(&self) -> Option<Duration> {
+        let interval = self
+            .persistent
+            .config
+            .resources
+            .background_idle_maintenance_interval;
+        if interval.is_zero() {
+            return None;
+        }
+        if self.persistent.persistence.is_none() {
+            return None;
+        }
+        interval.checked_mul(BULK_GAP_SUPPRESSION_MULTIPLIER)
+    }
+
+    /// Whether the idle driver must skip this dispatch because a bulk-load
+    /// session exited within the gap window. Pure predicate for tests; the
+    /// write path never consults it.
+    pub(crate) fn should_suppress_idle_maintenance(&self) -> bool {
+        let Some(window) = self.idle_gap_window() else {
+            return false;
+        };
+        self.persistent
+            .persistence
+            .as_ref()
+            .is_some_and(|coordinator| {
+                let guard = coordinator.read();
+                guard.bulk_load_active()
+                    || guard
+                        .last_bulk_exit_elapsed()
+                        .is_some_and(|elapsed| elapsed < window)
+            })
+    }
+
     /// Schedule the background maintenance task on the shared thread pool:
     /// automatic vertex compaction (if ID holes exceed thresholds) followed
     /// by delta freeze. Goes through the unified maintenance scheduler:
@@ -118,9 +179,12 @@ impl GraphStorageContext {
         // insert-heavy bulk has no tombstones or old versions yet). Catch-up
         // runs resume on the first post-bulk write through the normal budget
         // gate, so deferral only shifts the work, never drops it.
-        if self.persistent.persistence.as_ref().is_some_and(|coordinator| {
-            coordinator.read().bulk_load_active()
-        }) {
+        if self
+            .persistent
+            .persistence
+            .as_ref()
+            .is_some_and(|coordinator| coordinator.read().bulk_load_active())
+        {
             return;
         }
         // Throttle re-scheduling from the write path. Once the mutable-CSR
@@ -229,27 +293,35 @@ impl GraphStorageContext {
             }
         }
 
-        let (live, allocated) = {
+        // Per-partition scheduling: hole stats are measured per label under
+        // the catalog read lock, and only labels above the watermark are
+        // compacted. Untouched labels are never locked.
+        let per_label: Vec<(linkrs_core::types::LabelId, usize, usize)> = {
             let safe_ts = wm.safe_gc_timestamp();
             self.persistent.data_store.with_vertex_tables(|tables| {
-                let mut live = 0;
-                let mut allocated = 0;
-                for table in tables.values() {
+                let mut out = Vec::with_capacity(tables.len());
+                for (label, table) in tables.iter() {
                     let (l, a) = table.approximate_id_hole_stats(safe_ts);
-                    live += l;
-                    allocated += a;
+                    out.push((*label, l, a));
                 }
-                (live, allocated)
+                out
             })
         };
+        let live: usize = per_label.iter().map(|(_, l, _)| *l).sum();
+        let allocated: usize = per_label.iter().map(|(_, _, a)| *a).sum();
 
-        if !Self::should_auto_compact(live, allocated, cfg) {
+        let targets: Vec<linkrs_core::types::LabelId> = per_label
+            .iter()
+            .filter(|(_, l, a)| Self::should_auto_compact(*l, *a, cfg))
+            .map(|(label, _, _)| *label)
+            .collect();
+        if targets.is_empty() {
             return Ok(false);
         }
 
         let margin = self.persistent.config.gc_safety_margin;
         let cleanup_ts = wm.safe_gc_timestamp_with_margin(margin);
-        let removed = self.compact_vertex_remap_stable(cleanup_ts)?;
+        let removed = self.compact_vertex_labels_stable(&targets, cleanup_ts)?;
         *self.runtime.last_auto_compact.lock() = Some(std::time::Instant::now());
         log::info!(
             "Automatic vertex compaction removed {} vertices (holes={}, live={})",
@@ -558,5 +630,96 @@ mod tests {
         );
         ctx.stop_idle_maintenance();
         assert!(!ctx.is_idle_maintenance_running());
+    }
+
+    #[test]
+    fn test_idle_gap_window_derives_from_interval() {
+        let ctx = GraphStorageContext::new();
+        assert!(
+            ctx.idle_gap_window().is_none(),
+            "in-memory storage has no persistence gap clock"
+        );
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let mut persistence_config = crate::engine::PersistenceConfig::for_work_dir(dir.path());
+        persistence_config
+            .property_graph_config
+            .resources
+            .background_idle_maintenance_interval = Duration::from_millis(100);
+        let ctx =
+            GraphStorageContext::new_with_persistence(dir.path().to_path_buf(), persistence_config)
+                .expect("file-backed context");
+        assert_eq!(
+            ctx.idle_gap_window(),
+            Some(Duration::from_millis(100) * BULK_GAP_SUPPRESSION_MULTIPLIER),
+        );
+        ctx.stop_idle_maintenance();
+    }
+
+    #[test]
+    fn test_idle_gap_suppresses_statement_gaps_then_recovers() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let mut persistence_config = crate::engine::PersistenceConfig::for_work_dir(dir.path());
+        persistence_config
+            .property_graph_config
+            .resources
+            .background_idle_maintenance_interval = Duration::from_millis(50);
+        let ctx =
+            GraphStorageContext::new_with_persistence(dir.path().to_path_buf(), persistence_config)
+                .expect("file-backed context");
+        let persistence = ctx
+            .persistent
+            .persistence
+            .clone()
+            .expect("file-backed persistence");
+        assert!(!ctx.should_suppress_idle_maintenance());
+        persistence.read().enter_bulk_load();
+        assert!(ctx.should_suppress_idle_maintenance());
+        persistence.read().exit_bulk_load();
+        assert!(
+            ctx.should_suppress_idle_maintenance(),
+            "statement gap right after COPY must stay suppressed"
+        );
+        std::thread::sleep(
+            Duration::from_millis(50) * BULK_GAP_SUPPRESSION_MULTIPLIER
+                + Duration::from_millis(100),
+        );
+        assert!(
+            !ctx.should_suppress_idle_maintenance(),
+            "suppression must lift after the window so catch-up resumes"
+        );
+        ctx.stop_idle_maintenance();
+    }
+
+    #[test]
+    fn test_idle_gap_clock_starts_on_last_bulk_exit() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let mut persistence_config = crate::engine::PersistenceConfig::for_work_dir(dir.path());
+        persistence_config
+            .property_graph_config
+            .resources
+            .background_idle_maintenance_interval = Duration::from_millis(50);
+        let ctx =
+            GraphStorageContext::new_with_persistence(dir.path().to_path_buf(), persistence_config)
+                .expect("file-backed context");
+        let persistence = ctx
+            .persistent
+            .persistence
+            .clone()
+            .expect("file-backed persistence");
+        persistence.read().enter_bulk_load();
+        persistence.read().enter_bulk_load();
+        persistence.read().exit_bulk_load();
+        assert!(
+            persistence.read().last_bulk_exit_elapsed().is_none(),
+            "overlapping session exit must not start the gap clock"
+        );
+        assert!(ctx.should_suppress_idle_maintenance());
+        persistence.read().exit_bulk_load();
+        assert!(
+            persistence.read().last_bulk_exit_elapsed().is_some(),
+            "last exit starts the gap clock"
+        );
+        assert!(ctx.should_suppress_idle_maintenance());
+        ctx.stop_idle_maintenance();
     }
 }

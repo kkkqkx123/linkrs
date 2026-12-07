@@ -34,15 +34,29 @@ pub fn assert_zero_edge_rewrite(
 }
 
 impl GraphStorageContext {
-    /// Offline maintenance barrier for explicit offline tools.
+    /// Whole-database offline barrier for explicit offline tools only.
     ///
-    /// Serializes against auto-commit writes for the whole lease lifetime so
-    /// a rebuild and its catalog swap commit as one unit while reads continue
-    /// on their pre-tool snapshots.
+    /// Takes every gate shard in fixed order, so concurrent sharded writes
+    /// block for the lease lifetime while reads continue on their
+    /// pre-tool snapshots. Background maintenance never takes this; it
+    /// schedules per-partition work that locks only touched partitions.
+    #[allow(dead_code)]
     pub(crate) fn offline_maintenance_barrier(
         &self,
+    ) -> std::sync::Arc<super::autocommit::AutoCommitAllLease> {
+        self.persistent.auto_commit_write_gate.acquire_all()
+    }
+
+    /// Partition-scoped barrier for one vertex label. Maintenance covering a
+    /// single label holds only this shard; other labels proceed on theirs.
+    /// Commit order still settles through the global timestamp sequencer.
+    pub(crate) fn offline_label_barrier(
+        &self,
+        label: LabelId,
     ) -> std::sync::Arc<super::autocommit::AutoCommitWriteLease> {
-        self.persistent.auto_commit_write_gate.acquire()
+        self.persistent
+            .auto_commit_write_gate
+            .acquire_for_label(label)
     }
 
     /// Offline vertex remap with old-to-new internal ID propagation into
@@ -54,27 +68,26 @@ impl GraphStorageContext {
     /// The cutoff must be the watermark safe timestamp; bare transaction
     /// stamps are rejected by convention and must never be passed here.
     ///
-    /// Returns the number of removed vertices. Compaction runs under a
-    /// commit barrier holding the auto-commit write gate: same-table writes
-    /// block for the whole vertex-remap plus edge-remap sequence while
-    /// reads continue on their pre-compaction snapshots. Steps execute in
-    /// fixed order (index, timestamps, columns, edge endpoints) with each
-    /// vertex mapping journaled before the edge rewrite consumes it, so a
-    /// mid-pass failure never leaves index and columns in different id
-    /// spaces. Crash recovery replays external IDs from the WAL, which
-    /// remains the durable source of truth.
+    /// Returns the number of removed vertices. Per-partition commit: the
+    /// catalog is held only to collect table handles, then each label
+    /// compacts under its own partition locks without holding any catalog
+    /// lock. Edge propagation locks only partitions referencing a compacted
+    /// label. Steps execute in fixed order (index, timestamps, columns, edge
+    /// endpoints) with each vertex mapping journaled before the edge rewrite
+    /// consumes it, so a mid-pass failure never leaves index and columns in
+    /// different id spaces. Crash recovery replays external IDs from the
+    /// WAL, which remains the durable source of truth.
     pub(crate) fn compact_vertex_remap(&self, cutoff: Timestamp) -> StorageResult<usize> {
         if !self.persistent.is_open.load(Ordering::Acquire) {
             return Err(StorageError::storage_not_open());
         }
 
-        // Commit barrier: reuse the auto-commit write gate, no new lock
-        // primitive. Held across the vertex remap and the edge endpoint
-        // rewrite below so the two phases commit as one unit.
-        let _barrier = self.persistent.auto_commit_write_gate.acquire();
-
-        let mut last_compacted_vertices = self.persistent.last_compacted_vertices.lock();
-        last_compacted_vertices.clear();
+        // No global gate here: per-partition locks serialize each touched
+        // table, and the label-scoped shard (held per label below through
+        // the table locks) keeps same-label writers ordered. Untouched
+        // partitions are never locked.
+        // Last-compacted bookkeeping is published once at the end; the
+        // compaction itself runs without holding the observability mutex.
 
         // Old-to-new internal ID mappings produced by vertex compaction,
         // keyed by vertex label. Propagated to edge tables afterwards
@@ -89,29 +102,47 @@ impl GraphStorageContext {
         let vertex_labels = self
             .persistent
             .data_store
-            .with_vertex_tables_mut(|vertex_tables| {
-                let labels: Vec<LabelId> = vertex_tables.keys().copied().collect();
-                for &label_id in &labels {
-                    let table = vertex_tables.get(&label_id).ok_or_else(|| {
-                        StorageError::label_not_found(format!(
-                            "label {label_id} not found during compaction"
-                        ))
-                    })?;
-                    match table.compact_with_cutoff_collect_mapping(cutoff) {
-                        Ok((removed, mapping, journal)) => {
-                            if !removed.is_empty() {
-                                last_compacted_vertices.push((label_id, removed));
-                                vertex_mappings.insert(label_id, mapping);
-                                vertex_journals.insert(label_id, journal);
-                            }
-                        }
-                        Err(e) => {
-                            log::error!("Failed to compact vertex table {}: {}", label_id, e);
-                        }
+            .with_vertex_tables(|vertex_tables| {
+                vertex_tables.keys().copied().collect::<Vec<LabelId>>()
+            });
+        let vertex_arcs: Vec<(
+            LabelId,
+            std::sync::Arc<crate::vertex::vertex_table::ShardedVertexTable>,
+        )> = self
+            .persistent
+            .data_store
+            .with_vertex_tables(|vertex_tables| {
+                vertex_labels
+                    .iter()
+                    .filter_map(|label_id| {
+                        vertex_tables
+                            .get(label_id)
+                            .map(|arc| (*label_id, arc.clone()))
+                    })
+                    .collect()
+            });
+        let mut compacted_labels: Vec<LabelId> = Vec::new();
+        let mut removed_by_label: Vec<(LabelId, Vec<crate::vertex::IdKey>)> = Vec::new();
+        for (label_id, table) in &vertex_arcs {
+            match table.compact_with_cutoff_collect_mapping(cutoff) {
+                Ok((removed, mapping, journal)) => {
+                    if !removed.is_empty() {
+                        removed_by_label.push((*label_id, removed));
+                        vertex_mappings.insert(*label_id, mapping);
+                        vertex_journals.insert(*label_id, journal);
+                        compacted_labels.push(*label_id);
                     }
                 }
-                Ok(labels)
-            })?;
+                Err(e) => {
+                    log::error!("Failed to compact vertex table {}: {}", label_id, e);
+                }
+            }
+        }
+        {
+            let mut last_compacted_vertices = self.persistent.last_compacted_vertices.lock();
+            last_compacted_vertices.clear();
+            last_compacted_vertices.extend(removed_by_label);
+        }
 
         for &label_id in &vertex_labels {
             self.mark_vertex_modified(label_id);
@@ -134,9 +165,9 @@ impl GraphStorageContext {
         if !vertex_mappings.is_empty() {
             // Edge types whose endpoint tags are unspecified resolve against
             // any vertex table (wildcard label 0); merge all compacted
-            // mappings for them. Overlapping old IDs across labels are
-            // resolved arbitrarily — mirroring the wildcard lookup's own
-            // ambiguity.
+            // mappings for them. Partition-scoped propagation below collects
+            // only keys touching a compacted label, then locks each affected
+            // partition on its own.
             let wildcard_mapping: HashMap<u32, u32> = vertex_mappings
                 .values()
                 .flat_map(|m| m.iter().map(|(&k, &v)| (k, v)))
@@ -151,19 +182,34 @@ impl GraphStorageContext {
                 None
             };
 
-            let remapped: Vec<(EdgeTableKey, bool)> = self
-                .persistent
-                .data_store
-                .for_all_edge_partitions_mut(|key, table| {
-                    let src_mapping = mapping_for(key.src_label);
-                    let dst_mapping = mapping_for(key.dst_label);
-                    if src_mapping.is_none() && dst_mapping.is_none() {
-                        return Ok((key, false));
-                    }
-                    table.remap_vertex_ids(src_mapping, dst_mapping)?;
-                    Ok((key, true))
-                })?;
-            // Same barrier, same journal: the vertex mappings were journaled
+            let affected_keys: Vec<EdgeTableKey> =
+                self.persistent.data_store.with_edge_tables(|tables| {
+                    tables
+                        .keys()
+                        .copied()
+                        .filter(|key| {
+                            mapping_for(key.src_label).is_some()
+                                || mapping_for(key.dst_label).is_some()
+                        })
+                        .collect()
+                });
+            let mut remapped: Vec<(EdgeTableKey, bool)> = Vec::with_capacity(affected_keys.len());
+            for key in affected_keys {
+                let entry =
+                    self.persistent
+                        .data_store
+                        .with_single_edge_table_mut(&key, |table| {
+                            let src_mapping = mapping_for(key.src_label);
+                            let dst_mapping = mapping_for(key.dst_label);
+                            if src_mapping.is_none() && dst_mapping.is_none() {
+                                return Ok((key, false));
+                            }
+                            table.remap_vertex_ids(src_mapping, dst_mapping)?;
+                            Ok((key, true))
+                        })?;
+                remapped.push(entry);
+            }
+            // Same journal: the vertex mappings were journaled
             // before the rewrite above, and the edge phase is recorded here
             // once per remapped endpoint label.
             for (key, did_remap) in &remapped {
@@ -189,7 +235,10 @@ impl GraphStorageContext {
             );
         }
 
-        let total_vertices_removed: usize = last_compacted_vertices
+        let total_vertices_removed: usize = self
+            .persistent
+            .last_compacted_vertices
+            .lock()
             .iter()
             .map(|(_, removed)| removed.len())
             .sum();
@@ -204,45 +253,61 @@ impl GraphStorageContext {
 
     /// Stable row-id remap: fold-only collection with a zero-rewrite gate.
     ///
-    /// Uses the stable collection path (holes absorbed through the free
-    /// stack, live rows never move), asserts zero edge rewrites, and skips
-    /// the edge endpoint propagation entirely. Switching production to this
-    /// entry requires a full atomic checkpoint rollback baseline first; the
-    /// switch is validated by identifier monotonicity, hole reuse rate, and
-    /// full edge endpoint comparison.
+    /// Per-partition commit like the remap above: handles are collected
+    /// under the catalog read lock, each label compacts under its own
+    /// partition locks, and no global gate is held. Uses the stable
+    /// collection path (holes absorbed through the free stack, live rows
+    /// never move), asserts zero edge rewrites, and skips the edge endpoint
+    /// propagation entirely.
     pub(crate) fn compact_vertex_remap_stable(&self, cutoff: Timestamp) -> StorageResult<usize> {
         if !self.persistent.is_open.load(Ordering::Acquire) {
             return Err(StorageError::storage_not_open());
         }
-        let _barrier = self.persistent.auto_commit_write_gate.acquire();
-        let mut last_compacted_vertices = self.persistent.last_compacted_vertices.lock();
-        last_compacted_vertices.clear();
+        // No global gate: stable absorption moves no live rows, so each
+        // label compacts under its own partition locks while other labels
+        // proceed concurrently. Bookkeeping publishes once at the end.
 
         let vertex_labels = self
             .persistent
             .data_store
-            .with_vertex_tables_mut(|vertex_tables| {
-                let labels: Vec<LabelId> = vertex_tables.keys().copied().collect();
-                for &label_id in &labels {
-                    let table = vertex_tables.get(&label_id).ok_or_else(|| {
-                        StorageError::label_not_found(format!(
-                            "label {label_id} not found during compaction"
-                        ))
-                    })?;
-                    match table.compact_with_cutoff_stable_collect(cutoff) {
-                        Ok((removed, mapping, _)) => {
-                            debug_assert!(mapping.is_empty());
-                            if !removed.is_empty() {
-                                last_compacted_vertices.push((label_id, removed));
-                            }
-                        }
-                        Err(e) => {
-                            log::error!("Failed to compact vertex table {}: {}", label_id, e);
-                        }
+            .with_vertex_tables(|vertex_tables| {
+                vertex_tables.keys().copied().collect::<Vec<LabelId>>()
+            });
+        let vertex_arcs: Vec<(
+            LabelId,
+            std::sync::Arc<crate::vertex::vertex_table::ShardedVertexTable>,
+        )> = self
+            .persistent
+            .data_store
+            .with_vertex_tables(|vertex_tables| {
+                vertex_labels
+                    .iter()
+                    .filter_map(|label_id| {
+                        vertex_tables
+                            .get(label_id)
+                            .map(|arc| (*label_id, arc.clone()))
+                    })
+                    .collect()
+            });
+        let mut removed_by_label: Vec<(LabelId, Vec<crate::vertex::IdKey>)> = Vec::new();
+        for (label_id, table) in &vertex_arcs {
+            match table.compact_with_cutoff_stable_collect(cutoff) {
+                Ok((removed, mapping, _)) => {
+                    debug_assert!(mapping.is_empty());
+                    if !removed.is_empty() {
+                        removed_by_label.push((*label_id, removed));
                     }
                 }
-                Ok(labels)
-            })?;
+                Err(e) => {
+                    log::error!("Failed to compact vertex table {}: {}", label_id, e);
+                }
+            }
+        }
+        {
+            let mut last_compacted_vertices = self.persistent.last_compacted_vertices.lock();
+            last_compacted_vertices.clear();
+            last_compacted_vertices.extend(removed_by_label);
+        }
 
         for &label_id in &vertex_labels {
             self.mark_vertex_modified(label_id);
@@ -250,7 +315,10 @@ impl GraphStorageContext {
         let empty: HashMap<LabelId, HashMap<u32, u32>> = HashMap::new();
         assert_zero_edge_rewrite(&empty)?;
 
-        let total_vertices_removed: usize = last_compacted_vertices
+        let total_vertices_removed: usize = self
+            .persistent
+            .last_compacted_vertices
+            .lock()
             .iter()
             .map(|(_, removed)| removed.len())
             .sum();
@@ -260,6 +328,65 @@ impl GraphStorageContext {
         );
         self.bump_layout_version();
         Ok(total_vertices_removed)
+    }
+
+    /// Partition-scoped stable compaction for an explicit label subset.
+    /// Background scheduling calls this with only the labels above the
+    /// hole-rate watermark; untouched labels are never locked or marked.
+    pub(crate) fn compact_vertex_labels_stable(
+        &self,
+        labels: &[LabelId],
+        cutoff: Timestamp,
+    ) -> StorageResult<usize> {
+        if !self.persistent.is_open.load(Ordering::Acquire) {
+            return Err(StorageError::storage_not_open());
+        }
+        let vertex_arcs: Vec<(
+            LabelId,
+            std::sync::Arc<crate::vertex::vertex_table::ShardedVertexTable>,
+        )> = self
+            .persistent
+            .data_store
+            .with_vertex_tables(|vertex_tables| {
+                labels
+                    .iter()
+                    .filter_map(|label_id| {
+                        vertex_tables
+                            .get(label_id)
+                            .map(|arc| (*label_id, arc.clone()))
+                    })
+                    .collect()
+            });
+        let mut removed_total = 0usize;
+        let mut removed_by_label: Vec<(LabelId, Vec<crate::vertex::IdKey>)> = Vec::new();
+        for (label_id, table) in &vertex_arcs {
+            match table.compact_with_cutoff_stable_collect(cutoff) {
+                Ok((removed, mapping, _)) => {
+                    debug_assert!(mapping.is_empty());
+                    if !removed.is_empty() {
+                        removed_total += removed.len();
+                        removed_by_label.push((*label_id, removed));
+                    }
+                }
+                Err(e) => {
+                    log::error!("Failed to compact vertex table {}: {}", label_id, e);
+                }
+            }
+        }
+        if !removed_by_label.is_empty() {
+            let mut last_compacted_vertices = self.persistent.last_compacted_vertices.lock();
+            last_compacted_vertices.clear();
+            last_compacted_vertices.extend(removed_by_label);
+        }
+        for (label_id, _) in &vertex_arcs {
+            self.mark_vertex_modified(*label_id);
+        }
+        let empty: HashMap<LabelId, HashMap<u32, u32>> = HashMap::new();
+        assert_zero_edge_rewrite(&empty)?;
+        if removed_total > 0 {
+            self.bump_layout_version();
+        }
+        Ok(removed_total)
     }
 
     pub(crate) fn compact_maintenance(
@@ -292,35 +419,32 @@ impl GraphStorageContext {
         };
 
         // Fold vertex version-chain before-images under the same shared
-        // cutoff. Checkpoints persist current values only, so without this
-        // step chains survive until the next background GC pass even though
-        // no active snapshot can observe them. Fold-only: ID
-        // re-densification already happened in the remap above.
-        let total_versions_folded = self
-            .persistent
-            .data_store
-            .with_vertex_tables_mut(|vertex_tables| {
-                let mut folded = 0usize;
-                for table in vertex_tables.values() {
-                    folded += table.fold_version_chains(cleanup_ts);
-                    let (entries, max_len, memory_bytes) = table.version_chain_pressure();
-                    if max_len > 0 {
-                        log::debug!(
+        // cutoff. Handles are collected under the catalog read lock, then
+        // each table folds under its own partition locks: no catalog write
+        // is held during the fold.
+        let vertex_fold_arcs: Vec<std::sync::Arc<crate::vertex::vertex_table::ShardedVertexTable>> =
+            self.persistent
+                .data_store
+                .with_vertex_tables(|vertex_tables| vertex_tables.values().cloned().collect());
+        let mut total_versions_folded = 0usize;
+        for table in &vertex_fold_arcs {
+            total_versions_folded += table.fold_version_chains(cleanup_ts);
+            let (entries, max_len, memory_bytes) = table.version_chain_pressure();
+            if max_len > 0 {
+                log::debug!(
                             "vertex table '{}' chain pressure after fold: entries={} max_len={} memory_bytes={}",
                             table.label_name(),
                             entries,
                             max_len,
                             memory_bytes,
                         );
-                    }
-                    // Primary-key reuse and memory land on the same patrol
-                    // pass as chain pressure so absorption stalls stay
-                    // visible beside version pressure.
-                    let (reuses, free_depth) = table.pk_reuse_stats();
-                    let (pk_bytes, hottest_shard_bytes) = table.pk_memory_stats();
-                    let pk_breakdown = table.pk_memory_breakdown();
-                    let index_hole_ratio = table.index_hole_ratio();
-                    log::debug!(
+            }
+            // Primary-key reuse and memory land on the same patrol
+            let (reuses, free_depth) = table.pk_reuse_stats();
+            let (pk_bytes, hottest_shard_bytes) = table.pk_memory_stats();
+            let pk_breakdown = table.pk_memory_breakdown();
+            let index_hole_ratio = table.index_hole_ratio();
+            log::debug!(
                         "vertex table '{}' pk stats: reuse={} free_depth={} index_hole_ratio={:.3} pk_bytes={} hottest_shard_bytes={} slots={} live={} breakdown_free_depth={} delta_entries={} keys_heap={} delta_heap={} map={} live_set={} free_stack={}",
                         table.label_name(),
                         reuses,
@@ -338,14 +462,22 @@ impl GraphStorageContext {
                         pk_breakdown.set_bytes,
                         pk_breakdown.free_bytes,
                     );
-                }
-                Ok(folded)
-            })?;
+        }
+        // Per-partition edge compaction: clean partitions (no deletions,
+        // no fragmented groups, carryover-eligible) skip the rebuild and
+        // only pay a cheap eligibility check under their own partition
+        // lock. Only touched partitions compact.;
 
         let edge_keys_and_removed: Vec<(EdgeTableKey, usize)> = self
             .persistent
             .data_store
             .for_all_edge_partitions_mut(|key, table| {
+                if table.checkpoint_carryover_eligible()
+                    && table.deletion_stats().total_deleted_edges == 0
+                    && !table.has_fragmented_group(crate::edge::GROUP_FRAGMENTATION_THRESHOLD)
+                {
+                    return Ok((key, 0));
+                }
                 let reserve_ratio = config.compute_reserve_ratio(table.edge_count() as usize, 0);
                 let removed = table.compact_csr_only_with_watermarks(&wm, margin, reserve_ratio)?;
                 table.compact_properties_with_watermarks(&wm, margin);

@@ -32,7 +32,7 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::{Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use parking_lot::RwLock;
 
@@ -144,6 +144,13 @@ pub struct PersistenceCoordinator {
     /// session exits. Entered/exited by
     /// [`crate::engine::graph_storage::bulk_load::BulkLoadSession`].
     bulk_load_sessions: AtomicUsize,
+    /// End of the most recent bulk-load session (set when the last
+    /// overlapping session exits). The idle maintenance driver suppresses
+    /// dispatches for a multiple of its own period after this instant, so
+    /// statement gaps inside a multi-statement import script do not trigger
+    /// full-table maintenance. Write-path scheduling is unaffected and
+    /// resumes on the first post-bulk write.
+    last_bulk_exit: RwLock<Option<Instant>>,
     /// Failed retention/reclaim passes. Durability wins over disk space, so
     /// failures are logged instead of failing a checkpoint; this counter makes
     /// them observable without log scraping.
@@ -297,6 +304,7 @@ impl PersistenceCoordinator {
             storage_callbacks: Arc::new(EventSubscriptions::new()),
             checkpoint_watermark: RwLock::new((None, CommitLsn::ZERO)),
             bulk_load_sessions: AtomicUsize::new(0),
+            last_bulk_exit: RwLock::new(None),
             reclaim_failures: AtomicU64::new(0),
         })
     }
@@ -316,9 +324,21 @@ impl PersistenceCoordinator {
 
     /// Unregister one bulk-load session: decrements the suspension reference
     /// count. Suppression lifts only when the count reaches zero.
+    /// The gap-suppression clock starts only on the last exit; overlapping
+    /// sessions keep the suspension engaged without refreshing the gap.
     pub(crate) fn exit_bulk_load(&self) {
         let previous = self.bulk_load_sessions.fetch_sub(1, Ordering::AcqRel);
         debug_assert!(previous > 0, "bulk-load session count underflow");
+        if previous == 1 {
+            *self.last_bulk_exit.write() = Some(Instant::now());
+        }
+    }
+
+    /// Time since the last bulk-load session exited, if any session ever ran
+    /// in this process lifetime. Restarts start with no history and no
+    /// suppression.
+    pub(crate) fn last_bulk_exit_elapsed(&self) -> Option<Duration> {
+        self.last_bulk_exit.read().map(|at| at.elapsed())
     }
 
     /// Shared storage-event registry for the central `HookBus`.

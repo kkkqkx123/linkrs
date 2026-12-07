@@ -1,4 +1,13 @@
 //! Metered catalog read/write accessors and the closure-style with_* facade.
+//!
+//! Lock order for the whole storage engine: gate shard -> timestamp
+//! sequencer -> catalog -> partition -> file. A catalog lock is never
+//! acquired while holding a partition or file lock; a partition lock is
+//! never acquired while holding a file lock. Traversals collect handles
+//! under a brief catalog read lock and release it before taking any
+//! partition lock. Catalog write locks are reserved for registry mutations
+//! (register/drop/rename, table insert/remove); per-table work uses the
+//! collected handles outside the catalog.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -331,7 +340,7 @@ impl GraphDataStore {
         label: LabelId,
         operation: impl FnOnce(&Arc<ShardedVertexTable>) -> StorageResult<R>,
     ) -> StorageResult<R> {
-        let tables = self.write_vertex_tables();
+        let tables = self.read_vertex_tables();
         let table = tables
             .get(&label)
             .ok_or_else(|| StorageError::label_not_found(format!("vertex label {}", label)))?;

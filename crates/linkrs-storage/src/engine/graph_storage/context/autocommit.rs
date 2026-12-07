@@ -16,6 +16,9 @@ use super::GraphStorageContext;
 use crate::StorageOperationContext;
 
 /// Cumulative gate admission statistics (acquisitions and total wait time).
+///
+/// The gate is sharded (see `WRITE_GATE_SHARDS`): acquisitions count every
+/// shard admission, so the counter stays comparable across shard counts.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct WriteGateStats {
     /// Number of gate acquisitions (statements serialized).
@@ -48,41 +51,64 @@ impl WriteGateStats {
     /// auto-commit for the observed share.
     ///
     /// Usage governance (no engine change): at or above 20% gate-wait share
-    /// the global `AutoCommitWriteGate` serializes the workload, so one gate
-    /// acquisition per statement wastes most thread time waiting. Prefer
-    /// `batch_insert_edges` (one commit for the whole batch) or the
-    /// `begin_auto_commit_group` window (one gate lease for many statements)
-    /// instead of adding finer locks below the gate.
+    /// the sharded `AutoCommitWriteGate` still binds the workload on its
+    /// shard, so one gate acquisition per statement wastes most thread time
+    /// waiting. Prefer `batch_insert_edges` (one commit for the whole batch)
+    /// or the `begin_auto_commit_group` window (one gate lease for many
+    /// statements) instead of adding finer locks below the gate.
     pub fn prefer_batch_commits(share: f64) -> bool {
         share >= 0.20
     }
 
     /// Human-readable contention advice for the observed share.
     ///
-    /// Batching is the first action whenever the gate binds; gate sharding
-    /// is a separate decision that additionally needs true-machine (>= 8
-    /// cores) evidence, since commit ordering plus WAL durability serialize
-    /// below the gate regardless of the share number.
+    /// Batching is the first action whenever the gate binds; the gate is
+    /// already sharded, so a hot share means the owning shard binds. Commit
+    /// ordering plus WAL durability still serialize below the gate
+    /// regardless of the share number.
     pub fn contention_advice(share: f64) -> &'static str {
         if Self::prefer_batch_commits(share) {
-            "gate-wait share above 20%: batch writes via batch_insert_edges or begin_auto_commit_group over per-statement auto-commit; gate sharding review only on true-machine (>= 8 cores) data, finer locks below the gate are not justified"
+            "gate-wait share above 20%: batch writes via batch_insert_edges or begin_auto_commit_group over per-statement auto-commit; the gate is sharded and commit order plus WAL durability still serialize below it"
         } else {
             "gate-wait share below 20%: per-statement auto-commit is fine; keep explicit caller chunking"
         }
     }
 }
 
-/// Serializes auto-commit DML statements.
-pub(crate) struct AutoCommitWriteGate {
-    /// Gate state, guarded by `mutex`: the holder thread and its lease depth.
-    ///
-    /// The gate is **re-entrant per thread**: a statement-level auto-commit
-    /// binding holds the gate while the statement executes, and nested gated
-    /// operations on the same thread (e.g. `COPY FROM` opening its group
-    /// window inside that statement) must not self-deadlock. Nested leases
-    /// only bump the depth; the gate frees when the outermost lease releases.
+/// Number of independent write-gate shards. Execution concurrency is
+/// governed per shard: statements mapped to different shards proceed in
+/// parallel under their own partition locks, while commit order still goes
+/// through the global timestamp sequencer. Offline tools take all shards in
+/// a fixed order for whole-database exclusivity.
+pub(crate) const WRITE_GATE_SHARDS: usize = 32;
+
+/// One shard of the split write gate: the holder thread and its lease depth.
+///
+/// Each shard is re-entrant per thread, mirroring the old global gate
+/// contract within one shard.
+struct GateShard {
     state: Mutex<Option<(std::thread::ThreadId, u64)>>,
     condvar: parking_lot::Condvar,
+}
+
+impl GateShard {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(None),
+            condvar: parking_lot::Condvar::new(),
+        }
+    }
+}
+
+/// Split auto-commit admission gate: one independent re-entrant gate per
+/// shard. Statements mapped to different shards execute concurrently;
+/// statements on the same shard serialize. Commit order is unchanged: every
+/// statement still settles its write timestamp through the global
+/// `VersionManager` commit order.
+
+pub(crate) struct AutoCommitWriteGate {
+    shards: Vec<GateShard>,
+    next_shard: AtomicU64,
     /// Cumulative admission counters (see [`WriteGateStats`]).
     acquisitions: AtomicU64,
     wait_nanos: AtomicU64,
@@ -90,19 +116,27 @@ pub(crate) struct AutoCommitWriteGate {
 
 impl AutoCommitWriteGate {
     pub(crate) fn new() -> Arc<Self> {
+        let mut shards = Vec::with_capacity(WRITE_GATE_SHARDS);
+        for _ in 0..WRITE_GATE_SHARDS {
+            shards.push(GateShard::new());
+        }
         Arc::new(Self {
-            state: Mutex::new(None),
-            condvar: parking_lot::Condvar::new(),
+            shards,
+            next_shard: AtomicU64::new(0),
             acquisitions: AtomicU64::new(0),
             wait_nanos: AtomicU64::new(0),
         })
     }
 
-    pub(crate) fn acquire(self: &Arc<Self>) -> Arc<AutoCommitWriteLease> {
-        let start = std::time::Instant::now();
+    fn shard_for_key(key: u64) -> usize {
+        (key as usize) % WRITE_GATE_SHARDS
+    }
+
+    fn acquire_shard(self: &Arc<Self>, shard: usize) -> Arc<AutoCommitWriteLease> {
+        let started = std::time::Instant::now();
         let current = std::thread::current().id();
-        let mut guard = self.state.lock();
-        // Re-entrant admission: the holder re-acquiring bumps the depth.
+        let inner = &self.shards[shard];
+        let mut guard = inner.state.lock();
         if let Some((holder, depth)) = guard.as_mut() {
             if *holder == current {
                 *depth += 1;
@@ -110,19 +144,88 @@ impl AutoCommitWriteGate {
                 self.acquisitions.fetch_add(1, Ordering::Relaxed);
                 return Arc::new(AutoCommitWriteLease {
                     gate: self.clone(),
+                    shard,
                     held: AtomicBool::new(true),
                 });
             }
         }
         while guard.is_some() {
-            self.condvar.wait(&mut guard);
+            inner.condvar.wait(&mut guard);
         }
         *guard = Some((current, 1));
         drop(guard);
         self.acquisitions.fetch_add(1, Ordering::Relaxed);
         self.wait_nanos
-            .fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            .fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
         Arc::new(AutoCommitWriteLease {
+            gate: self.clone(),
+            shard,
+            held: AtomicBool::new(true),
+        })
+    }
+
+    fn release_shard(&self, shard: usize) {
+        let inner = &self.shards[shard];
+        let mut guard = inner.state.lock();
+        match guard.as_mut() {
+            Some((_, depth)) if *depth > 1 => *depth -= 1,
+            Some(_) => {
+                *guard = None;
+                drop(guard);
+                inner.condvar.notify_one();
+            }
+            None => {}
+        }
+    }
+
+    /// Acquire one shard by round-robin. Batch/group windows hold this
+    /// single shard across their statements: batches on different shards run
+    /// concurrently, batches on the same shard serialize.
+    pub(crate) fn acquire(self: &Arc<Self>) -> Arc<AutoCommitWriteLease> {
+        let shard = (self.next_shard.fetch_add(1, Ordering::Relaxed) as usize) % WRITE_GATE_SHARDS;
+        self.acquire_shard(shard)
+    }
+
+    /// Acquire the shard owning `key` (transaction id or label hash).
+    /// Per-statement auto-commit bindings use the statement transaction id
+    /// so concurrent statements spread across shards while same-shard
+    /// statements keep the old mutual-exclusion contract.
+    pub(crate) fn acquire_for_key(self: &Arc<Self>, key: u64) -> Arc<AutoCommitWriteLease> {
+        self.acquire_shard(Self::shard_for_key(key))
+    }
+
+    /// Acquire the shard owning one vertex/edge label. Partition-scoped
+    /// maintenance and offline tools covering a single label hold only this
+    /// shard; other labels proceed on theirs.
+    pub(crate) fn acquire_for_label(
+        self: &Arc<Self>,
+        label: linkrs_core::types::LabelId,
+    ) -> Arc<AutoCommitWriteLease> {
+        self.acquire_shard(Self::shard_for_key(label as u64))
+    }
+
+    /// Acquire every shard in fixed order. Reserved for whole-database
+    /// offline tools; background maintenance never takes this.
+    pub(crate) fn acquire_all(self: &Arc<Self>) -> Arc<AutoCommitAllLease> {
+        let started = std::time::Instant::now();
+        let current = std::thread::current().id();
+        for inner in &self.shards {
+            let mut guard = inner.state.lock();
+            if let Some((holder, depth)) = guard.as_mut() {
+                if *holder == current {
+                    *depth += 1;
+                    continue;
+                }
+            }
+            while guard.is_some() {
+                inner.condvar.wait(&mut guard);
+            }
+            *guard = Some((current, 1));
+        }
+        self.acquisitions.fetch_add(1, Ordering::Relaxed);
+        self.wait_nanos
+            .fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        Arc::new(AutoCommitAllLease {
             gate: self.clone(),
             held: AtomicBool::new(true),
         })
@@ -135,29 +238,32 @@ impl AutoCommitWriteGate {
         }
     }
 
-    pub(crate) fn release(&self) {
-        let mut guard = self.state.lock();
-        match guard.as_mut() {
-            Some((_, depth)) if *depth > 1 => *depth -= 1,
-            Some(_) => {
-                *guard = None;
-                drop(guard);
-                self.condvar.notify_one();
+    fn release_all(&self) {
+        for inner in self.shards.iter().rev() {
+            let mut guard = inner.state.lock();
+            match guard.as_mut() {
+                Some((_, depth)) if *depth > 1 => *depth -= 1,
+                Some(_) => {
+                    *guard = None;
+                    drop(guard);
+                    inner.condvar.notify_one();
+                }
+                None => {}
             }
-            None => {}
         }
     }
 }
 
 pub(crate) struct AutoCommitWriteLease {
     gate: Arc<AutoCommitWriteGate>,
+    shard: usize,
     held: AtomicBool,
 }
 
 impl AutoCommitWriteLease {
     pub(crate) fn release(&self) {
         if self.held.swap(false, Ordering::AcqRel) {
-            self.gate.release();
+            self.gate.release_shard(self.shard);
         }
     }
 }
@@ -165,7 +271,29 @@ impl AutoCommitWriteLease {
 impl Drop for AutoCommitWriteLease {
     fn drop(&mut self) {
         if self.held.swap(false, Ordering::AcqRel) {
-            self.gate.release();
+            self.gate.release_shard(self.shard);
+        }
+    }
+}
+
+/// Whole-database offline lease holding every gate shard.
+pub(crate) struct AutoCommitAllLease {
+    gate: Arc<AutoCommitWriteGate>,
+    held: AtomicBool,
+}
+
+impl AutoCommitAllLease {
+    pub(crate) fn release(&self) {
+        if self.held.swap(false, Ordering::AcqRel) {
+            self.gate.release_all();
+        }
+    }
+}
+
+impl Drop for AutoCommitAllLease {
+    fn drop(&mut self) {
+        if self.held.swap(false, Ordering::AcqRel) {
+            self.gate.release_all();
         }
     }
 }
@@ -440,12 +568,12 @@ impl AutoCommitBatchWindow {
             }
             // 1b) Table-log sweep: grouped statements defer their per-edge
             // table-WAL fsyncs, so every armed table log is fsynced once here,
-            // after the global WAL is durable. Without this sweep the group's
-            // "one fsync" would cover only the global log.
+            // after the global WAL is durable. Read-only sweep: the fsync
+            // never mutates table state.
             self.base_ctx
                 .persistent
                 .data_store
-                .for_all_edge_partitions_mut(|_, table| {
+                .for_all_edge_partitions(|_, table| {
                     table.sync_wal_file()?;
                     Ok(())
                 })?;

@@ -194,8 +194,11 @@ impl GraphStorageContext {
         fs::create_dir_all(&edge_dir)?;
 
         {
-            // Reuses the shared watermark captured before the vertex fold so
-            // every table in this flush observes the same cutoff.
+            // Lock order: catalog (released above) -> partition -> file.
+            // Each partition flushes under its own table lock only; the
+            // file lock inside `flush` is the leaf. Reuses the shared
+            // watermark captured before the vertex fold so every table in
+            // this flush observes the same cutoff.
             let edge_tables: Vec<(
                 EdgeTableKey,
                 Arc<parking_lot::RwLock<crate::edge::EdgeStore>>,
@@ -514,11 +517,8 @@ impl GraphStorageContext {
         // unreadable manifest disables carryover and every table flushes
         // normally. The current checkpoint is still unpublished here, so
         // the latest published entry is exactly the carryover source.
-        let carryover_base: Option<std::path::PathBuf> = self
-            .persistent
-            .persistence
-            .as_ref()
-            .and_then(|p| {
+        let carryover_base: Option<std::path::PathBuf> =
+            self.persistent.persistence.as_ref().and_then(|p| {
                 let coord = p.read();
                 let manifest = coord.manifest_manager.load_latest().ok()??;
                 Some(
@@ -558,14 +558,20 @@ impl GraphStorageContext {
                             // table-local dirt and the table-level checkpoint
                             // tracker must agree the table is clean, and the
                             // previous table directory must carry its
-                            // manifest. Any failure falls back to a full
-                            // flush, never to a partial directory.
-                            if !self.persistent.table_tracker.is_modified_since_checkpoint(
+                            // manifest. The clean check runs under a short
+                            // partition read lock first, so untouched tables
+                            // never take the write lock. Any failure falls
+                            // back to a full flush, never to a partial
+                            // directory. Lock order throughout is catalog
+                            // (released) -> partition -> file (leaf inside
+                            // `carryover`/`flush`).
+                            let clean_hint = !self.persistent.table_tracker.is_modified_since_checkpoint(
                                 &TableId::edge(key.edge_label),
-                            ) {
-                                let mut table = edge_table.write();
-                                if table.checkpoint_carryover_eligible() {
-                                    if let Some(prev_root) = carryover_base.as_ref() {
+                            ) && edge_table.read().checkpoint_carryover_eligible();
+                            if clean_hint {
+                                if let Some(prev_root) = carryover_base.as_ref() {
+                                    let mut table = edge_table.write();
+                                    if table.checkpoint_carryover_eligible() {
                                         match table.carryover_checkpoint_from(
                                             &prev_root.join(&table_name),
                                             &table_dir,

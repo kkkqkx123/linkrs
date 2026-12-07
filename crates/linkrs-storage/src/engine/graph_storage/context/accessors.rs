@@ -177,18 +177,20 @@ impl GraphStorageContext {
     }
 
     pub fn with_auto_commit_context(&self) -> StorageResult<Self> {
-        let write_gate_lease = self.persistent.auto_commit_write_gate.acquire();
-        let timestamp = self
-            .persistent
-            .version_manager
-            .try_next_write_timestamp()
-            .map_err(|error| StorageError::db_error(error.to_string()))?;
         let transaction_id = linkrs_core::types::TransactionId::new(
             self.persistent
                 .next_auto_transaction_id
                 .fetch_add(1, Ordering::SeqCst),
         );
-
+        let write_gate_lease = self
+            .persistent
+            .auto_commit_write_gate
+            .acquire_for_key(transaction_id.0);
+        let timestamp = self
+            .persistent
+            .version_manager
+            .try_next_write_timestamp()
+            .map_err(|error| StorageError::db_error(error.to_string()))?;
         let mut bound = self.clone();
         let undo_log = Arc::new(parking_lot::Mutex::new(
             linkrs_transaction::UndoLogManager::new(),
@@ -696,7 +698,9 @@ impl GraphStorageContext {
     pub fn mark_vertex_modified(&self, label: LabelId) {
         let id = TableId::vertex(label);
         self.persistent.table_tracker.mark_modified(id);
-        self.persistent.table_tracker.mark_modified_since_checkpoint(id);
+        self.persistent
+            .table_tracker
+            .mark_modified_since_checkpoint(id);
     }
 
     /// Record-cache bookkeeping for a freshly inserted vertex ID. Writer
@@ -717,7 +721,9 @@ impl GraphStorageContext {
     pub fn mark_edge_modified(&self, label: LabelId) {
         let id = TableId::edge(label);
         self.persistent.table_tracker.mark_modified(id);
-        self.persistent.table_tracker.mark_modified_since_checkpoint(id);
+        self.persistent
+            .table_tracker
+            .mark_modified_since_checkpoint(id);
     }
 
     /// Forget per-table checkpoint dirt after a checkpoint publishes.

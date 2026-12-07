@@ -206,7 +206,9 @@ impl GraphStorage {
         label: LabelId,
         new_num_shards: usize,
     ) -> StorageResult<usize> {
-        let _barrier = self.ctx.offline_maintenance_barrier();
+        // Partition-scoped barrier: the blocker scan, rebuild and probe
+        // touch only the catalog read lock and scratch state. The label
+        // shard below is held just for the catalog swap.
         let blockers: Vec<String> = self.ctx.data_store().with_edge_tables(|tables| {
             let mut blockers = Vec::new();
             for (key, table) in tables.iter() {
@@ -246,13 +248,16 @@ impl GraphStorage {
         // Persist and check the rebuilt baseline before switching anything:
         // a rebuild that cannot flush healthy refuses the reshard here.
         self.probe_rebuilt_vertex_baseline(&rebuilt, label)?;
-        self.ctx.data_store().with_vertex_tables_mut(|tables| {
-            tables.insert(label, Arc::new(rebuilt));
-            Ok::<(), StorageError>(())
-        })?;
-        self.ctx.invalidate_vertex_cache(label);
-        self.ctx.mark_vertex_modified(label);
-        self.ctx.bump_layout_version();
+        {
+            let _label_barrier = self.ctx.offline_label_barrier(label);
+            self.ctx.data_store().with_vertex_tables_mut(|tables| {
+                tables.insert(label, Arc::new(rebuilt));
+                Ok::<(), StorageError>(())
+            })?;
+            self.ctx.invalidate_vertex_cache(label);
+            self.ctx.mark_vertex_modified(label);
+            self.ctx.bump_layout_version();
+        }
         // Forced checkpoint fence: the swapped state must reach a durable
         // baseline before this call reports success.
         let stats = self.create_checkpoint()?.ok_or_else(|| {
@@ -295,7 +300,10 @@ impl GraphStorage {
         new_num_shards: usize,
     ) -> StorageResult<usize> {
         use std::collections::HashMap;
-        let _barrier = self.ctx.offline_maintenance_barrier();
+        // Partition-scoped barrier: rebuild and probe touch scratch state
+        // only. The label shard below covers the catalog swap plus the
+        // referencing-partition edge translation as one unit; other labels
+        // proceed on their shards.
         let (rebuilt, id_mapping) = self.ctx.data_store().with_vertex_tables(|tables| {
             let table = tables.get(&label).ok_or_else(|| {
                 StorageError::label_not_found(format!("vertex label {} not found", label))
@@ -307,48 +315,68 @@ impl GraphStorage {
         // Persist and check the rebuilt baseline before switching anything:
         // a rebuild that cannot flush healthy refuses the reshard here.
         self.probe_rebuilt_vertex_baseline(&rebuilt, label)?;
-        self.ctx.data_store().with_vertex_tables_mut(|tables| {
-            tables.insert(label, Arc::new(rebuilt));
-            Ok::<(), StorageError>(())
-        })?;
-
-        // Translate every edge partition referencing the label through the
-        // edge remap machinery. Wildcard endpoints (label 0) resolve against
-        // this label's mapping; partitions touching neither endpoint nor a
-        // wildcard are skipped. Unmapped endpoints keep their value, and an
-        // empty mapping remaps nothing.
-        let per_label: HashMap<LabelId, HashMap<u32, u32>> =
-            [(label, id_mapping)].into_iter().collect();
-        let mapping_for = |endpoint: LabelId| -> Option<&HashMap<u32, u32>> {
-            if let Some(mapping) = per_label.get(&endpoint) {
-                return Some(mapping);
-            }
-            if endpoint == 0 {
-                return per_label.get(&label);
-            }
-            None
-        };
-        let remapped: Vec<(crate::engine::data_store::EdgeTableKey, bool)> = self
-            .ctx
-            .data_store()
-            .for_all_edge_partitions_mut(|key, table| {
-                let src_mapping = mapping_for(key.src_label);
-                let dst_mapping = mapping_for(key.dst_label);
-                if src_mapping.is_none() && dst_mapping.is_none() {
-                    return Ok((key, false));
-                }
-                table.remap_vertex_ids(src_mapping, dst_mapping)?;
-                for endpoint in [key.src_label, key.dst_label] {
-                    if endpoint == label || endpoint == 0 {
-                        self.ctx.mark_edge_modified(key.edge_label);
-                    }
-                }
-                Ok((key, true))
+        let remapped: Vec<(crate::engine::data_store::EdgeTableKey, bool)> = {
+            let _label_barrier = self.ctx.offline_label_barrier(label);
+            self.ctx.data_store().with_vertex_tables_mut(|tables| {
+                tables.insert(label, Arc::new(rebuilt));
+                Ok::<(), StorageError>(())
             })?;
-
-        self.ctx.invalidate_vertex_cache(label);
-        self.ctx.mark_vertex_modified(label);
-        self.ctx.bump_layout_version();
+            // Translate every edge partition referencing the label through
+            // the edge remap machinery. Referencing keys are collected
+            // under the catalog read lock first so untouched partitions are
+            // never locked. Wildcard endpoints (label 0) resolve against
+            // this label's mapping; partitions touching neither endpoint
+            // nor a wildcard are skipped. Unmapped endpoints keep their
+            // value, and an empty mapping remaps nothing.
+            let per_label: HashMap<LabelId, HashMap<u32, u32>> =
+                [(label, id_mapping)].into_iter().collect();
+            let mapping_for = |endpoint: LabelId| -> Option<&HashMap<u32, u32>> {
+                if let Some(mapping) = per_label.get(&endpoint) {
+                    return Some(mapping);
+                }
+                if endpoint == 0 {
+                    return per_label.get(&label);
+                }
+                None
+            };
+            let affected: Vec<crate::engine::data_store::EdgeTableKey> =
+                self.ctx.data_store().with_edge_tables(|tables| {
+                    tables
+                        .keys()
+                        .copied()
+                        .filter(|key| {
+                            mapping_for(key.src_label).is_some()
+                                || mapping_for(key.dst_label).is_some()
+                        })
+                        .collect()
+                });
+            let mut remapped: Vec<(crate::engine::data_store::EdgeTableKey, bool)> =
+                Vec::with_capacity(affected.len());
+            for key in affected {
+                let entry = self
+                    .ctx
+                    .data_store()
+                    .with_single_edge_table_mut(&key, |table| {
+                        let src_mapping = mapping_for(key.src_label);
+                        let dst_mapping = mapping_for(key.dst_label);
+                        if src_mapping.is_none() && dst_mapping.is_none() {
+                            return Ok((key, false));
+                        }
+                        table.remap_vertex_ids(src_mapping, dst_mapping)?;
+                        for endpoint in [key.src_label, key.dst_label] {
+                            if endpoint == label || endpoint == 0 {
+                                self.ctx.mark_edge_modified(key.edge_label);
+                            }
+                        }
+                        Ok((key, true))
+                    })?;
+                remapped.push(entry);
+            }
+            self.ctx.invalidate_vertex_cache(label);
+            self.ctx.mark_vertex_modified(label);
+            self.ctx.bump_layout_version();
+            remapped
+        };
 
         // Forced checkpoint fence: the translated state must reach a durable
         // baseline before this call reports success.

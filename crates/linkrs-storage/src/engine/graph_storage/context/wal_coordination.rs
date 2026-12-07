@@ -169,7 +169,7 @@ impl GraphStorageContext {
                     if durability == linkrs_core::types::DurabilityLevel::Sync {
                         self.persistent
                             .data_store
-                            .for_all_edge_partitions_mut(|_, table| {
+                            .for_all_edge_partitions(|_, table| {
                                 table.sync_wal_file()?;
                                 Ok(())
                             })?;
