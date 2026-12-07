@@ -43,7 +43,7 @@ impl GraphStorageContext {
     #[allow(dead_code)]
     pub(crate) fn offline_maintenance_barrier(
         &self,
-    ) -> std::sync::Arc<super::autocommit::AutoCommitAllLease> {
+    ) -> std::sync::Arc<super::AutoCommitAllLease> {
         self.persistent.auto_commit_write_gate.acquire_all()
     }
 

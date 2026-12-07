@@ -109,6 +109,9 @@ impl RemoteVectorEngine for MockVectorEngine {
             status: CollectionStatus::Green,
             index: None,
             memory_bytes: 0,
+            quota_soft_bytes: None,
+            quota_hard_bytes: None,
+            quota_soft_exceeded: false,
         })
     }
 
@@ -119,10 +122,10 @@ impl RemoteVectorEngine for MockVectorEngine {
             .ok_or_else(|| VectorClientError::CollectionNotFound(collection.to_string()))?;
 
         let expected_dim = col.config.vector_size;
-        if point.vector.len() != expected_dim {
+        if point.vector().len() != expected_dim {
             return Err(VectorClientError::InvalidVectorDimension {
                 expected: expected_dim,
-                actual: point.vector.len(),
+                actual: point.vector().len(),
             });
         }
 
@@ -145,10 +148,10 @@ impl RemoteVectorEngine for MockVectorEngine {
 
         let expected_dim = col.config.vector_size;
         for point in &points {
-            if point.vector.len() != expected_dim {
+            if point.vector().len() != expected_dim {
                 return Err(VectorClientError::InvalidVectorDimension {
                     expected: expected_dim,
-                    actual: point.vector.len(),
+                    actual: point.vector().len(),
                 });
             }
         }
@@ -233,11 +236,21 @@ impl RemoteVectorEngine for MockVectorEngine {
                     return None;
                 }
 
-                let score = compute_similarity(&query.vector, &point.vector, col.config.distance);
+                let score =
+                    compute_similarity(query.primary_vector(), point.vector(), col.config.distance);
                 if let Some(threshold) = query.score_threshold {
                     if score < threshold {
                         return None;
                     }
+                }
+                let vector = if query.with_vector.unwrap_or(false) {
+                    Some(point.vector().to_vec())
+                } else {
+                    None
+                };
+                let mut vectors = std::collections::BTreeMap::new();
+                if let Some(vector) = vector.clone() {
+                    vectors.insert(DEFAULT_VECTOR_NAME.to_string(), VectorData::Dense(vector));
                 }
                 Some(SearchResult {
                     id: point.id.clone(),
@@ -248,11 +261,8 @@ impl RemoteVectorEngine for MockVectorEngine {
                         None
                     },
                     data: None,
-                    vector: if query.with_vector.unwrap_or(false) {
-                        Some(point.vector.clone())
-                    } else {
-                        None
-                    },
+                    vector,
+                    vectors,
                 })
             })
             .collect();
@@ -393,7 +403,7 @@ impl RemoteVectorEngine for MockVectorEngine {
                     point.payload = None;
                 }
                 if !with_vector.unwrap_or(false) {
-                    point.vector = vec![];
+                    point.set_dense(vec![]);
                 }
                 point
             })
@@ -631,13 +641,8 @@ fn matches_condition(condition: &FilterCondition, point: &VectorPoint) -> bool {
                 if let Some(obj) = field_value.as_object() {
                     let nested_payload: Payload =
                         obj.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-                    let nested_point = VectorPoint {
-                        id: point.id.clone(),
-                        vector: point.vector.clone(),
-                        data: None,
-                        named: std::collections::BTreeMap::new(),
-                        payload: Some(nested_payload),
-                    };
+                    let mut nested_point = point.clone();
+                    nested_point.payload = Some(nested_payload);
                     return matches_filter(&Some(*filter.clone()), &nested_point);
                 }
             }

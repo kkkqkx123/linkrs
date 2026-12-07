@@ -318,7 +318,7 @@ async fn test_update_vector() {
         .expect("Failed to get vector")
         .expect("Vector should exist");
 
-    assert_eq!(point.vector.len(), 128);
+    assert_eq!(point.vector().len(), 128);
 }
 
 /// TC-VEC-010: Delete Vector

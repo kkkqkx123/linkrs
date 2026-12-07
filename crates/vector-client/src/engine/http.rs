@@ -403,12 +403,20 @@ impl QdrantEngine {
     ) -> Vec<SearchResult> {
         results
             .into_iter()
-            .map(|r| SearchResult {
-                id: r.id,
-                score: inbound_result_score(metric, r.score),
-                payload: parse_payload(r.payload),
-                vector: r.vector.and_then(|v| v.into_vec()),
-                data: None,
+            .map(|r| {
+                let vector = r.vector.and_then(|v| v.into_vec());
+                let mut vectors = std::collections::BTreeMap::new();
+                if let Some(vector) = vector.clone() {
+                    vectors.insert(DEFAULT_VECTOR_NAME.to_string(), VectorData::Dense(vector));
+                }
+                SearchResult {
+                    id: r.id,
+                    score: inbound_result_score(metric, r.score),
+                    payload: parse_payload(r.payload),
+                    vector,
+                    data: None,
+                    vectors,
+                }
             })
             .collect()
     }
@@ -537,6 +545,9 @@ impl RemoteVectorEngine for QdrantEngine {
             index: None,
             // The remote service does not report an index memory estimate.
             memory_bytes: 0,
+            quota_soft_bytes: None,
+            quota_hard_bytes: None,
+            quota_soft_exceeded: false,
         })
     }
 
@@ -726,11 +737,13 @@ impl RemoteVectorEngine for QdrantEngine {
             .score_threshold
             .and_then(|t| outbound_score_threshold(metric, t));
 
-        let vector_value = match &query.data {
+        let first_data = query.vectors.first().map(|target| &target.data);
+        let vector_value = match first_data {
             Some(simvec::VectorData::Sparse { indices, values }) => serde_json::json!({
                 "sparse": { "indices": indices, "values": values }
             }),
-            _ => serde_json::json!(query.vector),
+            Some(simvec::VectorData::Dense(vector)) => serde_json::json!(vector),
+            _ => serde_json::json!(Vec::<f32>::new()),
         };
         let body = build_search_body(
             vector_value,
@@ -782,7 +795,14 @@ impl RemoteVectorEngine for QdrantEngine {
                     .and_then(|t| outbound_score_threshold(metric, t));
 
                 Ok(build_search_body(
-                    serde_json::json!(query.vector.clone()),
+                    serde_json::json!(query
+                        .vectors
+                        .first()
+                        .map(|target| match &target.data {
+                            simvec::VectorData::Dense(vector) => vector.clone(),
+                            _ => Vec::new(),
+                        })
+                        .unwrap_or_default()),
                     params.limit,
                     query.offset,
                     score_threshold,
@@ -850,13 +870,12 @@ impl RemoteVectorEngine for QdrantEngine {
                     return Ok(None);
                 }
                 let p = points.remove(0);
-                Ok(Some(VectorPoint {
-                    id: p.id,
-                    vector: p.vector.and_then(|v| v.into_vec()).unwrap_or_default(),
-                    data: None,
-                    named: std::collections::BTreeMap::new(),
-                    payload: parse_payload(p.payload),
-                }))
+                let dense = p.vector.and_then(|v| v.into_vec()).unwrap_or_default();
+                let mut point = VectorPoint::new(p.id, dense);
+                if let Some(payload) = parse_payload(p.payload) {
+                    point = point.with_payload(payload);
+                }
+                Ok(Some(point))
             }
             None => Ok(None),
         }
@@ -898,13 +917,11 @@ impl RemoteVectorEngine for QdrantEngine {
             .into_iter()
             .map(|p| {
                 let id_str = p.id.to_string();
-                let vp = VectorPoint {
-                    id: p.id,
-                    vector: p.vector.and_then(|v| v.into_vec()).unwrap_or_default(),
-                    data: None,
-                    named: std::collections::BTreeMap::new(),
-                    payload: parse_payload(p.payload),
-                };
+                let dense = p.vector.and_then(|v| v.into_vec()).unwrap_or_default();
+                let mut vp = VectorPoint::new(p.id, dense);
+                if let Some(payload) = parse_payload(p.payload) {
+                    vp = vp.with_payload(payload);
+                }
                 (id_str, vp)
             })
             .collect();
@@ -1050,12 +1067,13 @@ impl RemoteVectorEngine for QdrantEngine {
         let points: Vec<VectorPoint> = scroll_result
             .points
             .into_iter()
-            .map(|p| VectorPoint {
-                id: p.id,
-                vector: p.vector.and_then(|v| v.into_vec()).unwrap_or_default(),
-                data: None,
-                named: std::collections::BTreeMap::new(),
-                payload: parse_payload(p.payload),
+            .map(|p| {
+                let dense = p.vector.and_then(|v| v.into_vec()).unwrap_or_default();
+                let mut vp = VectorPoint::new(p.id, dense);
+                if let Some(payload) = parse_payload(p.payload) {
+                    vp = vp.with_payload(payload);
+                }
+                vp
             })
             .collect();
 
@@ -1283,10 +1301,11 @@ mod tests {
 }
 
 fn point_vector_json(point: &VectorPoint) -> Value {
-    match &point.data {
+    match point.data() {
         Some(simvec::VectorData::Sparse { indices, values }) => serde_json::json!({
             "sparse": { "indices": indices, "values": values }
         }),
-        _ => serde_json::json!(point.vector),
+        Some(simvec::VectorData::Dense(vector)) => serde_json::json!(vector),
+        _ => serde_json::json!(Vec::<f32>::new()),
     }
 }

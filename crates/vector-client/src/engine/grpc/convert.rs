@@ -53,7 +53,7 @@ pub fn point_id_to_proto(id: &str) -> proto::PointId {
 pub fn point_struct_to_proto(point: &VectorPoint) -> proto::PointStruct {
     let id = point_id_to_proto(&point.id.to_string());
 
-    let vectors = match &point.data {
+    let vectors = match point.data() {
         Some(VectorData::Sparse { indices, values }) => proto::Vectors {
             vectors_options: Some(proto::vectors::VectorsOptions::Vectors(
                 proto::NamedVectors {
@@ -72,7 +72,7 @@ pub fn point_struct_to_proto(point: &VectorPoint) -> proto::PointStruct {
         },
         _ => proto::Vectors {
             vectors_options: Some(proto::vectors::VectorsOptions::Vector(proto::Vector {
-                data: point.vector.clone(),
+                data: point.vector().to_vec(),
                 indices: None,
                 vectors_count: None,
             })),
@@ -414,22 +414,36 @@ pub fn scored_point_from_proto(
     metric: Option<DistanceMetric>,
 ) -> SearchResult {
     let (id, payload, vector, data) = extract_point_core(&point.id, &point.payload, &point.vectors);
+    let mut vectors = std::collections::BTreeMap::new();
+    if let Some(data) = data.clone() {
+        vectors.insert(DEFAULT_VECTOR_NAME.to_string(), data);
+    } else if let Some(vector) = vector.clone() {
+        vectors.insert(DEFAULT_VECTOR_NAME.to_string(), VectorData::Dense(vector));
+    }
     SearchResult {
         id: id.into(),
         score: inbound_result_score(metric, point.score),
         payload,
         vector,
         data,
+        vectors,
     }
 }
 
 pub fn retrieved_point_from_proto(point: proto::RetrievedPoint) -> VectorPoint {
     let (id, payload, vector, data) = extract_point_core(&point.id, &point.payload, &point.vectors);
+    let mut vectors = std::collections::BTreeMap::new();
+    if let Some(data) = data {
+        vectors.insert(DEFAULT_VECTOR_NAME.to_string(), data);
+    } else {
+        vectors.insert(
+            DEFAULT_VECTOR_NAME.to_string(),
+            VectorData::Dense(vector.unwrap_or_default()),
+        );
+    }
     VectorPoint {
         id: id.into(),
-        vector: vector.unwrap_or_default(),
-        data,
-        named: std::collections::BTreeMap::new(),
+        vectors,
         payload,
     }
 }
@@ -473,7 +487,8 @@ pub fn search_query_to_proto(
         indexed_only: None,
     };
 
-    let (query_vector, sparse_indices, vector_name) = match &query.data {
+    let first_data = query.vectors.first().map(|target| &target.data);
+    let (query_vector, sparse_indices, vector_name) = match first_data {
         Some(VectorData::Sparse { indices, values }) => (
             values.clone(),
             Some(proto::SparseIndices {
@@ -481,7 +496,8 @@ pub fn search_query_to_proto(
             }),
             Some(SPARSE_VECTOR_NAME.to_string()),
         ),
-        _ => (query.vector.clone(), None, None),
+        Some(VectorData::Dense(vector)) => (vector.clone(), None, None),
+        _ => (Vec::new(), None, None),
     };
 
     Ok(proto::SearchPoints {
@@ -642,7 +658,10 @@ pub fn collection_info_from_proto(
         vector_size,
         distance,
         kind: VectorKind::Dense,
-        vectors: VectorsConfig::Single,
+        vectors: std::collections::BTreeMap::from([(
+            DEFAULT_VECTOR_NAME.to_string(),
+            VectorSpaceConfig::dense(vector_size, distance),
+        )]),
         multi_config: None,
         index,
         quantization_config: quantization_config_from_proto(
@@ -654,7 +673,10 @@ pub fn collection_info_from_proto(
         on_disk_payload: params.map(|p| p.on_disk_payload),
         shard_number: params.map(|p| p.shard_number as usize),
         // Qdrant has no live-point admission cap concept; None = no cap.
+        // Qdrant reports no byte quotas either.
         max_points: None,
+        soft_bytes: None,
+        max_bytes: None,
         vectors_on_disk,
         storage_hints,
     };
@@ -670,6 +692,9 @@ pub fn collection_info_from_proto(
         index: None,
         // The remote service does not report an index memory estimate.
         memory_bytes: 0,
+        quota_soft_bytes: None,
+        quota_hard_bytes: None,
+        quota_soft_exceeded: false,
     })
 }
 
