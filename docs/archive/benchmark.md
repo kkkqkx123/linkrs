@@ -36,7 +36,8 @@ Q3 约 182ms，Q4 约 46ms，Q5 约 3.1ms）；hnsw 在 `ulimit -n 65536` 下全
 
 storage_bench（criterion 中位数；括号内为上轮）：bulk_insert 1000/10000 约 152.9/127.9 Kelem/s（146/146）；
 indexed_bulk_load 1000/2000/5000/10000 约 18.8/17.0/13.2/9.0 Kelem/s（18.3→8.9，索引成本随规模显现）；
-edge_insert_density sparse 约 38.0（40.1，-5%）、dense 约 25.5 Kelem/s（28.7，-11%，待复核）；
+edge_insert_density sparse 约 38.0（40.1，-5%，复测证伪为噪声）、dense 轮次约 25.5 Kelem/s
+（28.7，-11%，已定位修复：单成员预检组恢复点查，修复后 28.42Kelem/s，见遗留项）；
 single 持久单边写 1.96ms/edge（1.94ms）；cursor 扫描约 1.46ms/1.63Melem/s，投影扫描约 1.30ms；
 顶点扫描约 1.64~1.71Melem/s（1.66~1.76）；point_lookup 2000 点 26.3µs（38.0Melem/s）、10000 点 135µs；
 churn delete_reinsert_10k 约 9.71 Kelem/s（9.7）；checkpoint 2000 行约 2.39、10000 行约 10.2 Kelem/s
@@ -223,13 +224,24 @@ deserialize_vertex 1.12µs（1.5µs），三档快约 16~26%（工具链改善�
    而非锚定（重要形状）快 4~7x；属 planner 取舍，不修（调分区门限是无界 cost-model 手术）。
    (d) edge_insert_density：复测 sparse 75.44ms/39.77Kelem/s（与上轮 40.1 持平，
    轮次 -5% 为噪声，结案）；dense 三轮一致 25.48/25.70/25.45Kelem/s，
-   相对上轮 28.7 为 -11%。环境解释已排除：上轮 storage_bench 同样跑在
-   load 8 争用下仍得 28.7，而本轮三次（负载各异，含 CCE 退出后的安静起点）
-   数字不动——争用只影响 sparse（随安静恢复），dense 不动。结论：dense 为
-   真实的 code/toolchain delta（单边 ~4µs 额外开销，fsync 主导的 single 写下不可见）。
-   嫌疑区：两轮之间新增的逐语句机制（write-scope/timestamp/latch）与宽行写入路径改动；
-   已排除门分片（ns 量级，算术上不够）与锁争用（单线程同慢）。根因需 profiling 或
-   bisect 定案（本机无 perf，git checkout 被禁），列为已知 open 项，不盲修。
+   相对上轮 28.7 为 -11%，已定位并修复（见下）。环境解释当时已排除：上轮
+   storage_bench 同样跑在 load 8 争用下仍得 28.7，而本轮三次（负载各异）
+   数字不动——争用只影响 sparse（随安静恢复），dense 不动。
+
+   dense 根因（perf profile 实锤，`perf record -g` + 调用图）：单边提交
+   `commit_staging_batch_with_sync` 下，轮间新增的 `prevalidate_sorted_out_leg`
+   对每批按 (src, ts) 分组做全量邻居扫描 + HashSet 建集再探查——单成员组
+   （即逐条插入）同样付出全扫描 + 哈希/rehash 代价（profile 占 ~5.5%），宽行随度数
+   增长呈 O(n²) 放大（dense 100 边/行 vs sparse 3 边/行，解释了为何只有 dense 中招）。
+   旧版单边走 `has_edge` 点查。
+   修复：在 `prevalidate_sorted_out_leg` / `prevalidate_sorted_in_leg` 中为单成员组
+   恢复点查（`edge_id_of`）+ 早退占用扫描，多成员组保留批量扫描（摊薄意图不变）；
+   语义与旧逐条路径完全一致（Single 占用优先、后存在性；同错同文）。
+   验证：dense 3.89s→3.52s/28.42Kelem/s（恢复至上轮 28.7 的 1% 内），sparse 持平；
+   276 个 edge_table 单测 + 新增 2 个单成员去重/占用单测全过。
+   附带观察（profile）：`used_memory_size` 全量 walk（backpressure + maintenance 检查
+   合计 ~6%）、timestamp 分配+提交 ~1.8%、admission 检查 ~1.5%——均为逐语句成本，
+   属重构引入的固定开销量级，未达修的阈值，记录备查。
    crash：复测 clean 190.74ms→安静起点 128.37ms（轮次 261ms，上轮安静窗口 109.6ms）、
    tail 1522→1317→1220ms（上轮 1143ms），随安静单调趋近上轮——环境梯度确凿，
    定为 HDD 争用，不作回归处理；最终数字待完全安静窗口一次确认即可。

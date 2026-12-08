@@ -319,6 +319,33 @@ impl EdgeStore {
             groups.entry((ins.src, ins.create_ts)).or_default().push(index);
         }
         for ((src, ts), members) in &groups {
+            // A lone member needs no shared scan: probe the point index
+            // directly and stop the occupancy walk at the first live
+            // neighbor. The batched scan below only pays off when one
+            // physical row serves several inserts.
+            if members.len() == 1 {
+                let ins = &inserts[members[0]];
+                if single_out {
+                    let mut occupied = false;
+                    self.out_csr.visit_physical(*src, |nbr| {
+                        if self.is_visible(nbr.edge_id, *ts) {
+                            occupied = true;
+                            return false;
+                        }
+                        true
+                    });
+                    if occupied {
+                        return Err(Self::single_out_conflict(*src));
+                    }
+                }
+                if self
+                    .edge_id_of(ins.src, ins.dst, ins.rank, ins.create_ts)
+                    .is_some()
+                {
+                    return Err(Self::duplicate_edge(ins.src, ins.dst, ins.rank));
+                }
+                continue;
+            }
             let mut live: HashSet<(u32, i64)> = HashSet::new();
             self.out_csr.visit_physical(*src, |nbr| {
                 if self.is_visible(nbr.edge_id, *ts) {
@@ -358,6 +385,32 @@ impl EdgeStore {
             groups.entry((ins.dst, ins.create_ts)).or_default().push(index);
         }
         for ((dst, ts), members) in &groups {
+            // Lone member: point probe and early-exit occupancy walk, same
+            // as the out leg. Multi-member groups keep the shared scan.
+            if members.len() == 1 {
+                let ins = &inserts[members[0]];
+                if single_in {
+                    let mut occupied = false;
+                    self.in_csr.visit_physical(*dst, |nbr| {
+                        if self.is_visible(nbr.edge_id, *ts) {
+                            occupied = true;
+                            return false;
+                        }
+                        true
+                    });
+                    if occupied {
+                        return Err(Self::single_in_conflict(*dst));
+                    }
+                }
+                if check_existence
+                    && self
+                        .edge_id_of(ins.src, ins.dst, ins.rank, ins.create_ts)
+                        .is_some()
+                {
+                    return Err(Self::duplicate_edge(ins.src, ins.dst, ins.rank));
+                }
+                continue;
+            }
             let mut live: HashSet<(u32, i64)> = HashSet::new();
             self.in_csr.visit_physical(*dst, |nbr| {
                 if self.is_visible(nbr.edge_id, *ts) {

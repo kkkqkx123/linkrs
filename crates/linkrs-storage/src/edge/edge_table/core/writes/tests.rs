@@ -64,6 +64,64 @@ fn committed_batch_replays_whole_after_crash() {
     assert_eq!(recovered.out_edges(0, 200).len(), 8);
 }
 
+/// Single-member groups must reject duplicates through the point probe,
+/// not the shared full-row scan: one staged insert duplicating a committed
+/// edge fails the batch with `edge_already_exists`.
+#[test]
+fn single_insert_duplicate_key_rejected_by_point_probe() {
+    let mut table = batch_table();
+    table
+        .insert_edge(0, 1, 0, &[("weight".into(), Value::Double(1.0))], 100)
+        .unwrap();
+    let mut batch = EdgeStagingBatch::new();
+    batch.stage_insert(0, 1, 0, &[], 100);
+    let error = table
+        .commit_staging_batch(batch)
+        .expect_err("duplicate single insert must fail");
+    assert!(
+        error.to_string().contains("edge_already_exists"),
+        "unexpected error: {error}"
+    );
+    assert!(table.has_edge(0, 1, 0, 200));
+}
+
+/// Single-member group under the Single out-edge strategy: a second live
+/// edge from the same source fails with the occupancy conflict.
+#[test]
+fn single_insert_single_out_occupancy_rejected() {
+    let schema = EdgeSchema {
+        label_id: 0,
+        label_name: "knows".into(),
+        src_label: 0,
+        dst_label: 0,
+        properties: vec![StoragePropertyDef {
+            name: "weight".into(),
+            data_type: DataType::Double,
+            nullable: false,
+            default_value: Some(Value::Double(0.0)),
+        }],
+        oe_strategy: EdgeStrategy::Single,
+        ie_strategy: EdgeStrategy::Multiple,
+        schema_version: 1,
+        record_form: RecordForm::default(),
+    };
+    let mut table = EdgeStore::with_config(schema, EdgeTableConfig::default()).unwrap();
+    table
+        .insert_edge(0, 1, 0, &[("weight".into(), Value::Double(1.0))], 100)
+        .unwrap();
+    let mut batch = EdgeStagingBatch::new();
+    batch.stage_insert(0, 2, 0, &[], 100);
+    let error = table
+        .commit_staging_batch(batch)
+        .expect_err("second live out-edge must fail");
+    assert!(
+        error.to_string().contains("Single"),
+        "unexpected error: {error}"
+    );
+    assert!(table.has_edge(0, 1, 0, 200));
+    assert!(!table.has_edge(0, 2, 0, 200));
+}
+
 #[test]
 fn failed_batch_leaves_no_visible_residue() {
     let dir = tempfile::tempdir().expect("temporary edge table directory");
