@@ -551,6 +551,7 @@ fn expand_all_registers_col_names() {
             input_var: Some("a".to_string()),
             path_semantic: None,
             dst_tag: None,
+            src_tag: None,
             deps: vec![],
             output_var: None,
             col_names: vec!["e".to_string()],

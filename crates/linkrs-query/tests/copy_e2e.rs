@@ -97,7 +97,7 @@ fn test_copy_explain() {
 #[test]
 fn test_copy_no_header() {
     let mut tmp = tempfile::NamedTempFile::new().unwrap();
-    // No header, columns: vid,name,age order matches tag properties order
+    // No header, columns: vid followed by tag properties in schema order (id, name, age)
     writeln!(tmp, "10,10,Frank,40").unwrap();
     writeln!(tmp, "11,11,Grace,31").unwrap();
     let path = tmp.path().to_str().unwrap().to_string();

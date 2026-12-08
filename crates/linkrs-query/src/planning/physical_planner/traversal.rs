@@ -19,6 +19,9 @@ pub(super) fn convert_expand(
     if let Some(tag) = n.dst_tag {
         node.set_dst_tag(tag);
     }
+    if let Some(tag) = n.src_tag {
+        node.set_src_tag(tag);
+    }
     for dep in deps {
         node.add_input(dep);
     }
@@ -68,6 +71,9 @@ pub(super) fn convert_expand_all(
     }
     if let Some(tag) = n.dst_tag {
         node.set_dst_tag(tag);
+    }
+    if let Some(tag) = n.src_tag {
+        node.set_src_tag(tag);
     }
     for dep in deps {
         node.add_input(dep);

@@ -20,6 +20,7 @@ pub(super) fn handle(
         storage,
         space_name,
         dst_tag,
+        src_tag,
         edge_types,
         direction,
         filter_expr,
@@ -32,6 +33,7 @@ pub(super) fn handle(
     let storage = &*storage;
     let space_name = &*space_name;
     let dst_tag = &*dst_tag;
+    let src_tag = &*src_tag;
     let edge_types = &*edge_types;
     let direction = *direction;
     let filter_expr = &*filter_expr;
@@ -43,6 +45,7 @@ pub(super) fn handle(
     let mut ctx = ExpandCtx {
         space_name,
         dst_tag,
+        src_tag,
         edge_types,
         direction,
         filter_expr,
@@ -128,6 +131,7 @@ pub(super) fn handle_all(
         storage,
         space_name,
         dst_tag,
+        src_tag,
         edge_types,
         direction,
         filter_expr,
@@ -155,6 +159,7 @@ pub(super) fn handle_all(
     let storage = &*storage;
     let space_name = &*space_name;
     let dst_tag = &*dst_tag;
+    let src_tag = &*src_tag;
     let edge_types = &*edge_types;
     let direction = *direction;
     let filter_expr = &*filter_expr;
@@ -194,6 +199,7 @@ pub(super) fn handle_all(
     let mut ctx = ExpandCtx {
         space_name,
         dst_tag,
+        src_tag,
         edge_types,
         direction,
         filter_expr,

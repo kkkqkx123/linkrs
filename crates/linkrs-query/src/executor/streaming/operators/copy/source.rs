@@ -63,11 +63,13 @@ impl CsvSource {
             let Some(record) = self.next_record()? else {
                 break;
             };
-            if record.len() != mapping.expected_width {
-                *skipped += 1;
-                continue;
+            let cells: Vec<String> = record.iter().map(|s| s.to_string()).collect();
+            match mapping.normalize_record(cells) {
+                Some(normalized) => out.push(normalized),
+                None => {
+                    *skipped += 1;
+                }
             }
-            out.push(record.iter().map(|s| s.to_string()).collect());
         }
         Ok(out)
     }
@@ -241,11 +243,12 @@ impl MergedCsvSource {
                 while out.len() < batch_size && *pos < rows.len() {
                     let row = &rows[*pos];
                     *pos += 1;
-                    if row.len() != mapping.expected_width {
-                        *skipped += 1;
-                        continue;
+                    match mapping.normalize_record(row.clone()) {
+                        Some(normalized) => out.push(normalized),
+                        None => {
+                            *skipped += 1;
+                        }
                     }
-                    out.push(row.clone());
                 }
                 Ok(out)
             }

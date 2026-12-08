@@ -91,6 +91,17 @@ pub fn plan_path_pattern(
                         } else {
                             (None, Vec::new())
                         };
+                        // The preceding node element carries the source
+                        // pattern labels for bare-id seed resolution.
+                        let src_labels = if i > 0 {
+                            if let PathElement::Node(prev_node) = elements[i - 1] {
+                                prev_node.labels.clone()
+                            } else {
+                                Vec::new()
+                            }
+                        } else {
+                            Vec::new()
+                        };
 
                         let edge_plan = plan_pattern_edge_with_input(
                             edge,
@@ -98,6 +109,7 @@ pub fn plan_path_pattern(
                             input_alias,
                             dst_var,
                             &dst_labels,
+                            &src_labels,
                             ctx.expr_context,
                             ctx.optional,
                         )?;

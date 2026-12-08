@@ -14,6 +14,9 @@ pub enum GraphSpec {
         filter_expr: Option<Expression>,
         col_names: Vec<String>,
         dst_tag: String,
+        /// Source pattern label for bare-id seed resolution. Empty means
+        /// derive the seed domain from the edge schemas as before.
+        src_tag: String,
     },
     ExpandAll {
         edge_types: Vec<String>,
@@ -38,6 +41,9 @@ pub enum GraphSpec {
         lightweight_source: bool,
         path_semantic: Option<PathSemantic>,
         dst_tag: String,
+        /// Source pattern label for bare-id seed resolution. Empty means
+        /// derive the seed domain from the edge schemas as before.
+        src_tag: String,
         /// Demanded edge properties (`None` means whole edge, empty means
         /// topology only). Drives storage projection pushdown.
         edge_required_props: Option<Vec<String>>,

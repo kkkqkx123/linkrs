@@ -296,12 +296,13 @@ pub(super) fn expand_on_chunk(
     }
 
     // Rowless identity seeds carry only `VertexId`: rebuild full seeds from
-    // the hop edge schemas before the row walk. A unique seed-side label
-    // batch-reads vertices; ambiguous or unresolvable domains error instead
-    // of guessing a label. Missing seeds walk nothing.
+    // the hop edge schemas before the row walk. A plan-provided source
+    // label wins; otherwise a unique seed-side schema label batch-reads
+    // vertices. Ambiguous or unresolvable domains error instead of guessing
+    // a label. Missing seeds walk nothing.
     if seed_vertices.iter().any(|v| v.is_none()) && !seed_vids.is_empty() {
         let seed_tag = crate::executor::traversal::graph_reader::resolve_seed_tag(
-            reader, space_name, edge_types, direction, "",
+            reader, space_name, edge_types, direction, ctx.src_tag,
         )?;
         let mut bare_ids: Vec<VertexId> = Vec::new();
         let mut bare_pos: Vec<usize> = Vec::new();
@@ -351,17 +352,24 @@ pub(super) fn expand_on_chunk(
         }
     }
 
-    // Literal seeds carry no label: resolve them in the seed domain
-    // determined by the edge schemas. Seeds missing from that domain walk
-    // nothing; ambiguous domains error instead of guessing a label.
+    // Literal seeds carry no label: resolve them in the seed domain. The
+    // plan-provided source label wins (it names the seed domain); the
+    // destination label is kept only as a fallback for specs built without
+    // a source label. Seeds missing from that domain walk nothing;
+    // ambiguous domains error instead of guessing a label.
     if seed_vids.is_empty() && !src_vids.is_empty() {
+        let scope_override = if ctx.src_tag.is_empty() {
+            ctx.dst_tag
+        } else {
+            ctx.src_tag
+        };
         let scope_tag = if src_vids.iter().any(|v| !matches!(v, Value::Vertex(_))) {
             Some(crate::executor::traversal::graph_reader::resolve_seed_tag(
                 reader,
                 space_name,
                 edge_types,
                 direction,
-                ctx.dst_tag,
+                scope_override,
             )?)
         } else {
             None

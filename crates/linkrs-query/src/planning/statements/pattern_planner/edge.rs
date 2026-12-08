@@ -108,6 +108,7 @@ pub fn plan_pattern_edge(
         vec![edge_var.clone()],
         path_semantic,
         None,
+        None,
         step_limit,
         step_limits,
         optional,
@@ -174,6 +175,7 @@ pub fn plan_pattern_edge_with_input(
     input_var: &str,
     dst_var: Option<&str>,
     dst_labels: &[String],
+    src_labels: &[String],
     expr_context: &Option<Arc<ExpressionAnalysisContext>>,
     optional: bool,
 ) -> Result<SubPlan, PlannerError> {
@@ -202,6 +204,12 @@ pub fn plan_pattern_edge_with_input(
     let path_semantic = apply_edge_range(&mut expand_node, edge);
     let dst_tag = neighbor_tag(dst_labels)?;
     expand_node.set_dst_tag(dst_tag.clone());
+    // The source pattern label seeds bare-id resolution when the input
+    // scan emits identity rows and the edge schemas are untyped.
+    let src_tag = neighbor_tag(src_labels)?;
+    if !src_tag.is_empty() {
+        expand_node.set_src_tag(src_tag.clone());
+    }
 
     expand_node.set_input_var(input_var.to_string());
 
@@ -229,6 +237,11 @@ pub fn plan_pattern_edge_with_input(
         vec![src_col_name, edge_col_name, dst_col_name],
         path_semantic,
         Some(dst_tag),
+        if src_tag.is_empty() {
+            None
+        } else {
+            Some(src_tag)
+        },
         step_limit,
         step_limits,
         optional,

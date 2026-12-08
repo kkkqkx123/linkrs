@@ -502,9 +502,53 @@ pub(crate) struct ColumnMapping {
     /// Record index of the destination vertex id (edge imports).
     dst_index: usize,
     /// `(record index, property name)` for every property column, in order.
+    /// This is the full interpretation: every schema property (including
+    /// `id`) consumes its own column, mirroring the header branch.
     property_indices: Vec<(usize, String)>,
-    /// Field count a well-formed record must have.
+    /// Field count a well-formed full-form record must have.
     pub(crate) expected_width: usize,
+    /// Compact NO HEADER vertex layout, present only when the schema
+    /// declares `id`: the `id` column may be omitted (it aliases the key).
+    /// Compact records are expanded to the full width at ingestion by
+    /// duplicating the key cell into the `id` position, so downstream only
+    /// ever sees the full interpretation and both spellings store the
+    /// same vertex shape.
+    compact_alias: Option<CompactAlias>,
+}
+
+/// Compact NO HEADER vertex spelling: field count and `id` position.
+#[derive(Debug, Clone)]
+pub(crate) struct CompactAlias {
+    expected_width: usize,
+    id_pos: usize,
+}
+
+impl ColumnMapping {
+    /// Normalize a record to the full interpretation: compact records gain
+    /// the key cell duplicated at the `id` position; full records pass
+    /// through untouched. Returns `None` for widths no spelling accepts.
+    pub(crate) fn normalize_record(&self, record: Vec<String>) -> Option<Vec<String>> {
+        if record.len() == self.expected_width {
+            return Some(record);
+        }
+        let alias = self.compact_alias.as_ref()?;
+        if record.len() != alias.expected_width {
+            return None;
+        }
+        let vid_cell = record.get(self.vid_index)?.clone();
+        let mut full = Vec::with_capacity(self.expected_width);
+        let mut src = record.into_iter();
+        for pos in 0..self.expected_width {
+            if pos == alias.id_pos {
+                full.push(vid_cell.clone());
+            } else if let Some(cell) = src.next() {
+                full.push(cell);
+            } else {
+                return None;
+            }
+        }
+        Some(full)
+    }
 }
 
 /// Resolve the column mapping for one import.
@@ -521,10 +565,12 @@ fn build_column_mapping(
     layout: KeyLayout,
 ) -> Result<ColumnMapping, QueryError> {
     if !has_header {
-        // Positional layout: key column(s) first, then properties in schema order.
-        // The mandatory `id` property aliases the vertex key itself (mirroring
-        // the header branch, where the vid column is excluded from properties),
-        // so a key-only schema consumes no extra column.
+        // Positional layout: key column(s) first, then every property in
+        // schema order (the full interpretation, mirroring the header
+        // branch). Vertex imports whose schema declares `id` additionally
+        // accept the compact spelling that omits the `id` column; those
+        // records are expanded at ingestion (key duplicated into `id`), so
+        // both spellings store the same vertex shape.
         let schema_props = schema_props.ok_or_else(|| {
             QueryError::execution(
                 "COPY FROM without HEADER requires the target tag / edge type to \
@@ -539,19 +585,28 @@ fn build_column_mapping(
         let mut property_indices: Vec<(usize, String)> =
             Vec::with_capacity(schema_props.len());
         let mut next_index = key_count;
+        let mut id_pos = None;
         for name in schema_props {
             if layout == KeyLayout::Vertex && name.eq_ignore_ascii_case("id") {
-                continue;
+                id_pos = Some(next_index);
             }
             property_indices.push((next_index, name.clone()));
             next_index += 1;
         }
+        let compact_alias = match (layout, id_pos) {
+            (KeyLayout::Vertex, Some(pos)) => Some(CompactAlias {
+                expected_width: next_index - 1,
+                id_pos: pos,
+            }),
+            _ => None,
+        };
         return Ok(ColumnMapping {
             vid_index: 0,
             src_index: 0,
             dst_index: 1,
             property_indices,
             expected_width: next_index,
+            compact_alias,
         });
     }
 
@@ -575,6 +630,7 @@ fn build_column_mapping(
                 dst_index: vid_index,
                 property_indices,
                 expected_width: headers.len(),
+                compact_alias: None,
             })
         }
         KeyLayout::Edge => {
@@ -619,6 +675,7 @@ fn build_column_mapping(
                 dst_index,
                 property_indices,
                 expected_width: headers.len(),
+                compact_alias: None,
             })
         }
     }
@@ -740,8 +797,57 @@ mod tests {
         let m =
             build_column_mapping(&[], false, Some(&schema), KeyLayout::Vertex).expect("mapping");
         assert_eq!(m.vid_index, 0);
-        assert_eq!(m.property_indices, Vec::new());
-        assert_eq!(m.expected_width, 1);
+        assert_eq!(
+            m.property_indices,
+            vec![(1, "id".to_string())]
+        );
+        assert_eq!(m.expected_width, 2);
+        let alias = m.compact_alias.expect("key-only schema keeps compact form");
+        assert_eq!(alias.expected_width, 1);
+        assert_eq!(alias.id_pos, 1);
+    }
+
+    #[test]
+    fn positional_layout_with_id_accepts_both_spellings() {
+        let schema = vec!["id".to_string(), "name".to_string(), "age".to_string()];
+        let m =
+            build_column_mapping(&[], false, Some(&schema), KeyLayout::Vertex).expect("mapping");
+        assert_eq!(m.expected_width, 4);
+        // Full spelling passes through untouched.
+        let full = vec!["10", "10", "Frank", "40"]
+            .into_iter()
+            .map(str::to_string)
+            .collect::<Vec<_>>();
+        assert_eq!(m.normalize_record(full.clone()), Some(full));
+        // Compact spelling gains the key duplicated at the `id` position.
+        let compact = vec!["10", "Frank", "40"]
+            .into_iter()
+            .map(str::to_string)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            m.normalize_record(compact),
+            Some(
+                vec!["10", "10", "Frank", "40"]
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect::<Vec<_>>()
+            )
+        );
+        // Any other width is rejected.
+        let bad = vec!["10", "Frank"]
+            .into_iter()
+            .map(str::to_string)
+            .collect::<Vec<_>>();
+        assert_eq!(m.normalize_record(bad), None);
+    }
+
+    #[test]
+    fn positional_layout_without_id_has_no_compact_form() {
+        let schema = vec!["name".to_string(), "age".to_string()];
+        let m =
+            build_column_mapping(&[], false, Some(&schema), KeyLayout::Vertex).expect("mapping");
+        assert_eq!(m.expected_width, 3);
+        assert!(m.compact_alias.is_none());
     }
 
     #[test]

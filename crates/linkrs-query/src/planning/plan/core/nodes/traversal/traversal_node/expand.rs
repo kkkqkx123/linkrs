@@ -14,6 +14,10 @@ define_plan_node! {
         filter: Option<ContextualExpression>,
         filter_serializable: Option<Box<SerializableExpression>>,
         dst_tag: Option<String>,
+        // Source pattern label. Feeds bare-id seed resolution when the input
+        // scan emits identity rows and the edge schemas are untyped; None
+        // means derive the seed domain from the edge schemas as before.
+        src_tag: Option<String>,
     }
     enum: Expand
     input: MultipleInputNode
@@ -31,10 +35,19 @@ impl ExpandNode {
             filter: None,
             filter_serializable: None,
             dst_tag: None,
+            src_tag: None,
             output_var: None,
             col_names: Vec::new(),
             column_types: vec![],
         }
+    }
+
+    pub fn src_tag(&self) -> Option<&str> {
+        self.src_tag.as_deref()
+    }
+
+    pub fn set_src_tag(&mut self, tag: String) {
+        self.src_tag = Some(tag);
     }
 
     pub fn dst_tag(&self) -> Option<&str> {

@@ -138,6 +138,7 @@ impl Planner for GoPlanner {
             input_var: None,
             path_semantic: None,
             dst_tag: None,
+            src_tag: None,
             output_var: None,
             col_names,
             column_types: vec![],

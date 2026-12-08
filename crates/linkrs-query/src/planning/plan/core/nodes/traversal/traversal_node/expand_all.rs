@@ -143,6 +143,10 @@ pub struct ExpandAllNode {
     /// from `EdgePattern::path_semantic` through the logical node.
     path_semantic: Option<crate::parser::ast::pattern::PathSemantic>,
     dst_tag: Option<String>,
+    // Source pattern label. Feeds bare-id seed resolution when the input
+    // scan emits identity rows and the edge schemas are untyped; None
+    // means derive the seed domain from the edge schemas as before.
+    src_tag: Option<String>,
     /// Columnar expand annotation: edge property demand (`None` means the
     /// whole edge value is needed, `Some(vec)` lists the demanded property
     /// names with empty meaning topology only). Annotated by `ExpandPushdown`.
@@ -188,11 +192,20 @@ impl ExpandAllNode {
             lightweight_source: false,
             path_semantic: None,
             dst_tag: None,
+            src_tag: None,
             edge_required_props: None,
             dst_required_props: None,
             closed_loop: false,
             skip_rows: false,
         }
+    }
+
+    pub fn src_tag(&self) -> Option<&str> {
+        self.src_tag.as_deref()
+    }
+
+    pub fn set_src_tag(&mut self, tag: String) {
+        self.src_tag = Some(tag);
     }
 
     pub fn dst_tag(&self) -> Option<&str> {

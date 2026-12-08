@@ -325,20 +325,27 @@ fn plan_type_sizes_stay_stack_friendly() {
     // catches *new* growth beyond these values. Follow-up: box the largest
     // `PlanNodeEnum` variant payload and pass `SubPlan`/`ExecutionPlan` by
     // `&mut` to restore a safety margin.
+    // Recalibrated again for the traversal seed-domain fix: `Expand` and
+    // `ExpandAll` (plus their logical mirrors) each carry one
+    // `Option<String>` source-pattern label (+24 B on the largest variant),
+    // restoring bare-id seed resolution for untyped edge schemas.
+    // `SubPlan` embeds both the physical node and its logical mirror, so
+    // it grows by twice that (+48 B).
     assert!(
-        std::mem::size_of::<PlanNodeEnum>() <= 400,
-        "PlanNodeEnum grew past 400 bytes; box the new large variant/field"
+        std::mem::size_of::<PlanNodeEnum>() <= 424,
+        "PlanNodeEnum grew past 424 bytes; box the new large variant/field"
     );
     assert!(
-        std::mem::size_of::<crate::planning::plan::logical::LogicalNodeEnum>() <= 448,
-        "LogicalNodeEnum grew past 448 bytes; box the new large variant/field"
+        std::mem::size_of::<crate::planning::plan::logical::LogicalNodeEnum>() <= 424,
+        "LogicalNodeEnum grew past 424 bytes; box the new large variant/field"
     );
     assert!(
-        std::mem::size_of::<crate::planning::plan::SubPlan>() <= 1232,
-        "SubPlan grew past 1232 bytes; pass by &mut instead of by value"
+        std::mem::size_of::<crate::planning::plan::SubPlan>() <= 1280,
+        "SubPlan grew past 1280 bytes; pass by &mut instead of by value"
     );
     assert!(
         std::mem::size_of::<crate::planning::plan::ExecutionPlan>() <= 1216,
         "ExecutionPlan grew past 1216 bytes; pass by &mut instead of by value"
     );
 }
+

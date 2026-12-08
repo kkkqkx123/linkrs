@@ -16,6 +16,7 @@ define_logical_plan_node! {
         step_limit: Option<u32>,
         filter: Option<ContextualExpression>,
         dst_tag: Option<String>,
+        src_tag: Option<String>,
     }
     enum: Expand
     input: MultipleInputNode
@@ -39,6 +40,7 @@ define_logical_plan_node! {
         input_var: Option<String>,
         path_semantic: Option<crate::parser::ast::pattern::PathSemantic>,
         dst_tag: Option<String>,
+        src_tag: Option<String>,
     }
     enum: ExpandAll
     input: MultipleInputNode

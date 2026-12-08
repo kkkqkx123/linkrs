@@ -31,6 +31,9 @@ mod traverse;
 pub(super) struct ExpandCtx<'a> {
     pub(super) space_name: &'a str,
     pub(super) dst_tag: &'a str,
+    /// Source pattern label for bare-id seed resolution. Empty means
+    /// derive the seed domain from the edge schemas as before.
+    pub(super) src_tag: &'a str,
     pub(super) edge_types: &'a [String],
     pub(super) direction: EdgeDirection,
     pub(super) filter_expr: &'a Option<Expression>,
@@ -99,6 +102,7 @@ pub enum GraphOperatorKind {
         storage: Option<Arc<RwLock<dyn QueryStorage>>>,
         space_name: String,
         dst_tag: String,
+        src_tag: String,
         edge_types: Vec<String>,
         direction: EdgeDirection,
         filter_expr: Option<Expression>,
@@ -107,6 +111,7 @@ pub enum GraphOperatorKind {
         storage: Option<Arc<RwLock<dyn QueryStorage>>>,
         space_name: String,
         dst_tag: String,
+        src_tag: String,
         edge_types: Vec<String>,
         direction: EdgeDirection,
         filter_expr: Option<Expression>,
@@ -249,11 +254,13 @@ impl GraphOperator {
                 direction,
                 filter_expr,
                 dst_tag,
+                src_tag,
                 ..
             } => GraphOperatorKind::Expand {
                 storage: storage.clone(),
                 space_name: space_name.clone(),
                 dst_tag: dst_tag.clone(),
+                src_tag: src_tag.clone(),
                 edge_types: edge_types.clone(),
                 direction: *direction,
                 filter_expr: filter_expr.clone(),
@@ -271,6 +278,7 @@ impl GraphOperator {
                 lightweight_source,
                 path_semantic,
                 dst_tag,
+                src_tag,
                 edge_required_props,
                 dst_required_props,
                 packed_key_name,
@@ -282,6 +290,7 @@ impl GraphOperator {
                 storage: storage.clone(),
                 space_name: space_name.clone(),
                 dst_tag: dst_tag.clone(),
+                src_tag: src_tag.clone(),
                 edge_types: edge_types.clone(),
                 direction: *direction,
                 filter_expr: filter_expr.clone(),

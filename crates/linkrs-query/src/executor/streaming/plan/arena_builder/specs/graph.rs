@@ -785,6 +785,7 @@ pub(in crate::executor::streaming::plan::arena_builder) fn build_expand_spec(
         filter_expr: node.filter().map(contextual_to_expression).transpose()?,
         col_names: node.col_names().to_vec(),
         dst_tag: node.dst_tag().unwrap_or_default().to_string(),
+        src_tag: node.src_tag().unwrap_or_default().to_string(),
     })
 }
 
@@ -818,6 +819,7 @@ pub(in crate::executor::streaming::plan::arena_builder) fn build_expand_all_spec
         lightweight_source: node.lightweight_source(),
         path_semantic: node.path_semantic(),
         dst_tag: node.dst_tag().unwrap_or_default().to_string(),
+        src_tag: node.src_tag().unwrap_or_default().to_string(),
         edge_required_props: node.edge_required_props().map(<[String]>::to_vec),
         dst_required_props: node.dst_required_props().map(<[String]>::to_vec),
         packed_key_name,

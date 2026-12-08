@@ -1211,6 +1211,7 @@ mod tests {
             lightweight_source: false,
             path_semantic: None,
             dst_tag: "Node".to_string(),
+            src_tag: String::new(),
             edge_required_props: edge_props,
             dst_required_props: dst_props,
             packed_key_name: None,
