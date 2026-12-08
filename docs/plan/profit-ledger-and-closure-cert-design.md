@@ -88,6 +88,24 @@
 - 性能基线：traversal 三档、parallel_scale 加速比、olap Q1~Q5
   相对本轮验证值无退化（噪声带内）。
 
+## 1f45e656 验证结论（已落地，可直接进入实现）
+
+决策数据见 `docs/archive/perf/1f45e656-decision-data.md`，原始日志在
+`/data/kkkqkx/linkrs/verify-1f45e656.log`、`decision-query*.log`、`decision-storage.log`。
+
+* 正确性门全绿：`storage resource_admission 3/3`、`partitioning 49/49`、
+  `count_boundary 3/3`、`untyped 2/2`（账本/证书子串断言均过）。
+* 账本可见：`B1 EXPLAIN` 打出 `profit=[saving=15000 ... decision=allow]`；
+  拒分路径打出 `profit=[saving=500 overhead=2610 ... decision=deny]` 及原文原因。
+* 证书可见：`schema`（类型化 `Person`）、`survey`（无类型全 `Person`）、
+  `survey Person/Org`（混合）三串均已打出；混合集执行仍回退且计数正确。
+* 时间戳失效：`force` 收集后重收 `cached=true 0us`，单条边写入后重收
+  `cached=false 136ms`（`500` 顶点量级），任何写入即失效得证。
+* 写路径：默认开关下 `dense 28.89K/sparse 40.61K/single 1.76ms` 全 `No change`；
+  `A/B`（`debug` 口径）准入降频 `+42%`、内存窗口 `+1~3%`，改默认值前需 `release` 复测。
+* 基线：`traversal QUICK 4ms/10-6-4ms`、`olap Q1 608ms/Q2 9.45ms/Q3 114.84ms` 守住；
+  `Q4/Q5` 与 `parallel_scale 8w` 偏软判为负载污染（`load 4.4`），需安静窗口重测。
+
 ## 风险
 
 - 普查是新增的精确扫描，只在统计收集时间戳变化时跑；

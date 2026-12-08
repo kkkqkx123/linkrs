@@ -43,6 +43,18 @@ untyped schema 下模式标签只约束查询、不约束数据，凭计划证�
 * 构造混合标签数据集：必须走回退路径且计数正确（正确性优先于速度的铁证）。
 * olap Q1~Q5 全绿；证书失效路径单测（写入后证书即失效）。
 
+## 1f45e656 证书结论（普查/回退/失效三件套已齐，直接接门）
+
+详见 `docs/archive/perf/1f45e656-decision-data.md` 证书一节，原文照录。
+
+* 类型化 `2` 跳：`via=schema`，无 `count_fallback`，`advance 19.5ms`（快路径候选）。
+* 无类型 `2` 跳：`via=survey`，恒见 `storage schema proof failed`，
+  `advance 240ms/wait 240ms`（放行+回退两头付费，`Q1 608ms` 微缩复现）。
+* 混合标签：`src={Person} dst={Org} via=survey`，仍回退——普查不误判闭环。
+* 失效：单条边写入后重收 `cached=false 136ms`，任何写入即失效。
+* 接门顺序：小前沿经济门已能拒分，大前沿放行后仍会回退，
+  经济门补不上证明缺口，证书必须接门。
+
 ## 风险
 
 证书是新增的正确性关键件：失效逻辑漏一种写入路径即全局错数。

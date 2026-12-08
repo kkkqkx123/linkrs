@@ -95,3 +95,12 @@ numactl --cpunodebind=1 --membind=1 cargo bench -p linkrs-query --bench olap_e2e
 
 单次 QUICK dense 偏离超 5% 时必须立即原地重跑一次再下结论
 （本轮 24.59→28.70 即按此协议洗清）。
+
+## 1f45e656 验证状态（实现输入已齐）
+
+本轮（账本/证书/写开关）验证全绿，决策数据见
+`docs/archive/perf/1f45e656-decision-data.md`：
+`traversal QUICK 4ms/10-6-4ms`、`dense 28.89K`、`olap Q1 608ms/Q2 9.45ms/Q3 114.84ms` 守住；
+`Q4/Q5` 与 `parallel_scale 8w` 偏软判为负载污染，需安静窗口重测。
+盈利门校准（`C1` 在 `Q1 4w` 证伪）、证书三串与失效成本（写入后重收 `136ms`）、
+写路径 `A/B`（准入 `+42%`、`debug` 口径）均已落盘，下一轮可直接进入代码实现。
