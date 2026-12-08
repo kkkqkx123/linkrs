@@ -218,6 +218,14 @@ fn untyped_schema_two_hop_count_matches_brute_force() {
         "partitioned run must not fall back, got:\n{plan}"
     );
     assert!(
+        plan.contains("profit=[") && plan.contains("decision=allow"),
+        "allow path must carry the profitability ledger, got:\n{plan}"
+    );
+    assert!(
+        plan.contains("closure-cert=[Knows:"),
+        "count-frontier allow path must show the endpoint census, got:\n{plan}"
+    );
+    assert!(
         active_workers(&plan) >= 2,
         "partitioned run must engage at least 2 workers, got:\n{plan}"
     );

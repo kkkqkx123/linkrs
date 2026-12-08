@@ -26,11 +26,51 @@ pub enum SkewnessLevel {
     Severe,
 }
 
+/// Exact endpoint-label census for one edge type.
+///
+/// Records which vertex labels actually appear on each end of the stored
+/// edges. A schema-proven census comes straight from the edge type's
+/// endpoint labels without touching data; a surveyed census is an exact
+/// full scan (never sampled: sampling cannot prove closure). `None` on the
+/// owning statistics means unknown (not surveyed), which behaves exactly
+/// like no census and never enables a fast path.
+#[derive(Debug, Clone, Default)]
+pub struct EdgeEndpointCensus {
+    /// Sorted distinct labels observed on the source end.
+    pub src_tags: Vec<String>,
+    /// Sorted distinct labels observed on the destination end.
+    pub dst_tags: Vec<String>,
+    /// True when both labels come from the schema (no data scan). False
+    /// means an exact data survey produced the sets.
+    pub schema_proven: bool,
+}
+
+impl EdgeEndpointCensus {
+    /// One-line rendering for planning diagnostics.
+    pub fn summary(&self, edge_type: &str) -> String {
+        let provenance = if self.schema_proven {
+            "schema"
+        } else {
+            "survey"
+        };
+        format!(
+            "{}: src={{{}}} dst={{{}}} via={}",
+            edge_type,
+            self.src_tags.join(","),
+            self.dst_tags.join(","),
+            provenance
+        )
+    }
+}
+
 /// Edge type statistics information
 #[derive(Debug, Clone)]
 pub struct EdgeTypeStatistics {
     /// Edge Type Name
     pub edge_type: String,
+    /// Exact endpoint census, if surveyed or schema-proven. `None` means
+    /// unknown; consumers must treat it exactly like no census.
+    pub endpoint_census: Option<EdgeEndpointCensus>,
     /// Total number of edges
     pub edge_count: u64,
     /// Allocated slots including deleted-but-unreclaimed holes, when the
@@ -66,6 +106,7 @@ impl EdgeTypeStatistics {
     pub fn new(edge_type: String) -> Self {
         Self {
             edge_type,
+            endpoint_census: None,
             edge_count: 0,
             allocated_slots: None,
             avg_out_degree: 0.0,

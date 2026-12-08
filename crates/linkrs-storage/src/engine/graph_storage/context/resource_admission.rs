@@ -1,3 +1,5 @@
+use std::sync::atomic::Ordering;
+
 use crate::engine::resource_budget::{
     MemoryCategory, MemoryPressureLevel, ReliefStep, ResourceSnapshot,
 };
@@ -53,11 +55,69 @@ impl GraphStorageContext {
         self.resource_snapshot_inner(!bulk_window)
     }
 
+    /// Whether the `call_no`-th admission invocation (1-based) runs its
+    /// check. Interval 1 checks every statement; larger intervals check
+    /// one statement in N. Pure function so the cadence is unit-testable
+    /// without storage.
+    pub(crate) fn admission_check_due(call_no: u64, interval: u64) -> bool {
+        interval <= 1 || call_no % interval == 1
+    }
+
+    /// Reuse the cached table-bytes reading when the memory window still
+    /// holds snapshots, recording it under the Data category. Returns
+    /// `true` when the caller may skip the full table walk.
+    fn memory_window_lookup(&self, window: u64) -> bool {
+        if window == 0 {
+            return false;
+        }
+        loop {
+            let remaining = self.memory_window_remaining.load(Ordering::Relaxed);
+            if remaining == 0 {
+                return false;
+            }
+            if self
+                .memory_window_remaining
+                .compare_exchange_weak(
+                    remaining,
+                    remaining - 1,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                )
+                .is_ok()
+            {
+                let cached = self.memory_window_bytes.load(Ordering::Relaxed);
+                self.persistent
+                    .resource_accounting
+                    .report_usage(MemoryCategory::Data, cached);
+                return true;
+            }
+        }
+    }
+
+    /// Store a fresh table-bytes reading for the next `window` snapshots.
+    fn memory_window_store(&self, window: u64, bytes: u64) {
+        if window == 0 {
+            return;
+        }
+        self.memory_window_bytes.store(bytes, Ordering::Relaxed);
+        self.memory_window_remaining
+            .store(window, Ordering::Relaxed);
+    }
+
     fn resource_snapshot_inner(&self, include_tables: bool) -> ResourceSnapshot {
-        if include_tables {
+        if include_tables
+            && !self.memory_window_lookup(
+                self.persistent.config.resources.memory_window_cache_statements,
+            )
+        {
+            let fresh = self.used_storage_size() as u64;
             self.persistent
                 .resource_accounting
-                .report_usage(MemoryCategory::Data, self.used_storage_size() as u64);
+                .report_usage(MemoryCategory::Data, fresh);
+            self.memory_window_store(
+                self.persistent.config.resources.memory_window_cache_statements,
+                fresh,
+            );
         }
         let index_bytes = self
             .persistent
@@ -284,6 +344,19 @@ impl GraphStorageContext {
                 "Read-only transaction cannot perform writes",
             ));
         }
+        // Decimated admission: the read-only gate above always runs (it is
+        // free and load-bearing); the resource walk below runs one
+        // statement in N. Interval 1 preserves per-statement behaviour.
+        let call_no = self
+            .admission_check_no
+            .fetch_add(1, Ordering::Relaxed)
+            .saturating_add(1);
+        if !Self::admission_check_due(
+            call_no,
+            self.persistent.config.resources.write_admission_check_interval,
+        ) {
+            return Ok(());
+        }
         // Bulk loads grow the committed tables past any heap budget by
         // design: table bytes live in mmap and page cache, while heap is
         // bounded separately by chunk rotation, staging spill and commit
@@ -401,5 +474,41 @@ impl GraphStorageContext {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::GraphStorageContext;
+
+    #[test]
+    fn admission_cadence_interval_one_checks_every_statement() {
+        for call_no in 1..=10u64 {
+            assert!(
+                GraphStorageContext::admission_check_due(call_no, 1),
+                "interval 1 must preserve per-statement behaviour at call {call_no}"
+            );
+        }
+    }
+
+    #[test]
+    fn admission_cadence_interval_three_checks_one_in_three() {
+        let due: Vec<u64> = (1..=9u64)
+            .filter(|call_no| GraphStorageContext::admission_check_due(*call_no, 3))
+            .collect();
+        assert_eq!(
+            due,
+            vec![1, 4, 7],
+            "interval 3 must check the first of every three statements"
+        );
+    }
+
+    #[test]
+    fn admission_cadence_degenerate_interval_checks_everything() {
+        // Zero is rejected by config validation; the helper still fails
+        // safe (check everything) rather than skipping everything.
+        for call_no in 1..=5u64 {
+            assert!(GraphStorageContext::admission_check_due(call_no, 0));
+        }
     }
 }

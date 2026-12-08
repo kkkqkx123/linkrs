@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 
 use parking_lot::Mutex;
@@ -26,6 +27,9 @@ impl GraphStorageContext {
             checkpoint_scheduler: Arc::new(Mutex::new(None)),
             ttl_purge_scheduler: Arc::new(Mutex::new(None)),
             idle_maintenance: Arc::new(Mutex::new(super::freeze::IdleMaintenanceDriver::new())),
+            admission_check_no: Arc::new(AtomicU64::new(0)),
+            memory_window_bytes: Arc::new(AtomicU64::new(0)),
+            memory_window_remaining: Arc::new(AtomicU64::new(0)),
         }
         .with_default_index_gc()
         .with_default_background_freeze()
@@ -60,6 +64,9 @@ impl GraphStorageContext {
                 checkpoint_scheduler: Arc::new(Mutex::new(None)),
                 ttl_purge_scheduler: Arc::new(Mutex::new(None)),
                 idle_maintenance: Arc::new(Mutex::new(super::freeze::IdleMaintenanceDriver::new())),
+                admission_check_no: Arc::new(AtomicU64::new(0)),
+                memory_window_bytes: Arc::new(AtomicU64::new(0)),
+                memory_window_remaining: Arc::new(AtomicU64::new(0)),
             }
             .with_default_index_gc()
             .with_default_background_freeze()
@@ -165,6 +172,9 @@ impl GraphStorageContext {
             checkpoint_scheduler: self.checkpoint_scheduler.clone(),
             ttl_purge_scheduler: self.ttl_purge_scheduler.clone(),
             idle_maintenance: self.idle_maintenance.clone(),
+            admission_check_no: self.admission_check_no.clone(),
+            memory_window_bytes: self.memory_window_bytes.clone(),
+            memory_window_remaining: self.memory_window_remaining.clone(),
         }
     }
 

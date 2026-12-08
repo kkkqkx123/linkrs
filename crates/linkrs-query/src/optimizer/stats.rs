@@ -24,7 +24,7 @@ pub mod view;
 // Re-export the main types from the feedback module.
 pub use collector::{CollectedSummary, StatisticsCollector};
 pub use degree_sketch::{split_weighted_ranges, DegreeSketchSample};
-pub use edge::{EdgeTypeStatistics, HotVertexInfo, SkewnessLevel};
+pub use edge::{EdgeEndpointCensus, EdgeTypeStatistics, HotVertexInfo, SkewnessLevel};
 pub use feedback::{
     generate_query_fingerprint, normalize_query, CardinalityFeedbackManager, DecisionFeedbackStore,
     DecorrelationAdvice, FeedbackDrivenSelectivity, OperatorFeedback, QueryExecutionFeedback,

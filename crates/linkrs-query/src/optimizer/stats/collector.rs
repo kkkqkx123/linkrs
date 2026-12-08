@@ -25,7 +25,9 @@ use crate::storage::{QueryStorage, ScanOptions};
 use linkrs_core::types::EdgeDirection;
 use linkrs_core::vertex_edge_path::Vertex;
 
-use super::{EdgeTypeStatistics, PropertyStatistics, StatisticsManager, TagStatistics};
+use super::{
+    EdgeEndpointCensus, EdgeTypeStatistics, PropertyStatistics, StatisticsManager, TagStatistics,
+};
 
 /// Result of a collection pass for one space.
 #[derive(Debug, Clone, Default)]
@@ -501,10 +503,120 @@ impl StatisticsCollector {
                     .edge_table_stats(space, &info.edge_type_name)
                     .as_deref(),
             );
+            stats.endpoint_census = Self::collect_endpoint_census(
+                storage,
+                space,
+                &info.edge_type_name,
+                &info.src_tag_name,
+                &info.dst_tag_name,
+                edge_count,
+            );
             manager.update_edge_stats(space, stats.with_version(space.to_string(), schema_version));
             collected += 1;
         }
         Ok(collected)
+    }
+
+    /// Exact endpoint-label census for one edge type.
+    ///
+    /// Schema-labelled edge types resolve without touching data. Untyped
+    /// edge types are surveyed exactly: every vertex is scanned once per
+    /// tag, out- and in-neighbourhoods are expanded in chunks, and the
+    /// far-end vertex ids are resolved back to labels with per-tag batched
+    /// presence probes. Sampling is deliberately not used: a missed label
+    /// would over-count a degree-based fast path, which is worse than
+    /// slowness. Any failure degrades to `None` (unknown), which consumers
+    /// must treat exactly like no census (fail-closed).
+    fn collect_endpoint_census(
+        storage: &dyn QueryStorage,
+        space: &str,
+        edge_type: &str,
+        src_tag_name: &str,
+        dst_tag_name: &str,
+        edge_count: u64,
+    ) -> Option<EdgeEndpointCensus> {
+        use linkrs_core::types::storage_ids::VertexId;
+        use std::collections::{BTreeSet, HashSet};
+        if !src_tag_name.is_empty() && !dst_tag_name.is_empty() {
+            return Some(EdgeEndpointCensus {
+                src_tags: vec![src_tag_name.to_string()],
+                dst_tags: vec![dst_tag_name.to_string()],
+                schema_proven: true,
+            });
+        }
+        if edge_count == 0 {
+            return Some(EdgeEndpointCensus::default());
+        }
+        const CHUNK: usize = 10_000;
+        let tag_infos = storage.list_tags(space).ok()?;
+        // Scan every vertex once; the scan side's label is known by
+        // construction, only the far end needs resolving.
+        let mut tag_vids: Vec<(String, Vec<VertexId>)> =
+            Vec::with_capacity(tag_infos.len());
+        for tag_info in &tag_infos {
+            let vids: Vec<VertexId> = storage
+                .scan_vertices_by_tag(space, &tag_info.tag_name)
+                .ok()?
+                .into_iter()
+                .map(|vertex| vertex.vid)
+                .collect();
+            tag_vids.push((tag_info.tag_name.clone(), vids));
+        }
+        let edge_types = vec![edge_type.to_string()];
+        let mut src_tags: BTreeSet<String> = BTreeSet::new();
+        let mut dst_tags: BTreeSet<String> = BTreeSet::new();
+        let mut dst_candidates: HashSet<VertexId> = HashSet::new();
+        let mut src_candidates: HashSet<VertexId> = HashSet::new();
+        for (tag, vids) in &tag_vids {
+            for chunk in vids.chunks(CHUNK) {
+                let batches = storage
+                    .neighbor_dst_ids_batch(space, chunk, EdgeDirection::Out, &edge_types)
+                    .ok()?;
+                if batches.iter().any(|neighbours| !neighbours.is_empty()) {
+                    src_tags.insert(tag.clone());
+                }
+                dst_candidates.extend(batches.into_iter().flatten());
+            }
+            for chunk in vids.chunks(CHUNK) {
+                let batches = storage
+                    .neighbor_dst_ids_batch(space, chunk, EdgeDirection::In, &edge_types)
+                    .ok()?;
+                if batches.iter().any(|neighbours| !neighbours.is_empty()) {
+                    dst_tags.insert(tag.clone());
+                }
+                src_candidates.extend(batches.into_iter().flatten());
+            }
+        }
+        // Resolve the far ends back to labels with per-tag presence probes.
+        // A vertex id may probe present under several tags only when labels
+        // overlap; every hit is recorded since any of them can carry edges.
+        let dst_vids: Vec<VertexId> = dst_candidates.into_iter().collect();
+        let src_vids: Vec<VertexId> = src_candidates.into_iter().collect();
+        for tag_info in &tag_infos {
+            for chunk in dst_vids.chunks(CHUNK) {
+                let present = storage
+                    .get_vertices_batch(space, &tag_info.tag_name, chunk)
+                    .ok()?;
+                if present.iter().any(Option::is_some) {
+                    dst_tags.insert(tag_info.tag_name.clone());
+                    break;
+                }
+            }
+            for chunk in src_vids.chunks(CHUNK) {
+                let present = storage
+                    .get_vertices_batch(space, &tag_info.tag_name, chunk)
+                    .ok()?;
+                if present.iter().any(Option::is_some) {
+                    src_tags.insert(tag_info.tag_name.clone());
+                    break;
+                }
+            }
+        }
+        Some(EdgeEndpointCensus {
+            src_tags: src_tags.into_iter().collect(),
+            dst_tags: dst_tags.into_iter().collect(),
+            schema_proven: false,
+        })
     }
 
     /// Standard deviation of degree frequencies.

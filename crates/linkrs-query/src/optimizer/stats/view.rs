@@ -57,6 +57,14 @@ impl<'a> StatsView<'a> {
         }
     }
 
+    /// Exact endpoint census for an edge type, if surveyed or
+    /// schema-proven. `None` means unknown and must be treated exactly
+    /// like no census (fail-closed).
+    pub fn edge_endpoint_census(&self, edge_type: &str) -> Option<super::EdgeEndpointCensus> {
+        self.edge_stats(edge_type)
+            .and_then(|stats| stats.endpoint_census)
+    }
+
     /// Stride-sampled degree sketch for the anchor tag, if collected.
     /// Sorted by vertex id; consumed by skew-aware partition splitting.
     pub fn degree_sketch(&self, tag_name: &str) -> Option<Vec<super::DegreeSketchSample>> {

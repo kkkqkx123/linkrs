@@ -174,6 +174,10 @@ fn partitioned_pure_count_engages_workers_and_matches_serial() {
         !plan.contains("fallback_reason"),
         "above-gate release shape must not fall back, got:\n{plan}"
     );
+    assert!(
+        plan.contains("profit=[") && plan.contains("decision=allow"),
+        "above-gate allow path must carry the profitability ledger, got:\n{plan}"
+    );
     let actual = active_workers(&plan);
     assert!(
         actual >= 2,

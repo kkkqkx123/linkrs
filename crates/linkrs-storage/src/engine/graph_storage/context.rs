@@ -1,5 +1,5 @@
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -374,6 +374,17 @@ pub struct GraphStorageContext {
     /// construction. The dispatch clone carries no driver, so dropping the
     /// last context drops the driver, which signals the loop to exit.
     idle_maintenance: Arc<Mutex<freeze::IdleMaintenanceDriver>>,
+    /// Counts write-admission check invocations for the decimation gate
+    /// (`ResourceConfig::write_admission_check_interval`). Shared across
+    /// context clones so batched statements observe a single cadence.
+    admission_check_no: Arc<AtomicU64>,
+    /// Cached table-bytes total for the memory window
+    /// (`ResourceConfig::memory_window_cache_statements`), with the number
+    /// of snapshots that may still reuse it. Zero remaining means no
+    /// cached reading is held. Shared across clones; races only cause an
+    /// extra walk, never a wrong limit.
+    memory_window_bytes: Arc<AtomicU64>,
+    memory_window_remaining: Arc<AtomicU64>,
 }
 
 // ──────────────────────────────────────────────────────────────────────────────
@@ -421,6 +432,9 @@ impl GraphStorageContext {
             checkpoint_scheduler: Arc::new(Mutex::new(None)),
             ttl_purge_scheduler: Arc::new(Mutex::new(None)),
             idle_maintenance: Arc::new(Mutex::new(freeze::IdleMaintenanceDriver::new())),
+            admission_check_no: Arc::new(AtomicU64::new(0)),
+            memory_window_bytes: Arc::new(AtomicU64::new(0)),
+            memory_window_remaining: Arc::new(AtomicU64::new(0)),
         }
         .with_default_index_gc()
         .with_default_background_freeze()

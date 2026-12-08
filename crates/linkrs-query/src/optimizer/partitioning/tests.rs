@@ -1222,6 +1222,11 @@ fn cost_gate_serializes_when_overhead_dominates() {
         "fallback must name the economic cause, got: {}",
         decision.reason
     );
+    assert!(
+        decision.reason.contains("profit=[") && decision.reason.contains("decision=deny"),
+        "deny path must carry the profitability ledger, got: {}",
+        decision.reason
+    );
 }
 
 #[test]
@@ -1234,6 +1239,11 @@ fn cost_gate_allows_profitable_partition() {
         .as_ref()
         .expect("profitable parallelism must partition");
     assert_eq!(spec.partition_count(), 4);
+    assert!(
+        decision.reason.contains("profit=[") && decision.reason.contains("decision=allow"),
+        "allow path must carry the profitability ledger, got: {}",
+        decision.reason
+    );
 }
 
 #[test]

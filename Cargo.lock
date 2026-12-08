@@ -2096,7 +2096,7 @@ dependencies = [
  "tantivy-common",
  "tantivy-fst",
  "tantivy-query-grammar",
- "tantivy-stacker 0.27.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "tantivy-stacker",
  "tantivy-tokenizer-api",
  "tempfile",
  "thiserror",
@@ -3026,16 +3026,6 @@ name = "oneshot"
 version = "0.1.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "269bca4c2591a28585d6bf10d9ed0332b7d76900a1b02bec41bdc3a2cdcda107"
-
-[[package]]
-name = "onpair"
-version = "0.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "34272d1ea63266148a9a5b2b96db80a45245d034862302735f2f93413a6f9172"
-dependencies = [
- "hashbrown 0.16.1",
- "rand 0.9.5",
-]
 
 [[package]]
 name = "oorandom"
@@ -4615,13 +4605,12 @@ dependencies = [
  "downcast-rs",
  "fastdivide",
  "itertools 0.14.0",
- "onpair",
  "rand 0.9.5",
  "serde",
  "tantivy-bitpacker",
  "tantivy-common",
  "tantivy-sstable",
- "tantivy-stacker 0.27.0",
+ "tantivy-stacker",
 ]
 
 [[package]]
@@ -4672,16 +4661,6 @@ dependencies = [
 [[package]]
 name = "tantivy-stacker"
 version = "0.27.0"
-dependencies = [
- "murmurhash32",
- "tantivy-common",
-]
-
-[[package]]
-name = "tantivy-stacker"
-version = "0.27.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c4213e34acf53de44ab4778aafec3c6800a781be6a7c1906579acdc23c114d94"
 dependencies = [
  "murmurhash32",
  "tantivy-common",

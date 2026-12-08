@@ -108,6 +108,18 @@ pub struct ResourceConfig {
     /// single-flight and cooldown gate, so an idle pass is a no-op.
     /// Zero disables the loop entirely (used by hermetic unit tests).
     pub background_idle_maintenance_interval: Duration,
+    /// Run the write-admission resource check once per this many
+    /// statements instead of on every statement. `1` (default) preserves
+    /// the per-statement behaviour exactly; larger values skip the check
+    /// for the statements in between. Admission is a rate-type gate, so
+    /// decimation only coarsens its reaction time, never its limits.
+    pub write_admission_check_interval: u64,
+    /// Reuse the last table-bytes reading for this many admission
+    /// snapshots instead of walking every table per statement. `0`
+    /// (default) re-walks every time, exactly as before; larger values
+    /// bound the walk to structural-change granularity. Only the Data
+    /// category is cached; every other category stays fresh per snapshot.
+    pub memory_window_cache_statements: u64,
 }
 
 impl Default for ResourceConfig {
@@ -135,6 +147,8 @@ impl Default for ResourceConfig {
             background_freeze_min_interval: Duration::from_millis(250),
             background_gc_auto_start_enabled: false,
             background_idle_maintenance_interval: Duration::from_secs(30),
+            write_admission_check_interval: 1,
+            memory_window_cache_statements: 0,
         }
     }
 }
@@ -169,6 +183,12 @@ impl ResourceConfig {
             return Err(StorageError::new(
                 StorageErrorKind::InvalidInput,
                 "index_gc_batch must be greater than 0",
+            ));
+        }
+        if self.write_admission_check_interval == 0 {
+            return Err(StorageError::new(
+                StorageErrorKind::InvalidInput,
+                "write_admission_check_interval must be greater than 0",
             ));
         }
         if self.operation_timeout.is_zero() {

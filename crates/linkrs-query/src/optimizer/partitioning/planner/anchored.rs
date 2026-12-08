@@ -104,7 +104,8 @@ pub(crate) fn decide_anchored_traversal(
             .saturating_mul(seeds_per_worker);
         if filtered < min_seeds {
             return Some(fallback(format!(
-                "estimated anchor seeds ({filtered}) are below the count-frontier seed threshold ({min_seeds})"
+                "estimated anchor seeds ({filtered}) are below the count-frontier seed threshold ({min_seeds}); {}",
+                closure_certificates(statistics, &chain)
             )));
         }
     } else {
@@ -122,8 +123,19 @@ pub(crate) fn decide_anchored_traversal(
     }
 
     let desired = planner.desired_partition_count(work);
-    if let Some(reason) = planner.cost_gate_reason(work, work, desired) {
-        return Some(fallback(reason));
+    let (saving, overhead, fixed, per_partition, exchange, gate_reason) =
+        planner.cost_gate_details(work, work, desired);
+    if let Some(reason) = gate_reason {
+        let ledger = PartitioningPlanner::profit_ledger(
+            saving,
+            fixed,
+            per_partition,
+            desired,
+            exchange,
+            overhead,
+            false,
+        );
+        return Some(fallback(format!("{ledger}; {reason}")));
     }
     // Skew-aware boundaries: cut at equal cumulative degree weight from
     // the collection-time sketch instead of equal id width. The sketch is
@@ -151,9 +163,25 @@ pub(crate) fn decide_anchored_traversal(
     match PartitionSpec::try_new(ranges, source, Some(layout_version)) {
             Ok(spec) => Some(PartitioningDecision {
                 partition_spec: Some(spec),
-                reason: format!(
-                    "partitioned anchored traversal by '{tag}' vertex-id ranges into {desired} {weighting} partitions"
-                ),
+                reason: {
+                    let ledger = PartitioningPlanner::profit_ledger(
+                        saving,
+                        fixed,
+                        per_partition,
+                        desired,
+                        exchange,
+                        overhead,
+                        true,
+                    );
+                    let mut reason = format!(
+                        "partitioned anchored traversal by '{tag}' vertex-id ranges into {desired} {weighting} partitions; {ledger}"
+                    );
+                    if count_frontier_gate {
+                        reason.push_str("; ");
+                        reason.push_str(&closure_certificates(statistics, &chain));
+                    }
+                    reason
+                },
             }),
             Err(error) => Some(fallback(format!(
                 "invalid configured partition layout: {error}"
@@ -187,6 +215,32 @@ fn collect_anchored_chain<'a>(node: &'a PlanNodeEnum, chain: &mut Vec<&'a PlanNo
         }
         _ => false,
     }
+}
+
+/// Closure-certificate summary for the edge types on an anchored chain.
+///
+/// Pure diagnostics: reports the surveyed or schema-proven endpoint census
+/// per edge type, or `unknown` when nothing was collected. It never admits
+/// or rejects a plan; the partitioning gate stays exactly where it was.
+fn closure_certificates(statistics: &StatsView, chain: &[&PlanNodeEnum]) -> String {
+    use std::collections::BTreeSet;
+    let mut edge_types: BTreeSet<&str> = BTreeSet::new();
+    for node in chain {
+        if let PlanNodeEnum::ExpandAll(expand) = node {
+            edge_types.extend(expand.edge_types().iter().map(String::as_str));
+        }
+    }
+    if edge_types.is_empty() {
+        return "closure-cert=[none]".to_string();
+    }
+    edge_types
+        .into_iter()
+        .map(|edge_type| match statistics.edge_endpoint_census(edge_type) {
+            Some(census) => format!("closure-cert=[{}]", census.summary(edge_type)),
+            None => format!("closure-cert=[{edge_type}: unknown]"),
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
 }
 
 /// Split a binary-op root into its two branch inputs when the op is a set

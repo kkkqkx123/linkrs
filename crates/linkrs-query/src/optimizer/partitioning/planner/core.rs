@@ -102,6 +102,40 @@ impl PartitioningPlanner {
         (rows as f64 * combined.clamp(0.0, 1.0)).clamp(1.0, rows as f64) as u64
     }
 
+    /// Parallel saving versus fixed plus exchange overhead, all in
+    /// row-equivalents. The first component is the serial work saved by
+    /// partitioning; the rest break the overhead into its fixed,
+    /// per-partition, and exchange parts so callers can render the
+    /// profitability ledger. All-zero cost params report zero overhead and
+    /// no reason, leaving the row-count threshold as the only gate.
+    pub(crate) fn cost_gate_details(
+        &self,
+        work: u64,
+        output_rows: u64,
+        partitions: usize,
+    ) -> (u64, u64, u64, u64, u64, Option<String>) {
+        let fixed = self.config.fixed_overhead_rows;
+        let per_partition = self.config.per_partition_rows;
+        let per_mille = self.config.exchange_row_per_mille;
+        let count = partitions as u64;
+        let saving = work.saturating_sub(work / count.max(1));
+        let exchange = output_rows.saturating_mul(per_mille as u64) / 1000;
+        let overhead = fixed
+            .saturating_add(count.saturating_mul(per_partition))
+            .saturating_add(exchange);
+        let reason = if fixed == 0 && per_partition == 0 && per_mille == 0 {
+            None
+        } else if saving > overhead {
+            None
+        } else {
+            Some(format!(
+                "parallel cost ({overhead}) exceeds the serial saving ({saving}) \
+                 for {work} rows over {partitions} partitions"
+            ))
+        };
+        (saving, overhead, fixed, per_partition, exchange, reason)
+    }
+
     /// Economic gate: partition only when the parallel saving exceeds the
     /// fixed plus exchange overhead, all in row-equivalents. Returns a
     /// fallback reason when serial wins. All-zero cost params disable the
@@ -112,26 +146,28 @@ impl PartitioningPlanner {
         output_rows: u64,
         partitions: usize,
     ) -> Option<String> {
-        let fixed = self.config.fixed_overhead_rows;
-        let per_partition = self.config.per_partition_rows;
-        let per_mille = self.config.exchange_row_per_mille;
-        if fixed == 0 && per_partition == 0 && per_mille == 0 {
-            return None;
-        }
-        let count = partitions as u64;
-        let saving = work.saturating_sub(work / count.max(1));
-        let exchange = output_rows.saturating_mul(per_mille as u64) / 1000;
-        let overhead = fixed
-            .saturating_add(count.saturating_mul(per_partition))
-            .saturating_add(exchange);
-        if saving > overhead {
-            None
-        } else {
-            Some(format!(
-                "parallel cost ({overhead}) exceeds the serial saving ({saving}) \
-                 for {work} rows over {partitions} partitions"
-            ))
-        }
+        let (_, _, _, _, _, reason) = self.cost_gate_details(work, output_rows, partitions);
+        reason
+    }
+
+    /// One-line profitability ledger for planning diagnostics. Rendered on
+    /// both the allow and the deny path; it never changes the decision,
+    /// only explains the figures behind it.
+    pub(crate) fn profit_ledger(
+        saving: u64,
+        fixed: u64,
+        per_partition: u64,
+        partitions: usize,
+        exchange: u64,
+        overhead: u64,
+        allow: bool,
+    ) -> String {
+        format!(
+            "profit=[saving={saving} overhead={overhead}(fixed={fixed} \
+             per-part={per_partition}x{partitions} exchange={exchange}) \
+             decision={}]",
+            if allow { "allow" } else { "deny" }
+        )
     }
 
     /// Deterministic layout signature for the current partitioning config and
@@ -294,9 +330,29 @@ impl PartitioningPlanner {
             };
 
             let desired = self.desired_partition_count(work);
-            if let Some(reason) = self.cost_gate_reason(work, work, desired) {
-                return fallback(reason);
+            let (saving, overhead, fixed, per_partition, exchange, gate_reason) =
+                self.cost_gate_details(work, work, desired);
+            if let Some(reason) = gate_reason {
+                let ledger = Self::profit_ledger(
+                    saving,
+                    fixed,
+                    per_partition,
+                    desired,
+                    exchange,
+                    overhead,
+                    false,
+                );
+                return fallback(format!("{ledger}; {reason}"));
             }
+            let allow_ledger = Self::profit_ledger(
+                saving,
+                fixed,
+                per_partition,
+                desired,
+                exchange,
+                overhead,
+                true,
+            );
             let ranges = split_range(&range, desired);
             let source = PartitionSource::VertexId {
                 tag: tag.to_string(),
@@ -314,8 +370,8 @@ impl PartitioningPlanner {
                 Ok(spec) => PartitioningDecision {
                     partition_spec: Some(spec),
                     reason: format!(
-                        "partitioned tagged vertex scan '{}' into {} ranges from trusted layout",
-                        tag, desired
+                        "partitioned tagged vertex scan '{}' into {} ranges from trusted layout; {}",
+                        tag, desired, allow_ledger
                     ),
                 },
                 Err(error) => fallback(format!("invalid configured partition layout: {error}")),
