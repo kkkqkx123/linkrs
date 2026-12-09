@@ -41,7 +41,13 @@ EXPLAIN ANALYZE 显示锚定查询被分为 2 分区、`partition_mode=count_fro
 * 非锚定 2 跳三档维持 20/15/10ms 内；parallel_scale 各查询加速比不差于本轮。
 * EXPLAIN 显示 tiny 查询走回退路径且给出盈利原因。
 
-## 1f45e656 校准结论（账本数学已跑完，直接定门）
+## 1f45e656 校准结论（账本数学已跑完，盈利门本体仍待 `release A/B`）
+
+详见 `docs/archive/perf/1f45e656-decision-data.md` 盈利账本一节与实现节。
+`C1` 在 `Q1 4w` 证伪、`C2 4w` 余量 `1165` 行的结论不变；
+本轮证书接门消除了前沿形状的回退行走成本（`Q1` 走快路径后分区开销只剩
+`Exchange` 标量合并），`tiny` 前沿亏本主因已除。按形状单行成本与阈值
+走配置仍是下一项，需安静窗口重测后定。
 
 详见 `docs/archive/perf/1f45e656-decision-data.md` 盈利账本一节。
 

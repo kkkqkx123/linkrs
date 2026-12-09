@@ -111,6 +111,20 @@ pub(crate) fn next_final_aggregate(
         state.result_batch.append_row(row);
     }
 
+    // Global aggregation (no GROUP BY keys) over empty input still emits
+    // a single row with default aggregate values (e.g. count = 0),
+    // matching the serial aggregate path. Grouped queries correctly emit
+    // nothing when no groups exist.
+    if group_by_expressions.is_empty() && state.result_batch.is_empty() {
+        let mut row = Vec::new();
+        for (func, args) in aggregate_functions.iter() {
+            let acc = AggregateAccumulator::for_function(func, args)
+                .expect("every aggregate function has an accumulator");
+            row.push(acc.finalize());
+        }
+        state.result_batch.append_row(row);
+    }
+
     if state.result_batch.is_empty() {
         Ok(None)
     } else {

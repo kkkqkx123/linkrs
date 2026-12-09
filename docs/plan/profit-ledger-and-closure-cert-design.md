@@ -88,10 +88,9 @@
 - 性能基线：traversal 三档、parallel_scale 加速比、olap Q1~Q5
   相对本轮验证值无退化（噪声带内）。
 
-## 1f45e656 验证结论（已落地，可直接进入实现）
+## 1f45e656 验证结论（已落地，盈利门/写路径本体未动）
 
-决策数据见 `docs/archive/perf/1f45e656-decision-data.md`，原始日志在
-`/data/kkkqkx/linkrs/verify-1f45e656.log`、`decision-query*.log`、`decision-storage.log`。
+决策数据见 `docs/archive/perf/1f45e656-decision-data.md`（含实现节复测）。
 
 * 正确性门全绿：`storage resource_admission 3/3`、`partitioning 49/49`、
   `count_boundary 3/3`、`untyped 2/2`（账本/证书子串断言均过）。

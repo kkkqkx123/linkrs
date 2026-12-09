@@ -90,6 +90,15 @@ impl ExpandCtx<'_> {
 /// The single agreed neighbor label for a closed loop, or `None` when the
 /// schemas disagree or are untyped. An empty plan tag falls back to the schema
 /// label so anonymous endpoints stay closed-loop.
+///
+/// Schemas without endpoint labels cannot prove closure, so a purely untyped
+/// edge set falls through to the storage-observed single-tag proof: when the
+/// space holds exactly one vertex label, every stored endpoint carries that
+/// label. The read runs under the query snapshot and the result is cached per
+/// operator, so a concurrent second label cannot slip past the check; any
+/// catalog error or multi-tag space falls back to `None` (row path).
+/// Typed schemas keep their existing behavior exclusively: any mixing of
+/// schema-claimed and untyped edge types falls back instead of merging proofs.
 pub(super) fn closed_loop_dst_tag(
     reader: &dyn QueryStorage,
     space_name: &str,
@@ -101,12 +110,14 @@ pub(super) fn closed_loop_dst_tag(
         return None;
     }
     let mut agreed: Option<String> = None;
+    let mut saw_untyped = false;
     for edge_type in edge_types {
         let Ok(Some(info)) = reader.get_edge_type(space_name, edge_type) else {
             return None;
         };
         if info.src_tag_name.is_empty() || info.dst_tag_name.is_empty() {
-            return None;
+            saw_untyped = true;
+            continue;
         }
         let neighbor = match direction {
             EdgeDirection::Out => info.dst_tag_name.clone(),
@@ -127,7 +138,39 @@ pub(super) fn closed_loop_dst_tag(
             _ => return None,
         }
     }
-    agreed
+    if let Some(label) = agreed {
+        if saw_untyped {
+            return None;
+        }
+        return Some(label);
+    }
+    if !saw_untyped {
+        return None;
+    }
+    single_tag_closure(reader, space_name, dst_tag)
+}
+
+/// Storage-observed neighbor label for a purely untyped edge set.
+///
+/// Returns the only vertex label in the space when it agrees with the plan
+/// destination tag (empty plan tags accept the single label). Defined-but-empty
+/// tags still count, so the proof stays conservative: precision for observed
+/// (non-empty) endpoints is the census follow-up, this gate never over-claims.
+fn single_tag_closure(
+    reader: &dyn QueryStorage,
+    space_name: &str,
+    dst_tag: &str,
+) -> Option<String> {
+    let Ok(tags) = reader.list_tags(space_name) else {
+        return None;
+    };
+    let [only] = tags.as_slice() else {
+        return None;
+    };
+    if !dst_tag.is_empty() && only.tag_name != dst_tag {
+        return None;
+    }
+    Some(only.tag_name.clone())
 }
 
 /// Convert the planner edge demand into a storage projection. `None` means the

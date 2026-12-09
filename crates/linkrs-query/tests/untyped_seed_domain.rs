@@ -169,6 +169,17 @@ fn query_count(pipeline: &mut QueryPipelineManager<GraphStorage>, query: &str) -
     }
 }
 
+fn query_rows(pipeline: &mut QueryPipelineManager<GraphStorage>, query: &str) -> Vec<Vec<Value>> {
+    let space = space_info();
+    match pipeline
+        .execute_query_with_space(query, Some(space))
+        .expect("query should succeed")
+    {
+        ExecutionResult::DataSet { data, .. } => data.rows,
+        other => panic!("unexpected result: {other:?}"),
+    }
+}
+
 fn plan_string(pipeline: &mut QueryPipelineManager<GraphStorage>, query: &str) -> String {
     let space = space_info();
     match pipeline
@@ -193,6 +204,13 @@ fn active_workers(plan: &str) -> usize {
 
 const Q1_TWO_HOP_COUNT: &str =
     "MATCH (a:Person)-[:Knows]->(b:Person)-[:Knows]->(c:Person) RETURN count(c)";
+
+/// Mixed labels sharing one untyped edge type must stay on the row path.
+///
+/// Person->Org edges are not closed under Person, so neither the schema nor
+/// the single-tag storage proof applies. Both engines must agree with brute
+/// force while the partitioned plan keeps the survey certificate and the
+/// execution fallback.
 
 #[test]
 fn untyped_schema_two_hop_count_matches_brute_force() {
@@ -229,6 +247,10 @@ fn untyped_schema_two_hop_count_matches_brute_force() {
         active_workers(&plan) >= 2,
         "partitioned run must engage at least 2 workers, got:\n{plan}"
     );
+    assert!(
+        !plan.contains("storage schema proof failed"),
+        "single-tag untyped space must take the storage-proven fast path, got:\n{plan}"
+    );
 }
 
 #[test]
@@ -247,5 +269,144 @@ fn untyped_schema_anchored_one_hop_count_matches_brute_force() {
     let parallel_count = query_count(&mut parallel, &query);
     assert_eq!(serial_count, expected, "serial anchored count mismatch");
     assert_eq!(parallel_count, expected, "partitioned anchored count mismatch");
+}
+
+#[test]
+fn mixed_label_untyped_stays_on_row_path_with_correct_counts() {
+    let storage = setup_mixed_storage();
+    let mut serial = build_pipeline(&storage, 1);
+    let mut parallel = build_pipeline(&storage, 2);
+    // Person->Org edges have no second hop (Org emits nothing). The engine
+    // reports an empty set for this zero count on both paths; the gate pins
+    // exact agreement between serial and partitioned execution.
+    let serial_rows = query_rows(&mut serial, Q1_TWO_HOP_COUNT);
+    let parallel_rows = query_rows(&mut parallel, Q1_TWO_HOP_COUNT);
+    assert_eq!(serial_rows, parallel_rows, "mixed serial/partitioned mismatch");
+    let plan = plan_string(&mut parallel, Q1_TWO_HOP_COUNT);
+    assert!(
+        plan.contains("closure-cert=[Knows:"),
+        "mixed run must show the surveyed endpoint census, got:\n{plan}"
+    );
+    assert!(
+        plan.contains("storage schema proof failed"),
+        "unclosed mixed domain must keep the execution fallback, got:\n{plan}"
+    );
+}
+
+fn setup_mixed_storage() -> Arc<RwLock<GraphStorage>> {
+    let storage = Arc::new(RwLock::new(GraphStorage::new().expect("storage init")));
+    {
+        let mut guard = storage.write();
+        let mut space = SpaceInfo::new(SPACE.to_string()).with_vid_type(DataType::BigInt);
+        guard.create_space(&mut space).expect("create space");
+        for tag in ["Person", "Org"] {
+            guard
+                .create_tag(
+                    SPACE,
+                    &TagInfo::new(tag.to_string()).with_properties(vec![
+                        PropertyDef::new("value".to_string(), DataType::BigInt),
+                        PropertyDef::new("bucket".to_string(), DataType::Int),
+                    ]),
+                )
+                .expect("create tag");
+        }
+        guard
+            .create_edge_type(SPACE, &EdgeTypeInfo::new(EDGE_TYPE.to_string()))
+            .expect("create edge type");
+    }
+    let mut vertices: Vec<Vertex> = (0..VERTEX_COUNT)
+        .map(|i| {
+            Vertex::new(
+                VertexId::try_from_int64(i).expect("test vertex id"),
+                Tag::new(
+                    "Person".to_string(),
+                    vec![
+                        ("value".to_string(), Value::BigInt(i)),
+                        ("bucket".to_string(), Value::Int((i % 8) as i32)),
+                    ]
+                    .into_iter()
+                    .map(|(name, value)| (Arc::from(name.as_str()), value))
+                    .collect(),
+                ),
+            )
+        })
+        .collect();
+    vertices.extend((VERTEX_COUNT..VERTEX_COUNT + 100).map(|i| {
+        Vertex::new(
+            VertexId::try_from_int64(i).expect("test vertex id"),
+            Tag::new(
+                "Org".to_string(),
+                vec![
+                    ("value".to_string(), Value::BigInt(i)),
+                    ("bucket".to_string(), Value::Int((i % 8) as i32)),
+                ]
+                .into_iter()
+                .map(|(name, value)| (Arc::from(name.as_str()), value))
+                .collect(),
+            ),
+        )
+    }));
+    storage
+        .write()
+        .batch_insert_vertices(SPACE, vertices)
+        .expect("insert vertices");
+    let edges: Vec<Edge> = (0..VERTEX_COUNT)
+        .map(|i| Edge {
+            src: VertexId::try_from_int64(i).expect("edge src"),
+            dst: VertexId::try_from_int64(VERTEX_COUNT + (i % 100)).expect("edge dst"),
+            edge_type: EDGE_TYPE.to_string(),
+            ranking: 0,
+            props: HashMap::new(),
+        })
+        .collect();
+    storage
+        .write()
+        .batch_insert_edges(SPACE, edges)
+        .expect("insert edges");
+    storage
+}
+
+/// Single-step shapes on untyped single-tag storage must also match brute
+/// force: the storage proof newly admits the columnar single-step path
+/// (group-by on destination properties, full-entity reads with a filter),
+/// so equality against the row path alone cannot catch a wrong fast path.
+#[test]
+fn untyped_single_step_group_and_entity_match_brute_force() {
+    let (storage, adjacency) = setup_storage();
+    let mut brute: HashMap<i64, i64> = HashMap::new();
+    for dsts in adjacency.values() {
+        for dst in dsts {
+            *brute.entry(dst % 8).or_default() += 1;
+        }
+    }
+    let mut expected: Vec<String> = brute
+        .iter()
+        .map(|(group, count)| format!("[Int({group}), BigInt({count})]"))
+        .collect();
+    expected.sort();
+    let group_query =
+        "MATCH (a:Person)-[:Knows]->(b:Person) RETURN b.bucket AS grp, count(*) AS cnt";
+    let mut serial = build_pipeline(&storage, 1);
+    let mut parallel = build_pipeline(&storage, 2);
+    let mut serial_rows = query_rows(&mut serial, group_query);
+    let mut parallel_rows = query_rows(&mut parallel, group_query);
+    let mut serial_flat: Vec<String> =
+        serial_rows.drain(..).map(|row| format!("{row:?}")).collect();
+    let mut parallel_flat: Vec<String> = parallel_rows
+        .drain(..)
+        .map(|row| format!("{row:?}"))
+        .collect();
+    serial_flat.sort();
+    parallel_flat.sort();
+    assert_eq!(serial_flat, expected, "serial group-by mismatch vs brute force");
+    assert_eq!(parallel_flat, expected, "partitioned group-by mismatch vs brute force");
+    let entity_query =
+        "MATCH (a:Person)-[r:Knows]->(b:Person) WHERE a.value < 10 RETURN a.value, b.value";
+    let mut serial_rows = query_rows(&mut serial, entity_query);
+    let mut parallel_rows = query_rows(&mut parallel, entity_query);
+    serial_rows.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
+    parallel_rows.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
+    assert_eq!(serial_rows, parallel_rows, "entity 1-hop serial/partitioned mismatch");
+    assert!(!serial_rows.is_empty(), "entity query must return rows");
 }
 

@@ -100,7 +100,15 @@ numactl --cpunodebind=1 --membind=1 cargo bench -p linkrs-query --bench olap_e2e
 
 本轮（账本/证书/写开关）验证全绿，决策数据见
 `docs/archive/perf/1f45e656-decision-data.md`：
-`traversal QUICK 4ms/10-6-4ms`、`dense 28.89K`、`olap Q1 608ms/Q2 9.45ms/Q3 114.84ms` 守住；
+`traversal QUICK 4ms/10-6-4ms`、`dense 28.89K`、`olap Q1 608ms/Q2 9.45ms/Q3 114.84ms` 守住（接门前）；
 `Q4/Q5` 与 `parallel_scale 8w` 偏软判为负载污染，需安静窗口重测。
 盈利门校准（`C1` 在 `Q1 4w` 证伪）、证书三串与失效成本（写入后重收 `136ms`）、
 写路径 `A/B`（准入 `+42%`、`debug` 口径）均已落盘，下一轮可直接进入代码实现。
+
+## 证书接门后基线（执行侧单标签证明已落地，`certgate-*.log`）
+
+* `olap`：`Q1 28.06ms`（接门前 `608.24ms`，`21.7x`）、`Q2 8.51ms`、
+  `Q3 19.42ms`（单步列式同步接通）、`Q4 44.80ms`、`Q5 3.45ms`。
+* `traversal QUICK`：锚定 `4/3/3ms`，非锚定 `12/6/5ms`，全 `PASS`。
+* 正确性门：`query --lib 2371`、`untyped 4`、`count_boundary 3` 全绿；
+  存储侧未动，沿用本轮绿色结论。
