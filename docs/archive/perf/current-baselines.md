@@ -115,9 +115,11 @@ numactl --cpunodebind=1 --membind=1 cargo bench -p linkrs-query --bench olap_e2e
 
 ## 门控校准 bench 基线（`gate-calibration-bench.md`，三套新 bench）
 
-* 盈利校准（20k 图，48 格 + `C3` 16 格）：`Q1/Q2` 在 `C0/C1/C2` 下误放行；
-  `C3 = base C1 + scan 16k` 使 `Q1/Q2` 全部拒分（`E1` 放行 `1.05~1.08x` 正确，
-  `E2` 沿 base 负载格待重测）。`C0s` 接线证明：scan 形拒分、遍历形继承 base。
+* 盈利校准（20k 图，48 格 + `C3` 16 格 + 安静复测 64 格）：`Q1/Q2` 在
+  `C0/C1/C2` 下误放行；`C3 = base C1 + scan 16k` 使 `Q1/Q2` 三轮零误放行，
+  `E1` 放行 `1.04~1.08x` 正确。`E2` 安静复测 11 格误放行遍及全配置
+  （含 `C0`），同运行内同计划分歧（`C1-8w 1.10x` vs `C3-8w 0.77x`）判环境方差；
+  Edge 形保持 base 放行，`parallel_scale E2 8w ≥1.5x` 验收挂起待 `load<1` 窗口。
 * 小图（1k 图）：`C0` 放行 `0.12~0.85x` 全亏，`C1` 全拒正确；
   默认阈值下小图走行数门，不建独立旁路模块。
 * 写路径 A/B（release，10 万语句）：`(8,0) +92%`、`(16,0) +106%`、

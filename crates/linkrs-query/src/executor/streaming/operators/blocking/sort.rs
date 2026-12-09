@@ -230,18 +230,16 @@ pub(crate) fn sort_columnar_batch(
         .iter()
         .map(|expr| bare_column_index(expr, col_names))
         .collect();
-    // Radix fast path: single bare `I64`/`I32` column, ascending,
-    // non-nullable, large batch.
-    if key_cols.len() == 1
-        && key_cols[0].is_some()
-        && sort_directions
+    // Radix fast path: single bare fixed-width column, non-nullable,
+    // large batch. Both directions take the ascending radix permutation;
+    // descending reverses it (single-key order, ties unspecified).
+    if key_cols.len() == 1 && key_cols[0].is_some() && batch.num_rows() > 2048 {
+        let col = key_cols[0].unwrap();
+        let direction = sort_directions
             .first()
             .copied()
-            .unwrap_or(SortDirection::Ascending)
-            == SortDirection::Ascending
-    {
-        let col = key_cols[0].unwrap();
-        if batch.num_rows() > 2048 && try_radix_sort(batch, col) {
+            .unwrap_or(SortDirection::Ascending);
+        if try_radix_sort(batch, col, direction) {
             return;
         }
     }
@@ -283,24 +281,96 @@ pub(crate) fn sort_columnar_batch(
     batch.permute(&indices);
 }
 
-/// Attempt LSD radix sort for a single `I64`/`I32` column (ascending,
-/// non-nullable). Returns `true` when the fast path was taken.
-fn try_radix_sort(batch: &mut ColumnarBatch, col_idx: usize) -> bool {
+/// Attempt LSD radix sort for a single fixed-width column (non-nullable).
+/// `F64` uses order-preserving bits and bails to the comparison path when
+/// a NaN is present (NaN ordering stays on the `Value` semantics path).
+/// Returns `true` when the fast path was taken.
+fn try_radix_sort(
+    batch: &mut ColumnarBatch,
+    col_idx: usize,
+    direction: SortDirection,
+) -> bool {
     let col = batch.column(col_idx);
+    let mut perm: Option<Vec<usize>> = None;
     match col {
         crate::executor::streaming::chunk::BatchColumn::I64(vals) => {
-            let perm = radix_sort_i64(vals);
-            batch.permute(&perm);
-            true
+            perm = Some(radix_sort_i64(vals));
         }
         crate::executor::streaming::chunk::BatchColumn::I32(vals) => {
             let vals_i64: Vec<i64> = vals.iter().map(|&x| x as i64).collect();
-            let perm = radix_sort_i64(&vals_i64);
-            batch.permute(&perm);
-            true
+            perm = Some(radix_sort_i64(&vals_i64));
         }
-        _ => false,
+        crate::executor::streaming::chunk::BatchColumn::Date(vals) => {
+            perm = Some(radix_sort_i64(vals));
+        }
+        crate::executor::streaming::chunk::BatchColumn::DateTime(vals) => {
+            perm = Some(radix_sort_i64(vals));
+        }
+        crate::executor::streaming::chunk::BatchColumn::F64(vals) => {
+            if vals.iter().any(|v| v.is_nan()) {
+                return false;
+            }
+            let ordered: Vec<u64> = vals.iter().map(|&v| ordered_f64_bits(v)).collect();
+            perm = Some(radix_sort_u64(&ordered));
+        }
+        _ => return false,
     }
+    if let Some(mut perm) = perm {
+        if direction == SortDirection::Descending {
+            perm.reverse();
+        }
+        batch.permute(&perm);
+        return true;
+    }
+    false
+}
+
+/// Map `f64` to order-preserving `u64` (negative values invert, positive
+/// values flip the sign bit). Ascending `u64` order matches ascending
+/// Map `f64` to order-preserving `u64` (negative values invert, positive
+/// values flip the sign bit). Ascending `u64` order matches ascending
+/// `f64` order for non-NaN inputs.
+fn ordered_f64_bits(value: f64) -> u64 {
+    let bits = value.to_bits();
+    if bits & (1u64 << 63) != 0 {
+        !bits
+    } else {
+        bits ^ (1u64 << 63)
+    }
+}
+
+/// LSD radix sort over pre-ordered `u64` keys (same pass structure as
+/// [`radix_sort_i64`] without the sign-bit transform).
+fn radix_sort_u64(keys: &[u64]) -> Vec<usize> {
+    let n = keys.len();
+    if n <= 1 {
+        return (0..n).collect();
+    }
+    let mut indices: Vec<usize> = (0..n).collect();
+    let mut aux = vec![0usize; n];
+    let mut cur_keys: Vec<u64> = keys.to_vec();
+    let mut cur_aux = vec![0u64; n];
+    for shift in (0..64).step_by(8) {
+        let mut count = [0usize; 256];
+        for &k in &cur_keys {
+            count[((k >> shift) & 0xFF) as usize] += 1;
+        }
+        let mut pos = [0usize; 256];
+        let mut sum = 0usize;
+        for i in 0..256 {
+            pos[i] = sum;
+            sum += count[i];
+        }
+        for &idx in &indices {
+            let bucket = ((cur_keys[idx] >> shift) & 0xFF) as usize;
+            aux[pos[bucket]] = idx;
+            cur_aux[pos[bucket]] = cur_keys[idx];
+            pos[bucket] += 1;
+        }
+        std::mem::swap(&mut indices, &mut aux);
+        std::mem::swap(&mut cur_keys, &mut cur_aux);
+    }
+    indices
 }
 
 /// LSD radix sort (8 passes of 8 bits) for `Vec<i64>` keys.

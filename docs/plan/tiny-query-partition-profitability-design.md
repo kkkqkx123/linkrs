@@ -43,10 +43,12 @@ EXPLAIN ANALYZE 显示锚定查询被分为 2 分区、`partition_mode=count_fro
 
 ## 1f45e656 校准结论（已落地：按形状门 + `C3` 零误放行）
 
-详见 `docs/archive/perf/gate-calibration-bench.md` §1（旧矩阵）与 §4（`C3` 验证）。
-旧均匀阈值在 `Q1/Q2` 两轮误放行已钉死；新 `scan_fixed_overhead_rows`（参考值 `16000`）
-使 `Q1/Q2` 在 `C3` 下全部拒分、`E1`（Union 形）放行、`E2`（Edge 形）沿 base
-（负载格待重测）。行数门先行、经济门按形状计价。
+详见 `docs/archive/perf/gate-calibration-bench.md` §1（旧矩阵）、§4（`C3` 验证）
+与 §6（安静复测 + `E2` 裁决）。旧均匀阈值在 `Q1/Q2` 两轮误放行已钉死；
+新 `scan_fixed_overhead_rows`（参考值 `16000`）使 `Q1/Q2` 在 `C3` 下三轮零误放行、
+`E1`（Union 形）放行正确。`E2`（Edge 形）安静复测判环境方差（`C0` 亦亏、
+同计划分歧），保持 base 放行；`parallel_scale E2 8w ≥1.5x` 验收挂起待 `load<1`。
+行数门先行、经济门按形状计价。
 
 详见 `docs/archive/perf/gate-calibration-bench.md` §1（`profit_gate_calib_bench`，
 48 格，两轮复现）与 `docs/archive/perf/1f45e656-decision-data.md` 盈利账本一节。

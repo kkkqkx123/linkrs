@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use linkrs_core::columnar::MaterializedBatch;
+use linkrs_core::columnar::{MaterializedBatch, RowKey};
 use linkrs_core::error::QueryError;
 use linkrs_core::types::expr::Expression;
 use linkrs_core::value::NullType;
@@ -42,13 +42,9 @@ pub(crate) fn next_groupby(
     use crate::executor::streaming::spill::RunReader;
 
     let group_rows = |rows: Vec<Vec<Value>>, col_names: &[String]| -> Vec<Vec<Value>> {
-        let mut groups: HashMap<String, Vec<Vec<Value>>> = HashMap::new();
+        let mut groups: HashMap<RowKey, Vec<Vec<Value>>> = HashMap::new();
         for row in rows {
-            let key_parts: Vec<String> = eval_group_key(&row, col_names, group_by_expressions)
-                .iter()
-                .map(|v| format!("{:?}", v))
-                .collect();
-            let key = key_parts.join("|");
+            let key = eval_group_key(&row, col_names, group_by_expressions);
             groups.entry(key).or_default().push(row);
         }
         groups.into_values().flatten().collect()

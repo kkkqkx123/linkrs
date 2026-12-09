@@ -36,12 +36,16 @@ pub enum TypedAggregateMode {
 /// Fixed-size group keys that can be accumulated without building one
 /// `Vec<Value>` per input row. Nullable and heap-backed typed columns are
 /// deliberately absent: their equality needs decoding and stays on the
-/// generic path.
+/// generic path. Float keys store normalized bits so `+0/-0` group together
+/// and all NaN group together, matching the generic `Value` hashing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TypedGroupKey {
     I64(i64),
     I32(i32),
     Bool(bool),
+    F64(u64),
+    Date(i64),
+    DateTime(i64),
 }
 
 impl TypedGroupKey {
@@ -50,6 +54,23 @@ impl TypedGroupKey {
             Self::I64(v) => Value::BigInt(v),
             Self::I32(v) => Value::Int(v),
             Self::Bool(v) => Value::Bool(v),
+            Self::F64(bits) => Value::Double(f64::from_bits(bits)),
+            Self::Date(days) => {
+                Value::Date(linkrs_core::value::date_time::DateValue::from_days(days))
+            }
+            Self::DateTime(micros) => Value::DateTime(
+                linkrs_core::value::date_time::DateTimeValue::from_micros(micros),
+            ),
+        }
+    }
+
+    pub fn normalize_f64(value: f64) -> u64 {
+        if value.is_nan() {
+            0x7ff8_0000_0000_0000u64
+        } else if value == 0.0 {
+            0u64
+        } else {
+            value.to_bits()
         }
     }
 }
@@ -59,6 +80,9 @@ pub enum TypedGroupKeyKind {
     I64,
     I32,
     Bool,
+    F64,
+    Date,
+    DateTime,
 }
 
 #[derive(Debug)]
@@ -76,6 +100,9 @@ fn key_kind(column: &TypedColumn) -> Option<TypedGroupKeyKind> {
         TypedColumn::I64(_) => Some(TypedGroupKeyKind::I64),
         TypedColumn::I32(_) => Some(TypedGroupKeyKind::I32),
         TypedColumn::Bool(_) => Some(TypedGroupKeyKind::Bool),
+        TypedColumn::F64(_) => Some(TypedGroupKeyKind::F64),
+        TypedColumn::Date(_) => Some(TypedGroupKeyKind::Date),
+        TypedColumn::DateTime(_) => Some(TypedGroupKeyKind::DateTime),
         _ => None,
     }
 }
@@ -90,6 +117,16 @@ fn key_at(column: &TypedColumn, kind: TypedGroupKeyKind, idx: usize) -> Option<T
         }
         (TypedGroupKeyKind::Bool, TypedColumn::Bool(values)) => {
             values.get(idx).copied().map(TypedGroupKey::Bool)
+        }
+        (TypedGroupKeyKind::F64, TypedColumn::F64(values)) => values
+            .get(idx)
+            .copied()
+            .map(|v| TypedGroupKey::F64(TypedGroupKey::normalize_f64(v))),
+        (TypedGroupKeyKind::Date, TypedColumn::Date(values)) => {
+            values.get(idx).copied().map(TypedGroupKey::Date)
+        }
+        (TypedGroupKeyKind::DateTime, TypedColumn::DateTime(values)) => {
+            values.get(idx).copied().map(TypedGroupKey::DateTime)
         }
         _ => None,
     }
@@ -108,6 +145,9 @@ fn group_bytes(kind: TypedGroupKeyKind, overhead: usize) -> usize {
         TypedGroupKeyKind::I64 => TypedGroupKey::I64(0).into_value(),
         TypedGroupKeyKind::I32 => TypedGroupKey::I32(0).into_value(),
         TypedGroupKeyKind::Bool => TypedGroupKey::Bool(false).into_value(),
+        TypedGroupKeyKind::F64 => TypedGroupKey::F64(0).into_value(),
+        TypedGroupKeyKind::Date => TypedGroupKey::Date(0).into_value(),
+        TypedGroupKeyKind::DateTime => TypedGroupKey::DateTime(0).into_value(),
     };
     MemoryBudget::estimate_row_memory(&[sample]) + overhead
 }
@@ -322,6 +362,9 @@ pub(crate) fn accumulate_packed_keys(
             Value::BigInt(value) => TypedGroupKey::I64(*value),
             Value::Int(value) => TypedGroupKey::I32(*value),
             Value::Bool(value) => TypedGroupKey::Bool(*value),
+            Value::Double(value) => TypedGroupKey::F64(TypedGroupKey::normalize_f64(*value)),
+            Value::Date(value) => TypedGroupKey::Date(value.to_days()),
+            Value::DateTime(value) => TypedGroupKey::DateTime(value.to_micros()),
             Value::VertexId(value) => match value.as_int64() {
                 Some(value) => TypedGroupKey::I64(value),
                 None => return false,
@@ -330,11 +373,7 @@ pub(crate) fn accumulate_packed_keys(
         };
         typed_keys.push(key);
     }
-    let kind = match typed_keys[0] {
-        TypedGroupKey::I64(_) => TypedGroupKeyKind::I64,
-        TypedGroupKey::I32(_) => TypedGroupKeyKind::I32,
-        TypedGroupKey::Bool(_) => TypedGroupKeyKind::Bool,
-    };
+    let kind = key_kind_of(typed_keys[0]);
     if typed_keys.iter().any(|key| key_kind_of(*key) != kind) {
         return false;
     }
@@ -402,6 +441,9 @@ fn key_kind_of(key: TypedGroupKey) -> TypedGroupKeyKind {
         TypedGroupKey::I64(_) => TypedGroupKeyKind::I64,
         TypedGroupKey::I32(_) => TypedGroupKeyKind::I32,
         TypedGroupKey::Bool(_) => TypedGroupKeyKind::Bool,
+        TypedGroupKey::F64(_) => TypedGroupKeyKind::F64,
+        TypedGroupKey::Date(_) => TypedGroupKeyKind::Date,
+        TypedGroupKey::DateTime(_) => TypedGroupKeyKind::DateTime,
     }
 }
 

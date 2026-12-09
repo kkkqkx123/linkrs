@@ -86,12 +86,17 @@ pub(super) fn expand_single_step(
         // edge. Full properties are read so the ttl column is present; the
         // raw-id output shape (VertexId + Null edge) is preserved.
         let neighbors: Vec<Vec<VertexId>> = if ctx.edge_ttl_active(reader)? {
+            let edge_batches = reader.get_node_edges_projected_batch(
+                space_name,
+                &seed_vids,
+                direction,
+                edge_types,
+                None,
+            )?;
             let mut out = Vec::with_capacity(seed_vids.len());
-            for vid in &seed_vids {
-                let edges = reader
-                    .get_node_edges_projected(space_name, vid, direction, edge_types, None, None)?;
+            for (vid, edges) in seed_vids.iter().zip(edge_batches.iter()) {
                 let mut ids = Vec::with_capacity(edges.len());
-                for edge in &edges {
+                for edge in edges {
                     let dst = match direction {
                         EdgeDirection::Out => *edge.dst(),
                         EdgeDirection::In => *edge.src(),
@@ -147,8 +152,18 @@ pub(super) fn expand_single_step(
     let mut pending: Vec<PendingExpand> = Vec::new();
     let mut successful_seeds: std::collections::HashSet<usize> = std::collections::HashSet::new();
     let mut tag_groups: HashMap<String, Vec<VertexId>> = HashMap::new();
-    for (seed_idx, vid) in seed_vids.iter().enumerate() {
-        let edges = reader.get_node_edges(space_name, vid, direction, edge_types)?;
+    // One batched edge read serves the whole chunk: per-seed reads pay one
+    // storage round-trip per source vertex, while the batched form amortizes
+    // it across all seeds with identical edge semantics (`None` projection
+    // keeps full `Edge` objects, matching `get_node_edges`).
+    let edge_batches = reader.get_node_edges_projected_batch(
+        space_name,
+        &seed_vids,
+        direction,
+        edge_types,
+        None,
+    )?;
+    for ((seed_idx, vid), edges) in seed_vids.iter().enumerate().zip(edge_batches.iter()) {
         for edge in edges {
             let dst_vid = match direction {
                 EdgeDirection::Out => *edge.dst(),
@@ -164,7 +179,7 @@ pub(super) fn expand_single_step(
             let Some(neighbor_tag) = crate::executor::traversal::graph_reader::resolve_neighbor_tag(
                 reader,
                 space_name,
-                &edge,
+                edge,
                 &dst_vid,
                 ctx.dst_tag,
             ) else {
@@ -176,7 +191,7 @@ pub(super) fn expand_single_step(
                 .push(dst_vid);
             pending.push(PendingExpand {
                 seed_idx,
-                edge,
+                edge: edge.clone(),
                 dst: dst_vid,
                 tag: neighbor_tag,
             });
