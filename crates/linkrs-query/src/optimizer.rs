@@ -78,7 +78,7 @@ pub mod heuristic; // Heuristic rewrite rules
 pub use builder::OptimizerEngineBuilder;
 pub use engine::OptimizerEngine;
 pub use error::{CostError, CostResult, OptimizeError, OptimizeResult};
-pub use partitioning::{PartitioningConfig, PartitioningDecision, PartitioningPlanner};
+pub use partitioning::{PartitionCostShape, PartitioningConfig, PartitioningDecision, PartitioningPlanner};
 
 pub use stats::{
     CardinalityFeedbackManager, DecisionFeedbackStore, DecorrelationAdvice, EdgeTypeStatistics,

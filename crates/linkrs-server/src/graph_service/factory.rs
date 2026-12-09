@@ -427,6 +427,7 @@ impl<
             max_workers: parallel.workers,
             max_buffered_chunks: parallel.max_buffered_chunks,
             fixed_overhead_rows: parallel.fixed_overhead_rows,
+            scan_fixed_overhead_rows: parallel.scan_fixed_overhead_rows,
             per_partition_rows: parallel.per_partition_rows,
             exchange_row_per_mille: parallel.exchange_row_per_mille,
             allow_pure_count_chain: parallel.allow_pure_count_chain,

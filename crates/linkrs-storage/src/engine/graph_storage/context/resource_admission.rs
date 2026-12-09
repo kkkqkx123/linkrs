@@ -63,6 +63,23 @@ impl GraphStorageContext {
         interval <= 1 || call_no % interval == 1
     }
 
+    /// Whether an invocation carrying `entities` runs its check. Statements
+    /// at or above `large_threshold` always check (a single giant batch
+    /// must not slip through a decimation gap); `0` disables the override
+    /// and smaller statements follow the plain cadence. Pure function so
+    /// the override is unit-testable without storage.
+    pub(crate) fn admission_check_due_weighted(
+        call_no: u64,
+        interval: u64,
+        entities: u64,
+        large_threshold: u64,
+    ) -> bool {
+        if large_threshold > 0 && entities >= large_threshold {
+            return true;
+        }
+        Self::admission_check_due(call_no, interval)
+    }
+
     /// Reuse the cached table-bytes reading when the memory window still
     /// holds snapshots, recording it under the Data category. Returns
     /// `true` when the caller may skip the full table walk.
@@ -335,11 +352,7 @@ impl GraphStorageContext {
     }
 
     pub fn check_write_admission(&self) -> linkrs_core::StorageResult<()> {
-        if self
-            .operation_context
-            .as_ref()
-            .is_some_and(|context| context.read_only)
-        {
+        if self.write_admission_read_only_violated() {
             return Err(linkrs_core::StorageError::invalid_operation(
                 "Read-only transaction cannot perform writes",
             ));
@@ -357,6 +370,38 @@ impl GraphStorageContext {
         ) {
             return Ok(());
         }
+        self.check_write_admission_inner()
+    }
+
+    /// Admission check carrying the statement weight in entities. Giant
+    /// statements run the full check regardless of cadence (the decimation
+    /// counter is untouched: forced checks are extra, cadence stays
+    /// approximate by design).
+    pub fn check_write_admission_weighted(
+        &self,
+        entities: u64,
+    ) -> linkrs_core::StorageResult<()> {
+        if self.write_admission_read_only_violated() {
+            return Err(linkrs_core::StorageError::invalid_operation(
+                "Read-only transaction cannot perform writes",
+            ));
+        }
+        let resources = &self.persistent.config.resources;
+        if resources.write_admission_large_statement_entities > 0
+            && entities >= resources.write_admission_large_statement_entities
+        {
+            return self.check_write_admission_inner();
+        }
+        self.check_write_admission()
+    }
+
+    fn write_admission_read_only_violated(&self) -> bool {
+        self.operation_context
+            .as_ref()
+            .is_some_and(|context| context.read_only)
+    }
+
+    fn check_write_admission_inner(&self) -> linkrs_core::StorageResult<()> {
         // Bulk loads grow the committed tables past any heap budget by
         // design: table bytes live in mmap and page cache, while heap is
         // bounded separately by chunk rotation, staging spill and commit
@@ -510,5 +555,36 @@ mod tests {
         for call_no in 1..=5u64 {
             assert!(GraphStorageContext::admission_check_due(call_no, 0));
         }
+    }
+
+    #[test]
+    fn admission_weighted_small_statements_follow_cadence() {
+        for call_no in [2u64, 3, 5, 6, 7, 8] {
+            assert!(
+                !GraphStorageContext::admission_check_due_weighted(call_no, 8, 9_999, 10_000),
+                "below-threshold statements must follow the cadence at call {call_no}"
+            );
+        }
+        assert!(GraphStorageContext::admission_check_due_weighted(1, 8, 0, 10_000));
+    }
+
+    #[test]
+    fn admission_weighted_giant_statements_always_check() {
+        for call_no in [2u64, 3, 5, 6, 7, 8] {
+            assert!(
+                GraphStorageContext::admission_check_due_weighted(call_no, 8, 10_000, 10_000),
+                "threshold-sized statements must always check at call {call_no}"
+            );
+            assert!(
+                GraphStorageContext::admission_check_due_weighted(call_no, 8, 1_000_000, 10_000),
+                "giant statements must always check at call {call_no}"
+            );
+        }
+    }
+
+    #[test]
+    fn admission_weighted_disabled_threshold_follows_cadence() {
+        assert!(!GraphStorageContext::admission_check_due_weighted(2, 8, 1_000_000, 0));
+        assert!(GraphStorageContext::admission_check_due_weighted(1, 8, 1_000_000, 0));
     }
 }

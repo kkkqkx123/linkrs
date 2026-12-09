@@ -41,13 +41,20 @@ EXPLAIN ANALYZE 显示锚定查询被分为 2 分区、`partition_mode=count_fro
 * 非锚定 2 跳三档维持 20/15/10ms 内；parallel_scale 各查询加速比不差于本轮。
 * EXPLAIN 显示 tiny 查询走回退路径且给出盈利原因。
 
-## 1f45e656 校准结论（账本数学已跑完，盈利门本体仍待 `release A/B`）
+## 1f45e656 校准结论（已落地：按形状门 + `C3` 零误放行）
 
-详见 `docs/archive/perf/1f45e656-decision-data.md` 盈利账本一节与实现节。
-`C1` 在 `Q1 4w` 证伪、`C2 4w` 余量 `1165` 行的结论不变；
-本轮证书接门消除了前沿形状的回退行走成本（`Q1` 走快路径后分区开销只剩
-`Exchange` 标量合并），`tiny` 前沿亏本主因已除。按形状单行成本与阈值
-走配置仍是下一项，需安静窗口重测后定。
+详见 `docs/archive/perf/gate-calibration-bench.md` §1（旧矩阵）与 §4（`C3` 验证）。
+旧均匀阈值在 `Q1/Q2` 两轮误放行已钉死；新 `scan_fixed_overhead_rows`（参考值 `16000`）
+使 `Q1/Q2` 在 `C3` 下全部拒分、`E1`（Union 形）放行、`E2`（Edge 形）沿 base
+（负载格待重测）。行数门先行、经济门按形状计价。
+
+详见 `docs/archive/perf/gate-calibration-bench.md` §1（`profit_gate_calib_bench`，
+48 格，两轮复现）与 `docs/archive/perf/1f45e656-decision-data.md` 盈利账本一节。
+`Q1 C1 4w/8w` 两轮 `0.58~0.67x` 误放行，`C2 8w 0.95~0.97x` 仍误放行；
+`Q2` 在 `C0/C1` 三档全误放行，`C2` 只保住 `2w/4w`。`C2` 只是把误放行
+从 `0.6x` 推到 `0.9x`，且拒分档自带规划税（`0.91~0.99x`）。
+按形状区分单行成本是唯一的出路，阈值走配置。
+`E2` 两轮偏软判负载污染，不进阈值结论。
 
 详见 `docs/archive/perf/1f45e656-decision-data.md` 盈利账本一节。
 

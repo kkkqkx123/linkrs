@@ -32,6 +32,7 @@ fn selects_only_with_trusted_range_and_sufficient_statistics() {
         max_workers: 4,
         max_buffered_chunks: 10,
         fixed_overhead_rows: 0,
+        scan_fixed_overhead_rows: 0,
         per_partition_rows: 0,
         exchange_row_per_mille: 0,
         allow_pure_count_chain: false,
@@ -154,6 +155,7 @@ fn storage_self_proven_domain_overrides_config_range() {
         max_workers: 4,
         max_buffered_chunks: 10,
         fixed_overhead_rows: 0,
+        scan_fixed_overhead_rows: 0,
         per_partition_rows: 0,
         exchange_row_per_mille: 0,
         allow_pure_count_chain: false,
@@ -245,6 +247,7 @@ fn make_planner() -> PartitioningPlanner {
         max_workers: 4,
         max_buffered_chunks: 10,
         fixed_overhead_rows: 0,
+        scan_fixed_overhead_rows: 0,
         per_partition_rows: 0,
         exchange_row_per_mille: 0,
         allow_pure_count_chain: false,
@@ -303,6 +306,7 @@ fn planner_with_min_rows(min_rows: u64) -> PartitioningPlanner {
         max_workers: 4,
         max_buffered_chunks: 10,
         fixed_overhead_rows: 0,
+        scan_fixed_overhead_rows: 0,
         per_partition_rows: 0,
         exchange_row_per_mille: 0,
         allow_pure_count_chain: false,
@@ -750,6 +754,7 @@ fn partition_count_is_capped_by_available_workers() {
         max_workers: 2,
         max_buffered_chunks: 10,
         fixed_overhead_rows: 0,
+        scan_fixed_overhead_rows: 0,
         per_partition_rows: 0,
         exchange_row_per_mille: 0,
         allow_pure_count_chain: false,
@@ -779,6 +784,7 @@ fn partition_count_is_capped_by_economic_worker_bound() {
         max_workers: 8,
         max_buffered_chunks: 10,
         fixed_overhead_rows: 0,
+        scan_fixed_overhead_rows: 0,
         per_partition_rows: 0,
         exchange_row_per_mille: 0,
         allow_pure_count_chain: false,
@@ -807,6 +813,7 @@ fn partition_count_is_capped_by_max_partitions() {
         max_workers: 8,
         max_buffered_chunks: 10,
         fixed_overhead_rows: 0,
+        scan_fixed_overhead_rows: 0,
         per_partition_rows: 0,
         exchange_row_per_mille: 0,
         allow_pure_count_chain: false,
@@ -1189,6 +1196,15 @@ fn in_list_filter_counts_through_readonly_path() {
 }
 
 fn costed_planner(fixed: u64, per_partition: u64, per_mille: u32) -> PartitioningPlanner {
+    costed_scan_planner(fixed, per_partition, per_mille, 0)
+}
+
+fn costed_scan_planner(
+    fixed: u64,
+    per_partition: u64,
+    per_mille: u32,
+    scan_fixed: u64,
+) -> PartitioningPlanner {
     PartitioningPlanner::new(PartitioningConfig {
         enabled: true,
         min_rows_per_partition: 1_000,
@@ -1197,6 +1213,7 @@ fn costed_planner(fixed: u64, per_partition: u64, per_mille: u32) -> Partitionin
         max_workers: 4,
         max_buffered_chunks: 10,
         fixed_overhead_rows: fixed,
+        scan_fixed_overhead_rows: scan_fixed,
         per_partition_rows: per_partition,
         exchange_row_per_mille: per_mille,
         allow_pure_count_chain: false,
@@ -1244,6 +1261,30 @@ fn cost_gate_allows_profitable_partition() {
         "allow path must carry the profitability ledger, got: {}",
         decision.reason
     );
+}
+
+#[test]
+fn scan_fixed_overhead_zero_inherits_base_triple() {
+    use super::config::PartitionCostShape;
+    let planner = costed_planner(2_048, 256, 50);
+    let (_, _, fixed, _, _, _) = planner.cost_gate_details(19_217, 19_217, 2, PartitionCostShape::Scan);
+    assert_eq!(fixed, 2_048, "zero scan knob must inherit the base fixed term");
+}
+
+#[test]
+fn scan_fixed_overhead_denies_where_base_allows() {
+    use super::config::PartitionCostShape;
+    // Q1-filtered work under the C1 triple: the base gate allows, while a
+    // 16000 scan term denies. Traversal shapes on the same config still
+    // follow the base triple.
+    let scanned = costed_scan_planner(2_048, 256, 50, 16_000);
+    let (_, _, _, _, _, base_allow) =
+        scanned.cost_gate_details(19_217, 19_217, 2, PartitionCostShape::Traversal);
+    assert!(base_allow.is_none(), "traversal shapes keep the base triple");
+    let (saving, overhead, fixed, _, _, scan_deny) =
+        scanned.cost_gate_details(19_217, 19_217, 2, PartitionCostShape::Scan);
+    assert_eq!(fixed, 16_000);
+    assert!(scan_deny.is_some(), "scan fixed term must deny Q1 work, got saving={saving} overhead={overhead}");
 }
 
 #[test]
@@ -1363,7 +1404,10 @@ fn desired_partition_count_trades_per_partition_cost_against_saving() {
     config.per_partition_rows = 5_000;
     config.exchange_row_per_mille = 0;
     let planner = PartitioningPlanner::new(config);
-    assert_eq!(planner.desired_partition_count(100_000), 5);
+    assert_eq!(
+        planner.desired_partition_count(100_000, super::config::PartitionCostShape::Scan),
+        5
+    );
 }
 
 #[test]

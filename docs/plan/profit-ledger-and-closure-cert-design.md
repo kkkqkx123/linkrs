@@ -96,6 +96,8 @@
   `count_boundary 3/3`、`untyped 2/2`（账本/证书子串断言均过）。
 * 账本可见：`B1 EXPLAIN` 打出 `profit=[saving=15000 ... decision=allow]`；
   拒分路径打出 `profit=[saving=500 overhead=2610 ... decision=deny]` 及原文原因。
+  `multi_scan`/`edge_scan` 两路账本已补齐（此前漏渲染，`E1/E2` 放行行在
+  `bench-calib-full2.log` 中已带账本），`partitioning` 49 单测仍绿。
 * 证书可见：`schema`（类型化 `Person`）、`survey`（无类型全 `Person`）、
   `survey Person/Org`（混合）三串均已打出；混合集执行仍回退且计数正确。
 * 时间戳失效：`force` 收集后重收 `cached=true 0us`，单条边写入后重收

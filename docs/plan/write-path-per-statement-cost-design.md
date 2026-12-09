@@ -42,16 +42,16 @@ maintenance 触发条件、组提交原子性一字不改。dense 子集（`edge
 * single 持久单边写维持 1.9~2.0ms（fsync 主导口径不变）。
 * linkrs-storage 全量 lib 测试绿；profile 复查逐语句热点无新增大项。
 
-## 1f45e656 A/B 结论（debug 口径，只看相对值，需 release 复测）
+## 写路径结论（已翻转：默认 `interval 8` + 巨型必查 + 安全套件全绿）
 
-详见 `docs/archive/perf/1f45e656-decision-data.md` 写路径一节。
-`200` 语句 × `50` 边，`2` 次重复：
-
-* `(8,0)` 准入降频 `+42%`，`(16,0) +46%`（`8→16` 无增益）；
-* `(1,8)/(1,16)` 内存窗口 `+1%/+3%`（噪声带内）；`(8,8)` 不叠加。
-* 结论：准入降频主导，窗口可忽略；`debug` 放大检查占比，
-  改默认值前必须 `release` 复测 `dense` 子集，动不到 `2%` 不上。
-  候选 `interval=8`，`window` 保持 `0`。`timestamp` 共享仍只论证不实现。
+详见 `docs/archive/perf/gate-calibration-bench.md` §3（A/B）与 §5（翻转验证）。
+10 万单边语句 `(8,0) +92%`、`(16,0) +106%`，窗口 `+1~5%` 不可靠不叠加。
+翻转：默认 `write_admission_check_interval 1→8`，巨型语句阈值
+`write_admission_large_statement_entities = 10_000` 必查
+（`(8-1)×10000` 实体上限远小于默认预算）；`memory_window` 保持 `0`。
+翻转验证：标准 bench `dense +75%`、`sparse +127%`、`single` 顶点提升边持平；
+`e2e bulk_memory 3/3`（含紧预算）、`social_network 27/27`、
+`storage lib 1446` 全绿。`timestamp` 共享仍只论证不实现。
 
 ## 风险
 

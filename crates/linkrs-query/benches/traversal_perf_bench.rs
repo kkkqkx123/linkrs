@@ -142,6 +142,7 @@ fn build_pipeline(
             max_buffered_chunks: 10,
             // Preserve the historical threshold-only behavior in this bench.
             fixed_overhead_rows: 0,
+            scan_fixed_overhead_rows: 0,
             per_partition_rows: 0,
             exchange_row_per_mille: 0,
             allow_pure_count_chain: false,

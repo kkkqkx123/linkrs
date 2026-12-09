@@ -112,3 +112,14 @@ numactl --cpunodebind=1 --membind=1 cargo bench -p linkrs-query --bench olap_e2e
 * `traversal QUICK`：锚定 `4/3/3ms`，非锚定 `12/6/5ms`，全 `PASS`。
 * 正确性门：`query --lib 2371`、`untyped 4`、`count_boundary 3` 全绿；
   存储侧未动，沿用本轮绿色结论。
+
+## 门控校准 bench 基线（`gate-calibration-bench.md`，三套新 bench）
+
+* 盈利校准（20k 图，48 格 + `C3` 16 格）：`Q1/Q2` 在 `C0/C1/C2` 下误放行；
+  `C3 = base C1 + scan 16k` 使 `Q1/Q2` 全部拒分（`E1` 放行 `1.05~1.08x` 正确，
+  `E2` 沿 base 负载格待重测）。`C0s` 接线证明：scan 形拒分、遍历形继承 base。
+* 小图（1k 图）：`C0` 放行 `0.12~0.85x` 全亏，`C1` 全拒正确；
+  默认阈值下小图走行数门，不建独立旁路模块。
+* 写路径 A/B（release，10 万语句）：`(8,0) +92%`、`(16,0) +106%`、
+  窗口 `+1~5%` 不稳不叠加；已翻转（默认 `8` + 巨型必查），
+  `bulk_memory 3/3`、`social 27/27` 全绿。

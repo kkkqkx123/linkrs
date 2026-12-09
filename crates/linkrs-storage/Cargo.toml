@@ -105,3 +105,7 @@ harness = false
 [[bench]]
 name = "storage_workflow_bench"
 harness = false
+
+[[bench]]
+name = "write_path_ab_bench"
+harness = false

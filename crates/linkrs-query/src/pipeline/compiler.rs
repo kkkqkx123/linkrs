@@ -65,6 +65,7 @@ fn partitioning_config_hash_inner(config: &PartitioningConfig) -> u64 {
     config.max_partitions.hash(&mut hasher);
     config.max_workers.hash(&mut hasher);
     config.fixed_overhead_rows.hash(&mut hasher);
+    config.scan_fixed_overhead_rows.hash(&mut hasher);
     config.per_partition_rows.hash(&mut hasher);
     config.exchange_row_per_mille.hash(&mut hasher);
     config.allow_pure_count_chain.hash(&mut hasher);
@@ -1053,6 +1054,7 @@ mod tests {
 
         let fixed = PartitioningConfig {
             fixed_overhead_rows: 1,
+            scan_fixed_overhead_rows: 0,
             ..base.clone()
         };
         let per_partition = PartitioningConfig {
@@ -1063,9 +1065,14 @@ mod tests {
             exchange_row_per_mille: 1,
             ..base.clone()
         };
+        let scan_fixed = PartitioningConfig {
+            scan_fixed_overhead_rows: 1,
+            ..base.clone()
+        };
 
         assert_ne!(base_hash, partitioning_config_hash_inner(&fixed));
         assert_ne!(base_hash, partitioning_config_hash_inner(&per_partition));
         assert_ne!(base_hash, partitioning_config_hash_inner(&exchange));
+        assert_ne!(base_hash, partitioning_config_hash_inner(&scan_fixed));
     }
 }

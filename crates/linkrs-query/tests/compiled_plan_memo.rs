@@ -40,6 +40,7 @@ fn partition_config(workers: usize) -> PartitioningConfig {
         max_workers: workers,
         max_buffered_chunks: 10,
         fixed_overhead_rows: 0,
+        scan_fixed_overhead_rows: 0,
         per_partition_rows: 0,
         exchange_row_per_mille: 0,
         allow_pure_count_chain: false,

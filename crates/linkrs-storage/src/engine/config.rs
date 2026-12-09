@@ -109,11 +109,20 @@ pub struct ResourceConfig {
     /// Zero disables the loop entirely (used by hermetic unit tests).
     pub background_idle_maintenance_interval: Duration,
     /// Run the write-admission resource check once per this many
-    /// statements instead of on every statement. `1` (default) preserves
-    /// the per-statement behaviour exactly; larger values skip the check
-    /// for the statements in between. Admission is a rate-type gate, so
+    /// statements instead of on every statement. `8` (default) skips the
+    /// check for the statements in between; `1` preserves the legacy
+    /// per-statement behaviour exactly. Admission is a rate-type gate, so
     /// decimation only coarsens its reaction time, never its limits.
+    /// Statements at or above `write_admission_large_statement_entities`
+    /// always run the full check regardless of cadence.
     pub write_admission_check_interval: u64,
+    /// Statements carrying at least this many entities always run the
+    /// full write-admission check, ignoring the decimation cadence. Caps
+    /// the unchecked accumulation between decimated checks to
+    /// `(interval - 1)` statements of fewer entities each; `0` disables
+    /// the override. Calibrated against bulk batches (tens of thousands
+    /// of edges per statement) versus OLTP singles.
+    pub write_admission_large_statement_entities: u64,
     /// Reuse the last table-bytes reading for this many admission
     /// snapshots instead of walking every table per statement. `0`
     /// (default) re-walks every time, exactly as before; larger values
@@ -147,7 +156,8 @@ impl Default for ResourceConfig {
             background_freeze_min_interval: Duration::from_millis(250),
             background_gc_auto_start_enabled: false,
             background_idle_maintenance_interval: Duration::from_secs(30),
-            write_admission_check_interval: 1,
+            write_admission_check_interval: 8,
+            write_admission_large_statement_entities: 10_000,
             memory_window_cache_statements: 0,
         }
     }

@@ -2,7 +2,7 @@ use crate::optimizer::stats::StatsView;
 use crate::planning::plan::core::nodes::base::plan_node_traits::SingleInputNode;
 use crate::planning::plan::{PartitionSource, PartitionSpec, PartitionStrategy, PlanNodeEnum};
 
-use super::super::config::{PartitioningDecision, PartitioningLayoutInfo};
+use super::super::config::{PartitionCostShape, PartitioningDecision, PartitioningLayoutInfo};
 use super::core::{fallback, PartitioningPlanner};
 use super::helpers::split_range;
 
@@ -42,10 +42,30 @@ pub(crate) fn decide_edge_scan(
         ));
     }
 
-    let desired = planner.desired_partition_count(rows);
-    if let Some(reason) = planner.cost_gate_reason(rows, rows, desired) {
-        return fallback(reason);
+    let desired = planner.desired_partition_count(rows, PartitionCostShape::Edge);
+    let (saving, overhead, fixed, per_partition, exchange, gate_reason) =
+        planner.cost_gate_details(rows, rows, desired, PartitionCostShape::Edge);
+    if let Some(reason) = gate_reason {
+        let ledger = PartitioningPlanner::profit_ledger(
+            saving,
+            fixed,
+            per_partition,
+            desired,
+            exchange,
+            overhead,
+            false,
+        );
+        return fallback(format!("{ledger}; {reason}"));
     }
+    let allow_ledger = PartitioningPlanner::profit_ledger(
+        saving,
+        fixed,
+        per_partition,
+        desired,
+        exchange,
+        overhead,
+        true,
+    );
     let ranges = split_range(range, desired);
     let source = PartitionSource::EdgeId {
         edge_type: edge_type.to_string(),
@@ -58,7 +78,7 @@ pub(crate) fn decide_edge_scan(
             PartitioningDecision {
                     partition_spec: Some(spec),
                     reason: format!(
-                        "partitioned edge scan {description} into {desired} src-id ranges from trusted layout"
+                        "partitioned edge scan {description} into {desired} src-id ranges from trusted layout; {allow_ledger}"
                     ),
                 }
         }

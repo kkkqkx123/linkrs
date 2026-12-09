@@ -33,6 +33,12 @@ pub struct ParallelConfig {
     /// machine-dependent and should be calibrated per hardware.
     #[serde(default)]
     pub fixed_overhead_rows: u64,
+    /// Scan-shape fixed startup overhead in row-equivalents. Scan rows are
+    /// the cheapest per row, so partitioning them needs the highest bar;
+    /// zero inherits the base triple. Calibrated at 16000 against the scan
+    /// calibration matrix for the reference hardware.
+    #[serde(default)]
+    pub scan_fixed_overhead_rows: u64,
     /// Per-partition fixed overhead in row-equivalents.
     #[serde(default)]
     pub per_partition_rows: u64,
@@ -73,6 +79,7 @@ impl Default for ParallelConfig {
             vertex_id_start: None,
             vertex_id_end: None,
             fixed_overhead_rows: 0,
+            scan_fixed_overhead_rows: 0,
             per_partition_rows: 0,
             exchange_row_per_mille: 0,
             allow_pure_count_chain: false,
@@ -128,6 +135,7 @@ mod tests {
         assert!(config.vertex_id_range().is_none());
         assert!(!config.enabled);
         assert_eq!(config.fixed_overhead_rows, 0);
+        assert_eq!(config.scan_fixed_overhead_rows, 0);
         assert_eq!(config.per_partition_rows, 0);
         assert_eq!(config.exchange_row_per_mille, 0);
         assert!(config.allow_ordered_parallel_expand);

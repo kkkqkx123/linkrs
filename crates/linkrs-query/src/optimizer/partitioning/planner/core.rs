@@ -1,6 +1,8 @@
 use std::sync::Arc;
 
-use super::super::config::{PartitioningConfig, PartitioningDecision, PartitioningLayoutInfo};
+use super::super::config::{
+    PartitionCostShape, PartitioningConfig, PartitioningDecision, PartitioningLayoutInfo,
+};
 use crate::optimizer::cost::SelectivityEstimator;
 use crate::optimizer::stats::feedback::selectivity::SelectivitySnapshot;
 use crate::optimizer::stats::StatsView;
@@ -106,15 +108,17 @@ impl PartitioningPlanner {
     /// row-equivalents. The first component is the serial work saved by
     /// partitioning; the rest break the overhead into its fixed,
     /// per-partition, and exchange parts so callers can render the
-    /// profitability ledger. All-zero cost params report zero overhead and
-    /// no reason, leaving the row-count threshold as the only gate.
+    /// profitability ledger. Scan shapes price the fixed term with their
+    /// own knob; all-zero cost params report zero overhead and no reason,
+    /// leaving the row-count threshold as the only gate.
     pub(crate) fn cost_gate_details(
         &self,
         work: u64,
         output_rows: u64,
         partitions: usize,
+        shape: PartitionCostShape,
     ) -> (u64, u64, u64, u64, u64, Option<String>) {
-        let fixed = self.config.fixed_overhead_rows;
+        let fixed = self.config.fixed_overhead_for(shape);
         let per_partition = self.config.per_partition_rows;
         let per_mille = self.config.exchange_row_per_mille;
         let count = partitions as u64;
@@ -134,20 +138,6 @@ impl PartitioningPlanner {
             ))
         };
         (saving, overhead, fixed, per_partition, exchange, reason)
-    }
-
-    /// Economic gate: partition only when the parallel saving exceeds the
-    /// fixed plus exchange overhead, all in row-equivalents. Returns a
-    /// fallback reason when serial wins. All-zero cost params disable the
-    /// comparison and leave the row-count threshold as the only gate.
-    pub(crate) fn cost_gate_reason(
-        &self,
-        work: u64,
-        output_rows: u64,
-        partitions: usize,
-    ) -> Option<String> {
-        let (_, _, _, _, _, reason) = self.cost_gate_details(work, output_rows, partitions);
-        reason
     }
 
     /// One-line profitability ledger for planning diagnostics. Rendered on
@@ -329,9 +319,9 @@ impl PartitioningPlanner {
                 rows
             };
 
-            let desired = self.desired_partition_count(work);
+            let desired = self.desired_partition_count(work, PartitionCostShape::Scan);
             let (saving, overhead, fixed, per_partition, exchange, gate_reason) =
-                self.cost_gate_details(work, work, desired);
+                self.cost_gate_details(work, work, desired, PartitionCostShape::Scan);
             if let Some(reason) = gate_reason {
                 let ledger = Self::profit_ledger(
                     saving,
@@ -394,7 +384,7 @@ impl PartitioningPlanner {
     /// `cost_gate_reason` remains responsible for rejecting a plan whose
     /// total exchange cost exceeds the saving. All-zero costs preserve the
     /// original deterministic count.
-    pub(crate) fn desired_partition_count(&self, rows: u64) -> usize {
+    pub(crate) fn desired_partition_count(&self, rows: u64, shape: PartitionCostShape) -> usize {
         let by_rows = usize::try_from(rows / self.config.min_rows_per_partition)
             .unwrap_or(self.config.max_partitions);
         let two_buckets = self.config.min_rows_per_partition.saturating_mul(2).max(1);
@@ -406,7 +396,7 @@ impl PartitioningPlanner {
             .clamp(2, self.config.max_partitions)
             .min(by_economics)
             .min(by_workers.max(2));
-        let fixed = self.config.fixed_overhead_rows;
+        let fixed = self.config.fixed_overhead_for(shape);
         let per_partition = self.config.per_partition_rows;
         if fixed == 0 && per_partition == 0 {
             return upper;

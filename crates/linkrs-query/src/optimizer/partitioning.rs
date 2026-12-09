@@ -8,7 +8,9 @@
 
 pub mod config;
 pub mod planner;
-pub use config::{PartitioningConfig, PartitioningDecision, PartitioningLayoutInfo};
+pub use config::{
+    PartitionCostShape, PartitioningConfig, PartitioningDecision, PartitioningLayoutInfo,
+};
 pub use planner::PartitioningPlanner;
 
 #[cfg(test)]

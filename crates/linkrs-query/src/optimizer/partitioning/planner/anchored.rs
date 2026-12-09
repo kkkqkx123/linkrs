@@ -5,7 +5,7 @@ use crate::planning::plan::core::nodes::base::plan_node_traits::{
 };
 use crate::planning::plan::{PartitionSource, PartitionSpec, PartitionStrategy, PlanNodeEnum};
 
-use super::super::config::{PartitioningDecision, PartitioningLayoutInfo};
+use super::super::config::{PartitionCostShape, PartitioningDecision, PartitioningLayoutInfo};
 use super::core::{fallback, PartitioningPlanner};
 use super::count::is_parallel_count_frontier;
 use super::helpers::{hop_fanout, split_range};
@@ -122,9 +122,9 @@ pub(crate) fn decide_anchored_traversal(
         }
     }
 
-    let desired = planner.desired_partition_count(work);
+    let desired = planner.desired_partition_count(work, PartitionCostShape::Traversal);
     let (saving, overhead, fixed, per_partition, exchange, gate_reason) =
-        planner.cost_gate_details(work, work, desired);
+        planner.cost_gate_details(work, work, desired, PartitionCostShape::Traversal);
     if let Some(reason) = gate_reason {
         let ledger = PartitioningPlanner::profit_ledger(
             saving,

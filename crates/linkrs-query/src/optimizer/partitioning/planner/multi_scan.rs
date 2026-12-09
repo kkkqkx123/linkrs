@@ -2,7 +2,7 @@ use crate::optimizer::stats::feedback::selectivity::SelectivitySnapshot;
 use crate::optimizer::stats::StatsView;
 use crate::planning::plan::{PartitionSource, PartitionSpec, PartitionStrategy, PlanNodeEnum};
 
-use super::super::config::{PartitioningDecision, PartitioningLayoutInfo};
+use super::super::config::{PartitionCostShape, PartitioningDecision, PartitioningLayoutInfo};
 use super::anchored::{equality_join_keys_are_simple, split_independent_branches};
 use super::core::{collect_vertex_chain, fallback, PartitioningPlanner};
 use super::helpers::split_range;
@@ -77,11 +77,31 @@ pub(crate) fn decide_multi_scan(
             ));
     }
 
-    let desired = planner.desired_partition_count(work);
+    let desired = planner.desired_partition_count(work, PartitionCostShape::Union);
     let output_rows = left_filtered.saturating_add(right_filtered);
-    if let Some(reason) = planner.cost_gate_reason(work, output_rows, desired) {
-        return fallback(reason);
+    let (saving, overhead, fixed, per_partition, exchange, gate_reason) =
+        planner.cost_gate_details(work, output_rows, desired, PartitionCostShape::Union);
+    if let Some(reason) = gate_reason {
+        let ledger = PartitioningPlanner::profit_ledger(
+            saving,
+            fixed,
+            per_partition,
+            desired,
+            exchange,
+            overhead,
+            false,
+        );
+        return fallback(format!("{ledger}; {reason}"));
     }
+    let allow_ledger = PartitioningPlanner::profit_ledger(
+        saving,
+        fixed,
+        per_partition,
+        desired,
+        exchange,
+        overhead,
+        true,
+    );
     let ranges = split_range(range, desired);
     let representative = left_tag.to_string();
     let source = PartitionSource::VertexId {
@@ -102,7 +122,7 @@ pub(crate) fn decide_multi_scan(
                 |spec| PartitioningDecision {
                     partition_spec: Some(spec),
                     reason: format!(
-                    "partitioned {kind} '{left_tag}'/'{right_tag}' into {desired} shared ranges"
+                    "partitioned {kind} '{left_tag}'/'{right_tag}' into {desired} shared ranges; {allow_ledger}"
                 ),
                 },
             )
@@ -117,7 +137,7 @@ pub(crate) fn decide_multi_scan(
             partition_spec: Some(spec),
             reason: format!(
                 "hash-partitioned {kind} '{left_tag}'/'{right_tag}' by key '{key}' \
-                         into {desired} buckets"
+                         into {desired} buckets; {allow_ledger}"
             ),
         }),
         PartitionStrategy::RoundRobin => {

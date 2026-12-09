@@ -1,5 +1,16 @@
 use crate::planning::plan::PartitionSpec;
 
+/// Cost shape of the relation being partitioned. Scan shapes (filter +
+/// aggregate over vertex rows) price the economic gate with their own fixed
+/// term; all other shapes share the base triple.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PartitionCostShape {
+    Scan,
+    Traversal,
+    Union,
+    Edge,
+}
+
 /// Static configuration for partition selection. The default is disabled so
 /// introducing the optimizer cannot change query results without an explicit
 /// self-proven layout source.
@@ -42,6 +53,12 @@ pub struct PartitioningConfig {
     /// exchange coordination). All-zero cost params disable the economic
     /// gate and leave the row-count threshold as the only gate.
     pub fixed_overhead_rows: u64,
+    /// Scan-shape fixed startup overhead in row-equivalents. Scan rows are
+    /// the cheapest per row, so partitioning them needs the highest bar;
+    /// zero inherits the base triple, keeping single-triple configs
+    /// exactly as before. Calibrated at 16000 against the scan calibration
+    /// matrix (deny Q1/Q2 at every worker count, allow nothing below).
+    pub scan_fixed_overhead_rows: u64,
     /// Per-partition fixed overhead in row-equivalents.
     pub per_partition_rows: u64,
     /// Exchange cost per output row in row-equivalents, per mille
@@ -63,6 +80,7 @@ impl Default for PartitioningConfig {
             allow_ordered_parallel_expand: true,
             allow_parallel_count_frontier: true,
             fixed_overhead_rows: 0,
+            scan_fixed_overhead_rows: 0,
             per_partition_rows: 0,
             exchange_row_per_mille: 0,
         }
@@ -73,6 +91,20 @@ impl Default for PartitioningConfig {
 pub struct PartitioningDecision {
     pub partition_spec: Option<PartitionSpec>,
     pub reason: String,
+}
+
+impl PartitioningConfig {
+    /// Effective fixed overhead for a cost shape. Scan resolves its own
+    /// knob when set; zero inherits the base triple so existing configs
+    /// keep their behavior bit-for-bit.
+    pub fn fixed_overhead_for(&self, shape: PartitionCostShape) -> u64 {
+        match shape {
+            PartitionCostShape::Scan if self.scan_fixed_overhead_rows > 0 => {
+                self.scan_fixed_overhead_rows
+            }
+            _ => self.fixed_overhead_rows,
+        }
+    }
 }
 
 /// Storage-provided layout information read at optimize time.

@@ -172,6 +172,7 @@ fn build_pipeline(
             // keep barely-profitable slicings serial. Recalibrate per
             // hardware with the procedure in the cost-gating plan doc.
             fixed_overhead_rows: 2_048,
+            scan_fixed_overhead_rows: 0,
             per_partition_rows: 256,
             exchange_row_per_mille: 50,
             allow_pure_count_chain: false,

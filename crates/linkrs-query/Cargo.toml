@@ -68,6 +68,14 @@ name = "parallel_scale_bench"
 harness = false
 
 [[bench]]
+name = "profit_gate_calib_bench"
+harness = false
+
+[[bench]]
+name = "small_graph_bench"
+harness = false
+
+[[bench]]
 name = "olap_e2e_bench"
 harness = false
 

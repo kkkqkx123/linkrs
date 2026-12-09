@@ -49,7 +49,8 @@ impl StorageWriter for GraphStorage {
         tag: &str,
         ids: &[VertexId],
     ) -> Result<usize, StorageError> {
-        self.ctx.check_write_admission()?;
+        self.ctx
+            .check_write_admission_weighted(ids.len() as u64)?;
         let result = writer::batch_delete_vertices_with_edges(&self.ctx, space, tag, ids)?;
         self.commit_auto_if_needed()?;
         Ok(result)
@@ -60,7 +61,8 @@ impl StorageWriter for GraphStorage {
         space: &str,
         vertices: Vec<Vertex>,
     ) -> Result<Vec<VertexId>, StorageError> {
-        self.ctx.check_write_admission()?;
+        self.ctx
+            .check_write_admission_weighted(vertices.len() as u64)?;
         let result = writer::batch_insert_vertices(&self.ctx, space, vertices)?;
         self.commit_auto_if_needed()?;
         Ok(result)
@@ -72,7 +74,8 @@ impl StorageWriter for GraphStorage {
         vertices: Vec<Vertex>,
         auto_split: bool,
     ) -> Result<Vec<VertexId>, StorageError> {
-        self.ctx.check_write_admission()?;
+        self.ctx
+            .check_write_admission_weighted(vertices.len() as u64)?;
         let result =
             writer::batch_insert_vertices_with_split(&self.ctx, space, vertices, auto_split)?;
         self.commit_auto_if_needed()?;
@@ -114,7 +117,8 @@ impl StorageWriter for GraphStorage {
         // TEMP-DIAG: admission timing; remove after the slope is fixed.
         let adiag = std::env::var("LINKRS_COPY_PHASES").is_ok();
         let at0 = adiag.then(std::time::Instant::now);
-        self.ctx.check_write_admission()?;
+        self.ctx
+            .check_write_admission_weighted(edges.len() as u64)?;
         if adiag {
             eprintln!(
                 "ADMIT-DIAG admit={}us",
@@ -130,7 +134,8 @@ impl StorageWriter for GraphStorage {
         space: &str,
         deletes: &[EdgeDeleteKey],
     ) -> Result<usize, StorageError> {
-        self.ctx.check_write_admission()?;
+        self.ctx
+            .check_write_admission_weighted(deletes.len() as u64)?;
         let result = writer::batch_delete_edges(&self.ctx, space, deletes)?;
         self.commit_auto_if_needed()?;
         Ok(result)
