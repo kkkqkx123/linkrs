@@ -342,6 +342,46 @@ impl JoinOrderEnumerator {
         }
     }
 
+    /// Edge types of the rel step joining two extendable subgraphs. Used to
+    /// price the extend with that rel's own degree statistics instead of the
+    /// global hint, so multi-hop chains expand small fanouts first. A rel
+    /// counts as the step when it spans both sides' nodes, or when it lives
+    /// on one side and touches the other side's nodes (rel-singleton steps
+    /// carry no nodes of their own). Empty when the step is untyped or
+    /// unresolvable; callers then fall back to the global hint and keep the
+    /// prior order.
+    fn extend_step_edge_types(
+        right_subgraph: &SubqueryGraph,
+        nbr_subgraph: &SubqueryGraph,
+        query_graph: &Arc<QueryGraph>,
+    ) -> Vec<String> {
+        let right_rels = right_subgraph.rel_positions();
+        let nbr_rels = nbr_subgraph.rel_positions();
+        let mut edge_types = Vec::new();
+        for rel_pos in 0..query_graph.num_rels() {
+            let Some((src, dst)) = query_graph.rel_endpoint_positions(rel_pos) else {
+                continue;
+            };
+            let in_right = |node: usize| right_subgraph.contains_node(node);
+            let in_nbr = |node: usize| nbr_subgraph.contains_node(node);
+            let spans = (in_right(src) && in_nbr(dst)) || (in_right(dst) && in_nbr(src));
+            let home_touches_other = (right_rels.contains(&rel_pos)
+                && (in_nbr(src) || in_nbr(dst)))
+                || (nbr_rels.contains(&rel_pos) && (in_right(src) || in_right(dst)));
+            if !spans && !home_touches_other {
+                continue;
+            }
+            if let Some(rel) = query_graph.query_rels.get(rel_pos) {
+                for edge_type in &rel.edge_types {
+                    if !edge_types.contains(edge_type) {
+                        edge_types.push(edge_type.clone());
+                    }
+                }
+            }
+        }
+        edge_types
+    }
+
     /// Extend join for pairs without shared nodes but with a rel-to-node
     /// step in either direction. Returns false when the pair needs a hash
     /// join instead.
@@ -372,10 +412,23 @@ impl JoinOrderEnumerator {
         }
         let mut combined = right_subgraph.clone();
         combined.add_subquery_graph(nbr_subgraph);
+        // Per-rel fanout for this extend step: when the joining rel's edge
+        // types carry degree statistics, price the extend with their own
+        // fanout so multi-hop chains expand small sets first. Untyped or
+        // statistics-free steps fall back to the global hint and keep the
+        // prior order.
+        let rel_fanout = self
+            .context
+            .cardinality_estimator
+            .avg_degree_for_edge_types(&Self::extend_step_edge_types(
+                right_subgraph,
+                nbr_subgraph,
+                query_graph,
+            ));
         for right_plan in &right_plans {
             for nbr_plan in &nbr_plans {
                 let (plan, cost, cardinality) =
-                    self.append_extend(right_plan, nbr_plan, query_graph);
+                    self.append_extend(right_plan, nbr_plan, rel_fanout, query_graph);
                 let encoding = self.encode_plan(&plan, query_graph);
                 self.context.sub_plans_table.add_plan(
                     &combined,
@@ -497,15 +550,19 @@ impl JoinOrderEnumerator {
     /// execution time) priced as an extend of the probe side. The fanout
     /// uses the statistics average-degree hint capped by the build
     /// cardinality, so skewed real graphs price extends correctly.
+    /// A per-rel fanout override (from that rel's own edge-type degrees)
+    /// replaces the global hint when the step carries statistics; `None`
+    /// keeps the legacy pricing exactly.
     fn append_extend(
         &mut self,
         probe: &JoinOrderPlan,
         build: &JoinOrderPlan,
+        rel_fanout: Option<u64>,
         _query_graph: &Arc<QueryGraph>,
     ) -> (LogicalNodeEnum, u64, u64) {
-        let fanout = build
-            .cardinality
-            .min(self.context.cardinality_estimator.avg_degree_hint());
+        let fanout = build.cardinality.min(
+            rel_fanout.unwrap_or_else(|| self.context.cardinality_estimator.avg_degree_hint()),
+        );
         let cardinality = self
             .context
             .cardinality_estimator

@@ -22,6 +22,7 @@ mod expand_buffer;
 mod expand_columnar;
 mod expand_dispatch;
 mod expand_frontier;
+mod expand_mask;
 mod expand_row_path;
 mod expand_seeds;
 mod subgraph;

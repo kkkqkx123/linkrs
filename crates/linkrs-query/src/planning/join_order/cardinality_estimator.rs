@@ -177,6 +177,22 @@ impl CardinalityEstimator {
         }
     }
 
+    /// Per-rel-step fanout from edge-type degree statistics: the largest
+    /// known average out-degree across the rel's edge types, or `None` when
+    /// no listed edge type carries statistics. `None` tells the caller to
+    /// keep the global hint, so statistics-free planning prices exactly as
+    /// before while statistics-backed chains order small fanouts first.
+    pub fn avg_degree_for_edge_types(&self, edge_types: &[String]) -> Option<u64> {
+        let mut best: Option<f64> = None;
+        for edge_type in edge_types {
+            if let Some(avg) = self.stats.avg_out_degrees.get(edge_type) {
+                best = Some(best.map_or(*avg, |known| known.max(*avg)));
+            }
+        }
+        best.map(|avg| avg.max(0.0) as u64)
+            .filter(|fanout| *fanout > 0)
+    }
+
     /// Binary hash join cardinality under the independence assumption:
     /// `probe * build / domain` per join key, at least 1.
     pub fn estimate_hash_join(
@@ -275,6 +291,38 @@ mod tests {
     fn intersect_minimum_one() {
         let est = CardinalityEstimator::new();
         assert_eq!(est.estimate_intersect(0, &[], &[]), 1);
+    }
+
+    #[test]
+    fn per_rel_fanout_prefers_known_edge_degrees() {
+        let mut stats = JoinOrderStats::default();
+        stats.avg_out_degrees.insert("narrow".into(), 2.0);
+        stats.avg_out_degrees.insert("wide".into(), 64.0);
+        let est = CardinalityEstimator::new().with_stats(stats);
+        assert_eq!(
+            est.avg_degree_for_edge_types(&["narrow".to_string()]),
+            Some(2)
+        );
+        assert_eq!(
+            est.avg_degree_for_edge_types(&["wide".to_string()]),
+            Some(64)
+        );
+        // Multiple edge types price by the largest known average, matching
+        // the global hint's max convention.
+        assert_eq!(
+            est.avg_degree_for_edge_types(&["narrow".to_string(), "wide".to_string()]),
+            Some(64)
+        );
+        // Unknown or untyped steps decline so callers keep the global hint.
+        assert_eq!(
+            est.avg_degree_for_edge_types(&["missing".to_string()]),
+            None
+        );
+        assert_eq!(est.avg_degree_for_edge_types(&[]), None);
+        assert_eq!(
+            CardinalityEstimator::new().avg_degree_for_edge_types(&["narrow".to_string()]),
+            None
+        );
     }
 
     #[test]

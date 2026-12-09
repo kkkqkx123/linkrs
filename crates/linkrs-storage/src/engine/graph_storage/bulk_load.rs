@@ -67,9 +67,12 @@ impl BulkLoadSession {
     /// share the amortization instead of flushing the whole dataset once
     /// per statement.
     ///
-    /// The checkpoint is skipped only when the previous one landed recently,
-    /// or when overlapping persistence work landed while waiting for the
-    /// state to settle.
+    /// The checkpoint is skipped when another bulk-load session is still
+    /// active (an outer import-script guard): the outermost session's finish
+    /// anchors the whole script, so inner per-statement finishes only drop
+    /// their own reference. It is also skipped when the previous checkpoint
+    /// landed recently, or when overlapping persistence work landed while
+    /// waiting for the state to settle.
     /// Durability is unaffected: group commit already synced the WAL and
     /// replay recovers everything, while the hard `max_wal_size` valve stays
     /// active throughout and bounds the unanchored tail. A migration landing
@@ -77,8 +80,8 @@ impl BulkLoadSession {
     /// flag survives the skip and the next write errors rather than
     /// silently proceeding.
     ///
-    /// If other bulk-load sessions are still active, suspension stays engaged
-    /// for them; the due-check above runs regardless.
+    /// Suspension stays engaged for remaining sessions; only the outermost
+    /// finish evaluates whether a checkpoint is due.
     ///
     /// In-memory storage has no persistence layer; the session is a no-op and
     /// `Ok(None)` is returned.
@@ -88,6 +91,13 @@ impl BulkLoadSession {
             return Ok(None);
         };
         self.finished = true;
+        // Script scope: an outer import-script guard still holds suspension,
+        // so this inner per-statement finish only drops its own reference.
+        // The outermost finish (or the close path) anchors the whole script
+        // with one checkpoint instead of one full rewrite per statement.
+        if persistence.read().bulk_load_active() {
+            return Ok(None);
+        }
         // A bulk session's final checkpoint exists to bound crash-replay
         // work, and replay cost scales with WAL bytes, not wall-clock time.
         // A fixed time interval would fire after nearly every statement of a
@@ -99,8 +109,7 @@ impl BulkLoadSession {
         // which stays bounded by the max_wal_size valve.
         let checkpoint_due = || {
             let coordinator = persistence.read();
-            let tail =
-                coordinator.wal_bytes_since(*coordinator.last_checkpoint_lsn.read());
+            let tail = coordinator.wal_bytes_since(*coordinator.last_checkpoint_lsn.read());
             tail >= coordinator.config.max_wal_size / 4
         };
         if !checkpoint_due() {
@@ -239,6 +248,56 @@ mod tests {
         let session = BulkLoadSession::new(None, ctx());
         assert!(!session.active());
         session.abandon();
+    }
+
+    #[test]
+    fn nested_inner_finish_defers_final_checkpoint_to_outer_session() {
+        let temp_dir = TempDir::new().expect("temp dir");
+        let mut config = PersistenceConfig::for_work_dir(temp_dir.path());
+        config.max_wal_size = 16;
+        config.checkpoint_threshold = 8;
+        let persistence = Arc::new(parking_lot::RwLock::new(
+            PersistenceCoordinator::new(config).expect("coordinator"),
+        ));
+        // Grow the unanchored WAL tail past the quarter-max due line, so
+        // an unguarded finish would attempt a checkpoint instead of
+        // returning early.
+        {
+            let wal = persistence
+                .read()
+                .wal_manager()
+                .expect("WAL should be enabled");
+            for _ in 0..4 {
+                wal.write()
+                    .append_entry(
+                        linkrs_core::wal::types::WalOpType::InsertVertex,
+                        0 as linkrs_core::types::Timestamp,
+                        &[],
+                    )
+                    .expect("test WAL append should succeed");
+            }
+        }
+        let outer = BulkLoadSession::new(Some(persistence.clone()), ctx());
+        let inner = BulkLoadSession::new(Some(persistence.clone()), ctx());
+        let outcome = inner.finish().expect("inner finish must defer cleanly");
+        assert!(
+            outcome.is_none(),
+            "inner finish must defer the final checkpoint while the outer import-script guard is held"
+        );
+        assert!(
+            persistence.read().bulk_load_active(),
+            "suspension stays engaged for the outer guard"
+        );
+        assert!(
+            persistence.read().last_bulk_exit_elapsed().is_none(),
+            "the statement-gap clock must not start until the outer guard exits"
+        );
+        outer.abandon();
+        assert!(!persistence.read().bulk_load_active());
+        assert!(
+            persistence.read().last_bulk_exit_elapsed().is_some(),
+            "the gap clock starts only on the outermost exit"
+        );
     }
 
     #[test]

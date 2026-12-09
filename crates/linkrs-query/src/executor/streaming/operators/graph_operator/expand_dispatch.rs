@@ -17,6 +17,7 @@ use linkrs_core::{Edge, EdgeDirection, Value, Vertex};
 use super::super::visited_set::VisitedSet;
 use super::expand_buffer::visible_rows;
 use super::expand_columnar::check_output_layout;
+use super::expand_mask::compile_edge_mask;
 use super::expand_seeds::{materialize_rowless_rows, row_passes_filter, seed_slot};
 use super::ExpandCtx;
 
@@ -312,6 +313,11 @@ pub(super) fn expand_on_chunk(
     let direction = ctx.direction;
     let filter_expr = ctx.filter_expr;
     let seed_slot = seed_slot(&chunk.get_layout(), &ctx.col_names_template);
+    // Static edge-predicate mask compiled from the filter's top-level AND
+    // chain. Edges that fail a maskable conjunct can never pass the row
+    // filter, so they skip row assembly below. A mask hit still runs the
+    // full row filter; no mask keeps the prior path byte-identical.
+    let edge_mask = compile_edge_mask(filter_expr, &ctx.col_names_template);
 
     // Build the list of seed vertex IDs: from the chunk rows, or from explicit src_vids.
     // Seeds prefer full vertex values (preserving tags); bare ids without
@@ -345,7 +351,11 @@ pub(super) fn expand_on_chunk(
     // a label. Missing seeds walk nothing.
     if seed_vertices.iter().any(|v| v.is_none()) && !seed_vids.is_empty() {
         let seed_tag = crate::executor::traversal::graph_reader::resolve_seed_tag(
-            reader, space_name, edge_types, direction, ctx.src_tag,
+            reader,
+            space_name,
+            edge_types,
+            direction,
+            ctx.src_tag,
         )?;
         let mut bare_ids: Vec<VertexId> = Vec::new();
         let mut bare_pos: Vec<usize> = Vec::new();
@@ -504,6 +514,14 @@ pub(super) fn expand_on_chunk(
         }
 
         while let Some(event) = runtime.next_event() {
+            // Mask pre-check before assembly: a miss implies the row
+            // filter would drop this edge. Edges without materialized
+            // properties fall through to the row filter unchanged.
+            if let (Some(mask), Some(edge)) = (edge_mask.as_ref(), event.edge.as_ref()) {
+                if !mask.matches(edge) {
+                    continue;
+                }
+            }
             let mut out_row = row.clone();
             if let Some(ref edge) = event.edge {
                 out_row.push(Value::Edge(Box::new(edge.clone())));

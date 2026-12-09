@@ -235,3 +235,120 @@ fn hint_multiway_join_plans_wco() {
     let plan = enumerator.plan_with_hint(&qg, &hint).expect("hint plans");
     assert!(matches!(plan, LogicalNodeEnum::WcoIntersect(_)));
 }
+
+#[test]
+fn per_rel_fanout_prices_extend_by_joining_edge_type() {
+    use super::super::cardinality_estimator::JoinOrderStats;
+    use crate::planning::join_order::SubqueryGraph;
+
+    // Chain a-[narrow]->b-[wide]->c with skewed degrees.
+    let mut qg = QueryGraph::new();
+    qg.add_node(QueryNode::new("a", "a"));
+    qg.add_node(QueryNode::new("b", "b"));
+    qg.add_node(QueryNode::new("c", "c"));
+    qg.add_rel(QueryRel::new("e1", "e1", "a", "b").with_edge_types(vec!["narrow".to_string()]));
+    qg.add_rel(QueryRel::new("e2", "e2", "b", "c").with_edge_types(vec!["wide".to_string()]));
+    let qg = Arc::new(qg);
+
+    // The joining rel resolves from either side of the step.
+    let left = SubqueryGraph::single_node(&qg, 0);
+    let step = SubqueryGraph::single_rel(&qg, 0);
+    assert_eq!(
+        JoinOrderEnumerator::extend_step_edge_types(&left, &step, &qg),
+        vec!["narrow".to_string()]
+    );
+    let right = SubqueryGraph::single_node(&qg, 2);
+    let wide_step = SubqueryGraph::single_rel(&qg, 1);
+    assert_eq!(
+        JoinOrderEnumerator::extend_step_edge_types(&right, &wide_step, &qg),
+        vec!["wide".to_string()]
+    );
+    // Unrelated pairs resolve empty so callers keep the global hint.
+    assert!(JoinOrderEnumerator::extend_step_edge_types(&left, &right, &qg).is_empty());
+    // The step also resolves when the rel lives on the probe side and the
+    // neighbor contributes the far endpoint node.
+    let mut frontier = SubqueryGraph::single_node(&qg, 0);
+    frontier.add_query_rel(0);
+    let far = SubqueryGraph::single_node(&qg, 1);
+    assert_eq!(
+        JoinOrderEnumerator::extend_step_edge_types(&frontier, &far, &qg),
+        vec!["narrow".to_string()]
+    );
+    // A covered rel that touches nothing new stays silent.
+    let other_end = SubqueryGraph::single_node(&qg, 2);
+    assert!(JoinOrderEnumerator::extend_step_edge_types(&frontier, &other_end, &qg).is_empty());
+
+    // Pricing: the same probe/build pair fans out by the rel's own degree
+    // when known, and by the legacy global hint otherwise.
+    let mut stats = JoinOrderStats::default();
+    stats.edge_counts.insert("narrow".into(), 1_000);
+    stats.edge_counts.insert("wide".into(), 100_000);
+    stats.avg_out_degrees.insert("narrow".into(), 2.0);
+    stats.avg_out_degrees.insert("wide".into(), 200.0);
+    let mut enumerator = JoinOrderEnumerator::new().with_stats(stats);
+    enumerator.plan_base_table_scans(&qg);
+    let probe = enumerator
+        .context
+        .sub_plans_table
+        .get_best_plan(&left)
+        .expect("probe plan")
+        .clone();
+    let build = enumerator
+        .context
+        .sub_plans_table
+        .get_best_plan(&step)
+        .expect("build plan")
+        .clone();
+    let (_, _, narrow_card) = enumerator.append_extend(&probe, &build, Some(2), &qg);
+    let (_, _, legacy_card) = enumerator.append_extend(&probe, &build, None, &qg);
+    // build.cardinality is 1_000 (narrow edge count): legacy fans out by
+    // min(1_000, global max 200), the override by min(1_000, 2).
+    assert_eq!(
+        legacy_card,
+        enumerator
+            .context
+            .cardinality_estimator
+            .estimate_extend(probe.cardinality, 200)
+    );
+    assert_eq!(
+        narrow_card,
+        enumerator
+            .context
+            .cardinality_estimator
+            .estimate_extend(probe.cardinality, 2)
+    );
+    assert!(
+        narrow_card < legacy_card,
+        "statistics-backed steps price small fanouts first"
+    );
+}
+
+#[test]
+fn extend_without_statistics_keeps_legacy_pricing() {
+    use super::super::cardinality_estimator::DEFAULT_AVG_DEGREE;
+    use crate::planning::join_order::SubqueryGraph;
+
+    let qg = single_edge();
+    let mut enumerator = JoinOrderEnumerator::new();
+    enumerator.plan_base_table_scans(&qg);
+    let probe = enumerator
+        .context
+        .sub_plans_table
+        .get_best_plan(&SubqueryGraph::single_node(&qg, 0))
+        .expect("probe plan")
+        .clone();
+    let build = enumerator
+        .context
+        .sub_plans_table
+        .get_best_plan(&SubqueryGraph::single_rel(&qg, 0))
+        .expect("build plan")
+        .clone();
+    let (_, _, card) = enumerator.append_extend(&probe, &build, None, &qg);
+    assert_eq!(
+        card,
+        enumerator
+            .context
+            .cardinality_estimator
+            .estimate_extend(probe.cardinality, build.cardinality.min(DEFAULT_AVG_DEGREE))
+    );
+}
