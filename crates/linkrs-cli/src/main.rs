@@ -95,7 +95,11 @@ async fn run(mut cli: Cli) -> Result<()> {
     formatter.set_null_string(config.output.null_string.clone());
 
     if let Some(fmt) = OutputFormat::parse(&cli.exec.format) {
-        formatter.set_format(fmt);
+        if cli.exec.format.to_lowercase() == "table" {
+            formatter.set_format(fmt);
+        } else {
+            formatter.set_format_explicit(fmt);
+        }
     } else if let Some(fmt) = OutputFormat::parse(&config.output.format) {
         formatter.set_format(fmt);
     }
@@ -119,6 +123,14 @@ async fn run(mut cli: Cli) -> Result<()> {
         }
     }
 
+    let agent = if cli.exec.no_agent {
+        Some(false)
+    } else if cli.exec.agent {
+        Some(true)
+    } else {
+        None
+    };
+
     let options = RunOptions {
         database: cli.exec.database.clone(),
         command: cli.exec.command.clone(),
@@ -129,6 +141,8 @@ async fn run(mut cli: Cli) -> Result<()> {
         variables: cli.exec.variables.clone(),
         force: cli.exec.force,
         single_transaction: cli.exec.single_transaction,
+        agent,
+        history_path: cli.exec.history_path.clone(),
     };
 
     run_with(&mut session_mgr, &mut executor, &options).await

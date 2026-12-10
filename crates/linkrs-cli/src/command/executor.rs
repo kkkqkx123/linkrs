@@ -364,6 +364,12 @@ impl CommandExecutor {
                 meta::migration::execute_migration(self, &action, session_mgr).await
             }
             MetaCommand::Format { format } => meta::control::execute_format(self, format),
+            MetaCommand::MaxRows { raw } => meta::control::execute_max_rows(self, raw),
+            MetaCommand::MaxWidth { raw } => meta::control::execute_max_width(self, raw),
+            MetaCommand::AgentCap { kind, raw } => {
+                meta::control::execute_agent_cap(self, kind, raw)
+            }
+            MetaCommand::Agent { value } => meta::control::execute_agent(self, value),
             MetaCommand::Pager { command } => meta::control::execute_pager(self, command),
             MetaCommand::Timing => meta::control::execute_timing(self),
             MetaCommand::Set {

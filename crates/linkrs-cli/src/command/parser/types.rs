@@ -145,6 +145,19 @@ pub enum MetaCommand {
     SetNull {
         text: Option<String>,
     },
+    MaxRows {
+        raw: Option<String>,
+    },
+    MaxWidth {
+        raw: Option<String>,
+    },
+    AgentCap {
+        kind: AgentCapKind,
+        raw: Option<String>,
+    },
+    Agent {
+        value: Option<String>,
+    },
     History {
         action: HistoryAction,
     },
@@ -267,6 +280,13 @@ pub enum ConfigAction {
     Bulk {
         payload: String,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum AgentCapKind {
+    Rows,
+    Bytes,
+    CellWidth,
 }
 
 #[derive(Debug, Clone)]

@@ -33,6 +33,12 @@ const META_COMMANDS: &[&str] = &[
     "\\d",
     "\\describe_edge",
     "\\format",
+    "\\max_rows",
+    "\\max_width",
+    "\\agent",
+    "\\maxrows",
+    "\\maxbytes",
+    "\\maxcellwidth",
     "\\pager",
     "\\timing",
     "\\x",
@@ -88,7 +94,19 @@ const META_COMMANDS: &[&str] = &[
     "\\vector",
 ];
 
-const FORMAT_VALUES: &[&str] = &["table", "csv", "json", "vertical", "html"];
+const FORMAT_VALUES: &[&str] = &[
+    "table",
+    "csv",
+    "tsv",
+    "json",
+    "jsonlines",
+    "markdown",
+    "line",
+    "list",
+    "vertical",
+    "html",
+    "trash",
+];
 
 const USERS_SUBCOMMANDS: &[&str] = &[
     "list",
@@ -240,6 +258,9 @@ impl Completer for LinkrsCompleter {
         let vars = self.variables.lock().ok();
         let empty_vars = HashMap::new();
         let var_map = vars.as_deref().unwrap_or(&empty_vars);
+        if is_in_quote_or_comment(line_to_pos) {
+            return Ok((pos, Vec::new()));
+        }
         let context = detect_context(line, pos, var_map);
         drop(vars);
 
@@ -250,7 +271,7 @@ impl Completer for LinkrsCompleter {
             CompletionContext::SpaceName => self.complete_space(line_to_pos, pos),
             CompletionContext::FunctionName => self.complete_function(line_to_pos, pos),
             CompletionContext::VariableName => self.complete_variable(line_to_pos, pos),
-            CompletionContext::PropertyName => self.complete_keyword(line_to_pos, pos),
+            CompletionContext::PropertyName => self.complete_property(line_to_pos, pos),
             CompletionContext::MetaCommandArg => self.complete_meta_arg(line_to_pos, pos),
         }
     }
@@ -574,6 +595,35 @@ impl LinkrsCompleter {
         Ok((start, completions))
     }
 
+    fn complete_property(
+        &self,
+        line_to_pos: &str,
+        pos: usize,
+    ) -> Result<(usize, Vec<StringCandidate>)> {
+        let fragment = line_to_pos
+            .rfind('.')
+            .map(|dot| &line_to_pos[dot + 1..])
+            .unwrap_or("");
+        if fragment
+            .chars()
+            .any(|ch| !(ch.is_alphanumeric() || ch == '_'))
+        {
+            return Ok((pos, Vec::new()));
+        }
+        let names = self.get_all_properties();
+        let completions = filter_names(&names, fragment);
+        let start = pos - fragment.len();
+        Ok((start, completions))
+    }
+
+    fn get_all_properties(&self) -> Vec<String> {
+        self.schema_cache
+            .lock()
+            .ok()
+            .map(|c| c.all_properties())
+            .unwrap_or_default()
+    }
+
     fn get_tag_names(&self) -> Vec<String> {
         self.schema_cache
             .lock()
@@ -774,6 +824,50 @@ fn get_last_word(input: &str) -> String {
         .unwrap_or(0);
 
     trimmed[word_start..].to_string()
+}
+
+fn is_in_quote_or_comment(line: &str) -> bool {
+    let chars: Vec<char> = line.chars().collect();
+    let mut i = 0;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut in_block = false;
+    while i < chars.len() {
+        let ch = chars[i];
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_double {
+            if ch == '"' {
+                in_double = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_block {
+            if ch == '*' && chars.get(i + 1) == Some(&'/') {
+                in_block = false;
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        match ch {
+            '\'' => in_single = true,
+            '"' => in_double = true,
+            '-' if chars.get(i + 1) == Some(&'-') => return true,
+            '/' if chars.get(i + 1) == Some(&'/') => return true,
+            '/' if chars.get(i + 1) == Some(&'*') => in_block = true,
+            _ => {}
+        }
+        i += 1;
+    }
+    in_single || in_double || in_block
 }
 
 fn filter_names(names: &[String], prefix: &str) -> Vec<StringCandidate> {

@@ -4,8 +4,16 @@ use rustyline::history::DefaultHistory;
 use rustyline::Editor;
 
 use crate::completion::completer::LinkrsCompleter;
-use crate::input::history::{HistoryDedupPolicy, HistoryManager, HistorySavePolicy};
+use crate::input::history::{
+    is_confidential, HistoryDedupPolicy, HistoryManager, HistorySavePolicy,
+};
 use crate::utils::error::{CliError, Result};
+
+pub enum ReadKind {
+    Line(String),
+    Interrupted,
+    Eof,
+}
 
 pub struct InputHandler {
     editor: Editor<LinkrsCompleter, DefaultHistory>,
@@ -21,6 +29,16 @@ impl InputHandler {
             HistorySavePolicy::Incremental,
         );
 
+        Self::with_history_manager(history_mgr)
+    }
+
+    pub fn with_history_path(path: std::path::PathBuf) -> Result<Self> {
+        let history_mgr = HistoryManager::new(
+            path,
+            5000,
+            HistoryDedupPolicy::Consecutive,
+            HistorySavePolicy::Incremental,
+        );
         Self::with_history_manager(history_mgr)
     }
 
@@ -45,16 +63,27 @@ impl InputHandler {
     }
 
     pub fn read_line(&mut self, prompt: &str) -> Result<Option<String>> {
+        match self.read_kind(prompt)? {
+            ReadKind::Line(line) => Ok(Some(line)),
+            ReadKind::Interrupted | ReadKind::Eof => Ok(None),
+        }
+    }
+
+    pub fn read_kind(&mut self, prompt: &str) -> Result<ReadKind> {
         match self.editor.readline(prompt) {
-            Ok(line) => Ok(Some(line)),
-            Err(ReadlineError::Interrupted) => Ok(None),
-            Err(ReadlineError::Eof) => Ok(None),
+            Ok(line) => Ok(ReadKind::Line(line)),
+            Err(ReadlineError::Interrupted) => Ok(ReadKind::Interrupted),
+            Err(ReadlineError::Eof) => Ok(ReadKind::Eof),
             Err(e) => Err(CliError::Other(format!("Read error: {}", e))),
         }
     }
 
     pub fn add_history(&mut self, command: &str, space: Option<&str>) {
         if command.trim().is_empty() {
+            return;
+        }
+
+        if is_confidential(command) {
             return;
         }
 

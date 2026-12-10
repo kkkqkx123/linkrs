@@ -1,5 +1,7 @@
 use crate::command::parser::parse_command;
-use crate::command::parser::types::{Command, CopyDirection, HistoryAction, MetaCommand};
+use crate::command::parser::types::{
+    AgentCapKind, Command, CopyDirection, HistoryAction, MetaCommand,
+};
 use crate::output::formatter::OutputFormat;
 
 #[test]
@@ -1172,5 +1174,71 @@ fn test_parse_null_placeholder() {
             assert_eq!(text, Some("N/A".to_string()));
         }
         _ => panic!("Expected SetNull with text"),
+    }
+}
+
+#[test]
+fn test_parse_extended_output_formats() {
+    for (input, expected) in [
+        ("\\format tsv", OutputFormat::TSV),
+        ("\\format jsonlines", OutputFormat::JSONLines),
+        ("\\format jsonl", OutputFormat::JSONLines),
+        ("\\format markdown", OutputFormat::Markdown),
+        ("\\format line", OutputFormat::Line),
+        ("\\format list", OutputFormat::List),
+        ("\\format trash", OutputFormat::Trash),
+    ] {
+        match parse_command(input) {
+            Command::MetaCommand(MetaCommand::Format { format }) => {
+                assert_eq!(format, expected, "for {}", input);
+            }
+            _ => panic!("Expected Format command for {}", input),
+        }
+    }
+}
+
+#[test]
+fn test_parse_display_and_agent_caps() {
+    match parse_command("\\max_rows 40") {
+        Command::MetaCommand(MetaCommand::MaxRows { raw }) => {
+            assert_eq!(raw, Some("40".to_string()));
+        }
+        _ => panic!("Expected MaxRows"),
+    }
+    match parse_command("\\max_rows") {
+        Command::MetaCommand(MetaCommand::MaxRows { raw }) => assert!(raw.is_none()),
+        _ => panic!("Expected MaxRows query"),
+    }
+    match parse_command("\\max_width 120") {
+        Command::MetaCommand(MetaCommand::MaxWidth { raw }) => {
+            assert_eq!(raw, Some("120".to_string()));
+        }
+        _ => panic!("Expected MaxWidth"),
+    }
+    match parse_command("\\maxrows 10") {
+        Command::MetaCommand(MetaCommand::AgentCap { kind, raw }) => {
+            assert_eq!(kind, AgentCapKind::Rows);
+            assert_eq!(raw, Some("10".to_string()));
+        }
+        _ => panic!("Expected AgentCap rows"),
+    }
+    match parse_command("\\maxbytes 100") {
+        Command::MetaCommand(MetaCommand::AgentCap { kind, .. }) => {
+            assert_eq!(kind, AgentCapKind::Bytes);
+        }
+        _ => panic!("Expected AgentCap bytes"),
+    }
+    match parse_command("\\maxcellwidth") {
+        Command::MetaCommand(MetaCommand::AgentCap { kind, raw }) => {
+            assert_eq!(kind, AgentCapKind::CellWidth);
+            assert!(raw.is_none());
+        }
+        _ => panic!("Expected AgentCap cell width query"),
+    }
+    match parse_command("\\agent on") {
+        Command::MetaCommand(MetaCommand::Agent { value }) => {
+            assert_eq!(value, Some("on".to_string()));
+        }
+        _ => panic!("Expected Agent"),
     }
 }

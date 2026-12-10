@@ -94,7 +94,31 @@ fn show_general_help() -> String {
     output.push_str(&format!("\n{}\n", "Output Format".yellow().bold()));
     output.push_str(&format!(
         "  {:25} {}\n",
-        "\\format <fmt>", "Set output format (table, csv, json, vertical, html)"
+        "\\format <fmt>", "Set output format (table, csv, tsv, json, jsonlines, markdown, line, list, vertical, html, trash)"
+    ));
+    output.push_str(&format!(
+        "  {:25} {}\n",
+        "\\max_rows [N]", "Set display row cap (default: 20)"
+    ));
+    output.push_str(&format!(
+        "  {:25} {}\n",
+        "\\max_width [N]", "Set display width cap in characters (0 = terminal width)"
+    ));
+    output.push_str(&format!(
+        "  {:25} {}\n",
+        "\\agent [on|off]", "Toggle or show agent mode (compact output, JSON errors)"
+    ));
+    output.push_str(&format!(
+        "  {:25} {}\n",
+        "\\maxrows [N]", "Set agent-mode row cap (0/-1 = unlimited)"
+    ));
+    output.push_str(&format!(
+        "  {:25} {}\n",
+        "\\maxbytes [N]", "Set agent-mode byte cap (0/-1 = unlimited)"
+    ));
+    output.push_str(&format!(
+        "  {:25} {}\n",
+        "\\maxcellwidth [N]", "Set agent-mode max cell width"
     ));
     output.push_str(&format!(
         "  {:25} {}\n",
@@ -697,10 +721,16 @@ Example:
             s.push_str("  \\vector create|indexes|info|drop|rebuild|status|clear ...\n");
             s
         }
-        _ => format!(
-            "No help available for '{}'. Type \\? for a list of meta-commands.",
-            topic
-        ),
+        _ => {
+            let mut message = format!(
+                "No help available for '{}'. Type \\? for a list of meta-commands.",
+                topic
+            );
+            if let Some(suggestion) = closest_command(topic) {
+                message.push_str(&format!(" Did you mean '\\{}'?", suggestion));
+            }
+            message
+        },
     }
 }
 
@@ -716,6 +746,93 @@ pub fn show_copyright() -> String {
      Copyright (c) 2024 Linkrs Contributors\n\
      Licensed under the Apache License, Version 2.0"
         .to_string()
+}
+
+fn edit_distance(first: &str, second: &str) -> usize {
+    let first: Vec<char> = first.chars().collect();
+    let second: Vec<char> = second.chars().collect();
+    let mut row: Vec<usize> = (0..=second.len()).collect();
+    for i in 1..=first.len() {
+        let mut next = vec![i];
+        for j in 1..=second.len() {
+            let substitution = row[j - 1] + usize::from(first[i - 1] != second[j - 1]);
+            next.push(substitution.min(row[j] + 1).min(next[j - 1] + 1));
+        }
+        row = next;
+    }
+    row[second.len()]
+}
+
+fn closest_command(topic: &str) -> Option<&'static str> {
+    const KNOWN: &[&str] = &[
+        "connect",
+        "disconnect",
+        "conninfo",
+        "login",
+        "passwd",
+        "whoami",
+        "show_users",
+        "users",
+        "sessions",
+        "show_spaces",
+        "show_tags",
+        "show_edges",
+        "show_functions",
+        "functions",
+        "describe",
+        "describe_edge",
+        "format",
+        "max_rows",
+        "max_width",
+        "agent",
+        "maxrows",
+        "maxbytes",
+        "maxcellwidth",
+        "pager",
+        "timing",
+        "null",
+        "set",
+        "unset",
+        "import",
+        "export",
+        "copy",
+        "history",
+        "begin",
+        "commit",
+        "rollback",
+        "autocommit",
+        "isolation",
+        "explain",
+        "validate",
+        "fulltext",
+        "vector",
+        "stream",
+        "cursor",
+        "statistics",
+        "status",
+        "health",
+        "config",
+        "batch",
+        "sync",
+        "transactions",
+        "queries",
+        "migration",
+        "help",
+        "version",
+        "quit",
+        "watch",
+        "replay",
+        "schema",
+    ];
+    let normalized = topic.trim_start_matches('\\').to_lowercase();
+    let mut best: Option<(&str, usize)> = None;
+    for candidate in KNOWN {
+        let distance = edit_distance(&normalized, candidate);
+        if distance <= 3 && best.is_none_or(|(_, current)| distance < current) {
+            best = Some((candidate, distance));
+        }
+    }
+    best.map(|(candidate, _)| candidate)
 }
 
 #[cfg(test)]
@@ -903,5 +1020,23 @@ mod tests {
         assert!(help.contains("\\version"));
         assert!(help.contains("\\copyright"));
         assert!(help.contains("\\q"));
+    }
+
+    #[test]
+    fn test_general_help_contains_output_caps() {
+        let help = show_help(None);
+        assert!(help.contains("\\max_rows"));
+        assert!(help.contains("\\max_width"));
+        assert!(help.contains("\\agent"));
+        assert!(help.contains("\\maxrows"));
+        assert!(help.contains("\\maxbytes"));
+        assert!(help.contains("\\maxcellwidth"));
+    }
+
+    #[test]
+    fn test_unknown_topic_suggests_closest_command() {
+        let help = show_help(Some("fromat"));
+        assert!(help.contains("Did you mean"));
+        assert!(help.contains("\\format"));
     }
 }

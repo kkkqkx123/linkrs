@@ -7,7 +7,13 @@ pub enum OutputFormat {
     Table,
     Vertical,
     CSV,
+    TSV,
     JSON,
+    JSONLines,
+    Markdown,
+    Line,
+    List,
+    Trash,
     HTML,
 }
 
@@ -19,7 +25,13 @@ impl FromStr for OutputFormat {
             "table" => Ok(OutputFormat::Table),
             "vertical" | "expanded" => Ok(OutputFormat::Vertical),
             "csv" => Ok(OutputFormat::CSV),
+            "tsv" => Ok(OutputFormat::TSV),
             "json" => Ok(OutputFormat::JSON),
+            "jsonlines" | "jsonl" => Ok(OutputFormat::JSONLines),
+            "markdown" | "md" => Ok(OutputFormat::Markdown),
+            "line" => Ok(OutputFormat::Line),
+            "list" => Ok(OutputFormat::List),
+            "trash" | "none" => Ok(OutputFormat::Trash),
             "html" => Ok(OutputFormat::HTML),
             other => Err(format!("Unknown output format: {}", other)),
         }
@@ -36,16 +48,33 @@ impl OutputFormat {
             OutputFormat::Table => "table",
             OutputFormat::Vertical => "vertical",
             OutputFormat::CSV => "csv",
+            OutputFormat::TSV => "tsv",
             OutputFormat::JSON => "json",
+            OutputFormat::JSONLines => "jsonlines",
+            OutputFormat::Markdown => "markdown",
+            OutputFormat::Line => "line",
+            OutputFormat::List => "list",
+            OutputFormat::Trash => "trash",
             OutputFormat::HTML => "html",
         }
+    }
+
+    pub fn is_table_like(&self) -> bool {
+        matches!(self, OutputFormat::Table | OutputFormat::Markdown)
     }
 }
 
 pub struct OutputFormatter {
     format: OutputFormat,
+    format_explicit: bool,
     timing_enabled: bool,
     null_string: String,
+    max_rows: usize,
+    max_width: u32,
+    agent_mode: bool,
+    agent_max_rows: i64,
+    agent_max_bytes: i64,
+    agent_max_cell: i64,
 }
 
 impl Default for OutputFormatter {
@@ -58,13 +87,31 @@ impl OutputFormatter {
     pub fn new() -> Self {
         Self {
             format: OutputFormat::Table,
+            format_explicit: false,
             timing_enabled: false,
             null_string: "NULL".to_string(),
+            max_rows: 20,
+            max_width: 0,
+            agent_mode: false,
+            agent_max_rows: 1000,
+            agent_max_bytes: 10000,
+            agent_max_cell: 500,
         }
     }
 
     pub fn set_format(&mut self, format: OutputFormat) {
         self.format = format;
+    }
+
+    /// User chosen format through the command line or a meta command.
+    /// Explicit choices win over automatic agent rendering.
+    pub fn set_format_explicit(&mut self, format: OutputFormat) {
+        self.format = format;
+        self.format_explicit = true;
+    }
+
+    pub fn format_is_explicit(&self) -> bool {
+        self.format_explicit
     }
 
     pub fn set_null_string(&mut self, text: String) {
@@ -84,6 +131,75 @@ impl OutputFormatter {
 
     pub fn timing_enabled(&self) -> bool {
         self.timing_enabled
+    }
+
+    pub fn set_max_rows(&mut self, max_rows: usize) {
+        self.max_rows = max_rows;
+    }
+
+    pub fn max_rows(&self) -> usize {
+        self.max_rows
+    }
+
+    pub fn set_max_width(&mut self, max_width: u32) {
+        self.max_width = max_width;
+    }
+
+    pub fn max_width(&self) -> u32 {
+        self.max_width
+    }
+
+    pub fn set_agent_mode(&mut self, enabled: bool) {
+        self.agent_mode = enabled;
+    }
+
+    pub fn agent_mode(&self) -> bool {
+        self.agent_mode
+    }
+
+    pub fn set_agent_max_rows(&mut self, value: i64) {
+        self.agent_max_rows = value;
+    }
+
+    pub fn agent_max_rows(&self) -> i64 {
+        self.agent_max_rows
+    }
+
+    pub fn set_agent_max_bytes(&mut self, value: i64) {
+        self.agent_max_bytes = value;
+    }
+
+    pub fn agent_max_bytes(&self) -> i64 {
+        self.agent_max_bytes
+    }
+
+    pub fn set_agent_max_cell(&mut self, value: i64) {
+        self.agent_max_cell = value;
+    }
+
+    pub fn agent_max_cell(&self) -> i64 {
+        self.agent_max_cell
+    }
+
+    pub fn agent_status(&self) -> String {
+        let mut out = String::new();
+        out.push_str(&format!(
+            "agent: {}\n",
+            if self.agent_mode { "on" } else { "off" }
+        ));
+        out.push_str(&format!(
+            "stats: {}\n",
+            if self.timing_enabled { "on" } else { "off" }
+        ));
+        out.push_str(&format!(
+            "max_rows: {}, max_width: {}\n",
+            self.max_rows, self.max_width
+        ));
+        out.push_str(&format!(
+            "maxrows: {}, maxbytes: {}, maxcellwidth: {} (0/-1 = unlimited)",
+            self.agent_max_rows, self.agent_max_bytes, self.agent_max_cell
+        ));
+        out
     }
 
     /// Render a result set as a standalone HTML document. Cell values are
@@ -138,16 +254,44 @@ impl OutputFormatter {
         html
     }
 
-    pub fn format_result(&self, result: &QueryResult) -> String {
-        let formatted = match self.format {
-            OutputFormat::Table => crate::output::table::format_table(result, &self.null_string),
+    fn render_result(&self, result: &QueryResult) -> String {
+        if self.agent_mode && !self.format_explicit && self.format.is_table_like() {
+            return crate::output::table::format_agent_markdown(
+                result,
+                &self.null_string,
+                self.agent_max_rows,
+                self.agent_max_bytes,
+                self.agent_max_cell,
+            );
+        }
+        match self.format {
+            OutputFormat::Table => crate::output::table::format_table_paged(
+                result,
+                &self.null_string,
+                self.max_rows,
+                self.max_width,
+            ),
+            OutputFormat::Markdown => crate::output::table::format_markdown_paged(
+                result,
+                &self.null_string,
+                self.max_rows,
+            ),
             OutputFormat::Vertical => {
                 crate::output::table::format_vertical(result, &self.null_string)
             }
             OutputFormat::CSV => crate::output::csv::format_csv(result, &self.null_string),
+            OutputFormat::TSV => crate::output::csv::format_tsv(result, &self.null_string),
+            OutputFormat::List => crate::output::csv::format_list(result, &self.null_string),
             OutputFormat::JSON => crate::output::json::format_json(result),
+            OutputFormat::JSONLines => crate::output::json::format_jsonlines(result),
+            OutputFormat::Line => crate::output::table::format_line(result, &self.null_string),
+            OutputFormat::Trash => String::new(),
             OutputFormat::HTML => Self::format_html(result, &self.null_string),
-        };
+        }
+    }
+
+    pub fn format_result(&self, result: &QueryResult) -> String {
+        let formatted = self.render_result(result);
 
         let mut output = formatted;
 
@@ -161,6 +305,30 @@ impl OutputFormatter {
     pub fn format_error(&self, message: &str) -> String {
         use colored::Colorize;
         format!("{}: {}", "ERROR".red().bold(), message)
+    }
+
+    /// Machine readable single line error for agent consumers.
+    pub fn format_error_json(&self, error_type: &str, message: &str) -> String {
+        fn escape(value: &str) -> String {
+            let mut out = String::with_capacity(value.len());
+            for ch in value.chars() {
+                match ch {
+                    '"' => out.push_str("\\\""),
+                    '\\' => out.push_str("\\\\"),
+                    '\n' => out.push_str("\\n"),
+                    '\r' => out.push_str("\\r"),
+                    '\t' => out.push_str("\\t"),
+                    _ if (ch as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", ch as u32)),
+                    _ => out.push(ch),
+                }
+            }
+            out
+        }
+        format!(
+            "{{\"exception_type\": \"{}\", \"exception_message\": \"{}\"}}",
+            escape(error_type),
+            escape(message)
+        )
     }
 
     pub fn format_info(&self, message: &str) -> String {

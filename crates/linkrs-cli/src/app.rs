@@ -1,7 +1,7 @@
 use crate::command::executor::CommandExecutor;
 use crate::command::parser::{self};
-use crate::command::script::is_statement_complete;
-use crate::input::handler::InputHandler;
+use crate::command::script::{is_statement_complete, ScriptParser};
+use crate::input::handler::{InputHandler, ReadKind};
 use colored::Colorize;
 
 use crate::session::SessionManager;
@@ -18,6 +18,71 @@ pub struct RunOptions {
     pub variables: Vec<String>,
     pub force: bool,
     pub single_transaction: bool,
+    pub agent: Option<bool>,
+    pub history_path: Option<String>,
+}
+
+/// Agent identifying environment variables shared with the reference shell.
+pub const AGENT_ENV_VARS: &[&str] = &[
+    "AI_AGENT",
+    "AGENT",
+    "CLAUDECODE",
+    "CODEX_CI",
+    "CODEX_SANDBOX",
+    "CODEX_THREAD_ID",
+    "CURSOR_AGENT",
+    "GEMINI_CLI",
+    "COPILOT_AGENT",
+    "COPILOT_CLI",
+    "COPILOT_AGENT_SESSION_ID",
+];
+
+fn env_forces_agent_on() -> bool {
+    for name in ["LINKRS_AGENT_MODE", "LBUG_AGENT_MODE"] {
+        if let Ok(value) = std::env::var(name) {
+            let normalized = value.to_lowercase();
+            if matches!(normalized.as_str(), "1" | "true" | "yes" | "on") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn detect_agent_env() -> Option<String> {
+    AGENT_ENV_VARS
+        .iter()
+        .find(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
+        .map(|name| name.to_string())
+}
+
+/// Decide agent mode from the explicit preference, explicit format choices
+/// and the surrounding environment. Returns the mode and the trigger.
+pub fn detect_agent_mode(
+    preference: Option<bool>,
+    format_explicit: bool,
+) -> (bool, Option<String>) {
+    if let Some(forced) = preference {
+        return (forced, None);
+    }
+    if env_forces_agent_on() {
+        return (true, None);
+    }
+    if format_explicit {
+        return (false, None);
+    }
+    match detect_agent_env() {
+        Some(name) if !std::io::IsTerminal::is_terminal(&std::io::stdout()) => (true, Some(name)),
+        _ => (false, None),
+    }
+}
+
+fn report_error(executor: &CommandExecutor, error: &str) {
+    if executor.formatter().agent_mode() {
+        eprintln!("{}", executor.formatter().format_error_json("Error", error));
+    } else {
+        eprintln!("{}: {}", "ERROR".red().bold(), error);
+    }
 }
 
 pub async fn run_with(
@@ -25,6 +90,10 @@ pub async fn run_with(
     executor: &mut CommandExecutor,
     options: &RunOptions,
 ) -> Result<()> {
+    let (agent_mode, trigger) =
+        detect_agent_mode(options.agent, executor.formatter().format_is_explicit());
+    executor.formatter_mut().set_agent_mode(agent_mode);
+
     if let Some(ref space) = options.database {
         match session_mgr.switch_space(space).await {
             Ok(()) => {
@@ -54,13 +123,15 @@ pub async fn run_with(
     }
 
     if let Some(ref cmd) = options.command {
-        let command = parser::parse_command(cmd);
-        match executor.execute(command, session_mgr).await {
-            Ok(_) => {}
-            Err(e) => {
-                eprintln!("{}: {}", "ERROR".red().bold(), e);
-                if !options.force {
-                    std::process::exit(1);
+        for statement in ScriptParser::split_multi_statements(cmd) {
+            let command = parser::parse_command(&statement);
+            match executor.execute(command, session_mgr).await {
+                Ok(_) => {}
+                Err(e) => {
+                    report_error(executor, &e.to_string());
+                    if !options.force {
+                        std::process::exit(1);
+                    }
                 }
             }
         }
@@ -73,7 +144,7 @@ pub async fn run_with(
         match executor.execute(command, session_mgr).await {
             Ok(_) => {}
             Err(e) => {
-                eprintln!("{}: {}", "ERROR".red().bold(), e);
+                report_error(executor, &e.to_string());
                 if !options.force {
                     std::process::exit(1);
                 }
@@ -82,21 +153,113 @@ pub async fn run_with(
         return Ok(());
     }
 
-    run_repl(session_mgr, executor).await
+    if agent_mode && !options.quiet {
+        match trigger {
+            Some(name) => eprintln!(
+                "linkrs agent mode on: {} is set and stdout is not a terminal",
+                name
+            ),
+            None => eprintln!("linkrs agent mode on"),
+        }
+    }
+
+    run_repl(session_mgr, executor, options.history_path.clone()).await
+}
+
+fn rc_paths(history_path: Option<&str>) -> Vec<std::path::PathBuf> {
+    let mut paths = Vec::new();
+    if let Some(home) = dirs::home_dir() {
+        paths.push(home.join(".linkrs").join("linkrsrc"));
+    }
+    paths.push(std::path::PathBuf::from(".linkrsrc"));
+    if let Some(custom) = history_path {
+        let custom = std::path::PathBuf::from(custom);
+        if let Some(parent) = custom.parent() {
+            let candidate = parent.join("linkrsrc");
+            if !paths.contains(&candidate) {
+                paths.push(candidate);
+            }
+        }
+    }
+    paths
+}
+
+async fn run_rc_file(
+    executor: &mut CommandExecutor,
+    session_mgr: &mut SessionManager,
+    path: &std::path::Path,
+) -> Result<()> {
+    let content = match std::fs::read_to_string(path) {
+        Ok(content) => content,
+        Err(_) => return Ok(()),
+    };
+    println!("-- Processing: {}", path.display());
+    let mut pending = String::new();
+    for line in content.lines() {
+        if pending.is_empty() && line.trim().is_empty() {
+            continue;
+        }
+        if !pending.is_empty() {
+            pending.push('\n');
+        }
+        pending.push_str(line);
+        if !is_statement_complete(&pending) {
+            continue;
+        }
+        let command = parser::parse_command(&pending);
+        pending.clear();
+        if let Err(e) = executor.execute(command, session_mgr).await {
+            report_error(executor, &e.to_string());
+        }
+    }
+    if !pending.trim().is_empty() {
+        let command = parser::parse_command(&pending);
+        if let Err(e) = executor.execute(command, session_mgr).await {
+            report_error(executor, &e.to_string());
+        }
+    }
+    Ok(())
 }
 
 pub async fn run_repl(
     session_mgr: &mut SessionManager,
     executor: &mut CommandExecutor,
+    history_path: Option<String>,
 ) -> Result<()> {
-    let mut input_handler = InputHandler::new()?;
+    let mut input_handler = match history_path {
+        Some(path) => InputHandler::with_history_path(std::path::PathBuf::from(path))?,
+        None => InputHandler::new()?,
+    };
 
+    for path in rc_paths(
+        input_handler
+            .history_manager()
+            .history_path()
+            .as_os_str()
+            .to_str(),
+    ) {
+        if path.exists() {
+            run_rc_file(executor, session_mgr, &path).await?;
+        }
+    }
+
+    let mut interrupted_once = false;
     loop {
         let prompt = session_mgr.prompt();
 
-        let line = match input_handler.read_line(&prompt)? {
-            Some(line) => line,
-            None => break,
+        let line = match input_handler.read_kind(&prompt)? {
+            ReadKind::Line(line) => {
+                interrupted_once = false;
+                line
+            }
+            ReadKind::Interrupted => {
+                if interrupted_once {
+                    break;
+                }
+                interrupted_once = true;
+                continue;
+            }
+            ReadKind::Eof => break,
         };
 
         if line.trim().is_empty() {
@@ -108,13 +271,22 @@ pub async fn run_repl(
         while !is_statement_complete(&full_input) {
             let cont_prompt = session_mgr.continuation_prompt();
 
-            let next_line = match input_handler.read_line(&cont_prompt)? {
-                Some(line) => line,
-                None => break,
-            };
+            match input_handler.read_kind(&cont_prompt)? {
+                ReadKind::Line(next_line) => {
+                    full_input.push('\n');
+                    full_input.push_str(&next_line);
+                }
+                ReadKind::Interrupted => {
+                    interrupted_once = true;
+                    full_input.clear();
+                    break;
+                }
+                ReadKind::Eof => break,
+            }
+        }
 
-            full_input.push('\n');
-            full_input.push_str(&next_line);
+        if full_input.is_empty() {
+            continue;
         }
 
         if full_input.trim().eq_ignore_ascii_case("exit")
@@ -126,30 +298,50 @@ pub async fn run_repl(
 
         input_handler.add_history(&full_input, session_mgr.current_space());
 
-        let command = parser::parse_command(&full_input);
-
-        if let parser::Command::MetaCommand(parser::MetaCommand::History { action }) = command {
-            match handle_history_action(&mut input_handler, executor, &action)? {
-                Some(retrieved) => {
-                    let retrieved_command = parser::parse_command(&retrieved);
-                    if let Err(e) = executor.execute(retrieved_command, session_mgr).await {
-                        eprintln!("{}: {}", "ERROR".red().bold(), e);
+        if full_input.trim_start().starts_with('\\') {
+            let command = parser::parse_command(&full_input);
+            if let parser::Command::MetaCommand(parser::MetaCommand::History { action }) = command {
+                match handle_history_action(&mut input_handler, executor, &action)? {
+                    Some(retrieved) => {
+                        let retrieved_command = parser::parse_command(&retrieved);
+                        if let Err(e) = executor.execute(retrieved_command, session_mgr).await {
+                            report_error(executor, &e.to_string());
+                        }
+                    }
+                    None => {}
+                }
+                continue;
+            }
+            match executor.execute(command, session_mgr).await {
+                Ok(should_exit) => {
+                    if should_exit {
+                        break;
                     }
                 }
-                None => {}
+                Err(e) => {
+                    report_error(executor, &e.to_string());
+                }
             }
             continue;
         }
 
-        match executor.execute(command, session_mgr).await {
-            Ok(should_exit) => {
-                if should_exit {
-                    break;
+        let mut should_exit = false;
+        for statement in ScriptParser::split_multi_statements(&full_input) {
+            let command = parser::parse_command(&statement);
+            match executor.execute(command, session_mgr).await {
+                Ok(exit) => {
+                    if !exit {
+                        should_exit = true;
+                        break;
+                    }
+                }
+                Err(e) => {
+                    report_error(executor, &e.to_string());
                 }
             }
-            Err(e) => {
-                eprintln!("{}: {}", "ERROR".red().bold(), e);
-            }
+        }
+        if should_exit {
+            break;
         }
     }
 

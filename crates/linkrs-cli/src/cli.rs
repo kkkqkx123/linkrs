@@ -43,6 +43,18 @@ pub struct ExecArgs {
         help = "Set variable before execution"
     )]
     pub variables: Vec<String>,
+
+    #[clap(
+        long = "agent",
+        help = "Force agent mode on (compact output, JSON errors)"
+    )]
+    pub agent: bool,
+
+    #[clap(long = "no-agent", help = "Force agent mode off")]
+    pub no_agent: bool,
+
+    #[clap(long = "history-path", help = "Path to the command history file")]
+    pub history_path: Option<String>,
 }
 
 #[derive(Parser, Debug)]

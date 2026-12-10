@@ -38,11 +38,119 @@ pub async fn execute_force_quit(
 }
 
 pub fn execute_format(executor: &mut CommandExecutor, format: OutputFormat) -> Result<bool> {
-    executor.formatter_mut().set_format(format);
+    executor.formatter_mut().set_format_explicit(format);
     executor.write_output(&format!(
         "Output format set to: {}",
         executor.formatter().format().as_str()
     ))?;
+    Ok(true)
+}
+
+pub fn execute_max_rows(executor: &mut CommandExecutor, raw: Option<String>) -> Result<bool> {
+    match raw {
+        None => {
+            executor.write_output(&format!("max_rows is {}", executor.formatter().max_rows()))?;
+        }
+        Some(text) => match text.parse::<usize>() {
+            Ok(value) if value > 0 => {
+                executor.formatter_mut().set_max_rows(value);
+                executor.write_output(&format!("max_rows set as {}", value))?;
+            }
+            _ => {
+                executor.write_output(&format!(
+                    "Cannot parse '{}' as number of rows. Expect a positive integer.",
+                    text
+                ))?;
+            }
+        },
+    }
+    Ok(true)
+}
+
+pub fn execute_max_width(executor: &mut CommandExecutor, raw: Option<String>) -> Result<bool> {
+    match raw {
+        None => {
+            executor.write_output(&format!(
+                "max_width is {}",
+                executor.formatter().max_width()
+            ))?;
+        }
+        Some(text) => match text.parse::<u32>() {
+            Ok(value) => {
+                executor.formatter_mut().set_max_width(value);
+                executor.write_output(&format!("max_width set as {}", value))?;
+            }
+            Err(_) => {
+                executor.write_output(&format!(
+                    "Cannot parse '{}' as number of characters. Expect an integer.",
+                    text
+                ))?;
+            }
+        },
+    }
+    Ok(true)
+}
+
+pub fn execute_agent_cap(
+    executor: &mut CommandExecutor,
+    kind: crate::command::parser::types::AgentCapKind,
+    raw: Option<String>,
+) -> Result<bool> {
+    use crate::command::parser::types::AgentCapKind;
+    let name = match kind {
+        AgentCapKind::Rows => "maxrows",
+        AgentCapKind::Bytes => "maxbytes",
+        AgentCapKind::CellWidth => "maxcellwidth",
+    };
+    let current = match kind {
+        AgentCapKind::Rows => executor.formatter().agent_max_rows(),
+        AgentCapKind::Bytes => executor.formatter().agent_max_bytes(),
+        AgentCapKind::CellWidth => executor.formatter().agent_max_cell(),
+    };
+    match raw {
+        None => {
+            executor.write_output(&format!("agent {} is {} (0/-1 = unlimited)", name, current))?;
+        }
+        Some(text) => match text.parse::<i64>() {
+            Ok(value) if value >= -1 => {
+                match kind {
+                    AgentCapKind::Rows => executor.formatter_mut().set_agent_max_rows(value),
+                    AgentCapKind::Bytes => executor.formatter_mut().set_agent_max_bytes(value),
+                    AgentCapKind::CellWidth => executor.formatter_mut().set_agent_max_cell(value),
+                }
+                executor.write_output(&format!("agent {} set as {}", name, value))?;
+            }
+            _ => {
+                executor.write_output(&format!(
+                    "Cannot parse '{}' as {}. Expect a non-negative integer (0/-1 = unlimited).",
+                    text, name
+                ))?;
+            }
+        },
+    }
+    Ok(true)
+}
+
+pub fn execute_agent(executor: &mut CommandExecutor, value: Option<String>) -> Result<bool> {
+    match value.as_deref().map(str::to_lowercase).as_deref() {
+        None => {
+            executor.write_output(&executor.formatter().agent_status())?;
+        }
+        Some("on") => {
+            executor.formatter_mut().set_agent_mode(true);
+            executor.write_output("agent mode on")?;
+        }
+        Some("off") => {
+            executor.formatter_mut().set_agent_mode(false);
+            executor.write_output("agent mode off")?;
+        }
+        Some(other) => {
+            executor.write_output(&format!(
+                "Cannot parse '{}' to toggle agent mode. Expect 'on' or 'off'.",
+                other
+            ))?;
+        }
+    }
     Ok(true)
 }
 

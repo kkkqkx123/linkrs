@@ -54,6 +54,22 @@ impl SchemaCache {
             .unwrap_or_default()
     }
 
+    pub fn all_properties(&self) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .tags
+            .iter()
+            .flat_map(|t| t.fields.iter().map(|f| f.name.clone()))
+            .chain(
+                self.edges
+                    .iter()
+                    .flat_map(|e| e.fields.iter().map(|f| f.name.clone())),
+            )
+            .collect();
+        names.sort();
+        names.dedup();
+        names
+    }
+
     pub fn mark_stale(&mut self) {
         self.last_updated = Instant::now() - self.ttl - Duration::from_secs(1);
     }

@@ -46,6 +46,11 @@ impl StatementBalanceTracker {
                 self.prev_char = Some(ch);
                 return;
             }
+            if ch == '/' && self.prev_char == Some('/') {
+                self.in_single_line_comment = true;
+                self.prev_char = Some(ch);
+                return;
+            }
             if ch == '*' && self.prev_char == Some('/') {
                 self.in_multi_line_comment = true;
                 self.prev_char = Some(ch);

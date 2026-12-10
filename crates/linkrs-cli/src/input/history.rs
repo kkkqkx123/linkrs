@@ -235,6 +235,10 @@ impl HistoryManager {
         Ok(())
     }
 
+    pub fn history_path(&self) -> &std::path::PathBuf {
+        &self.history_path
+    }
+
     pub fn entries(&self) -> &[HistoryEntry] {
         &self.entries
     }
@@ -265,6 +269,17 @@ impl HistoryManager {
     }
 }
 
+/// Commands carrying secrets never reach the history file.
+pub fn is_confidential(command: &str) -> bool {
+    let trimmed = command.trim();
+    let mut parts = trimmed.split_whitespace();
+    match parts.next().unwrap_or("").to_lowercase().as_str() {
+        "\\passwd" | "\\password" => true,
+        "\\login" => parts.count() >= 2,
+        _ => false,
+    }
+}
+
 fn format_entry(entry: &HistoryEntry) -> String {
     match &entry.space {
         Some(space) => format!("#{}|[{}]|{}", entry.timestamp, space, entry.command),
@@ -275,4 +290,21 @@ fn format_entry(entry: &HistoryEntry) -> String {
 pub fn get_default_history_path() -> PathBuf {
     let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
     home.join(".linkrs").join("cli_history")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn confidential_login_with_inline_password() {
+        assert!(is_confidential("\\login alice secret"));
+        assert!(!is_confidential("\\login alice"));
+    }
+
+    #[test]
+    fn confidential_password_change() {
+        assert!(is_confidential("\\passwd"));
+        assert!(!is_confidential("\\whoami"));
+    }
 }

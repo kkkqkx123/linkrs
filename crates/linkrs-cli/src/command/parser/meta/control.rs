@@ -3,12 +3,15 @@ use crate::output::formatter::OutputFormat;
 
 pub fn parse_format(arg: &str) -> Result<MetaCommand, String> {
     if arg.is_empty() {
-        Err("Usage: \\format <table|csv|json|vertical|html>".to_string())
+        Err(
+            "Usage: \\format <table|csv|tsv|json|jsonlines|markdown|line|list|vertical|html|trash>"
+                .to_string(),
+        )
     } else {
         match OutputFormat::parse(arg) {
             Some(fmt) => Ok(MetaCommand::Format { format: fmt }),
             None => Err(format!(
-                "Unknown format: '{}'. Available: table, csv, json, vertical, html",
+                "Unknown format: '{}'. Available: table, csv, tsv, json, jsonlines, markdown, line, list, vertical, html, trash",
                 arg
             )),
         }
@@ -92,6 +95,58 @@ pub fn parse_null(arg: &str) -> Result<MetaCommand, String> {
     } else {
         Ok(MetaCommand::SetNull {
             text: Some(text.to_string()),
+        })
+    }
+}
+
+/// Display row cap. An empty argument queries the current value.
+pub fn parse_max_rows(arg: &str) -> Result<MetaCommand, String> {
+    let text = arg.trim();
+    if text.is_empty() {
+        Ok(MetaCommand::MaxRows { raw: None })
+    } else {
+        Ok(MetaCommand::MaxRows {
+            raw: Some(text.to_string()),
+        })
+    }
+}
+
+/// Display width cap. An empty argument queries the current value.
+pub fn parse_max_width(arg: &str) -> Result<MetaCommand, String> {
+    let text = arg.trim();
+    if text.is_empty() {
+        Ok(MetaCommand::MaxWidth { raw: None })
+    } else {
+        Ok(MetaCommand::MaxWidth {
+            raw: Some(text.to_string()),
+        })
+    }
+}
+
+/// Agent result caps. An empty argument queries the current value.
+pub fn parse_agent_cap(
+    kind: crate::command::parser::types::AgentCapKind,
+    arg: &str,
+) -> Result<MetaCommand, String> {
+    let text = arg.trim();
+    if text.is_empty() {
+        Ok(MetaCommand::AgentCap { kind, raw: None })
+    } else {
+        Ok(MetaCommand::AgentCap {
+            kind,
+            raw: Some(text.to_string()),
+        })
+    }
+}
+
+/// Agent mode toggle. An empty argument reports the current status.
+pub fn parse_agent(arg: &str) -> Result<MetaCommand, String> {
+    let text = arg.trim();
+    if text.is_empty() {
+        Ok(MetaCommand::Agent { value: None })
+    } else {
+        Ok(MetaCommand::Agent {
+            value: Some(text.to_string()),
         })
     }
 }

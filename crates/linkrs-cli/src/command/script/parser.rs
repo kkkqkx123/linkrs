@@ -99,4 +99,78 @@ impl ScriptParser {
 
         statements
     }
+
+    /// Split one interactive line holding several statements on semicolons.
+    /// Semicolons inside quotes or comments never split.
+    pub fn split_multi_statements(input: &str) -> Vec<String> {
+        let mut statements = Vec::new();
+        let mut current = String::new();
+        let mut tracker = crate::command::script::StatementBalanceTracker::new();
+        let chars: Vec<char> = input.chars().collect();
+        let mut index = 0;
+        while index < chars.len() {
+            let ch = chars[index];
+            if ch == ';' {
+                current.push(ch);
+                tracker.feed(ch);
+                if tracker.is_balanced() {
+                    let trimmed = current.trim().to_string();
+                    if !trimmed.is_empty()
+                        && !trimmed.starts_with("--")
+                        && !trimmed.starts_with("//")
+                    {
+                        statements.push(trimmed);
+                    }
+                    current.clear();
+                    tracker = crate::command::script::StatementBalanceTracker::new();
+                }
+            } else {
+                current.push(ch);
+                tracker.feed(ch);
+            }
+            index += 1;
+        }
+        let trimmed = current.trim().to_string();
+        if !trimmed.is_empty() {
+            statements.push(trimmed);
+        }
+        statements
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_single_statement() {
+        assert_eq!(
+            ScriptParser::split_multi_statements("MATCH (n) RETURN n;"),
+            vec!["MATCH (n) RETURN n;"]
+        );
+    }
+
+    #[test]
+    fn split_two_statements_one_line() {
+        assert_eq!(
+            ScriptParser::split_multi_statements("RETURN 1; RETURN 2;"),
+            vec!["RETURN 1;", "RETURN 2;"]
+        );
+    }
+
+    #[test]
+    fn split_ignores_semicolon_in_string() {
+        assert_eq!(
+            ScriptParser::split_multi_statements("RETURN 'a;b';"),
+            vec!["RETURN 'a;b';"]
+        );
+    }
+
+    #[test]
+    fn split_ignores_trailing_comment() {
+        assert_eq!(
+            ScriptParser::split_multi_statements("RETURN 1; -- done;"),
+            vec!["RETURN 1;"]
+        );
+    }
 }

@@ -54,6 +54,21 @@ fn parse_meta_command(input: &str) -> Result<MetaCommand, String> {
         "describe" | "d" => crate::command::parser::meta::schema::parse_describe(arg),
         "describe_edge" => crate::command::parser::meta::schema::parse_describe_edge(arg),
         "format" => crate::command::parser::meta::control::parse_format(arg),
+        "max_rows" => crate::command::parser::meta::control::parse_max_rows(arg),
+        "max_width" => crate::command::parser::meta::control::parse_max_width(arg),
+        "maxrows" => crate::command::parser::meta::control::parse_agent_cap(
+            crate::command::parser::types::AgentCapKind::Rows,
+            arg,
+        ),
+        "maxbytes" => crate::command::parser::meta::control::parse_agent_cap(
+            crate::command::parser::types::AgentCapKind::Bytes,
+            arg,
+        ),
+        "maxcellwidth" => crate::command::parser::meta::control::parse_agent_cap(
+            crate::command::parser::types::AgentCapKind::CellWidth,
+            arg,
+        ),
+        "agent" => crate::command::parser::meta::control::parse_agent(arg),
         "pager" => crate::command::parser::meta::control::parse_pager(arg),
         "timing" => Ok(MetaCommand::Timing),
         "set" => crate::command::parser::meta::variables::parse_set(arg),
