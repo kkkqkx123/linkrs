@@ -240,7 +240,13 @@ impl MigrationHistoryManager {
         }
         let json = serde_json::to_string_pretty(&self.records)
             .map_err(|e| StorageError::serialize_error(e.to_string()))?;
-        std::fs::write(path, json).map_err(|e| StorageError::io_error(e.to_string()))?;
+        // Skip the rewrite when the persisted bytes are already current.
+        if let Ok(existing) = std::fs::read(path) {
+            if existing == json.as_bytes() {
+                return Ok(());
+            }
+        }
+        crate::compression::write_shadow_file(path, json.as_bytes())?;
         Ok(())
     }
 

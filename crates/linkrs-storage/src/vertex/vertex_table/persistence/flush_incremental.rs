@@ -55,13 +55,11 @@ impl VertexTable {
         };
 
         // Flush only dirty column pages into a delta directory.
+        // A missing delta directory loads as no deltas, so nothing is
+        // created when there is nothing to persist.
         let flushed: Vec<(String, usize)> = if !effective_dirty.is_empty() {
             self.flush_dirty_column_pages(path, &effective_dirty)?
         } else {
-            // No dirty pages: still ensure columns.bin exists for incremental base?
-            // We create an empty delta marker so checkpoint is not considered corrupt.
-            let delta_dir = path.join("columns_pages");
-            fs::create_dir_all(&delta_dir)?;
             Vec::new()
         };
 
@@ -104,7 +102,6 @@ impl VertexTable {
         use rayon::prelude::*;
         use std::collections::HashSet;
         let delta_dir = path.join("columns_pages");
-        std::fs::create_dir_all(&delta_dir)?;
 
         // Row pages divide chunk windows evenly, so every page belongs to
         // exactly one chunk and dirty marks owned per chunk aggregate as a
@@ -163,6 +160,12 @@ impl VertexTable {
             tasks.retain(|(name, pid, _)| seen.insert((name.clone(), *pid)));
         }
 
+        // A missing delta directory loads as no deltas, so only create
+        // it when pages are actually written.
+        if tasks.is_empty() {
+            return Ok(Vec::new());
+        }
+        std::fs::create_dir_all(&delta_dir)?;
         // Parallel write using rayon
         let delta_dir_clone = delta_dir.clone();
         tasks

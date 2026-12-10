@@ -1262,10 +1262,28 @@ impl SchemaManager {
         let json = serde_json::to_string_pretty(&snapshot)
             .map_err(|e| StorageError::serialize_error(e.to_string()))?;
 
-        let mut file = File::create(path).map_err(|e| StorageError::io_error(e.to_string()))?;
-
-        file.write_all(json.as_bytes())
-            .map_err(|e| StorageError::io_error(e.to_string()))?;
+        // Skip the rewrite when the persisted bytes are already current.
+        // Checkpoints save unconditionally, so this avoids a truncate and
+        // sync storm for unchanged schemas.
+        if let Ok(existing) = std::fs::read(path) {
+            if existing == json.as_bytes() {
+                return Ok(());
+            }
+        }
+        // Publish atomically: a crash leaves either the previous file or
+        // the fully synced replacement, never a torn truncate.
+        let tmp_path = path.with_extension("tmp");
+        {
+            let mut tmp = File::create(&tmp_path).map_err(|e| StorageError::io_error(e.to_string()))?;
+            tmp.write_all(json.as_bytes())
+                .map_err(|e| StorageError::io_error(e.to_string()))?;
+            tmp.sync_all()
+                .map_err(|e| StorageError::io_error(e.to_string()))?;
+        }
+        std::fs::rename(&tmp_path, path).map_err(|e| StorageError::io_error(e.to_string()))?;
+        if let Some(parent) = path.parent() {
+            crate::fs::sync_dir(parent).map_err(|e| StorageError::io_error(e.to_string()))?;
+        }
 
         Ok(())
     }

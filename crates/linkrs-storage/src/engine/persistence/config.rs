@@ -62,7 +62,7 @@ impl Default for PersistenceConfig {
             auto_checkpoint_interval: Duration::from_secs(300),
             checkpoint_threshold: 10000,
             checkpoint_retention_count: 2,
-            snapshot_retention_count: 10,
+            snapshot_retention_count: 3,
             max_wal_size: 100 * 1024 * 1024,
             enable_snapshots: true,
             snapshot_interval: Duration::from_secs(3600),
