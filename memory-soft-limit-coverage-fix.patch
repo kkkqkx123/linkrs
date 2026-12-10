@@ -1,0 +1,643 @@
+diff --git a/crates/linkrs-api/src/api_core/query_api.rs b/crates/linkrs-api/src/api_core/query_api.rs
+index a3fd3b1..7dffc23 100644
+--- a/crates/linkrs-api/src/api_core/query_api.rs
++++ b/crates/linkrs-api/src/api_core/query_api.rs
+@@ -28,9 +28,79 @@ pub struct QueryApi<S: StorageClient + 'static> {
+     pub(crate) pipeline_manager: QueryPipelineManager<S>,
+     pub(crate) max_memory_per_query: u64,
+     pub(crate) spill_config: SpillConfig,
++    /// Runtime admission gate for concurrent statements. `None` means the
++    /// configured limit is disabled.
++    pub(crate) query_limiter: Option<Arc<QueryConcurrencyLimiter>>,
++}
++
++/// Non-blocking concurrency admission for statements executed through one
++/// [`QueryApi`].
++///
++/// The limit is enforced as admission control (reject when full) rather than
++/// queueing: callers run on async transports and must not block a worker
++/// thread waiting for a slot.
++#[derive(Debug)]
++pub(crate) struct QueryConcurrencyLimiter {
++    limit: usize,
++    in_flight: std::sync::atomic::AtomicUsize,
++}
++
++impl QueryConcurrencyLimiter {
++    /// Build a limiter, or `None` when the configured limit disables gating.
++    pub(crate) fn new(limit: usize) -> Option<Arc<Self>> {
++        if limit == 0 || limit == usize::MAX {
++            return None;
++        }
++        Some(Arc::new(Self {
++            limit,
++            in_flight: std::sync::atomic::AtomicUsize::new(0),
++        }))
++    }
++
++    fn try_acquire(self: &Arc<Self>) -> Option<QueryConcurrencyPermit> {
++        use std::sync::atomic::Ordering;
++        let acquired = self
++            .in_flight
++            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
++                (current < self.limit).then_some(current + 1)
++            })
++            .is_ok();
++        acquired.then(|| QueryConcurrencyPermit {
++            limiter: Arc::clone(self),
++        })
++    }
++}
++
++/// RAII permit held for the lifetime of one statement.
++pub(crate) struct QueryConcurrencyPermit {
++    limiter: Arc<QueryConcurrencyLimiter>,
++}
++
++impl Drop for QueryConcurrencyPermit {
++    fn drop(&mut self) {
++        use std::sync::atomic::Ordering;
++        let previous = self.limiter.in_flight.fetch_sub(1, Ordering::AcqRel);
++        debug_assert!(previous > 0, "query concurrency permit underflow");
++    }
+ }
+ 
+ impl<S: StorageClient + Clone + 'static> QueryApi<S> {
++    /// Acquire one concurrency slot for a statement.
++    ///
++    /// `Ok(None)` means no gate is configured. The returned permit must live
++    /// until the statement (or streaming handle) is finished.
++    fn try_acquire_query_permit(&self) -> CoreResult<Option<QueryConcurrencyPermit>> {
++        match &self.query_limiter {
++            None => Ok(None),
++            Some(limiter) => limiter.try_acquire().map(Some).ok_or_else(|| {
++                CoreError::QueryExecutionFailed(format!(
++                    "too many concurrent queries: limit {} reached",
++                    limiter.limit
++                ))
++            }),
++        }
++    }
++
+     /// Shared assembly core: every public constructor delegates here so the
+     /// optimizer engine wiring cannot drift between constructors.
+     pub(crate) fn pipeline_with_engine(
+@@ -38,7 +108,15 @@ impl<S: StorageClient + Clone + 'static> QueryApi<S> {
+         stats_manager: Arc<StatsManager>,
+         optimizer_engine: Arc<OptimizerEngine>,
+     ) -> QueryPipelineManager<S> {
+-        QueryPipelineManager::with_optimizer(storage, stats_manager, optimizer_engine)
++        let pipeline = QueryPipelineManager::with_optimizer(storage, stats_manager, optimizer_engine);
++        // Query-side caches are optional accelerations: mirror their resident
++        // bytes into the process watermark for every real API instance.
++        pipeline.plan_cache().enable_memory_accounting();
++        pipeline
++            .optimizer_engine()
++            .cte_cache_manager()
++            .enable_memory_accounting();
++        pipeline
+     }
+ 
+     /// Create a new QueryApi instance with external StatsManager
+@@ -48,6 +126,7 @@ impl<S: StorageClient + Clone + 'static> QueryApi<S> {
+             pipeline_manager: Self::pipeline_with_engine(storage, stats_manager, optimizer_engine),
+             max_memory_per_query: 0,
+             spill_config: SpillConfig::default(),
++            query_limiter: None,
+         }
+     }
+ 
+@@ -124,6 +203,9 @@ impl<S: StorageClient + Clone + 'static> QueryApi<S> {
+         operation_context: Option<StorageOperationContext>,
+         operation_storage: Option<S>,
+     ) -> CoreResult<QueryResult> {
++        // Admission control is held for the whole statement; the permit is
++        // released on every return path.
++        let _permit = self.try_acquire_query_permit()?;
+         let start_time = Instant::now();
+         let operation_finalizer = operation_storage.clone();
+ 
+@@ -260,6 +342,9 @@ impl<S: StorageClient + Clone + 'static> QueryApi<S> {
+         operation_context: Option<StorageOperationContext>,
+         operation_storage: Option<S>,
+     ) -> CoreResult<StreamingQueryResult> {
++        // The streaming permit moves into the result and is released when the
++        // last handle is dropped, after consumption or client disconnect.
++        let permit = self.try_acquire_query_permit()?;
+         // Same degenerate case as the materialized path: a bound auto-commit
+         // handle without an explicit transaction still needs its finalizer.
+         let operation_owned = operation_storage.is_some()
+@@ -325,6 +410,9 @@ impl<S: StorageClient + Clone + 'static> QueryApi<S> {
+                 );
+             }
+         }
++        if let Some(permit) = permit {
++            result.set_on_drop(Box::new(move || drop(permit)));
++        }
+         Ok(result)
+     }
+ 
+@@ -551,6 +639,25 @@ mod tests {
+         ))
+     }
+ 
++    #[test]
++    fn concurrency_limiter_admits_until_limit_then_releases() {
++        let limiter = QueryConcurrencyLimiter::new(2).expect("gate enabled");
++        let first = limiter.try_acquire().expect("first slot");
++        let second = limiter.try_acquire().expect("second slot");
++        assert!(limiter.try_acquire().is_none(), "limit must reject admission");
++        drop(first);
++        assert!(
++            limiter.try_acquire().is_some(),
++            "a released slot must be reusable"
++        );
++        drop(second);
++    }
++
++    #[test]
++    fn concurrency_limiter_disables_for_zero_limit() {
++        assert!(QueryConcurrencyLimiter::new(0).is_none());
++    }
++
+     #[test]
+     fn statistics_settings_default_to_pipeline_fallbacks() {
+         let api = QueryApi::new(create_mock_storage(), Arc::new(StatsManager::new()));
+diff --git a/crates/linkrs-api/src/api_core/query_api_builder.rs b/crates/linkrs-api/src/api_core/query_api_builder.rs
+index 49236ef..c45cb14 100644
+--- a/crates/linkrs-api/src/api_core/query_api_builder.rs
++++ b/crates/linkrs-api/src/api_core/query_api_builder.rs
+@@ -8,6 +8,7 @@
+ use crate::api_core::cost_profile::cost_config_for_profile;
+ use crate::api_core::cost_profile::resolve_space_cost_configs;
+ use crate::api_core::error::{CoreError, CoreResult};
++use crate::api_core::query_api::QueryConcurrencyLimiter;
+ use crate::api_core::QueryApi;
+ use linkrs_config::{QueryResourceConfig, RuntimeConfig, StorageCostProfile};
+ use linkrs_core::metadata::SchemaManager;
+@@ -40,9 +41,14 @@ fn spill_config_from(resources: &QueryResourceConfig) -> SpillConfig {
+ 
+ impl<S: StorageClient + Clone + 'static> QueryApi<S> {
+     /// Apply resource limits shared by every statement executed by this API.
++    ///
++    /// Query-side caches (plan and CTE) start mirroring their resident bytes
++    /// into the process watermark here, so the limits configured for a real
++    /// database also cover optional query accelerations.
+     pub fn with_query_resources(mut self, resources: &QueryResourceConfig) -> Self {
+         self.max_memory_per_query = resources.max_memory_per_query;
+         self.spill_config = spill_config_from(resources);
++        self.query_limiter = QueryConcurrencyLimiter::new(resources.max_concurrent_queries);
+         self
+     }
+ 
+@@ -76,6 +82,7 @@ impl<S: StorageClient + Clone + 'static> QueryApi<S> {
+             pipeline_manager: pipeline,
+             max_memory_per_query: 0,
+             spill_config: SpillConfig::default(),
++            query_limiter: None,
+         }
+     }
+ 
+@@ -92,6 +99,8 @@ impl<S: StorageClient + Clone + 'static> QueryApi<S> {
+             .space_cost_configs();
+         let engine = OptimizerEngine::new(config);
+         engine.set_space_cost_configs(spaces);
++        // A replacement engine brings a fresh CTE cache; keep it accounted.
++        engine.cte_cache_manager().enable_memory_accounting();
+         self.pipeline_manager.set_optimizer_engine(Arc::new(engine));
+         self
+     }
+@@ -265,6 +274,7 @@ impl<S: StorageClient + Clone + 'static> QueryApi<S> {
+             pipeline_manager,
+             max_memory_per_query: 0,
+             spill_config: SpillConfig::default(),
++            query_limiter: None,
+         }
+     }
+ }
+diff --git a/crates/linkrs-query/src/cache/cte_cache/manager.rs b/crates/linkrs-query/src/cache/cte_cache/manager.rs
+index d8c5270..6e39fae 100644
+--- a/crates/linkrs-query/src/cache/cte_cache/manager.rs
++++ b/crates/linkrs-query/src/cache/cte_cache/manager.rs
+@@ -1,10 +1,12 @@
+ use moka::sync::Cache;
++use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+ use std::sync::Arc;
+ use std::time::Duration;
+ 
+ use crate::cache::config::CteCacheConfig;
+ use crate::cache::stats::{CteCacheStats, CteCacheStatsSnapshot};
+ use linkrs_metrics::StatsManager;
++use linkrs_storage::memory_watermark::{self, Pressure};
+ 
+ use super::entry::CteCacheEntry;
+ 
+@@ -21,6 +23,10 @@ pub struct CteCacheManager {
+     stats: Arc<CteCacheStats>,
+     /// Stats manager for reporting cache metrics
+     stats_manager: std::sync::RwLock<Option<Arc<StatsManager>>>,
++    /// Bytes mirrored into the process memory watermark.
++    accounted_bytes: AtomicU64,
++    /// Whether watermark accounting is enabled for this cache.
++    track_memory: AtomicBool,
+ }
+ 
+ impl CteCacheManager {
+@@ -49,6 +55,49 @@ impl CteCacheManager {
+             config: Arc::new(std::sync::RwLock::new(config.clone())),
+             stats,
+             stats_manager: std::sync::RwLock::new(None),
++            accounted_bytes: AtomicU64::new(0),
++            track_memory: AtomicBool::new(false),
++        }
++    }
++
++    /// Mirror resident CTE result bytes into the process memory watermark.
++    ///
++    /// CTE results are optional accelerations: under `Critical` pressure the
++    /// cache drops them first, and a reservation that would exceed the
++    /// process ceiling makes the cache yield rather than starving queries.
++    pub fn enable_memory_accounting(&self) {
++        self.track_memory.store(true, Ordering::Release);
++        self.sync_memory_accounting();
++    }
++
++    /// Reconcile the watermark reservation with the cache's current weight.
++    fn sync_memory_accounting(&self) {
++        if !self.track_memory.load(Ordering::Acquire) {
++            return;
++        }
++        self.cache.run_pending_tasks();
++        let mut current = self.estimate_current_memory() as u64;
++
++        if memory_watermark::pressure() == Pressure::Critical && current > 0 {
++            self.cache.invalidate_all();
++            self.cache.run_pending_tasks();
++            current = self.estimate_current_memory() as u64;
++        }
++
++        let accounted = self.accounted_bytes.load(Ordering::Acquire);
++        if current > accounted {
++            let delta = current - accounted;
++            if memory_watermark::try_reserve(delta) {
++                self.accounted_bytes.store(current, Ordering::Release);
++            } else {
++                self.cache.invalidate_all();
++                self.cache.run_pending_tasks();
++                self.accounted_bytes.store(0, Ordering::Release);
++                memory_watermark::release(accounted);
++            }
++        } else if accounted > current {
++            memory_watermark::release(accounted - current);
++            self.accounted_bytes.store(current, Ordering::Release);
+         }
+     }
+ 
+@@ -74,6 +123,8 @@ impl CteCacheManager {
+         let mut cfg = self.config.write().expect("Config lock poisoned");
+         self.stats.memory.set_max_bytes(config.max_size);
+         *cfg = config;
++        drop(cfg);
++        self.sync_memory_accounting();
+     }
+ 
+     /// Determine whether to enable caching.
+@@ -179,6 +230,7 @@ impl CteCacheManager {
+ 
+         self.stats.counters.record_insertion();
+         self.update_stats();
++        self.sync_memory_accounting();
+ 
+         Some(cte_hash)
+     }
+@@ -219,6 +271,7 @@ impl CteCacheManager {
+ 
+         self.stats.counters.record_insertion();
+         self.update_stats();
++        self.sync_memory_accounting();
+ 
+         Some(cte_hash)
+     }
+@@ -265,6 +318,7 @@ impl CteCacheManager {
+             self.stats.counters.record_eviction();
+             self.update_stats();
+         }
++        self.sync_memory_accounting();
+ 
+         freed
+     }
+@@ -320,6 +374,7 @@ impl CteCacheManager {
+             self.stats.counters.record_eviction();
+             self.update_stats();
+         }
++        self.sync_memory_accounting();
+ 
+         removed
+     }
+@@ -344,6 +399,7 @@ impl CteCacheManager {
+             self.stats.counters.record_eviction();
+             self.update_stats();
+         }
++        self.sync_memory_accounting();
+ 
+         count
+     }
+@@ -369,7 +425,9 @@ impl CteCacheManager {
+     /// Clear all caches.
+     pub fn clear(&self) {
+         self.cache.invalidate_all();
++        self.cache.run_pending_tasks();
+         self.stats.reset();
++        self.sync_memory_accounting();
+     }
+ 
+     /// Obtain statistical information
+@@ -425,3 +483,12 @@ impl Default for CteCacheManager {
+         Self::new()
+     }
+ }
++
++impl Drop for CteCacheManager {
++    fn drop(&mut self) {
++        let accounted = self.accounted_bytes.swap(0, Ordering::AcqRel);
++        if accounted > 0 {
++            memory_watermark::release(accounted);
++        }
++    }
++}
+diff --git a/crates/linkrs-query/src/cache/plan_cache.rs b/crates/linkrs-query/src/cache/plan_cache.rs
+index b01240e..cbefa07 100644
+--- a/crates/linkrs-query/src/cache/plan_cache.rs
++++ b/crates/linkrs-query/src/cache/plan_cache.rs
+@@ -17,12 +17,14 @@
+ 
+ use moka::sync::Cache;
+ use std::hash::Hasher;
++use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+ use std::sync::Arc;
+ use std::time::{Duration, Instant};
+ 
+ use crate::executor::streaming::plan::PhysicalPlan;
+ use crate::planning::plan::execution_plan::PartitionSpec;
+ use linkrs_metrics::StatsManager;
++use linkrs_storage::memory_watermark::{self, Pressure};
+ 
+ use super::config::{CachePriority, PlanCacheConfig};
+ use super::stats::PlanCacheStats;
+@@ -43,6 +45,14 @@ pub struct QueryPlanCache {
+     stats: Arc<PlanCacheStats>,
+     /// Stats manager for reporting cache metrics
+     stats_manager: std::sync::RwLock<Option<Arc<StatsManager>>>,
++    /// Bytes currently mirrored into the process memory watermark. Only
++    /// written when `track_memory` is enabled; see
++    /// [`Self::enable_memory_accounting`].
++    accounted_bytes: AtomicU64,
++    /// Whether this cache mirrors its resident bytes into the process
++    /// watermark. Off by default so standalone unit tests and tools do not
++    /// perturb the global coordinator.
++    track_memory: AtomicBool,
+ }
+ 
+ impl std::fmt::Debug for QueryPlanCache {
+@@ -75,6 +85,54 @@ impl QueryPlanCache {
+             config,
+             stats,
+             stats_manager: std::sync::RwLock::new(None),
++            accounted_bytes: AtomicU64::new(0),
++            track_memory: AtomicBool::new(false),
++        }
++    }
++
++    /// Mirror resident plan bytes into the process memory watermark.
++    ///
++    /// Enabled by the API layer for real databases. When pressure reaches
++    /// `Critical`, the cache first drops its resident plans (they are
++    /// optional speedups) and then re-syncs; a reservation that would exceed
++    /// the process ceiling is rejected and the cache yields instead of
++    /// starving query execution.
++    pub fn enable_memory_accounting(&self) {
++        self.track_memory.store(true, Ordering::Release);
++        self.sync_memory_accounting();
++    }
++
++    /// Reconcile the watermark reservation with the cache's current weight.
++    fn sync_memory_accounting(&self) {
++        if !self.track_memory.load(Ordering::Acquire) {
++            return;
++        }
++        self.cache.run_pending_tasks();
++        let mut current = self.estimate_current_memory() as u64;
++
++        // Optional acceleration caches shed before query memory is refused.
++        if memory_watermark::pressure() == Pressure::Critical && current > 0 {
++            self.cache.invalidate_all();
++            self.cache.run_pending_tasks();
++            current = self.estimate_current_memory() as u64;
++        }
++
++        let accounted = self.accounted_bytes.load(Ordering::Acquire);
++        if current > accounted {
++            let delta = current - accounted;
++            if memory_watermark::try_reserve(delta) {
++                self.accounted_bytes.store(current, Ordering::Release);
++            } else {
++                // Budget is needed elsewhere: drop the whole cache and return
++                // every reservation this cache still holds.
++                self.cache.invalidate_all();
++                self.cache.run_pending_tasks();
++                self.accounted_bytes.store(0, Ordering::Release);
++                memory_watermark::release(accounted);
++            }
++        } else if accounted > current {
++            memory_watermark::release(accounted - current);
++            self.accounted_bytes.store(current, Ordering::Release);
+         }
+     }
+ 
+@@ -318,6 +376,7 @@ impl QueryPlanCache {
+         let current_entries = self.cache.entry_count() as usize;
+         let current_memory = self.estimate_current_memory();
+         self.stats.memory.update(current_memory, current_entries);
++        self.sync_memory_accounting();
+     }
+ 
+     /// Calculate priority based on query characteristics.
+@@ -478,6 +537,7 @@ impl QueryPlanCache {
+             self.estimate_current_memory(),
+             self.cache.entry_count() as usize,
+         );
++        self.sync_memory_accounting();
+     }
+ 
+     /// Estimate compute cost in milliseconds from an already-computed score.
+@@ -571,6 +631,7 @@ impl QueryPlanCache {
+             self.stats.counters.record_eviction();
+             self.update_stats();
+         }
++        self.sync_memory_accounting();
+         removed
+     }
+ 
+@@ -595,7 +656,9 @@ impl QueryPlanCache {
+     /// Clear all caches.
+     pub fn clear(&self) {
+         self.cache.invalidate_all();
++        self.cache.run_pending_tasks();
+         self.stats.reset();
++        self.sync_memory_accounting();
+     }
+ 
+     /// Obtain statistical information
+@@ -639,9 +702,11 @@ impl QueryPlanCache {
+     }
+ 
+     /// Clean up expired entries.
+-    /// Note: moka handles TTL automatically, so this is a no-op
++    /// Note: moka handles TTL automatically, so this only flushes pending
++    /// maintenance and reconciles the watermark.
+     pub fn cleanup_expired(&self) {
+-        // moka handles TTL automatically
++        self.cache.run_pending_tasks();
++        self.sync_memory_accounting();
+     }
+ 
+     /// Get the number of cached entries
+@@ -673,5 +738,14 @@ impl Default for QueryPlanCache {
+     }
+ }
+ 
++impl Drop for QueryPlanCache {
++    fn drop(&mut self) {
++        let accounted = self.accounted_bytes.swap(0, Ordering::AcqRel);
++        if accounted > 0 {
++            memory_watermark::release(accounted);
++        }
++    }
++}
++
+ #[cfg(test)]
+ mod tests;
+diff --git a/crates/linkrs-storage/src/engine/graph_storage/context/resource_admission.rs b/crates/linkrs-storage/src/engine/graph_storage/context/resource_admission.rs
+index 5cf975b..7de11fa 100644
+--- a/crates/linkrs-storage/src/engine/graph_storage/context/resource_admission.rs
++++ b/crates/linkrs-storage/src/engine/graph_storage/context/resource_admission.rs
+@@ -204,6 +204,15 @@ impl GraphStorageContext {
+         self.persistent
+             .resource_accounting
+             .report_usage(MemoryCategory::Mvcc, mvcc_memory_bytes);
++        // Staging buffers (vertex writes and staged WAL redo) live until
++        // commit or rollback, so they belong to the background category and
++        // must gate pressure before they reach the tables.
++        let staging_bytes = self
++            .total_staging_bytes()
++            .saturating_add(self.total_staged_wal_bytes());
++        self.persistent
++            .resource_accounting
++            .report_usage(MemoryCategory::Background, staging_bytes);
+         let _ = self.persistent.cache_manager.refresh_memory_usage();
+         // Periodic export point: push collected bloom pre-check counters to
+         // the StatsManager alongside the other resource metrics.
+@@ -460,6 +469,12 @@ impl GraphStorageContext {
+         self.persistent
+             .resource_accounting
+             .report_usage(MemoryCategory::Mvcc, mvcc_bytes);
++        let staging_bytes = self
++            .total_staging_bytes()
++            .saturating_add(self.total_staged_wal_bytes());
++        self.persistent
++            .resource_accounting
++            .report_usage(MemoryCategory::Background, staging_bytes);
+         let _ = self.persistent.cache_manager.refresh_memory_usage();
+         self.persistent.resource_accounting.snapshot()
+     }
+diff --git a/crates/linkrs-storage/src/engine/graph_storage/context/txn_staging.rs b/crates/linkrs-storage/src/engine/graph_storage/context/txn_staging.rs
+index b4995f7..1709f4d 100644
+--- a/crates/linkrs-storage/src/engine/graph_storage/context/txn_staging.rs
++++ b/crates/linkrs-storage/src/engine/graph_storage/context/txn_staging.rs
+@@ -1442,6 +1442,34 @@ impl super::GraphStorageContext {
+             .unwrap_or(0)
+     }
+ 
++    /// Approximate bytes staged by every in-flight transaction.
++    ///
++    /// Reported under the `Background` memory category so admission and soft
++    /// pressure see staging growth that never reaches the main tables.
++    pub(crate) fn total_staging_bytes(&self) -> u64 {
++        self.persistent
++            .txn_staging
++            .iter()
++            .map(|entry| entry.value().lock().staged_bytes())
++            .sum()
++    }
++
++    /// Approximate bytes of staged WAL redo held for all transactions.
++    ///
++    /// Uses the same deliberate overestimate as
++    /// [`Self::staged_wal_bytes_for`] so the pressure trigger fires early
++    /// rather than late.
++    pub(crate) fn total_staged_wal_bytes(&self) -> u64 {
++        const BYTES_PER_REDO_ENTRY: u64 = 256;
++        let entries: usize = self
++            .persistent
++            .staged_wal
++            .iter()
++            .map(|entry| entry.value().len())
++            .sum();
++        entries as u64 * BYTES_PER_REDO_ENTRY
++    }
++
+     /// Hard-limit budget bytes backing this context's staging bounds.
+     pub(crate) fn hard_limit_bytes(&self) -> u64 {
+         self.persistent.resource_accounting.budget().hard_limit_bytes
+diff --git a/docs/plan/memory-soft-limit-coverage-fix.md b/docs/plan/memory-soft-limit-coverage-fix.md
+index 1641e4a..ace12e6 100644
+--- a/docs/plan/memory-soft-limit-coverage-fix.md
++++ b/docs/plan/memory-soft-limit-coverage-fix.md
+@@ -125,3 +125,47 @@
+ 回归结果：存储软带 9 项、查询预算 7 项、版本链 1 项、Embedded 预算 1 项全部通过；
+ 受影响三个 crate 在 nightly 工具链下 `cargo check` 通过。仓库当前依赖 nightly
+ （`linkrs-metrics` 使用 `atomic_try_update`），验证使用 `cargo +nightly`。
++
++## 七、剩余覆盖项实施记录（本轮）
++
++### 7.1 设计决策
++
++1. **查询缓存按“可选加速内存”接入水位，而不是硬保证。**
++   plan cache 与 CTE cache 只镜像常驻字节到 `memory_watermark`；预留失败时缓存让路
++   （清空自身并归还全部预留），不阻塞查询。达到 `Critical` 时先清空缓存再重新同步。
++   记账默认关闭，由 API 层在真实数据库装配时开启，避免库级单测扰动全局水位。
++
++2. **`max_concurrent_queries` 采用非阻塞准入（满则拒绝），不排队。**
++   执行入口运行在 async 传输线程上，阻塞等待会占用 worker；因此用原子计数 + RAII
++   许可实现有界准入。物化查询在执行期间持有许可；流式查询把许可挂到
++   `StreamingQueryResult` 的 `on_drop`，直到最后一个句柄释放（消费完成或客户端断开）。
++
++3. **事务暂存与 staged WAL 记入 `Background`。**
++   两者在提交/回滚前一直驻留堆内存，且不经过表统计；按现有估算口径
++   （staging 实际字节、redo 每条约 256B）在资源快照与软/硬卸载刷新时上报，
++   使软限能感知这部分增长。
++
++4. **不做假记账。**
++   全文/向量索引（tantivy 主要为磁盘索引）、checkpoint/WAL 写缓冲、mmap/page cache
++   缺少可信的堆字节口径，本轮不强行估算；它们与 `MemoryDomain` 统一预算域一并，
++   留待后续架构项。当前仍以“存储账本 + 查询水位”两本账运行。
++
++### 7.2 修改清单
++
++| 修改 | 位置 |
++|---|---|
++| 计划缓存可开启水位镜像，`Critical` 清空、预留失败让路、Drop 归还 | `linkrs-query/src/cache/plan_cache.rs` |
++| CTE 缓存同上 | `linkrs-query/src/cache/cte_cache/manager.rs` |
++| 并发准入器与 RAII 许可；物化/流式入口接入 | `linkrs-api/src/api_core/query_api.rs` |
++| `with_query_resources` 装配并发上限并开启两类缓存记账 | `linkrs-api/src/api_core/query_api_builder.rs` |
++| 事务暂存与 staged WAL 总量查询 | `linkrs-storage/src/engine/graph_storage/context/txn_staging.rs` |
++| `Background` 分类上报（快照与卸载刷新两条路径） | `linkrs-storage/src/engine/graph_storage/context/resource_admission.rs` |
++| 并发准入单测 | `linkrs-api/src/api_core/query_api.rs` 测试模块 |
++
++### 7.3 验证
++
++- `cargo +nightly check -p linkrs-query -p linkrs-api -p linkrs-storage` 通过。
++- `cargo +nightly test -p linkrs-api --lib concurrency_limiter` 2 项通过。
++- `cargo +nightly test -p linkrs-query --lib cache::` 29 项通过。
++- `cargo +nightly test -p linkrs-query --lib memory_budget` 7 项通过。
++- `cargo +nightly test -p linkrs-storage --lib soft_relief` 9 项通过。

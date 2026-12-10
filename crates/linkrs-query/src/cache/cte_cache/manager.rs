@@ -1,10 +1,12 @@
 use moka::sync::Cache;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use crate::cache::config::CteCacheConfig;
 use crate::cache::stats::{CteCacheStats, CteCacheStatsSnapshot};
 use linkrs_metrics::StatsManager;
+use linkrs_storage::memory_watermark::{self, Pressure};
 
 use super::entry::CteCacheEntry;
 
@@ -21,6 +23,10 @@ pub struct CteCacheManager {
     stats: Arc<CteCacheStats>,
     /// Stats manager for reporting cache metrics
     stats_manager: std::sync::RwLock<Option<Arc<StatsManager>>>,
+    /// Bytes mirrored into the process memory watermark.
+    accounted_bytes: AtomicU64,
+    /// Whether watermark accounting is enabled for this cache.
+    track_memory: AtomicBool,
 }
 
 impl CteCacheManager {
@@ -49,6 +55,49 @@ impl CteCacheManager {
             config: Arc::new(std::sync::RwLock::new(config.clone())),
             stats,
             stats_manager: std::sync::RwLock::new(None),
+            accounted_bytes: AtomicU64::new(0),
+            track_memory: AtomicBool::new(false),
+        }
+    }
+
+    /// Mirror resident CTE result bytes into the process memory watermark.
+    ///
+    /// CTE results are optional accelerations: under `Critical` pressure the
+    /// cache drops them first, and a reservation that would exceed the
+    /// process ceiling makes the cache yield rather than starving queries.
+    pub fn enable_memory_accounting(&self) {
+        self.track_memory.store(true, Ordering::Release);
+        self.sync_memory_accounting();
+    }
+
+    /// Reconcile the watermark reservation with the cache's current weight.
+    fn sync_memory_accounting(&self) {
+        if !self.track_memory.load(Ordering::Acquire) {
+            return;
+        }
+        self.cache.run_pending_tasks();
+        let mut current = self.estimate_current_memory() as u64;
+
+        if memory_watermark::pressure() == Pressure::Critical && current > 0 {
+            self.cache.invalidate_all();
+            self.cache.run_pending_tasks();
+            current = self.estimate_current_memory() as u64;
+        }
+
+        let accounted = self.accounted_bytes.load(Ordering::Acquire);
+        if current > accounted {
+            let delta = current - accounted;
+            if memory_watermark::try_reserve(delta) {
+                self.accounted_bytes.store(current, Ordering::Release);
+            } else {
+                self.cache.invalidate_all();
+                self.cache.run_pending_tasks();
+                self.accounted_bytes.store(0, Ordering::Release);
+                memory_watermark::release(accounted);
+            }
+        } else if accounted > current {
+            memory_watermark::release(accounted - current);
+            self.accounted_bytes.store(current, Ordering::Release);
         }
     }
 
@@ -74,6 +123,8 @@ impl CteCacheManager {
         let mut cfg = self.config.write().expect("Config lock poisoned");
         self.stats.memory.set_max_bytes(config.max_size);
         *cfg = config;
+        drop(cfg);
+        self.sync_memory_accounting();
     }
 
     /// Determine whether to enable caching.
@@ -179,6 +230,7 @@ impl CteCacheManager {
 
         self.stats.counters.record_insertion();
         self.update_stats();
+        self.sync_memory_accounting();
 
         Some(cte_hash)
     }
@@ -219,6 +271,7 @@ impl CteCacheManager {
 
         self.stats.counters.record_insertion();
         self.update_stats();
+        self.sync_memory_accounting();
 
         Some(cte_hash)
     }
@@ -265,6 +318,7 @@ impl CteCacheManager {
             self.stats.counters.record_eviction();
             self.update_stats();
         }
+        self.sync_memory_accounting();
 
         freed
     }
@@ -320,6 +374,7 @@ impl CteCacheManager {
             self.stats.counters.record_eviction();
             self.update_stats();
         }
+        self.sync_memory_accounting();
 
         removed
     }
@@ -344,6 +399,7 @@ impl CteCacheManager {
             self.stats.counters.record_eviction();
             self.update_stats();
         }
+        self.sync_memory_accounting();
 
         count
     }
@@ -369,7 +425,9 @@ impl CteCacheManager {
     /// Clear all caches.
     pub fn clear(&self) {
         self.cache.invalidate_all();
+        self.cache.run_pending_tasks();
         self.stats.reset();
+        self.sync_memory_accounting();
     }
 
     /// Obtain statistical information
@@ -423,5 +481,14 @@ impl CteCacheManager {
 impl Default for CteCacheManager {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl Drop for CteCacheManager {
+    fn drop(&mut self) {
+        let accounted = self.accounted_bytes.swap(0, Ordering::AcqRel);
+        if accounted > 0 {
+            memory_watermark::release(accounted);
+        }
     }
 }
