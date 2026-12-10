@@ -180,6 +180,25 @@ fn local_topk_pushed_shape_does_not_emit_unpushed_note() {
 }
 
 #[test]
+fn local_topk_int_key_is_pushed() {
+    let node = distinct_topn_scan(vec![DataType::Int]);
+    let mut ctx = PhysicalPlanBuildContext::new();
+    ctx.partition_spec = Some(spec_with_two_ranges());
+    let exec_ctx = test_context();
+
+    let plan = PhysicalPlanBuilder::build(&node, &mut ctx, &exec_ctx).expect("build");
+
+    assert!(
+        ctx.diagnostics
+            .notes
+            .iter()
+            .all(|note| !note.contains("local_topk:unpushed")),
+        "int key must take the typed local TopK path"
+    );
+    assert!(has_local_topk(&plan));
+}
+
+#[test]
 fn filter_above_distinct_topn_disables_local_topk() {
     let node = simple_filter(distinct_topn_scan(vec![DataType::BigInt]));
     let mut ctx = PhysicalPlanBuildContext::new();

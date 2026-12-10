@@ -1,9 +1,11 @@
 //! Partition-local distinct TopK state.
 //!
 //! The operator has two modes chosen from the first input chunk. A typed
-//! I64 key column is truncated to the k best keys in O(k) space. Any other
-//! shape switches to pass-through: every visible row is emitted unchanged
-//! and the global Distinct/TopN above the exchange remains authoritative.
+//! integer key column (I64 or I32, widened to i64 for ordering) is truncated
+//! to the k best keys in O(k) space and emitted in the input's original
+//! integer type. Any other shape switches to pass-through: every visible row
+//! is emitted unchanged and the global Distinct/TopN above the exchange
+//! remains authoritative.
 
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BinaryHeap, HashSet};
@@ -22,6 +24,21 @@ use crate::executor::streaming::helpers::compare_values;
 use super::helpers::{emit_batch_slice, BlockingContext};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TypedKeyKind {
+    I64,
+    I32,
+}
+
+impl TypedKeyKind {
+    fn emit(self, key: i64) -> Value {
+        match self {
+            TypedKeyKind::I64 => Value::BigInt(key),
+            TypedKeyKind::I32 => i32::try_from(key).map(Value::Int).unwrap_or(Value::BigInt(key)),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mode {
     Undecided,
     Typed,
@@ -34,6 +51,7 @@ pub struct LocalTopKDistinctState {
     direction: SortDirection,
     key_name: String,
     mode: Mode,
+    key_kind: Option<TypedKeyKind>,
     heap: BinaryHeap<i64>,
     reversed_heap: BinaryHeap<Reverse<i64>>,
     seen_keys: HashSet<i64>,
@@ -50,6 +68,7 @@ impl LocalTopKDistinctState {
             direction,
             key_name,
             mode: Mode::Undecided,
+            key_kind: None,
             heap: BinaryHeap::new(),
             reversed_heap: BinaryHeap::new(),
             seen_keys: HashSet::new(),
@@ -142,6 +161,7 @@ impl LocalTopKDistinctState {
             SortDirection::Ascending => keys.sort_unstable(),
             SortDirection::Descending => keys.sort_unstable_by(|a, b| b.cmp(a)),
         }
+        let kind = self.key_kind.unwrap_or(TypedKeyKind::I64);
         self.batch.clear();
         // The global comparator puts NULL after numbers before reversing the
         // direction, so NULL is last for ASC and first for DESC. It is kept
@@ -151,7 +171,7 @@ impl LocalTopKDistinctState {
             keys.truncate(self.limit.saturating_sub(1));
         }
         for key in keys {
-            self.batch.append_row(vec![Value::BigInt(key)]);
+            self.batch.append_row(vec![kind.emit(key)]);
         }
         if self.saw_null
             && self.direction == SortDirection::Ascending
@@ -161,16 +181,32 @@ impl LocalTopKDistinctState {
         }
     }
 
-    fn typed_keys(chunk: &mut DataChunk, key_name: &str) -> Option<Vec<Option<i64>>> {
+    fn typed_keys(
+        chunk: &mut DataChunk,
+        key_name: &str,
+    ) -> Option<(Vec<Option<i64>>, TypedKeyKind)> {
         let slot = chunk.get_layout().slot_id(key_name)?;
         chunk.ensure_typed_columns();
-        let (values, validity) = match chunk.typed_column(slot)? {
-            TypedColumn::I64(values) => (values, None),
-            TypedColumn::NullableI64(values, bitmap) => (values, Some(bitmap)),
+        let column = chunk.typed_column(slot)?;
+        let kind = match column {
+            TypedColumn::I64(_) | TypedColumn::NullableI64(..) => TypedKeyKind::I64,
+            TypedColumn::I32(_) | TypedColumn::NullableI32(..) => TypedKeyKind::I32,
             _ => return None,
         };
+        let (values_i64, values_i32, validity) = match column {
+            TypedColumn::I64(values) => (Some(values.as_slice()), None, None),
+            TypedColumn::NullableI64(values, bitmap) => {
+                (Some(values.as_slice()), None, Some(bitmap.as_slice()))
+            }
+            TypedColumn::I32(values) => (None, Some(values.as_slice()), None),
+            TypedColumn::NullableI32(values, bitmap) => {
+                (None, Some(values.as_slice()), Some(bitmap.as_slice()))
+            }
+            _ => return None,
+        };
+        let values_len = values_i64.map(<[i64]>::len).or(values_i32.map(<[i32]>::len))?;
         let len = if chunk.rows.is_empty() {
-            values.len()
+            values_len
         } else {
             chunk.rows.len()
         };
@@ -178,19 +214,82 @@ impl LocalTopKDistinctState {
             Some(indices) => indices.to_vec(),
             None => (0..len).collect(),
         };
-        if indices.iter().any(|&idx| idx >= values.len()) {
+        if indices.iter().any(|&idx| idx >= values_len) {
             return None;
         }
-        Some(
-            indices
-                .into_iter()
-                .map(|idx| match validity {
-                    Some(bitmap) if !bitmap_is_valid(bitmap, idx) => None,
-                    _ => Some(values[idx]),
-                })
-                .collect(),
-        )
+        let keys = indices
+            .into_iter()
+            .map(|idx| match validity {
+                Some(bitmap) if !bitmap_is_valid(bitmap, idx) => None,
+                _ => {
+                    if let Some(values) = values_i64 {
+                        Some(values[idx])
+                    } else if let Some(values) = values_i32 {
+                        Some(i64::from(values[idx]))
+                    } else {
+                        None
+                    }
+                }
+            })
+            .collect();
+        Some((keys, kind))
     }
+
+    fn check_key_kind(&mut self, kind: TypedKeyKind) -> Result<(), QueryError> {
+        match self.key_kind {
+            Some(existing) if existing != kind => Err(QueryError::execution(format!(
+                "LocalTopKDistinct typed key '{}' changed after the first chunk",
+                self.key_name
+            ))),
+            Some(_) => Ok(()),
+            None => {
+                self.key_kind = Some(kind);
+                Ok(())
+            }
+        }
+    }
+}
+
+fn packed_typed_keys(payload: &crate::executor::streaming::chunk::PackedExpandPayload) -> Option<(Vec<Option<i64>>, TypedKeyKind)> {
+    let mut kind: Option<TypedKeyKind> = None;
+    let mut keys = Vec::with_capacity(payload.keys.len());
+    for value in &payload.keys {
+        match value {
+            Value::BigInt(value) => {
+                if let Some(existing) = kind {
+                    if existing != TypedKeyKind::I64 {
+                        return None;
+                    }
+                } else {
+                    kind = Some(TypedKeyKind::I64);
+                }
+                keys.push(Some(*value));
+            }
+            Value::Int(value) => {
+                if let Some(existing) = kind {
+                    if existing != TypedKeyKind::I32 {
+                        return None;
+                    }
+                } else {
+                    kind = Some(TypedKeyKind::I32);
+                }
+                keys.push(Some(i64::from(*value)));
+            }
+            Value::VertexId(value) => {
+                if let Some(existing) = kind {
+                    if existing != TypedKeyKind::I64 {
+                        return None;
+                    }
+                } else {
+                    kind = Some(TypedKeyKind::I64);
+                }
+                keys.push(value.as_int64());
+            }
+            Value::Null(_) => keys.push(None),
+            _ => return None,
+        }
+    }
+    Some((keys, kind.unwrap_or(TypedKeyKind::I64)))
 }
 
 pub(super) fn next(
@@ -215,23 +314,15 @@ pub(super) fn next(
             rt.ensure_not_cancelled()?;
         }
         if let Some(payload) = chunk.take_packed_expand() {
-            let typed_keys: Option<Vec<Option<i64>>> =
+            let typed_keys: Option<(Vec<Option<i64>>, TypedKeyKind)> =
                 if payload.key_name == state.key_name && state.mode != Mode::PassThrough {
-                    payload
-                        .keys
-                        .iter()
-                        .map(|value| match value {
-                            Value::BigInt(value) => Some(Some(*value)),
-                            Value::VertexId(value) => Some(value.as_int64()),
-                            Value::Null(_) => Some(None),
-                            _ => None,
-                        })
-                        .collect()
+                    packed_typed_keys(&payload)
                 } else {
                     None
                 };
-            if let Some(keys) = typed_keys {
+            if let Some((keys, kind)) = typed_keys {
                 state.mode = Mode::Typed;
+                state.check_key_kind(kind)?;
                 state.accept_typed_keys(keys, memory_tracker)?;
                 if state.col_names.is_empty() {
                     state.col_names = chunk.col_names();
@@ -270,12 +361,13 @@ pub(super) fn next(
 
         match state.mode {
             Mode::Typed => {
-                let keys = keys.ok_or_else(|| {
+                let (keys, kind) = keys.ok_or_else(|| {
                     QueryError::execution(format!(
                         "LocalTopKDistinct typed key '{}' changed after the first chunk",
                         state.key_name
                     ))
                 })?;
+                state.check_key_kind(kind)?;
                 state.accept_typed_keys(keys, memory_tracker)?;
             }
             Mode::PassThrough => {
@@ -532,7 +624,7 @@ mod tests {
         rowless.typed_columns = Some(vec![TypedColumn::I64(vec![5, 1, 5, 9])]);
         assert_eq!(
             LocalTopKDistinctState::typed_keys(&mut rowless, "k"),
-            Some(vec![Some(5), Some(1), Some(5), Some(9)])
+            Some((vec![Some(5), Some(1), Some(5), Some(9)], TypedKeyKind::I64))
         );
 
         let mut selected = DataChunk::new_with_layout(
@@ -547,7 +639,7 @@ mod tests {
         selected.typed_columns = Some(vec![TypedColumn::I64(vec![5, 1, 9])]);
         assert_eq!(
             LocalTopKDistinctState::typed_keys(&mut selected, "k"),
-            Some(vec![Some(5), Some(9)])
+            Some((vec![Some(5), Some(9)], TypedKeyKind::I64))
         );
     }
 
@@ -560,8 +652,73 @@ mod tests {
         chunk.typed_columns = Some(vec![TypedColumn::NullableI64(vec![5, 1, 9], vec![0b101])]);
         assert_eq!(
             LocalTopKDistinctState::typed_keys(&mut chunk, "k"),
-            Some(vec![Some(5), None, Some(9)])
+            Some((vec![Some(5), None, Some(9)], TypedKeyKind::I64))
         );
+    }
+
+    #[test]
+    fn typed_keys_widen_i32_values() {
+        use crate::executor::streaming::slot::SlotLayout;
+
+        let layout = Arc::new(SlotLayout::from_names(&["k".to_string()]));
+        let mut chunk = DataChunk::new_with_layout(Vec::new(), Arc::clone(&layout));
+        chunk.typed_columns = Some(vec![TypedColumn::I32(vec![5, 1, 9])]);
+        assert_eq!(
+            LocalTopKDistinctState::typed_keys(&mut chunk, "k"),
+            Some((vec![Some(5), Some(1), Some(9)], TypedKeyKind::I32))
+        );
+
+        let mut nullable = DataChunk::new_with_layout(Vec::new(), Arc::clone(&layout));
+        nullable.typed_columns =
+            Some(vec![TypedColumn::NullableI32(vec![5, 1, 9], vec![0b101])]);
+        assert_eq!(
+            LocalTopKDistinctState::typed_keys(&mut nullable, "k"),
+            Some((vec![Some(5), None, Some(9)], TypedKeyKind::I32))
+        );
+    }
+
+    #[test]
+    fn i32_emission_preserves_int_type() {
+        use crate::executor::base::MemoryBudget;
+
+        let mut tracker = MemoryTracker::new(MemoryBudget::default_budget());
+        let mut state = LocalTopKDistinctState::new(2, SortDirection::Ascending, "k".into());
+        state.check_key_kind(TypedKeyKind::I32).expect("set i32 kind");
+        state
+            .accept_typed_keys(vec![Some(5), Some(1), Some(9)], &mut tracker)
+            .expect("accept i32 keys");
+        state.emit_typed_batch();
+        let rows: Vec<Vec<Value>> = state.batch.rows().collect();
+        assert_eq!(rows, vec![vec![Value::Int(1)], vec![Value::Int(5)]]);
+    }
+
+    #[test]
+    fn mixed_key_kind_change_is_rejected() {
+        let mut state = LocalTopKDistinctState::new(2, SortDirection::Ascending, "k".into());
+        state.check_key_kind(TypedKeyKind::I64).expect("first kind");
+        assert!(state.check_key_kind(TypedKeyKind::I32).is_err());
+    }
+
+    #[test]
+    fn packed_keys_accept_int_and_reject_mixed() {
+        use crate::executor::streaming::chunk::PackedExpandPayload;
+
+        let int_payload = PackedExpandPayload {
+            key_name: "k".to_string(),
+            keys: vec![Value::Int(3), Value::Int(1), Value::Null(NullType::Null)],
+            weights: Vec::new(),
+        };
+        assert_eq!(
+            packed_typed_keys(&int_payload),
+            Some((vec![Some(3), Some(1), None], TypedKeyKind::I32))
+        );
+
+        let mixed_payload = PackedExpandPayload {
+            key_name: "k".to_string(),
+            keys: vec![Value::Int(1), Value::BigInt(2)],
+            weights: Vec::new(),
+        };
+        assert_eq!(packed_typed_keys(&mixed_payload), None);
     }
 
     #[test]

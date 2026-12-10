@@ -636,7 +636,7 @@ fn local_distinct_topn<'a>(chain: &'a PartitionedChain<'a>) -> LocalTopKDecision
     }
     let push_reason = match dedup.column_types() {
         [] => "runtime".to_string(),
-        [linkrs_core::DataType::BigInt] => "typed".to_string(),
+        [linkrs_core::DataType::BigInt] | [linkrs_core::DataType::Int] => "typed".to_string(),
         _ => return local_topk_unproven("unsupported-key-type"),
     };
     LocalTopKDecision {
