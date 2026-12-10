@@ -421,12 +421,19 @@ impl EdgeStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::compression::CompressionType;
     use crate::edge::edge_table::config::EdgeTableConfig;
     use crate::edge::{EdgeSchema, EdgeStrategy, RecordForm};
     use crate::types::StoragePropertyDef;
     use linkrs_core::Value;
 
     fn make_table() -> EdgeStore {
+        make_table_with_bits(EdgeTableConfig::default().node_group_bits)
+    }
+
+    fn make_table_with_bits(node_group_bits: u32) -> EdgeStore {
+        let mut config = EdgeTableConfig::default();
+        config.node_group_bits = node_group_bits;
         let schema = EdgeSchema {
             label_id: 0,
             label_name: "knows".into(),
@@ -443,7 +450,7 @@ mod tests {
             schema_version: 1,
             record_form: RecordForm::default(),
         };
-        EdgeStore::with_config(schema, EdgeTableConfig::default()).unwrap()
+        EdgeStore::with_config(schema, config).unwrap()
     }
 
     fn mapping_from_removals(live: &[u32]) -> HashMap<u32, u32> {
@@ -739,5 +746,139 @@ mod tests {
             assert!(in_seen.insert(nbr.edge_id));
         }
         assert_eq!(out_seen, in_seen);
+    }
+
+    /// Offline edge-translation verification probe: small-set baseline of the
+    /// offline translation path. Online dual-layout routing does not exist, so every number below is the
+    /// single-layout baseline the future switch-window comparison measures
+    /// against. Prints `RESHARD_VERIFY` lines; run with `-- --nocapture`.
+    #[test]
+    fn test_remap_verify_probe_offline_baseline() {
+        use std::time::Instant;
+
+        fn dir_bytes(root: &std::path::Path) -> u64 {
+            let mut total = 0u64;
+            let mut stack = vec![root.to_path_buf()];
+            while let Some(dir) = stack.pop() {
+                let entries = match std::fs::read_dir(&dir) {
+                    Ok(entries) => entries,
+                    Err(_) => continue,
+                };
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        stack.push(path);
+                    } else if let Ok(meta) = entry.metadata() {
+                        total += meta.len();
+                    }
+                }
+            }
+            total
+        }
+
+        for &(verts, edges) in &[(2000usize, 8000usize), (10_000usize, 40_000usize)] {
+            let mut table = make_table();
+            // Simulated compaction survivor set: every 7th vertex id is gone
+            // and no edge touches a removed id, so the dense mapping below
+            // covers every endpoint and the zero-miss gate can hold.
+            let live: Vec<u32> = (0..verts as u32).filter(|v| v % 7 != 6).collect();
+            assert!(!live.is_empty());
+            for i in 0..edges {
+                let src = live[i % live.len()];
+                let dst = live[(i * 7 + 1) % live.len()];
+                table
+                    .insert_edge(src, dst, i as i64, &[], 100)
+                    .expect("edge insert");
+            }
+            assert_eq!(table.edge_count() as usize, edges);
+
+            let mut mapping = HashMap::new();
+            for (new_id, &old_id) in live.iter().enumerate() {
+                mapping.insert(old_id, new_id as u32);
+            }
+            let timer = Instant::now();
+            let stats = table
+                .remap_vertex_ids_with_stats(Some(&mapping), Some(&mapping))
+                .expect("edge translation");
+            let remap_ms = timer.elapsed().as_secs_f64() * 1e3;
+            assert_eq!(stats.row_misses, 0, "uncovered row endpoints must be zero");
+            assert_eq!(
+                stats.neighbor_misses, 0,
+                "uncovered neighbor endpoints must be zero"
+            );
+            assert_eq!(stats.entries, 2 * edges, "out plus in legs per edge");
+            assert!(table.audit_copy_drift().is_empty());
+            assert_eq!(table.live_authority_orphans(), 0);
+
+            // Translation spot check: sampled edges survive under new endpoints.
+            let step = (edges / 1000).max(1);
+            for i in (0..edges).step_by(step) {
+                let old_src = live[i % live.len()];
+                let old_dst = live[(i * 7 + 1) % live.len()];
+                let new_src = mapping[&old_src];
+                let new_dst = mapping[&old_dst];
+                assert!(
+                    table.get_edge(new_src, new_dst, i as i64, 200).is_some(),
+                    "translated edge must stay readable"
+                );
+            }
+
+            // Neighbor-scan completeness: every edge reachable from its new row.
+            let timer = Instant::now();
+            let mut scanned = 0usize;
+            for row in 0..live.len() as u32 {
+                scanned += table.out_edges(row, 200).len();
+            }
+            let scan_ms = timer.elapsed().as_secs_f64() * 1e3;
+            assert_eq!(scanned, edges, "scan must recover every translated edge");
+
+            // Checkpoint volume before the width change.
+            let base_dir = tempfile::tempdir().expect("edge probe base dir");
+            let timer = Instant::now();
+            table
+                .flush(base_dir.path(), CompressionType::Zstd { level: 3 })
+                .expect("baseline flush");
+            let base_flush_ms = timer.elapsed().as_secs_f64() * 1e3;
+            let base_bytes = dir_bytes(base_dir.path());
+
+            // Edge width-reshard cost with group counts and follow-up flush.
+            let old_bits = table.config.node_group_bits;
+            assert!((1..=20).contains(&old_bits));
+            let target_bits = if old_bits > 1 { old_bits - 1 } else { old_bits + 1 };
+            let out_before = table.out_csr.group_count();
+            let timer = Instant::now();
+            let width_stats = table.reshard(target_bits).expect("width change");
+            let width_ms = timer.elapsed().as_secs_f64() * 1e3;
+            assert!(table.audit_copy_drift().is_empty());
+            assert_eq!(table.edge_count() as usize, edges);
+            let wide_dir = tempfile::tempdir().expect("edge probe wide dir");
+            let timer = Instant::now();
+            table
+                .flush(wide_dir.path(), CompressionType::Zstd { level: 3 })
+                .expect("post-width flush");
+            let wide_flush_ms = timer.elapsed().as_secs_f64() * 1e3;
+            let wide_bytes = dir_bytes(wide_dir.path());
+
+            // Reload roundtrip: the translated lineage must reopen intact.
+            // The reloader must adopt the post-reshard width: the address
+            // width locks at creation and a mismatched width refuses to open.
+            let mut reloaded = make_table_with_bits(target_bits);
+            reloaded.load(wide_dir.path()).expect("reload");
+            assert_eq!(reloaded.edge_count() as usize, edges);
+            assert!(reloaded.audit_copy_drift().is_empty());
+
+            println!(
+                "RESHARD_VERIFY edge verts={verts} live={} edges={edges} \
+                 remap_ms={remap_ms:.1} edges_per_s={:.0} scan_ms={scan_ms:.1} \
+                 base_bytes={base_bytes} base_flush_ms={base_flush_ms:.1} \
+                 width_bits={old_bits}->{target_bits} width_ms={width_ms:.1} \
+                 groups={out_before}->{}:{} wide_bytes={wide_bytes} \
+                 wide_flush_ms={wide_flush_ms:.1} row_misses=0 neighbor_misses=0",
+                live.len(),
+                edges as f64 / (remap_ms / 1e3),
+                width_stats.out_groups,
+                width_stats.in_groups,
+            );
+        }
     }
 }

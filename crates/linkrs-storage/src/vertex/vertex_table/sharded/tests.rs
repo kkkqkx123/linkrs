@@ -1139,3 +1139,147 @@ fn fused_identity_enumeration_matches_key_conversion() {
         assert_eq!(timings.scan_merge_us, timings.scan_enumerate_us);
     }
 }
+
+/// Offline reshard verification probe: small-set baseline of the offline
+/// rebuild path. Online dual-layout routing does not exist, so every number below is the single-layout
+/// baseline a future dual-generation comparison measures against.
+/// Prints `RESHARD_VERIFY` lines; run with `-- --nocapture` and collect.
+#[test]
+fn test_reshard_verify_probe_offline_baseline() {
+    use std::time::Instant;
+
+    fn dir_bytes(root: &std::path::Path) -> u64 {
+        let mut total = 0u64;
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            let entries = match std::fs::read_dir(&dir) {
+                Ok(entries) => entries,
+                Err(_) => continue,
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if let Ok(meta) = entry.metadata() {
+                    total += meta.len();
+                }
+            }
+        }
+        total
+    }
+
+    fn unique_dir(tag: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "reshard_verify_{}_{}_{}",
+            tag,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ))
+    }
+
+    for &n in &[2000usize, 10_000usize] {
+        let table = ShardedVertexTable::with_config(1, "t".into(), test_schema(), 4);
+        let timer = Instant::now();
+        for i in 0..n {
+            insert_with_name(&table, &format!("probe_{i:06}"), TEST_TS);
+        }
+        let build_ms = timer.elapsed().as_secs_f64() * 1e3;
+
+        let timer = Instant::now();
+        let preview = table.dry_run_reshard_to(8).expect("dry run precheck");
+        let dry_ms = timer.elapsed().as_secs_f64() * 1e3;
+        assert_eq!(preview.live_rows, n);
+        assert_eq!(preview.per_shard_rows.iter().sum::<usize>(), n);
+
+        let timer = Instant::now();
+        let (rebuilt, mapping) = table.reshard_to(8).expect("offline rebuild");
+        let rebuild_ms = timer.elapsed().as_secs_f64() * 1e3;
+        assert_eq!(mapping.len(), n, "mapping must cover every live row");
+        assert_eq!(rebuilt.approximate_total_count(), n);
+        assert_eq!(rebuilt.num_shards(), 8);
+        assert_eq!(rebuilt.generation(), table.generation() + 1);
+
+        let timer = Instant::now();
+        let mut checked_props = 0usize;
+        for i in 0..n {
+            let name = format!("probe_{i:06}");
+            let old_id = table.get_internal_id(&name, TEST_TS).expect("old row present");
+            let new_id = *mapping.get(&old_id).expect("mapping covers every live row");
+            assert_eq!(rebuilt.get_internal_id(&name, TEST_TS), Some(new_id));
+            let old_record = table
+                .get_by_internal_id_offline(old_id, TEST_TS)
+                .expect("old record");
+            let new_record = rebuilt
+                .get_by_internal_id_offline(new_id, TEST_TS)
+                .expect("new record");
+            assert_eq!(old_record.properties, new_record.properties);
+            checked_props += new_record.properties.len();
+        }
+        let verify_ms = timer.elapsed().as_secs_f64() * 1e3;
+        assert!(checked_props > 0);
+
+        // Single-generation point-read baseline for the future dual-gen comparison.
+        let new_ids: Vec<u32> = mapping.values().copied().collect();
+        let timer = Instant::now();
+        let mut probe_hits = 0usize;
+        let probes = 20_000usize;
+        for i in 0..probes {
+            let record = rebuilt
+                .get_by_internal_id_offline(new_ids[i % new_ids.len()], TEST_TS)
+                .expect("rebuilt row readable");
+            probe_hits += record.properties.len();
+        }
+        let probe_ms = timer.elapsed().as_secs_f64() * 1e3;
+        assert!(probe_hits > 0);
+
+        // Dual-baseline coexistence proxy: checkpoint both lineages and weigh them.
+        let old_dir = unique_dir(&format!("old_{n}"));
+        let new_dir = unique_dir(&format!("new_{n}"));
+        let compression = crate::compression::CompressionType::Zstd { level: 3 };
+        let timer = Instant::now();
+        table.flush(&old_dir, compression).expect("flush old lineage");
+        let old_flush_ms = timer.elapsed().as_secs_f64() * 1e3;
+        let old_bytes = dir_bytes(&old_dir);
+        let timer = Instant::now();
+        rebuilt.flush(&new_dir, compression).expect("flush new lineage");
+        let new_flush_ms = timer.elapsed().as_secs_f64() * 1e3;
+        let new_bytes = dir_bytes(&new_dir);
+        let table_manifest = ShardedVertexTable::read_table_manifest(&new_dir)
+            .expect("manifest readable")
+            .expect("table manifest present");
+        assert_eq!(table_manifest.generation, rebuilt.generation());
+        let health =
+            ShardedVertexTable::inspect_commit_health(&new_dir).expect("health readable");
+        assert!(health.is_healthy());
+
+        // Crash-recovery proxy: reopen the new lineage from disk and recheck.
+        let reopened = ShardedVertexTable::open_at(1, "t".into(), test_schema(), &new_dir)
+            .expect("reopen new lineage");
+        assert_eq!(reopened.generation(), rebuilt.generation());
+        assert_eq!(reopened.approximate_total_count(), n);
+        let sample = reopened
+            .get_internal_id("probe_000000", TEST_TS)
+            .expect("reopened row");
+        assert!(
+            reopened.get_by_internal_id_offline(sample, TEST_TS).is_some(),
+            "reopened lineage must serve point reads"
+        );
+
+        println!(
+            "RESHARD_VERIFY vertex rows={n} build_ms={build_ms:.1} dry_ms={dry_ms:.1} \
+             rebuild_ms={rebuild_ms:.1} rows_per_s={:.0} verify_ms={verify_ms:.1} \
+             probe_ns_per_op={:.0} old_bytes={old_bytes} new_bytes={new_bytes} \
+             old_flush_ms={old_flush_ms:.1} new_flush_ms={new_flush_ms:.1} \
+             per_shard={:?} generation={}",
+            n as f64 / (rebuild_ms / 1e3),
+            probe_ms * 1e6 / probes as f64,
+            preview.per_shard_rows,
+            rebuilt.generation(),
+        );
+        let _ = std::fs::remove_dir_all(&old_dir);
+        let _ = std::fs::remove_dir_all(&new_dir);
+    }
+}
