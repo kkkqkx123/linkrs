@@ -17,12 +17,14 @@
 
 use moka::sync::Cache;
 use std::hash::Hasher;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::executor::streaming::plan::PhysicalPlan;
 use crate::planning::plan::execution_plan::PartitionSpec;
 use linkrs_metrics::StatsManager;
+use linkrs_storage::memory_watermark::{self, Pressure};
 
 use super::config::{CachePriority, PlanCacheConfig};
 use super::stats::PlanCacheStats;
@@ -43,6 +45,14 @@ pub struct QueryPlanCache {
     stats: Arc<PlanCacheStats>,
     /// Stats manager for reporting cache metrics
     stats_manager: std::sync::RwLock<Option<Arc<StatsManager>>>,
+    /// Bytes currently mirrored into the process memory watermark. Only
+    /// written when `track_memory` is enabled; see
+    /// [`Self::enable_memory_accounting`].
+    accounted_bytes: AtomicU64,
+    /// Whether this cache mirrors its resident bytes into the process
+    /// watermark. Off by default so standalone unit tests and tools do not
+    /// perturb the global coordinator.
+    track_memory: AtomicBool,
 }
 
 impl std::fmt::Debug for QueryPlanCache {
@@ -75,6 +85,54 @@ impl QueryPlanCache {
             config,
             stats,
             stats_manager: std::sync::RwLock::new(None),
+            accounted_bytes: AtomicU64::new(0),
+            track_memory: AtomicBool::new(false),
+        }
+    }
+
+    /// Mirror resident plan bytes into the process memory watermark.
+    ///
+    /// Enabled by the API layer for real databases. When pressure reaches
+    /// `Critical`, the cache first drops its resident plans (they are
+    /// optional speedups) and then re-syncs; a reservation that would exceed
+    /// the process ceiling is rejected and the cache yields instead of
+    /// starving query execution.
+    pub fn enable_memory_accounting(&self) {
+        self.track_memory.store(true, Ordering::Release);
+        self.sync_memory_accounting();
+    }
+
+    /// Reconcile the watermark reservation with the cache's current weight.
+    fn sync_memory_accounting(&self) {
+        if !self.track_memory.load(Ordering::Acquire) {
+            return;
+        }
+        self.cache.run_pending_tasks();
+        let mut current = self.estimate_current_memory() as u64;
+
+        // Optional acceleration caches shed before query memory is refused.
+        if memory_watermark::pressure() == Pressure::Critical && current > 0 {
+            self.cache.invalidate_all();
+            self.cache.run_pending_tasks();
+            current = self.estimate_current_memory() as u64;
+        }
+
+        let accounted = self.accounted_bytes.load(Ordering::Acquire);
+        if current > accounted {
+            let delta = current - accounted;
+            if memory_watermark::try_reserve(delta) {
+                self.accounted_bytes.store(current, Ordering::Release);
+            } else {
+                // Budget is needed elsewhere: drop the whole cache and return
+                // every reservation this cache still holds.
+                self.cache.invalidate_all();
+                self.cache.run_pending_tasks();
+                self.accounted_bytes.store(0, Ordering::Release);
+                memory_watermark::release(accounted);
+            }
+        } else if accounted > current {
+            memory_watermark::release(accounted - current);
+            self.accounted_bytes.store(current, Ordering::Release);
         }
     }
 
@@ -318,6 +376,7 @@ impl QueryPlanCache {
         let current_entries = self.cache.entry_count() as usize;
         let current_memory = self.estimate_current_memory();
         self.stats.memory.update(current_memory, current_entries);
+        self.sync_memory_accounting();
     }
 
     /// Calculate priority based on query characteristics.
@@ -478,6 +537,7 @@ impl QueryPlanCache {
             self.estimate_current_memory(),
             self.cache.entry_count() as usize,
         );
+        self.sync_memory_accounting();
     }
 
     /// Estimate compute cost in milliseconds from an already-computed score.
@@ -571,6 +631,7 @@ impl QueryPlanCache {
             self.stats.counters.record_eviction();
             self.update_stats();
         }
+        self.sync_memory_accounting();
         removed
     }
 
@@ -595,7 +656,9 @@ impl QueryPlanCache {
     /// Clear all caches.
     pub fn clear(&self) {
         self.cache.invalidate_all();
+        self.cache.run_pending_tasks();
         self.stats.reset();
+        self.sync_memory_accounting();
     }
 
     /// Obtain statistical information
@@ -639,9 +702,11 @@ impl QueryPlanCache {
     }
 
     /// Clean up expired entries.
-    /// Note: moka handles TTL automatically, so this is a no-op
+    /// Note: moka handles TTL automatically, so this only flushes pending
+    /// maintenance and reconciles the watermark.
     pub fn cleanup_expired(&self) {
-        // moka handles TTL automatically
+        self.cache.run_pending_tasks();
+        self.sync_memory_accounting();
     }
 
     /// Get the number of cached entries
@@ -670,6 +735,15 @@ impl QueryPlanCache {
 impl Default for QueryPlanCache {
     fn default() -> Self {
         Self::new(PlanCacheConfig::default())
+    }
+}
+
+impl Drop for QueryPlanCache {
+    fn drop(&mut self) {
+        let accounted = self.accounted_bytes.swap(0, Ordering::AcqRel);
+        if accounted > 0 {
+            memory_watermark::release(accounted);
+        }
     }
 }
 

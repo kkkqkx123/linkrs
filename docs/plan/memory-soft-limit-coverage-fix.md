@@ -125,3 +125,47 @@
 回归结果：存储软带 9 项、查询预算 7 项、版本链 1 项、Embedded 预算 1 项全部通过；
 受影响三个 crate 在 nightly 工具链下 `cargo check` 通过。仓库当前依赖 nightly
 （`linkrs-metrics` 使用 `atomic_try_update`），验证使用 `cargo +nightly`。
+
+## 七、剩余覆盖项实施记录（本轮）
+
+### 7.1 设计决策
+
+1. **查询缓存按“可选加速内存”接入水位，而不是硬保证。**
+   plan cache 与 CTE cache 只镜像常驻字节到 `memory_watermark`；预留失败时缓存让路
+   （清空自身并归还全部预留），不阻塞查询。达到 `Critical` 时先清空缓存再重新同步。
+   记账默认关闭，由 API 层在真实数据库装配时开启，避免库级单测扰动全局水位。
+
+2. **`max_concurrent_queries` 采用非阻塞准入（满则拒绝），不排队。**
+   执行入口运行在 async 传输线程上，阻塞等待会占用 worker；因此用原子计数 + RAII
+   许可实现有界准入。物化查询在执行期间持有许可；流式查询把许可挂到
+   `StreamingQueryResult` 的 `on_drop`，直到最后一个句柄释放（消费完成或客户端断开）。
+
+3. **事务暂存与 staged WAL 记入 `Background`。**
+   两者在提交/回滚前一直驻留堆内存，且不经过表统计；按现有估算口径
+   （staging 实际字节、redo 每条约 256B）在资源快照与软/硬卸载刷新时上报，
+   使软限能感知这部分增长。
+
+4. **不做假记账。**
+   全文/向量索引（tantivy 主要为磁盘索引）、checkpoint/WAL 写缓冲、mmap/page cache
+   缺少可信的堆字节口径，本轮不强行估算；它们与 `MemoryDomain` 统一预算域一并，
+   留待后续架构项。当前仍以“存储账本 + 查询水位”两本账运行。
+
+### 7.2 修改清单
+
+| 修改 | 位置 |
+|---|---|
+| 计划缓存可开启水位镜像，`Critical` 清空、预留失败让路、Drop 归还 | `linkrs-query/src/cache/plan_cache.rs` |
+| CTE 缓存同上 | `linkrs-query/src/cache/cte_cache/manager.rs` |
+| 并发准入器与 RAII 许可；物化/流式入口接入 | `linkrs-api/src/api_core/query_api.rs` |
+| `with_query_resources` 装配并发上限并开启两类缓存记账 | `linkrs-api/src/api_core/query_api_builder.rs` |
+| 事务暂存与 staged WAL 总量查询 | `linkrs-storage/src/engine/graph_storage/context/txn_staging.rs` |
+| `Background` 分类上报（快照与卸载刷新两条路径） | `linkrs-storage/src/engine/graph_storage/context/resource_admission.rs` |
+| 并发准入单测 | `linkrs-api/src/api_core/query_api.rs` 测试模块 |
+
+### 7.3 验证
+
+- `cargo +nightly check -p linkrs-query -p linkrs-api -p linkrs-storage` 通过。
+- `cargo +nightly test -p linkrs-api --lib concurrency_limiter` 2 项通过。
+- `cargo +nightly test -p linkrs-query --lib cache::` 29 项通过。
+- `cargo +nightly test -p linkrs-query --lib memory_budget` 7 项通过。
+- `cargo +nightly test -p linkrs-storage --lib soft_relief` 9 项通过。

@@ -8,6 +8,7 @@
 use crate::api_core::cost_profile::cost_config_for_profile;
 use crate::api_core::cost_profile::resolve_space_cost_configs;
 use crate::api_core::error::{CoreError, CoreResult};
+use crate::api_core::query_api::QueryConcurrencyLimiter;
 use crate::api_core::QueryApi;
 use linkrs_config::{QueryResourceConfig, RuntimeConfig, StorageCostProfile};
 use linkrs_core::metadata::SchemaManager;
@@ -40,9 +41,14 @@ fn spill_config_from(resources: &QueryResourceConfig) -> SpillConfig {
 
 impl<S: StorageClient + Clone + 'static> QueryApi<S> {
     /// Apply resource limits shared by every statement executed by this API.
+    ///
+    /// Query-side caches (plan and CTE) start mirroring their resident bytes
+    /// into the process watermark here, so the limits configured for a real
+    /// database also cover optional query accelerations.
     pub fn with_query_resources(mut self, resources: &QueryResourceConfig) -> Self {
         self.max_memory_per_query = resources.max_memory_per_query;
         self.spill_config = spill_config_from(resources);
+        self.query_limiter = QueryConcurrencyLimiter::new(resources.max_concurrent_queries);
         self
     }
 
@@ -76,6 +82,7 @@ impl<S: StorageClient + Clone + 'static> QueryApi<S> {
             pipeline_manager: pipeline,
             max_memory_per_query: 0,
             spill_config: SpillConfig::default(),
+            query_limiter: None,
         }
     }
 
@@ -92,6 +99,8 @@ impl<S: StorageClient + Clone + 'static> QueryApi<S> {
             .space_cost_configs();
         let engine = OptimizerEngine::new(config);
         engine.set_space_cost_configs(spaces);
+        // A replacement engine brings a fresh CTE cache; keep it accounted.
+        engine.cte_cache_manager().enable_memory_accounting();
         self.pipeline_manager.set_optimizer_engine(Arc::new(engine));
         self
     }
@@ -265,6 +274,7 @@ impl<S: StorageClient + Clone + 'static> QueryApi<S> {
             pipeline_manager,
             max_memory_per_query: 0,
             spill_config: SpillConfig::default(),
+            query_limiter: None,
         }
     }
 }

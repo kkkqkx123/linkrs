@@ -28,9 +28,79 @@ pub struct QueryApi<S: StorageClient + 'static> {
     pub(crate) pipeline_manager: QueryPipelineManager<S>,
     pub(crate) max_memory_per_query: u64,
     pub(crate) spill_config: SpillConfig,
+    /// Runtime admission gate for concurrent statements. `None` means the
+    /// configured limit is disabled.
+    pub(crate) query_limiter: Option<Arc<QueryConcurrencyLimiter>>,
+}
+
+/// Non-blocking concurrency admission for statements executed through one
+/// [`QueryApi`].
+///
+/// The limit is enforced as admission control (reject when full) rather than
+/// queueing: callers run on async transports and must not block a worker
+/// thread waiting for a slot.
+#[derive(Debug)]
+pub(crate) struct QueryConcurrencyLimiter {
+    limit: usize,
+    in_flight: std::sync::atomic::AtomicUsize,
+}
+
+impl QueryConcurrencyLimiter {
+    /// Build a limiter, or `None` when the configured limit disables gating.
+    pub(crate) fn new(limit: usize) -> Option<Arc<Self>> {
+        if limit == 0 || limit == usize::MAX {
+            return None;
+        }
+        Some(Arc::new(Self {
+            limit,
+            in_flight: std::sync::atomic::AtomicUsize::new(0),
+        }))
+    }
+
+    fn try_acquire(self: &Arc<Self>) -> Option<QueryConcurrencyPermit> {
+        use std::sync::atomic::Ordering;
+        let acquired = self
+            .in_flight
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                (current < self.limit).then_some(current + 1)
+            })
+            .is_ok();
+        acquired.then(|| QueryConcurrencyPermit {
+            limiter: Arc::clone(self),
+        })
+    }
+}
+
+/// RAII permit held for the lifetime of one statement.
+pub(crate) struct QueryConcurrencyPermit {
+    limiter: Arc<QueryConcurrencyLimiter>,
+}
+
+impl Drop for QueryConcurrencyPermit {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering;
+        let previous = self.limiter.in_flight.fetch_sub(1, Ordering::AcqRel);
+        debug_assert!(previous > 0, "query concurrency permit underflow");
+    }
 }
 
 impl<S: StorageClient + Clone + 'static> QueryApi<S> {
+    /// Acquire one concurrency slot for a statement.
+    ///
+    /// `Ok(None)` means no gate is configured. The returned permit must live
+    /// until the statement (or streaming handle) is finished.
+    fn try_acquire_query_permit(&self) -> CoreResult<Option<QueryConcurrencyPermit>> {
+        match &self.query_limiter {
+            None => Ok(None),
+            Some(limiter) => limiter.try_acquire().map(Some).ok_or_else(|| {
+                CoreError::QueryExecutionFailed(format!(
+                    "too many concurrent queries: limit {} reached",
+                    limiter.limit
+                ))
+            }),
+        }
+    }
+
     /// Shared assembly core: every public constructor delegates here so the
     /// optimizer engine wiring cannot drift between constructors.
     pub(crate) fn pipeline_with_engine(
@@ -38,7 +108,15 @@ impl<S: StorageClient + Clone + 'static> QueryApi<S> {
         stats_manager: Arc<StatsManager>,
         optimizer_engine: Arc<OptimizerEngine>,
     ) -> QueryPipelineManager<S> {
-        QueryPipelineManager::with_optimizer(storage, stats_manager, optimizer_engine)
+        let pipeline = QueryPipelineManager::with_optimizer(storage, stats_manager, optimizer_engine);
+        // Query-side caches are optional accelerations: mirror their resident
+        // bytes into the process watermark for every real API instance.
+        pipeline.plan_cache().enable_memory_accounting();
+        pipeline
+            .optimizer_engine()
+            .cte_cache_manager()
+            .enable_memory_accounting();
+        pipeline
     }
 
     /// Create a new QueryApi instance with external StatsManager
@@ -48,6 +126,7 @@ impl<S: StorageClient + Clone + 'static> QueryApi<S> {
             pipeline_manager: Self::pipeline_with_engine(storage, stats_manager, optimizer_engine),
             max_memory_per_query: 0,
             spill_config: SpillConfig::default(),
+            query_limiter: None,
         }
     }
 
@@ -124,6 +203,9 @@ impl<S: StorageClient + Clone + 'static> QueryApi<S> {
         operation_context: Option<StorageOperationContext>,
         operation_storage: Option<S>,
     ) -> CoreResult<QueryResult> {
+        // Admission control is held for the whole statement; the permit is
+        // released on every return path.
+        let _permit = self.try_acquire_query_permit()?;
         let start_time = Instant::now();
         let operation_finalizer = operation_storage.clone();
 
@@ -260,6 +342,9 @@ impl<S: StorageClient + Clone + 'static> QueryApi<S> {
         operation_context: Option<StorageOperationContext>,
         operation_storage: Option<S>,
     ) -> CoreResult<StreamingQueryResult> {
+        // The streaming permit moves into the result and is released when the
+        // last handle is dropped, after consumption or client disconnect.
+        let permit = self.try_acquire_query_permit()?;
         // Same degenerate case as the materialized path: a bound auto-commit
         // handle without an explicit transaction still needs its finalizer.
         let operation_owned = operation_storage.is_some()
@@ -324,6 +409,9 @@ impl<S: StorageClient + Clone + 'static> QueryApi<S> {
                     }),
                 );
             }
+        }
+        if let Some(permit) = permit {
+            result.set_on_drop(Box::new(move || drop(permit)));
         }
         Ok(result)
     }
@@ -549,6 +637,25 @@ mod tests {
         Arc::new(RwLock::new(
             MockStorage::new().expect("Failed to create MockStorage"),
         ))
+    }
+
+    #[test]
+    fn concurrency_limiter_admits_until_limit_then_releases() {
+        let limiter = QueryConcurrencyLimiter::new(2).expect("gate enabled");
+        let first = limiter.try_acquire().expect("first slot");
+        let second = limiter.try_acquire().expect("second slot");
+        assert!(limiter.try_acquire().is_none(), "limit must reject admission");
+        drop(first);
+        assert!(
+            limiter.try_acquire().is_some(),
+            "a released slot must be reusable"
+        );
+        drop(second);
+    }
+
+    #[test]
+    fn concurrency_limiter_disables_for_zero_limit() {
+        assert!(QueryConcurrencyLimiter::new(0).is_none());
     }
 
     #[test]

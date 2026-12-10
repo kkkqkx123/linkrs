@@ -1442,6 +1442,34 @@ impl super::GraphStorageContext {
             .unwrap_or(0)
     }
 
+    /// Approximate bytes staged by every in-flight transaction.
+    ///
+    /// Reported under the `Background` memory category so admission and soft
+    /// pressure see staging growth that never reaches the main tables.
+    pub(crate) fn total_staging_bytes(&self) -> u64 {
+        self.persistent
+            .txn_staging
+            .iter()
+            .map(|entry| entry.value().lock().staged_bytes())
+            .sum()
+    }
+
+    /// Approximate bytes of staged WAL redo held for all transactions.
+    ///
+    /// Uses the same deliberate overestimate as
+    /// [`Self::staged_wal_bytes_for`] so the pressure trigger fires early
+    /// rather than late.
+    pub(crate) fn total_staged_wal_bytes(&self) -> u64 {
+        const BYTES_PER_REDO_ENTRY: u64 = 256;
+        let entries: usize = self
+            .persistent
+            .staged_wal
+            .iter()
+            .map(|entry| entry.value().len())
+            .sum();
+        entries as u64 * BYTES_PER_REDO_ENTRY
+    }
+
     /// Hard-limit budget bytes backing this context's staging bounds.
     pub(crate) fn hard_limit_bytes(&self) -> u64 {
         self.persistent.resource_accounting.budget().hard_limit_bytes

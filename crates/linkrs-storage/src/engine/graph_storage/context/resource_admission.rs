@@ -204,6 +204,15 @@ impl GraphStorageContext {
         self.persistent
             .resource_accounting
             .report_usage(MemoryCategory::Mvcc, mvcc_memory_bytes);
+        // Staging buffers (vertex writes and staged WAL redo) live until
+        // commit or rollback, so they belong to the background category and
+        // must gate pressure before they reach the tables.
+        let staging_bytes = self
+            .total_staging_bytes()
+            .saturating_add(self.total_staged_wal_bytes());
+        self.persistent
+            .resource_accounting
+            .report_usage(MemoryCategory::Background, staging_bytes);
         let _ = self.persistent.cache_manager.refresh_memory_usage();
         // Periodic export point: push collected bloom pre-check counters to
         // the StatsManager alongside the other resource metrics.
@@ -460,6 +469,12 @@ impl GraphStorageContext {
         self.persistent
             .resource_accounting
             .report_usage(MemoryCategory::Mvcc, mvcc_bytes);
+        let staging_bytes = self
+            .total_staging_bytes()
+            .saturating_add(self.total_staged_wal_bytes());
+        self.persistent
+            .resource_accounting
+            .report_usage(MemoryCategory::Background, staging_bytes);
         let _ = self.persistent.cache_manager.refresh_memory_usage();
         self.persistent.resource_accounting.snapshot()
     }
