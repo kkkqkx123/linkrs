@@ -5,6 +5,7 @@
 
 use linkrs_core::error::QueryError;
 use linkrs_core::Value;
+use linkrs_storage::memory_watermark;
 use std::sync::Arc;
 
 static BUDGET_COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -47,10 +48,41 @@ impl SpillMode {
 pub struct MemoryBudget {
     /// Maximum bytes this query may use in blocking operators.
     pub max_bytes: usize,
-    /// Number of bytes already accounted for.
-    allocated: Arc<std::sync::atomic::AtomicUsize>,
+    /// Shared account state; dropping the last clone returns any remaining
+    /// watermark reservation so cancelled queries cannot leak the process
+    /// ceiling.
+    state: Arc<BudgetState>,
     /// Unique ID for debugging budget leaks.
     pub(crate) id: usize,
+}
+
+struct BudgetState {
+    /// Number of bytes already accounted for.
+    allocated: std::sync::atomic::AtomicUsize,
+    /// Mirror reservations into the process-wide memory watermark so query
+    /// execution participates in the aggregate pressure signal and shares
+    /// one process ceiling. Off for standalone/test budgets.
+    watermark_tracked: bool,
+}
+
+impl BudgetState {
+    fn new(watermark_tracked: bool) -> Self {
+        Self {
+            allocated: std::sync::atomic::AtomicUsize::new(0),
+            watermark_tracked,
+        }
+    }
+}
+
+impl Drop for BudgetState {
+    fn drop(&mut self) {
+        if self.watermark_tracked {
+            let remaining = *self.allocated.get_mut();
+            if remaining > 0 {
+                memory_watermark::release(remaining as u64);
+            }
+        }
+    }
 }
 
 impl std::fmt::Debug for MemoryBudget {
@@ -59,7 +91,10 @@ impl std::fmt::Debug for MemoryBudget {
             .field("max_bytes", &self.max_bytes)
             .field(
                 "allocated",
-                &self.allocated.load(std::sync::atomic::Ordering::Relaxed),
+                &self
+                    .state
+                    .allocated
+                    .load(std::sync::atomic::Ordering::Relaxed),
             )
             .field("id", &self.id)
             .finish()
@@ -71,10 +106,24 @@ impl MemoryBudget {
     pub const DEFAULT_MAX: usize = 512 * 1024 * 1024;
 
     /// Create a new budget with `max_bytes` limit.
+    ///
+    /// The budget only enforces its own limit. Use [`Self::new_tracked`] for
+    /// query execution so reservations also count against the process
+    /// watermark.
     pub fn new(max_bytes: usize) -> Self {
         Self {
             max_bytes,
-            allocated: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            state: Arc::new(BudgetState::new(false)),
+            id: BUDGET_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        }
+    }
+
+    /// Create a budget whose reservations also count against the process
+    /// memory watermark.
+    pub fn new_tracked(max_bytes: usize) -> Self {
+        Self {
+            max_bytes,
+            state: Arc::new(BudgetState::new(true)),
             id: BUDGET_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         }
     }
@@ -82,6 +131,11 @@ impl MemoryBudget {
     /// Create a budget with the default limit.
     pub fn default_budget() -> Self {
         Self::new(Self::DEFAULT_MAX)
+    }
+
+    /// Create a watermark-tracked budget with the default per-query limit.
+    pub fn default_budget_tracked() -> Self {
+        Self::new_tracked(Self::DEFAULT_MAX)
     }
 
     /// Try to reserve `bytes` additional memory.
@@ -93,7 +147,10 @@ impl MemoryBudget {
     /// Returns `Ok(true)` on success, `Err` when the budget would be exceeded
     /// or the request causes integer overflow.
     pub fn try_reserve(&self, bytes: usize) -> Result<bool, QueryError> {
-        let mut prev = self.allocated.load(std::sync::atomic::Ordering::Relaxed);
+        let mut prev = self
+            .state
+            .allocated
+            .load(std::sync::atomic::Ordering::Relaxed);
         loop {
             let total = prev.checked_add(bytes).ok_or_else(|| {
                 QueryError::execution(format!(
@@ -107,13 +164,23 @@ impl MemoryBudget {
                     bytes, total, self.max_bytes,
                 )));
             }
-            match self.allocated.compare_exchange_weak(
+            match self.state.allocated.compare_exchange_weak(
                 prev,
                 total,
                 std::sync::atomic::Ordering::Relaxed,
                 std::sync::atomic::Ordering::Relaxed,
             ) {
-                Ok(_) => return Ok(true),
+                Ok(_) => {
+                    if self.state.watermark_tracked && !memory_watermark::try_reserve(bytes as u64)
+                    {
+                        self.release_local(bytes);
+                        return Err(QueryError::execution(format!(
+                            "Process memory budget exceeded: request {} bytes",
+                            bytes
+                        )));
+                    }
+                    return Ok(true);
+                }
                 Err(current) => prev = current,
             }
         }
@@ -121,16 +188,28 @@ impl MemoryBudget {
 
     /// Release `bytes` from the budget, clamped to the current reservation.
     pub fn release(&self, bytes: usize) {
-        let mut prev = self.allocated.load(std::sync::atomic::Ordering::Relaxed);
+        let freed = self.release_local(bytes);
+        if self.state.watermark_tracked && freed > 0 {
+            memory_watermark::release(freed as u64);
+        }
+    }
+
+    /// Release from the local counter only, returning the actual decrement.
+    fn release_local(&self, bytes: usize) -> usize {
+        let mut prev = self
+            .state
+            .allocated
+            .load(std::sync::atomic::Ordering::Relaxed);
         loop {
             let next = prev.saturating_sub(bytes);
-            match self.allocated.compare_exchange_weak(
+            let freed = prev - next;
+            match self.state.allocated.compare_exchange_weak(
                 prev,
                 next,
                 std::sync::atomic::Ordering::Relaxed,
                 std::sync::atomic::Ordering::Relaxed,
             ) {
-                Ok(_) => return,
+                Ok(_) => return freed,
                 Err(current) => prev = current,
             }
         }
@@ -138,7 +217,9 @@ impl MemoryBudget {
 
     /// Current allocated bytes.
     pub fn current(&self) -> usize {
-        self.allocated.load(std::sync::atomic::Ordering::Relaxed)
+        self.state
+            .allocated
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Rough estimate of the memory used by a single row (Vec<Value> heap + Value deep data).
@@ -382,6 +463,33 @@ mod tests {
         assert_eq!(budget.current(), 0);
         budget.release(16);
         assert_eq!(budget.current(), 0);
+    }
+
+    #[test]
+    fn budget_watermark_tracking_is_opt_in() {
+        let before = memory_watermark::reserved();
+
+        let standalone = MemoryBudget::new(64 * 1024 * 1024);
+        standalone
+            .try_reserve(4096)
+            .expect("reserve standalone budget");
+        assert_eq!(memory_watermark::reserved(), before);
+        standalone.release(4096);
+        assert_eq!(memory_watermark::reserved(), before);
+
+        let tracked = MemoryBudget::new_tracked(64 * 1024 * 1024);
+        tracked.try_reserve(4096).expect("reserve tracked budget");
+        assert_eq!(memory_watermark::reserved(), before + 4096);
+        tracked.release(4096);
+        assert_eq!(memory_watermark::reserved(), before);
+
+        // A dropped budget must return whatever the caller never released.
+        {
+            let cancelled = MemoryBudget::new_tracked(64 * 1024 * 1024);
+            cancelled.try_reserve(2048).expect("reserve tracked budget");
+            assert_eq!(memory_watermark::reserved(), before + 2048);
+        }
+        assert_eq!(memory_watermark::reserved(), before);
     }
 
     #[test]

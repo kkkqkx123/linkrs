@@ -34,6 +34,52 @@ fn test_insert_and_get_vertex() {
 }
 
 #[test]
+fn version_chain_bytes_are_reported_in_mvcc_category() {
+    use crate::engine::resource_budget::MemoryCategory;
+
+    let mut storage = create_test_storage();
+    setup_space(&mut storage);
+    setup_person_tag(&mut storage);
+
+    let id = VertexId::try_from_int64(211).expect("test vertex id");
+    let make_vertex = |name: &str, age: i64| {
+        Vertex::new(
+            id,
+            linkrs_core::vertex_edge_path::Tag::new(
+                "Person".into(),
+                vec![
+                    ("name".into(), Value::string(name)),
+                    ("age".into(), Value::BigInt(age)),
+                ]
+                .into_iter()
+                .collect(),
+            ),
+        )
+    };
+
+    storage
+        .insert_vertex("test_space", make_vertex("Alice", 30))
+        .unwrap();
+    storage
+        .update_vertex("test_space", make_vertex("AliceUpdated", 31))
+        .unwrap();
+
+    let version_bytes = storage.ctx.version_chain_memory_bytes();
+    assert!(
+        version_bytes > 0,
+        "an update without GC must retain a before-image version chain"
+    );
+
+    let snapshot = storage.ctx.resource_snapshot();
+    let mvcc_bytes = snapshot.categories[MemoryCategory::Mvcc as usize].current_bytes;
+    assert_eq!(
+        mvcc_bytes,
+        snapshot.tombstone_memory_bytes + version_bytes,
+        "Mvcc accounting must combine tombstone estimate and version chains"
+    );
+}
+
+#[test]
 fn test_update_vertex() {
     let mut storage = create_test_storage();
     setup_space(&mut storage);

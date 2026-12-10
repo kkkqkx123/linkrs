@@ -275,8 +275,16 @@ impl GraphDatabase<GraphStorage> {
                 CoreError::Internal(format!("Failed to create tokio runtime: {}", e))
             })?);
 
+        let budget_config = config.memory_budget_mb.map(|budget_mb| {
+            let max_memory_bytes = (budget_mb as u64)
+                .saturating_mul(1024 * 1024)
+                .max(64 * 1024 * 1024);
+            PropertyGraphConfig::default().with_memory_budget(max_memory_bytes)
+        });
+
         let (storage, _enable_wal, _sync_policy) = if config.is_memory() {
-            let storage = GraphStorage::new().map_err(|e| {
+            let property_config = budget_config.clone().unwrap_or_default();
+            let storage = GraphStorage::new_with_config(property_config).map_err(|e| {
                 CoreError::StorageError(format!("Failed to initialize memory store: {}", e))
             })?;
             (storage, true, Some(SyncPolicy::EveryWrite))
@@ -301,13 +309,8 @@ impl GraphDatabase<GraphStorage> {
             if let Some(cap) = config.max_wal_bytes {
                 persistence_config.max_wal_size = cap;
             }
-            if let Some(budget_mb) = config.memory_budget_mb {
-                let max_memory_bytes =
-                    (budget_mb as u64).saturating_mul(1024 * 1024).max(64 * 1024 * 1024);
-                let property_config =
-                    PropertyGraphConfig::default().with_memory_budget(max_memory_bytes);
-                persistence_config =
-                    persistence_config.with_property_graph_config(property_config);
+            if let Some(property_config) = budget_config {
+                persistence_config = persistence_config.with_property_graph_config(property_config);
             }
             let storage =
                 GraphStorage::open_with_persistence_config(path.to_path_buf(), persistence_config)
@@ -984,6 +987,25 @@ mod tests {
 
         let config = DatabaseConfig::file("/tmp/test.db");
         assert!(!config.is_memory());
+    }
+
+    #[test]
+    fn memory_database_applies_configured_memory_budget() {
+        let db = GraphDatabase::<GraphStorage>::open_with_config(
+            DatabaseConfig::memory().with_memory_budget_mb(96),
+        )
+        .unwrap();
+        let max = 96u64 * 1024 * 1024;
+        let snapshot = db.inner.storage.read().resource_snapshot();
+        assert_eq!(snapshot.budget.max_memory_bytes, max);
+        assert_eq!(
+            snapshot.budget.soft_limit_bytes,
+            (max as f64 * 0.80).round() as u64
+        );
+        assert_eq!(
+            snapshot.budget.hard_limit_bytes,
+            (max as f64 * 0.95).round() as u64
+        );
     }
 
     #[test]

@@ -163,9 +163,9 @@ impl ExecutionContext {
         max_memory_per_query: u64,
     ) -> Self {
         let budget = if max_memory_per_query > 0 {
-            MemoryBudget::new(max_memory_per_query as usize)
+            MemoryBudget::new_tracked(max_memory_per_query as usize)
         } else {
-            MemoryBudget::default_budget()
+            MemoryBudget::default_budget_tracked()
         };
         let mut ctx = new_base(expression_context);
         ctx.memory_budget = budget;

@@ -123,6 +123,9 @@ impl GraphStorageContext {
             log::debug!("Idle maintenance suppressed in bulk-load statement gap");
             return;
         }
+        // Read-only growth has no write admission to trigger relief; shed
+        // evictable memory here so the soft band still converges.
+        self.idle_soft_relief();
         self.schedule_background_maintenance();
     }
 

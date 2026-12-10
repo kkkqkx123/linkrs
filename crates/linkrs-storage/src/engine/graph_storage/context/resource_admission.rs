@@ -23,6 +23,20 @@ impl GraphStorageContext {
         vertices + edges
     }
 
+    /// Total MVCC version-chain bytes pinned across vertex tables.
+    ///
+    /// Tombstones alone miss history retained for long-lived snapshots, so
+    /// the Mvcc category must include both to keep pressure accounting
+    /// honest.
+    pub(crate) fn version_chain_memory_bytes(&self) -> u64 {
+        self.persistent.data_store.with_vertex_tables(|tables| {
+            tables
+                .values()
+                .map(|table| table.version_chain_memory_bytes() as u64)
+                .sum()
+        })
+    }
+
     pub(crate) fn used_storage_size(&self) -> usize {
         let vertices = self.persistent.data_store.with_vertex_tables(|tables| {
             tables
@@ -94,9 +108,11 @@ impl GraphStorageContext {
             .background_maintenance_task
             .progress_runs()
             .min(u64::MAX >> 1);
-        let bulk = self.persistent.persistence.as_ref().is_some_and(
-            |coordinator| coordinator.read().bulk_load_active(),
-        );
+        let bulk = self
+            .persistent
+            .persistence
+            .as_ref()
+            .is_some_and(|coordinator| coordinator.read().bulk_load_active());
         (progress << 1) | u64::from(bulk)
     }
 
@@ -108,8 +124,7 @@ impl GraphStorageContext {
         if window == 0 {
             return false;
         }
-        if self.memory_window_struct.load(Ordering::Relaxed)
-            != self.memory_window_structural_key()
+        if self.memory_window_struct.load(Ordering::Relaxed) != self.memory_window_structural_key()
         {
             return false;
         }
@@ -152,7 +167,10 @@ impl GraphStorageContext {
     fn resource_snapshot_inner(&self, include_tables: bool) -> ResourceSnapshot {
         if include_tables
             && !self.memory_window_lookup(
-                self.persistent.config.resources.memory_window_cache_statements,
+                self.persistent
+                    .config
+                    .resources
+                    .memory_window_cache_statements,
             )
         {
             let fresh = self.used_storage_size() as u64;
@@ -160,7 +178,10 @@ impl GraphStorageContext {
                 .resource_accounting
                 .report_usage(MemoryCategory::Data, fresh);
             self.memory_window_store(
-                self.persistent.config.resources.memory_window_cache_statements,
+                self.persistent
+                    .config
+                    .resources
+                    .memory_window_cache_statements,
                 fresh,
             );
         }
@@ -178,9 +199,11 @@ impl GraphStorageContext {
             .read()
             .cached_tombstone_count() as usize;
         let tombstone_memory_bytes = (tombstone_count as u64).saturating_mul(64);
+        let version_chain_bytes = self.version_chain_memory_bytes();
+        let mvcc_memory_bytes = tombstone_memory_bytes.saturating_add(version_chain_bytes);
         self.persistent
             .resource_accounting
-            .report_usage(MemoryCategory::Mvcc, tombstone_memory_bytes);
+            .report_usage(MemoryCategory::Mvcc, mvcc_memory_bytes);
         let _ = self.persistent.cache_manager.refresh_memory_usage();
         // Periodic export point: push collected bloom pre-check counters to
         // the StatsManager alongside the other resource metrics.
@@ -287,6 +310,28 @@ impl GraphStorageContext {
         }
         current = self.relief_step_cache_shrink(current);
         current
+    }
+
+    /// Idle-path pressure relief.
+    ///
+    /// Write admission is the only other trigger, so a read-only workload
+    /// that keeps warming caches (or background growth) would otherwise sit
+    /// above the soft limit indefinitely. The idle driver calls this once per
+    /// period; the shared interval throttle keeps it cheap.
+    pub(crate) fn idle_soft_relief(&self) {
+        let snapshot = self.resource_snapshot();
+        if snapshot.hard_limit_exceeded() {
+            let _ = self.relieve_memory_pressure(&snapshot);
+        } else if snapshot.soft_limit_exceeded() {
+            let relieved = self.relieve_soft_pressure_throttled(&snapshot);
+            log::debug!(
+                "Idle memory relief: {} -> {} bytes (soft {} / hard {})",
+                snapshot.total_current_bytes,
+                relieved.total_current_bytes,
+                snapshot.budget.soft_limit_bytes,
+                snapshot.budget.hard_limit_bytes,
+            );
+        }
     }
 
     /// Throttled entry to soft relief for the write path. Sustained soft
@@ -404,6 +449,17 @@ impl GraphStorageContext {
         self.persistent
             .resource_accounting
             .report_usage(MemoryCategory::Index, index_bytes);
+        let tombstone_count = self
+            .persistent
+            .index_data_manager
+            .read()
+            .cached_tombstone_count() as u64;
+        let mvcc_bytes = tombstone_count
+            .saturating_mul(64)
+            .saturating_add(self.version_chain_memory_bytes());
+        self.persistent
+            .resource_accounting
+            .report_usage(MemoryCategory::Mvcc, mvcc_bytes);
         let _ = self.persistent.cache_manager.refresh_memory_usage();
         self.persistent.resource_accounting.snapshot()
     }
@@ -445,7 +501,10 @@ impl GraphStorageContext {
             .saturating_add(1);
         if !Self::admission_check_due(
             call_no,
-            self.persistent.config.resources.write_admission_check_interval,
+            self.persistent
+                .config
+                .resources
+                .write_admission_check_interval,
         ) {
             return Ok(());
         }
@@ -456,10 +515,7 @@ impl GraphStorageContext {
     /// statements run the full check regardless of cadence (the decimation
     /// counter is untouched: forced checks are extra, cadence stays
     /// approximate by design).
-    pub fn check_write_admission_weighted(
-        &self,
-        entities: u64,
-    ) -> linkrs_core::StorageResult<()> {
+    pub fn check_write_admission_weighted(&self, entities: u64) -> linkrs_core::StorageResult<()> {
         if self.write_admission_read_only_violated() {
             return Err(linkrs_core::StorageError::invalid_operation(
                 "Read-only transaction cannot perform writes",
@@ -492,9 +548,11 @@ impl GraphStorageContext {
         // pieces. Rejecting bulk writes on committed-table size would cap
         // every import at the budget, so bulk windows are admitted on the
         // non-table categories only. OLTP keeps the full check.
-        let bulk_window = self.persistent.persistence.as_ref().is_some_and(|coordinator| {
-            coordinator.read().bulk_load_active()
-        });
+        let bulk_window = self
+            .persistent
+            .persistence
+            .as_ref()
+            .is_some_and(|coordinator| coordinator.read().bulk_load_active());
         // The table-bytes walk scales with database size; bulk admission
         // ignores that category, so bulk batches use the walk-free variant.
         let snapshot = self.resource_snapshot_for_admission(bulk_window);
@@ -504,9 +562,9 @@ impl GraphStorageContext {
             // the first step that brings usage back below the hard limit.
             let relieved = self.relieve_memory_pressure(&snapshot);
             if relieved.hard_limit_exceeded() {
-                let non_table = relieved
-                    .total_current_bytes
-                    .saturating_sub(relieved.categories[MemoryCategory::Data as usize].current_bytes);
+                let non_table = relieved.total_current_bytes.saturating_sub(
+                    relieved.categories[MemoryCategory::Data as usize].current_bytes,
+                );
                 if !bulk_window || non_table >= relieved.budget.hard_limit_bytes {
                     return Err(linkrs_core::StorageError::new(
                         linkrs_core::error::storage::StorageErrorKind::CapacityExceeded,
@@ -652,7 +710,9 @@ mod tests {
                 "below-threshold statements must follow the cadence at call {call_no}"
             );
         }
-        assert!(GraphStorageContext::admission_check_due_weighted(1, 8, 0, 10_000));
+        assert!(GraphStorageContext::admission_check_due_weighted(
+            1, 8, 0, 10_000
+        ));
     }
 
     #[test]
@@ -671,8 +731,12 @@ mod tests {
 
     #[test]
     fn admission_weighted_disabled_threshold_follows_cadence() {
-        assert!(!GraphStorageContext::admission_check_due_weighted(2, 8, 1_000_000, 0));
-        assert!(GraphStorageContext::admission_check_due_weighted(1, 8, 1_000_000, 0));
+        assert!(!GraphStorageContext::admission_check_due_weighted(
+            2, 8, 1_000_000, 0
+        ));
+        assert!(GraphStorageContext::admission_check_due_weighted(
+            1, 8, 1_000_000, 0
+        ));
     }
 
     #[test]
@@ -680,8 +744,7 @@ mod tests {
         use std::sync::atomic::Ordering;
         let mut config = PropertyGraphConfig::test();
         config.resources.memory_window_cache_statements = 4;
-        let ctx =
-            GraphStorageContext::new_with_config(config).expect("storage context");
+        let ctx = GraphStorageContext::new_with_config(config).expect("storage context");
         // Hermetic test config runs no idle maintenance, so the structural
         // key (maintenance progress plus bulk flag) stays put.
         let key = ctx.memory_window_structural_key();
@@ -726,8 +789,7 @@ mod tests {
         use std::sync::atomic::Ordering;
         let mut config = PropertyGraphConfig::test();
         config.resources.memory_window_cache_statements = 4;
-        let ctx =
-            GraphStorageContext::new_with_config(config).expect("storage context");
+        let ctx = GraphStorageContext::new_with_config(config).expect("storage context");
         ctx.memory_window_store(4, 12345);
         assert_eq!(ctx.memory_window_remaining.load(Ordering::Relaxed), 4);
         // A giant statement drops the window so its check walks fresh;
@@ -772,8 +834,8 @@ mod tests {
 
     #[test]
     fn soft_relief_below_soft_returns_input_unchanged() {
-        let ctx =
-            GraphStorageContext::new_with_config(PropertyGraphConfig::test()).expect("storage context");
+        let ctx = GraphStorageContext::new_with_config(PropertyGraphConfig::test())
+            .expect("storage context");
         let calm = soft_relief_snapshot(10);
         let relieved = ctx.relieve_soft_pressure(&calm);
         assert_eq!(relieved.total_current_bytes, 10);
@@ -784,8 +846,8 @@ mod tests {
 
     #[test]
     fn soft_relief_releases_nothing_evictable_on_empty_storage() {
-        let ctx =
-            GraphStorageContext::new_with_config(PropertyGraphConfig::test()).expect("storage context");
+        let ctx = GraphStorageContext::new_with_config(PropertyGraphConfig::test())
+            .expect("storage context");
         // 85 sits between soft (80) and hard (95); empty storage holds
         // nothing evictable, so the pass can only refresh totals downward.
         let pressured = soft_relief_snapshot(85);
@@ -802,8 +864,7 @@ mod tests {
         use std::time::Duration;
         let mut config = PropertyGraphConfig::test();
         config.resources.soft_relief_min_interval = Duration::from_secs(3600);
-        let ctx =
-            GraphStorageContext::new_with_config(config).expect("storage context");
+        let ctx = GraphStorageContext::new_with_config(config).expect("storage context");
         let pressured = soft_relief_snapshot(85);
         let first = ctx.relieve_soft_pressure_throttled(&pressured);
         assert!(
@@ -823,8 +884,7 @@ mod tests {
         use std::time::Duration;
         let mut config = PropertyGraphConfig::test();
         config.resources.soft_relief_min_interval = Duration::ZERO;
-        let ctx =
-            GraphStorageContext::new_with_config(config).expect("storage context");
+        let ctx = GraphStorageContext::new_with_config(config).expect("storage context");
         let pressured = soft_relief_snapshot(85);
         for _ in 0..2 {
             let relieved = ctx.relieve_soft_pressure_throttled(&pressured);
@@ -841,8 +901,7 @@ mod tests {
         use std::time::Duration;
         let mut config = PropertyGraphConfig::test();
         config.resources.soft_relief_min_interval = Duration::ZERO;
-        let ctx =
-            GraphStorageContext::new_with_config(config).expect("storage context");
+        let ctx = GraphStorageContext::new_with_config(config).expect("storage context");
         let critical = soft_relief_snapshot(96);
         let passed = ctx.relieve_soft_pressure_throttled(&critical);
         assert_eq!(
