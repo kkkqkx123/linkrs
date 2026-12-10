@@ -97,6 +97,10 @@ pub struct QueryData {
     pub rows: Vec<HashMap<String, serde_json::Value>>,
     #[serde(default)]
     pub row_count: usize,
+    /// Per-column type names aligned with `columns`. Empty when unknown;
+    /// display layers fall back to plain column names in that case.
+    #[serde(default)]
+    pub column_types: Vec<String>,
 }
 
 /// Per-stage timings in milliseconds for query portraits.
@@ -336,6 +340,7 @@ impl QueryData {
             columns: Vec::new(),
             rows: Vec::new(),
             row_count: 0,
+            column_types: Vec::new(),
         }
     }
 
@@ -346,7 +351,14 @@ impl QueryData {
             columns,
             rows,
             row_count,
+            column_types: Vec::new(),
         }
+    }
+
+    /// Attach per-column type names aligned with `columns`.
+    pub fn with_column_types(mut self, column_types: Vec<String>) -> Self {
+        self.column_types = column_types;
+        self
     }
 }
 
@@ -540,5 +552,16 @@ mod tests {
         assert_eq!(back.query, request.query);
         assert_eq!(back.session_id, 7);
         assert_eq!(back.parameters.get("p"), Some(&serde_json::json!(42)));
+    }
+
+    #[test]
+    fn column_types_default_to_empty_for_old_payloads() {
+        let data: QueryData =
+            serde_json::from_str(r#"{"columns": ["n"], "rows": [{"n": 1}], "row_count": 1}"#)
+                .expect("old payload should parse");
+        assert!(data.column_types.is_empty());
+        let typed = QueryData::new(data.columns.clone(), data.rows.clone())
+            .with_column_types(vec!["BIGINT".to_string()]);
+        assert_eq!(typed.column_types, vec!["BIGINT"]);
     }
 }

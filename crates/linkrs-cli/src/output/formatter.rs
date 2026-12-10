@@ -259,6 +259,7 @@ impl OutputFormatter {
             return crate::output::table::format_agent_markdown(
                 result,
                 &self.null_string,
+                &result.column_types,
                 self.agent_max_rows,
                 self.agent_max_bytes,
                 self.agent_max_cell,

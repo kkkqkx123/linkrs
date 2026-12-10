@@ -1365,6 +1365,7 @@ impl HttpClient {
                 rows_scanned: 0,
                 trace_id: body.trace_id,
                 error: None,
+                column_types: Vec::new(),
             },
             has_more,
         ))

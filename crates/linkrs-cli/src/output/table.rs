@@ -393,6 +393,7 @@ fn hash_hex(hash: u64) -> String {
 pub fn format_agent_markdown(
     result: &QueryResult,
     null_string: &str,
+    column_types: &[String],
     max_rows: i64,
     max_bytes: i64,
     max_cell: i64,
@@ -400,11 +401,20 @@ pub fn format_agent_markdown(
     if result.columns.is_empty() {
         return "(0 rows)".to_string();
     }
+    let show_types = column_types.len() == result.columns.len();
     let total = result.rows.len() as u64;
     let mut output = String::new();
     output.push('|');
-    for column in &result.columns {
-        output.push_str(&format!(" {} |", markdown_escape_cell(column)));
+    for (index, column) in result.columns.iter().enumerate() {
+        if show_types {
+            output.push_str(&format!(
+                " {}:{} |",
+                markdown_escape_cell(column),
+                markdown_escape_cell(&column_types[index])
+            ));
+        } else {
+            output.push_str(&format!(" {} |", markdown_escape_cell(column)));
+        }
     }
     output.push('\n');
     output.push('|');
@@ -542,6 +552,7 @@ mod tests {
             rows_scanned: 0,
             trace_id: None,
             error: None,
+            column_types: vec!["BIGINT".to_string(), "STRING".to_string()],
         }
     }
 
@@ -556,9 +567,24 @@ mod tests {
     #[test]
     fn agent_sampling_reports_hash() {
         let result = sample_result(50);
-        let output = format_agent_markdown(&result, "NULL", 10, 100000, 500);
+        let output = format_agent_markdown(&result, "NULL", &result.column_types, 10, 100000, 500);
         assert!(output.contains("rows omitted"));
         assert!(output.contains("hash "));
+    }
+
+    #[test]
+    fn agent_header_carries_column_types() {
+        let result = sample_result(2);
+        let output = format_agent_markdown(&result, "NULL", &result.column_types, 0, -1, 500);
+        assert!(output.contains("| id:BIGINT | name:STRING |"));
+    }
+
+    #[test]
+    fn agent_header_falls_back_without_types() {
+        let mut result = sample_result(2);
+        result.column_types.clear();
+        let output = format_agent_markdown(&result, "NULL", &result.column_types, 0, -1, 500);
+        assert!(output.contains("| id | name |"));
     }
 
     #[test]
@@ -566,8 +592,8 @@ mod tests {
         let forward = sample_result(12);
         let mut reversed = forward.clone();
         reversed.rows.reverse();
-        let left = format_agent_markdown(&forward, "NULL", 0, -1, 500);
-        let right = format_agent_markdown(&reversed, "NULL", 0, -1, 500);
+        let left = format_agent_markdown(&forward, "NULL", &forward.column_types, 0, -1, 500);
+        let right = format_agent_markdown(&reversed, "NULL", &reversed.column_types, 0, -1, 500);
         let hash_of = |text: &str| {
             text.lines()
                 .rev()

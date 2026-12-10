@@ -18,6 +18,9 @@ pub struct QueryResult {
     /// raised before execution.
     pub trace_id: Option<String>,
     pub error: Option<QueryErrorInfo>,
+    /// Per-column type names aligned with `columns`. Empty when the server
+    /// did not report types; display layers fall back to plain names.
+    pub column_types: Vec<String>,
 }
 
 /// Query error information
@@ -37,6 +40,7 @@ impl From<QueryResponse> for QueryResult {
             columns: data.columns,
             rows: data.rows,
             row_count: data.row_count,
+            column_types: data.column_types,
             execution_time_ms: response.metadata.execution_time_ms,
             rows_scanned: response.metadata.rows_scanned,
             trace_id: response.metadata.trace_id.clone(),
@@ -189,5 +193,46 @@ mod tests {
         let result = QueryResult::from(response);
         assert!(result.error.is_some());
         assert!(result.rows.is_empty());
+    }
+
+    #[test]
+    fn column_types_flow_through_when_present() {
+        let typed = to_result(
+            r#"{
+                "success": true,
+                "data": {
+                    "columns": ["n"],
+                    "rows": [{"n": 1}],
+                    "row_count": 1,
+                    "column_types": ["BIGINT"]
+                },
+                "error": null,
+                "metadata": {
+                    "execution_time_ms": 0,
+                    "rows_scanned": 0,
+                    "rows_returned": 1,
+                    "space_id": null
+                }
+            }"#,
+        );
+        assert_eq!(typed.column_types, vec!["BIGINT"]);
+        let legacy = to_result(
+            r#"{
+                "success": true,
+                "data": {
+                    "columns": ["n"],
+                    "rows": [{"n": 1}],
+                    "row_count": 1
+                },
+                "error": null,
+                "metadata": {
+                    "execution_time_ms": 0,
+                    "rows_scanned": 0,
+                    "rows_returned": 1,
+                    "space_id": null
+                }
+            }"#,
+        );
+        assert!(legacy.column_types.is_empty());
     }
 }

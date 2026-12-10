@@ -106,6 +106,7 @@ async fn run(mut cli: Cli) -> Result<()> {
 
     let mut executor =
         CommandExecutor::with_options(formatter, cli.exec.force, cli.exec.single_transaction);
+    executor.set_quiet(cli.exec.quiet);
 
     if let Some(ref path) = cli.exec.output {
         executor.set_output_file(path)?;

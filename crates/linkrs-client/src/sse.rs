@@ -109,6 +109,7 @@ impl SseParser {
             rows_scanned: self.rows_scanned,
             trace_id: None,
             error: None,
+            column_types: Vec::new(),
         })
     }
 }

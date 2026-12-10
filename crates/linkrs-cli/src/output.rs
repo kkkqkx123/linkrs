@@ -29,6 +29,7 @@
 //!     rows_scanned: 1,
 //!     trace_id: None,
 //!     error: None,
+//!     column_types: Vec::new(),
 //! };
 //!
 //! let output = formatter.format_result(&result);

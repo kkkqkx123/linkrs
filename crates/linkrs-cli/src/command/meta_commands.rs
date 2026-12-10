@@ -384,6 +384,7 @@ fn show_general_help() -> String {
         "\\copyright", "Show copyright information"
     ));
     output.push_str(&format!("  {:25} {}\n", "\\q", "Quit Linkrs CLI"));
+    output.push_str("\nPress Ctrl-C once to cancel a running query, twice to leave the shell.\n");
 
     output.push_str("\nEmbedded mode: \\users, \\sessions, \\sync, \\fulltext, \\vector,\n");
     output.push_str("\\stream, \\cursor, \\statistics, \\status, \\config, \\batch,\n");

@@ -36,6 +36,9 @@ pub enum ClientError {
     #[error("Query execution failed: {0}")]
     QueryError(String),
 
+    #[error("Query cancelled by user")]
+    QueryCancelled,
+
     #[error("Session error: {0}")]
     SessionError(String),
 
@@ -129,6 +132,10 @@ impl ClientError {
 
     pub fn query(msg: impl Into<String>) -> Self {
         ClientError::QueryError(msg.into())
+    }
+
+    pub fn cancelled() -> Self {
+        ClientError::QueryCancelled
     }
 
     pub fn http(status: u16, msg: impl Into<String>) -> Self {

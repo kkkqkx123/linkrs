@@ -158,6 +158,21 @@ fn convert_result(result: EmbeddedQueryResult) -> ClientResult<ClientQueryResult
         rows.push(map);
     }
     let metadata = result.metadata();
+    let column_types: Vec<String> = if result.is_empty() {
+        Vec::new()
+    } else {
+        columns
+            .iter()
+            .map(|col| {
+                result
+                    .iter()
+                    .filter_map(|row| row.get(col))
+                    .find(|value| !value.is_null() && !value.is_empty())
+                    .map(|value| value.get_type().to_string())
+                    .unwrap_or_else(|| "NULL".to_string())
+            })
+            .collect()
+    };
     Ok(ClientQueryResult {
         columns,
         rows,
@@ -166,5 +181,6 @@ fn convert_result(result: EmbeddedQueryResult) -> ClientResult<ClientQueryResult
         rows_scanned: metadata.rows_scanned,
         trace_id: None,
         error: None,
+        column_types,
     })
 }

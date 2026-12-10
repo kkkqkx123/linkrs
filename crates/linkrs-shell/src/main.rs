@@ -74,6 +74,15 @@ fn main() {
 
     let mut executor =
         CommandExecutor::with_options(formatter, args.exec.force, args.exec.single_transaction);
+    executor.set_quiet(args.exec.quiet);
+
+    let agent = if args.exec.no_agent {
+        Some(false)
+    } else if args.exec.agent {
+        Some(true)
+    } else {
+        None
+    };
 
     let options = RunOptions {
         database: args.exec.database.clone(),
@@ -85,6 +94,8 @@ fn main() {
         variables: args.exec.variables.clone(),
         force: args.exec.force,
         single_transaction: args.exec.single_transaction,
+        agent,
+        history_path: args.exec.history_path.clone(),
     };
 
     let runtime = match tokio::runtime::Runtime::new() {

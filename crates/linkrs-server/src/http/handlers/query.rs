@@ -503,6 +503,24 @@ fn record_failure_profile(
     stats.record_failed_query(profile, error_info);
 }
 
+/// Infer one display type name per column from the first meaningful value.
+/// Columns without rows yield no types so displays fall back to plain names.
+fn infer_column_types(data: &linkrs_core::DataSet) -> Vec<String> {
+    if data.rows.is_empty() {
+        return Vec::new();
+    }
+    (0..data.col_names.len())
+        .map(|index| {
+            data.rows
+                .iter()
+                .filter_map(|row| row.get(index))
+                .find(|value| !value.is_null() && !value.is_empty())
+                .map(|value| value.get_type().to_string())
+                .unwrap_or_else(|| "NULL".to_string())
+        })
+        .collect()
+}
+
 /// Convert a core-layer [`QueryResult`] into the wire `QueryResponse`.
 /// The core result carries the engine `ExecutionResult` unchanged; each
 /// variant is rendered here into the JSON wire shape (rows stay in column
@@ -518,11 +536,13 @@ fn query_result_to_response(
     // USE as a DataSet with a `space_id` column (the `SpaceSwitched` variant
     // is never produced); `QueryResult::space_summary` recognizes both.
     let space_id = result.space_summary().map(|s| s.id);
-    let (columns, mut rows): (
+    let (columns, mut rows, column_types): (
         Vec<String>,
         Vec<std::collections::HashMap<String, serde_json::Value>>,
+        Vec<String>,
     ) = match result.execution {
         crate::query::executor::base::ExecutionResult::DataSet { data } => {
+            let column_types = infer_column_types(&data);
             let rows = data
                 .rows
                 .iter()
@@ -534,7 +554,7 @@ fn query_result_to_response(
                         .collect()
                 })
                 .collect();
-            (data.col_names, rows)
+            (data.col_names, rows, column_types)
         }
         crate::query::executor::base::ExecutionResult::SpaceSwitched(summary) => {
             let row = std::collections::HashMap::from([
@@ -558,9 +578,14 @@ fn query_result_to_response(
                     "vid_type".to_string(),
                 ],
                 vec![row],
+                vec![
+                    "STRING".to_string(),
+                    "BIGINT".to_string(),
+                    "STRING".to_string(),
+                ],
             )
         }
-        _ => (vec![], vec![]),
+        _ => (vec![], vec![], vec![]),
     };
     let truncated = match row_limit {
         Some(limit) if rows.len() > limit => {
@@ -577,7 +602,7 @@ fn query_result_to_response(
     };
 
     QueryResponse::success(
-        QueryData::new(columns, rows),
+        QueryData::new(columns, rows).with_column_types(column_types),
         QueryMetadata {
             execution_time_ms,
             rows_scanned: result.metadata.rows_scanned,

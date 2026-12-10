@@ -14,6 +14,7 @@ use crate::output::formatter::OutputFormatter;
 use crate::session::SessionManager;
 use crate::transaction::TransactionManager;
 use crate::utils::error::{CliError, Result};
+use linkrs_client::http_client::HttpClient;
 
 pub mod meta;
 
@@ -25,6 +26,7 @@ pub struct CommandExecutor {
     script_ctx: ScriptExecutionContext,
     force_mode: bool,
     single_transaction: bool,
+    quiet: bool,
     transaction_active: bool,
     tx_manager: TransactionManager,
     active_cursor: Option<u64>,
@@ -53,6 +55,7 @@ impl CommandExecutor {
             script_ctx: ScriptExecutionContext::new(),
             force_mode: false,
             single_transaction: false,
+            quiet: false,
             transaction_active: false,
             tx_manager: TransactionManager::new(),
             active_cursor: None,
@@ -68,10 +71,16 @@ impl CommandExecutor {
             script_ctx: ScriptExecutionContext::new(),
             force_mode: force,
             single_transaction,
+            quiet: false,
             transaction_active: false,
             tx_manager: TransactionManager::new(),
             active_cursor: None,
         }
+    }
+
+    /// Quiet mode suppresses the long-query liveness notice on stderr.
+    pub fn set_quiet(&mut self, quiet: bool) {
+        self.quiet = quiet;
     }
 
     /// Route all subsequent `write_output` calls to a file. The `--output/-o`
@@ -223,7 +232,7 @@ impl CommandExecutor {
 
         let mut timer = QueryTimer::new();
 
-        let result = session_mgr.execute_query(query).await?;
+        let result = self.execute_cancellable(session_mgr, query).await?;
         timer.record_phase("execution");
 
         self.tx_manager.record_query();
@@ -236,6 +245,66 @@ impl CommandExecutor {
         }
 
         Ok(true)
+    }
+
+    /// Run one query with interrupt support and liveness feedback. Remote
+    /// execution waits on both the server response and the interrupt signal;
+    /// embedded execution runs directly since no remote cancel exists.
+    async fn execute_cancellable(
+        &mut self,
+        session_mgr: &mut SessionManager,
+        query: &str,
+    ) -> Result<crate::client::QueryResult> {
+        if session_mgr.is_embedded() {
+            return session_mgr.execute_query(query).await;
+        }
+        let client = session_mgr.client().clone();
+        let session_id = session_mgr.session().map(|s| s.session_id);
+        let liveness = if !self.quiet && !self.formatter.agent_mode() {
+            Some(tokio::spawn(async move {
+                let mut elapsed = 2u64;
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                    eprintln!("... still running ({}s elapsed)", elapsed);
+                    elapsed += 2;
+                }
+            }))
+        } else {
+            None
+        };
+        let outcome = tokio::select! {
+            result = session_mgr.execute_query(query) => result,
+            _ = tokio::signal::ctrl_c() => {
+                let killed = Self::cancel_running_queries(&client, session_id).await;
+                if killed > 0 {
+                    eprintln!("(interrupted; {} running queries killed)", killed);
+                }
+                Err(CliError::cancelled())
+            }
+        };
+        if let Some(handle) = liveness {
+            handle.abort();
+        }
+        outcome
+    }
+
+    /// Best-effort termination of this session's running queries.
+    /// Query id selection lives in `select_query_ids` for testability.
+    async fn cancel_running_queries(client: &HttpClient, session_id: Option<i64>) -> usize {
+        let Some(session_id) = session_id else {
+            return 0;
+        };
+        let payload = match client.list_queries().await {
+            Ok(payload) => payload,
+            Err(_) => return 0,
+        };
+        let mut killed = 0;
+        for query_id in select_query_ids(&payload, session_id) {
+            if client.kill_query(session_id, query_id).await.is_ok() {
+                killed += 1;
+            }
+        }
+        killed
     }
 
     async fn execute_use_space(
@@ -837,5 +906,46 @@ impl CommandExecutor {
             println!("{}", content);
         }
         Ok(())
+    }
+}
+
+/// Pick the running query ids of one session out of a `SHOW QUERIES`
+/// payload. Rows missing either id are ignored.
+fn select_query_ids(payload: &serde_json::Value, session_id: i64) -> Vec<i64> {
+    payload
+        .get("data")
+        .and_then(|data| data.get("rows"))
+        .and_then(|rows| rows.as_array())
+        .map(|rows| {
+            rows.iter()
+                .filter_map(|row| {
+                    let sid = row.get("session_id")?.as_i64()?;
+                    let qid = row.get("query_id")?.as_i64()?;
+                    (sid == session_id).then_some(qid)
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn select_query_ids_filters_own_session() {
+        let payload = serde_json::json!({
+            "data": {
+                "rows": [
+                    {"session_id": 7, "query_id": 11},
+                    {"session_id": 8, "query_id": 12},
+                    {"session_id": 7, "query_id": 13},
+                    {"no_ids": true}
+                ]
+            }
+        });
+        assert_eq!(select_query_ids(&payload, 7), vec![11, 13]);
+        assert_eq!(select_query_ids(&payload, 8), vec![12]);
+        assert!(select_query_ids(&payload, 9).is_empty());
     }
 }
