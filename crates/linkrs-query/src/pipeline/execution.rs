@@ -439,9 +439,9 @@ impl<S: QueryStorage + 'static> QueryPipelineManager<S> {
             ..ExecutionContext::default()
         };
         context.memory_budget = if request.memory_budget_bytes > 0 {
-            MemoryBudget::new(request.memory_budget_bytes as usize)
+            MemoryBudget::new_tracked(request.memory_budget_bytes as usize)
         } else {
-            MemoryBudget::default_budget()
+            MemoryBudget::default_budget_tracked()
         };
         context.spill_config = request.spill_config.clone().unwrap_or_default();
         context.shared_scheduler = self.shared_scheduler.clone();

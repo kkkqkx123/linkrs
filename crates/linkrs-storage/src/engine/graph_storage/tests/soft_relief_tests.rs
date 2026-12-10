@@ -110,6 +110,64 @@ fn soft_band_relieves_cache_and_admits_without_hard_rejection() {
     );
 }
 
+/// The idle driver is the only relief trigger for read-only growth; it must
+/// shed the same evictable band the write path would.
+#[test]
+fn idle_relief_sheds_soft_pressure_without_write_admission() {
+    let mut storage =
+        GraphStorage::new_with_config(small_soft_budget_config()).expect("small storage");
+    setup_space(&mut storage);
+    setup_person_tag(&mut storage);
+
+    let soft = storage.ctx.resource_snapshot().budget.soft_limit_bytes;
+    let mut rows = 0u32;
+    loop {
+        insert_padded_rows(&mut storage, 1000 + rows as i64, 50);
+        rows += 50;
+        if storage.ctx.used_storage_size() as u64 >= 1100 * 1024 {
+            break;
+        }
+        assert!(
+            rows < 3000,
+            "table bytes did not reach the soft band after {rows} rows"
+        );
+    }
+    for id in 1000..1000 + rows as i64 {
+        let _ = storage
+            .get_vertex(
+                "test_space",
+                "Person",
+                &VertexId::try_from_int64(id).expect("test vertex id"),
+            )
+            .unwrap();
+    }
+
+    let pressured = storage.ctx.resource_snapshot();
+    assert!(
+        pressured.soft_limit_exceeded(),
+        "fixture must reach the soft band: total={} soft={}",
+        pressured.total_current_bytes,
+        soft,
+    );
+    let before = pressured.spill_relief_triggers
+        + pressured.cache_relief_triggers
+        + pressured.index_relief_triggers;
+
+    storage.ctx.idle_soft_relief();
+
+    let relieved = storage.ctx.resource_snapshot();
+    assert!(
+        relieved.total_current_bytes < soft,
+        "idle relief must pull usage back below soft: total={} soft={}",
+        relieved.total_current_bytes,
+        soft,
+    );
+    let after = relieved.spill_relief_triggers
+        + relieved.cache_relief_triggers
+        + relieved.index_relief_triggers;
+    assert!(after > before, "idle relief must record a relief pass");
+}
+
 fn small_soft_budget_config() -> PropertyGraphConfig {
     let mut config = PropertyGraphConfig::test();
     config.resources.max_memory_bytes = 2 * 1024 * 1024;
