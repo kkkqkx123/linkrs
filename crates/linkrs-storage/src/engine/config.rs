@@ -129,6 +129,11 @@ pub struct ResourceConfig {
     /// bound the walk to structural-change granularity. Only the Data
     /// category is cached; every other category stays fresh per snapshot.
     pub memory_window_cache_statements: u64,
+    /// Minimum interval between two soft-limit relief passes triggered
+    /// from the write path. Soft relief walks every table to refresh
+    /// totals, so without a cooldown sustained soft pressure would pay
+    /// that walk on every admission check. Zero disables the throttle.
+    pub soft_relief_min_interval: Duration,
 }
 
 impl Default for ResourceConfig {
@@ -159,6 +164,7 @@ impl Default for ResourceConfig {
             write_admission_check_interval: 8,
             write_admission_large_statement_entities: 10_000,
             memory_window_cache_statements: 0,
+            soft_relief_min_interval: Duration::from_secs(2),
         }
     }
 }

@@ -9,6 +9,7 @@ mod layout_version_tests;
 mod ordered_existence_tests;
 mod schema_tests;
 mod serial_tests;
+mod soft_relief_tests;
 mod staged_txn_tests;
 mod string_id_tests;
 mod vertex_tests;

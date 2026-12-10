@@ -266,6 +266,57 @@ impl GraphStorageContext {
         current
     }
 
+    /// Proactive relief for the soft band. Runs the evictable-only steps
+    /// (expired trim, index cold-chunk eviction, cache shrink) and stops
+    /// as soon as usage falls back below the soft limit. Compaction and
+    /// write rejection stay on the hard path. Each step reports freed
+    /// bytes under its existing identity, so soft-triggered work never
+    /// aliases hard-triggered work in the snapshot.
+    pub(crate) fn relieve_soft_pressure(&self, snapshot: &ResourceSnapshot) -> ResourceSnapshot {
+        if !snapshot.soft_limit_exceeded() {
+            return *snapshot;
+        }
+        let mut current = *snapshot;
+        current = self.relief_step_expired_trim(current);
+        if !current.soft_limit_exceeded() {
+            return current;
+        }
+        current = self.relief_step_index_evict(current);
+        if !current.soft_limit_exceeded() {
+            return current;
+        }
+        current = self.relief_step_cache_shrink(current);
+        current
+    }
+
+    /// Throttled entry to soft relief for the write path. Sustained soft
+    /// pressure must not pay a full table walk on every admission check,
+    /// so passes are spaced by `soft_relief_min_interval`; a skipped pass
+    /// returns the input snapshot unchanged. Zero interval disables the
+    /// throttle.
+    fn relieve_soft_pressure_throttled(&self, snapshot: &ResourceSnapshot) -> ResourceSnapshot {
+        if !snapshot.soft_limit_exceeded() || snapshot.hard_limit_exceeded() {
+            return *snapshot;
+        }
+        let interval_ms = self
+            .persistent
+            .config
+            .resources
+            .soft_relief_min_interval
+            .as_millis()
+            .min(u128::from(u64::MAX)) as u64;
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_millis().min(u128::from(u64::MAX)) as u64)
+            .unwrap_or(0);
+        let last_ms = self.soft_relief_last_ms.load(Ordering::Relaxed);
+        if now_ms.saturating_sub(last_ms) < interval_ms {
+            return *snapshot;
+        }
+        self.soft_relief_last_ms.store(now_ms, Ordering::Relaxed);
+        self.relieve_soft_pressure(snapshot)
+    }
+
     fn relief_step_expired_trim(&self, before: ResourceSnapshot) -> ResourceSnapshot {
         self.persistent.cache_manager.prune_expired_cache();
         let _ = self.persistent.cache_manager.refresh_memory_usage();
@@ -486,10 +537,12 @@ impl GraphStorageContext {
             ));
         }
         if snapshot.soft_limit_exceeded() {
+            let relieved = self.relieve_soft_pressure_throttled(&snapshot);
             log::debug!(
-                "Storage memory is above the soft limit: {} / {} bytes",
+                "Storage memory is above the soft limit: {} / {} bytes (relieved to {} bytes)",
                 snapshot.total_current_bytes,
-                snapshot.budget.max_memory_bytes
+                snapshot.budget.max_memory_bytes,
+                relieved.total_current_bytes,
             );
         }
         // Version-chain memory diagnostic and long-transaction backpressure.
@@ -685,6 +738,116 @@ mod tests {
             ctx.memory_window_remaining.load(Ordering::Relaxed),
             4,
             "giant check must re-arm the window, not consume it"
+        );
+    }
+
+    fn soft_relief_snapshot(
+        total_current_bytes: u64,
+    ) -> crate::engine::resource_budget::ResourceSnapshot {
+        use crate::engine::resource_budget::{MemoryBudget, ResourceSnapshot};
+        use linkrs_core::types::Timestamp;
+        ResourceSnapshot {
+            budget: MemoryBudget::new(100, 20, 0.8, 0.95).expect("valid budget"),
+            categories: Default::default(),
+            total_current_bytes,
+            total_peak_bytes: total_current_bytes,
+            soft_limit_events: 0,
+            hard_limit_rejections: 0,
+            active_snapshots: 0,
+            oldest_snapshot_ts: Timestamp::MAX,
+            tombstone_count: 0,
+            tombstone_memory_bytes: 0,
+            vertex_shard_count: 0,
+            pressure_level: Default::default(),
+            spill_relief_bytes: 0,
+            spill_relief_triggers: 0,
+            index_relief_bytes: 0,
+            index_relief_triggers: 0,
+            cache_relief_bytes: 0,
+            cache_relief_triggers: 0,
+            compaction_relief_bytes: 0,
+            compaction_relief_triggers: 0,
+        }
+    }
+
+    #[test]
+    fn soft_relief_below_soft_returns_input_unchanged() {
+        let ctx =
+            GraphStorageContext::new_with_config(PropertyGraphConfig::test()).expect("storage context");
+        let calm = soft_relief_snapshot(10);
+        let relieved = ctx.relieve_soft_pressure(&calm);
+        assert_eq!(relieved.total_current_bytes, 10);
+        assert_eq!(relieved.spill_relief_triggers, 0);
+        assert_eq!(relieved.index_relief_triggers, 0);
+        assert_eq!(relieved.cache_relief_triggers, 0);
+    }
+
+    #[test]
+    fn soft_relief_releases_nothing_evictable_on_empty_storage() {
+        let ctx =
+            GraphStorageContext::new_with_config(PropertyGraphConfig::test()).expect("storage context");
+        // 85 sits between soft (80) and hard (95); empty storage holds
+        // nothing evictable, so the pass can only refresh totals downward.
+        let pressured = soft_relief_snapshot(85);
+        let relieved = ctx.relieve_soft_pressure(&pressured);
+        assert!(
+            relieved.total_current_bytes < 80,
+            "empty storage must refresh below the soft limit, got {}",
+            relieved.total_current_bytes
+        );
+    }
+
+    #[test]
+    fn soft_relief_throttle_skips_back_to_back_passes() {
+        use std::time::Duration;
+        let mut config = PropertyGraphConfig::test();
+        config.resources.soft_relief_min_interval = Duration::from_secs(3600);
+        let ctx =
+            GraphStorageContext::new_with_config(config).expect("storage context");
+        let pressured = soft_relief_snapshot(85);
+        let first = ctx.relieve_soft_pressure_throttled(&pressured);
+        assert!(
+            first.total_current_bytes < 80,
+            "first pass must run and refresh below soft, got {}",
+            first.total_current_bytes
+        );
+        let second = ctx.relieve_soft_pressure_throttled(&pressured);
+        assert_eq!(
+            second.total_current_bytes, 85,
+            "throttled pass must return the input unchanged"
+        );
+    }
+
+    #[test]
+    fn soft_relief_zero_interval_disables_throttle() {
+        use std::time::Duration;
+        let mut config = PropertyGraphConfig::test();
+        config.resources.soft_relief_min_interval = Duration::ZERO;
+        let ctx =
+            GraphStorageContext::new_with_config(config).expect("storage context");
+        let pressured = soft_relief_snapshot(85);
+        for _ in 0..2 {
+            let relieved = ctx.relieve_soft_pressure_throttled(&pressured);
+            assert!(
+                relieved.total_current_bytes < 80,
+                "unthrottled pass must run, got {}",
+                relieved.total_current_bytes
+            );
+        }
+    }
+
+    #[test]
+    fn soft_relief_throttle_leaves_hard_pressure_to_the_hard_path() {
+        use std::time::Duration;
+        let mut config = PropertyGraphConfig::test();
+        config.resources.soft_relief_min_interval = Duration::ZERO;
+        let ctx =
+            GraphStorageContext::new_with_config(config).expect("storage context");
+        let critical = soft_relief_snapshot(96);
+        let passed = ctx.relieve_soft_pressure_throttled(&critical);
+        assert_eq!(
+            passed.total_current_bytes, 96,
+            "hard pressure must pass through to the hard path untouched"
         );
     }
 }

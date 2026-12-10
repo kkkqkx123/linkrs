@@ -389,6 +389,10 @@ pub struct GraphStorageContext {
     /// maintenance progress plus the bulk flag. A mismatch forces a fresh
     /// walk even when the statement window has not expired.
     memory_window_struct: Arc<AtomicU64>,
+    /// Last soft-limit relief pass in millis since the Unix epoch, for the
+    /// `soft_relief_min_interval` throttle. Shared across context clones;
+    /// races only cause an extra relief pass, never a wrong limit.
+    soft_relief_last_ms: Arc<AtomicU64>,
 }
 
 // ──────────────────────────────────────────────────────────────────────────────
@@ -440,6 +444,7 @@ impl GraphStorageContext {
             memory_window_bytes: Arc::new(AtomicU64::new(0)),
             memory_window_remaining: Arc::new(AtomicU64::new(0)),
             memory_window_struct: Arc::new(AtomicU64::new(0)),
+            soft_relief_last_ms: Arc::new(AtomicU64::new(0)),
         }
         .with_default_index_gc()
         .with_default_background_freeze()
