@@ -1,5 +1,6 @@
 use compograph_graph::GraphStore;
-use compograph_layout::{CircleLayout, CircleOptions, LayoutDriver};
+use compograph_host_gpui::{GraphHub, LayoutDriver};
+use compograph_layout::{CircleLayout, CircleOptions};
 use compograph_types::Point2;
 use gpui_kit::assets::IconName;
 use gpui_kit::base::dock::PanelEvent;
@@ -60,14 +61,16 @@ impl GraphPanel {
                 .placeholder(t("graph.searchPlaceholder", crate::i18n::locale(cx)))
         });
         let store = cx.new(|_| GraphStore::new());
+        let hub = cx.new(|_| GraphHub);
         let layout = cx.new(|cx| {
             LayoutDriver::new(
                 cx,
                 &store,
+                &hub,
                 Box::new(CircleLayout::with_options(CircleOptions::default())),
             )
         });
-        let model = GraphModel::new(store, layout, cx);
+        let model = GraphModel::new(store, hub, layout, cx);
         let state = AppState::global(cx);
         let last_drop_generation = state.read(cx).graph_generation;
         cx.observe(&state, |this, _, cx| this.consume_graph_drop(cx))
@@ -341,6 +344,8 @@ impl GraphPanel {
         self.model
             .set_viewport(f32::from(size.width), f32::from(size.height));
         let plans = self.model.plans(cx);
+        let tokens = crate::components::graph_tokens(cx);
+        let canvas = render_canvas_frame(plans, self.model.images(), &tokens);
 
         div()
             .id("graph-canvas")
@@ -352,7 +357,7 @@ impl GraphPanel {
             .border_1()
             .border_color(cx.theme().border)
             .bg(cx.theme().muted.opacity(0.12))
-            .child(render_canvas_frame(plans))
+            .child(canvas)
             .child(
                 div()
                     .absolute()

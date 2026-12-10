@@ -136,6 +136,7 @@ pub(crate) fn open_main_window(cx: &mut App) {
             size: size(px(geometry.width as f32), px(geometry.height as f32)),
         })),
         None => Some(WindowBounds::centered(
+            None,
             size(px(DEFAULT_WINDOW_SIZE.0), px(DEFAULT_WINDOW_SIZE.1)),
             cx,
         )),

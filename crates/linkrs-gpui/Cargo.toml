@@ -18,9 +18,11 @@ publish = false
 #    edition 2024, lints table). Mirroring those entries into the root
 #    workspace is rejected by design (key/version conflicts, see
 #    docs/plan/gpui_client_implementation_plan.md section 1.1).
-# 2. `links` conflict: gpui-component pins tree-sitter 0.26 while
-#    linkrs-grammar pins tree-sitter 0.27, and both declare
-#    `links = "tree-sitter"`, so no single lockfile can contain both.
+# 2. `links` conflict: gpui-component and linkrs-grammar both declare
+#    `links = "tree-sitter"`; they must resolve to one version. Since the
+#    vendored gpui-kit pinned tree-sitter 0.27, the root workspace follows
+#    suit, but a single-workspace setup still cannot satisfy the inheritance
+#    conflict above.
 # From here `../gpui-kit` is outside this workspace directory, so gpui-kit
 # keeps resolving against its own workspace root, while `../linkrs-client`
 # and `../linkrs-wire` keep resolving against the linkrs root. All sources
@@ -29,6 +31,13 @@ publish = false
 # (or plain `cargo build` inside this directory). The `crates/gpui-kit`
 # submodule must be initialized first:
 # `git submodule update --init crates/gpui-kit`.
+
+[patch.crates-io]
+# compograph-host-gpui declares gpui-component from crates.io. Patch it and its
+# icon-asset satellite to the vendored gpui-kit checkout so both the client and
+# the host adapter link one copy of `links = "gpui-kit-default-icons"`.
+gpui-component = { path = "../gpui-kit/crates/component" }
+gpui-kit-assets = { path = "../gpui-kit/crates/assets" }
 
 [workspace.package]
 version = "0.1.0"
@@ -52,9 +61,9 @@ keyring = { version = "3", features = ["sync-secret-service", "apple-native", "w
 # `tree-sitter-sql` adds tree-sitter-based SQL highlighting (folding,
 # syntax-aware editing) on top of the lighter syntect fallback used by
 # `.language("sql")` on the query editor.
-gpui-kit = { path = "../gpui-kit/crates/kit", default-features = false, features = ["component", "assets", "syntect", "tree-sitter-sql"] }
+gpui-kit = { path = "../gpui-kit/crates/kit", default-features = false, features = ["gpui-pre", "x11", "web-threads", "component", "assets", "syntect", "tree-sitter-sql"] }
 # Native graph rendering (compograph). These crates share the gpui-pre
-# =0.3.10 pin with gpui-kit (see the compograph workspace Cargo.toml);
+# =0.3.15 pin with gpui-kit (see the compograph workspace Cargo.toml);
 # both workspaces resolve one GPUI API baseline, so views and canvases
 # share entity and element types. The compograph submodule must be
 # initialized (`git submodule update --init --recursive crates/gpui-kit`).
@@ -64,12 +73,16 @@ compograph-render = { path = "../gpui-kit/crates/compograph/crates/cg-render" }
 compograph-interact = { path = "../gpui-kit/crates/compograph/crates/cg-interact" }
 compograph-types = { path = "../gpui-kit/crates/compograph/crates/cg-types" }
 compograph-geometry = { path = "../gpui-kit/crates/compograph/crates/cg-geometry" }
+# Reactive host adapter for the framework-agnostic kernel: LayoutDriver,
+# GraphHub, subscribe_repaint and the graph_view canvas entry point live here.
+compograph-host-gpui = { path = "../gpui-kit/crates/compograph/crates/host-gpui" }
 linkrs-client = { path = "../linkrs-client" }
 linkrs-wire = { path = "../linkrs-wire" }
-# System tray / menu-bar icon. Pinned to the same gpui-pre snapshot the client
-# builds against (see the tray crate manifest), so tray actions dispatch
+# System tray / menu-bar icon. The satellite was split into a core/host pair;
+# the GPUI adapter now lives under crates/host-gpui. It is pinned to the same
+# gpui-pre snapshot the client builds against, so tray actions dispatch
 # through the exact `gpui::App` the views use.
-gpui-tray = { path = "../gpui-kit/crates/tray", default-features = false, features = ["gpui-kit"] }
+gpui-tray = { package = "tray-host-gpui", path = "../gpui-kit/crates/tray/crates/host-gpui", default-features = false, features = ["gpui-kit"] }
 # Tree-sitter grammar for the Linkrs dialect. Its runtime unifies with the
 # one gpui-kit links (see the root workspace pin), so highlighting and
 # completion share the exact grammar the backend parses with.

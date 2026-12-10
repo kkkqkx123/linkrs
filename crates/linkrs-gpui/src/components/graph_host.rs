@@ -2,19 +2,21 @@ use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeSet, HashMap};
 use std::hash::{Hash, Hasher};
 
-use compograph_graph::{GraphStore, GraphView, NodeIndex};
+use compograph_graph::{GraphView, NodeIndex};
+use compograph_host_gpui::theme::from_kit;
+use compograph_host_gpui::{subscribe_repaint, update_graph, GraphHub, LayoutDriver};
 use compograph_interact::{
     apply_point_select, can_begin_drag, drag_position, press_hit_shaped, should_clear_on_blank,
     wheel_zoom_factor, DragState, InteractLocks, SelectMode, SelectionState,
 };
-use compograph_layout::{LayoutDriver, LayoutRegistry};
+use compograph_layout::LayoutRegistry;
 use compograph_render::{
-    graph_bounds, graph_view, paint_arrows_for_level, paint_edge_labels_for, paint_edges_for,
-    paint_labels_for, paint_nodes, subscribe_repaint, Camera, DetailLevel, EdgePaintOptions,
-    EdgeStyle, NodeFill, NodeShape, NodeStyle, PaintedArrow, PaintedEdge, PaintedEdgeLabel,
-    PaintedLabel, PaintedNode, SpatialIndex,
+    build_minimap, graph_bounds, paint_arrows_for_level, paint_edge_labels_for, paint_edges_for,
+    paint_labels_for, paint_nodes, Camera, DetailLevel, EdgeDash, EdgePaintOptions, EdgeStyle,
+    GraphTokens, ImageCache, MinimapView, NodeContent, NodeFill, NodeShape, NodeStyle,
+    PaintedArrow, PaintedEdge, PaintedEdgeLabel, PaintedLabel, PaintedNode, SpatialIndex,
 };
-use compograph_types::{Point2, Vec2};
+use compograph_types::{Point2, Rect, Vec2};
 use gpui_kit::{App, AppContext as _, Context, Entity, IntoElement, Subscription};
 
 use crate::services::graph_service::{GraphEdge, GraphNode};
@@ -59,6 +61,9 @@ const FIT_PADDING: f32 = 32.0;
 /// Label sizes in logical pixels, matching the compograph desktop defaults.
 const NODE_LABEL_SIZE: f32 = 12.0;
 const EDGE_LABEL_SIZE: f32 = 11.0;
+/// Overview map footprint and inset from the viewport edge, in logical pixels.
+const MINIMAP_SIZE: f32 = 140.0;
+const MINIMAP_MARGIN: f32 = 12.0;
 
 /// Layout algorithms offered by the graph toolbar. Names match the
 /// compograph registry identifiers.
@@ -78,6 +83,24 @@ pub struct CanvasPlans {
     pub arrows: Vec<PaintedArrow>,
     pub labels: Vec<PaintedLabel>,
     pub edge_labels: Vec<PaintedEdgeLabel>,
+    pub minimap: Option<MinimapView>,
+    pub subtitles: HashMap<NodeIndex, String>,
+}
+
+/// Dash pattern for an edge derived from its provenance marker. Unknown or
+/// untyped edges stay solid, so existing graphs keep their solid appearance.
+fn edge_dash_for(edge_type: Option<&String>) -> Option<EdgeDash> {
+    let Some(label) = edge_type else {
+        return None;
+    };
+    let lowered = label.to_ascii_lowercase();
+    if lowered.contains("infer") {
+        Some(EdgeDash::new(6.0, 4.0))
+    } else if lowered.contains("external") || lowered.contains("import") {
+        Some(EdgeDash::new(2.0, 3.0))
+    } else {
+        None
+    }
 }
 
 /// Compograph-backed graph session for the graph view.
@@ -87,11 +110,13 @@ pub struct CanvasPlans {
 /// `selected` vid mirrors the compograph selection for the property panel,
 /// so the view layer never touches compograph identifiers.
 pub struct GraphModel {
-    store: Entity<GraphStore>,
+    store: Entity<compograph_graph::GraphStore>,
+    hub: Entity<GraphHub>,
     layout: Entity<LayoutDriver>,
     layout_name: &'static str,
     camera: Camera,
     viewport: Vec2,
+    images: ImageCache,
     spatial: SpatialIndex,
     positions_seen: u64,
     drag: DragState,
@@ -111,17 +136,20 @@ pub struct GraphModel {
 
 impl GraphModel {
     pub fn new<V: 'static>(
-        store: Entity<GraphStore>,
+        store: Entity<compograph_graph::GraphStore>,
+        hub: Entity<GraphHub>,
         layout: Entity<LayoutDriver>,
         cx: &mut Context<V>,
     ) -> Self {
-        let repaint = subscribe_repaint(cx, &store);
+        let repaint = subscribe_repaint(cx, &hub, &store);
         Self {
             store,
+            hub,
             layout,
             layout_name: "force",
             camera: Camera::new(Point2::ZERO, 1.0),
             viewport: Vec2::new(800.0, 600.0),
+            images: ImageCache::new(),
             spatial: SpatialIndex::with_adaptive_cell(compograph_render::NODE_SIDE),
             positions_seen: u64::MAX,
             drag: DragState::default(),
@@ -160,6 +188,11 @@ impl GraphModel {
         self.edge_count
     }
 
+    /// Node image cache shared across frames for texture reuse.
+    pub fn images(&self) -> &ImageCache {
+        &self.images
+    }
+
     /// Replace the graph with the expanded neighborhood, re-run the layout
     /// synchronously and fit the camera. Small explorations lay out
     /// instantly; no background refinement is armed.
@@ -178,11 +211,12 @@ impl GraphModel {
         self.selection.clear();
         self.selected = None;
 
-        self.store.update(cx, |store, cx| {
-            store.clear(cx);
+        let hub = self.hub.clone();
+        update_graph(&self.store, &hub, cx, |store| {
+            store.clear();
             for node in nodes {
                 let label = display_label(node);
-                let index = store.add_node(cx, label.clone());
+                let index = store.add_node(label.clone());
                 self.index_of.insert(node.vid.clone(), index);
                 self.labels.insert(index, label);
                 if !node.properties.is_null() {
@@ -197,7 +231,7 @@ impl GraphModel {
                 if let (Some(source), Some(target)) =
                     (self.index_of.get(&edge.src), self.index_of.get(&edge.dst))
                 {
-                    store.add_edge(cx, *source, *target, 1.0);
+                    store.add_edge(*source, *target, 1.0);
                     let key = (source.index(), target.index());
                     self.edge_labels
                         .entry(key)
@@ -211,7 +245,8 @@ impl GraphModel {
             .or_else(|| LayoutRegistry::engine_for("force"))
             .expect("compograph ships a force layout");
         let store = self.store.clone();
-        self.layout = cx.new(|cx| LayoutDriver::new(cx, &store, engine));
+        let hub = self.hub.clone();
+        self.layout = cx.new(|cx| LayoutDriver::new(cx, &store, &hub, engine));
 
         let view: &dyn GraphView = self.store.read(cx);
         self.node_count = view.node_count();
@@ -506,14 +541,14 @@ impl GraphModel {
             self.viewport,
             EdgePaintOptions::default(),
             |source, target| {
-                let tint = self
-                    .edge_labels
-                    .get(&(source.index(), target.index()))
+                let label = self.edge_labels.get(&(source.index(), target.index()));
+                let tint = label
                     .and_then(|label| self.edge_type_index(label))
                     .map(|ix| edge_color_for(Some(ix)))
                     .unwrap_or_else(|| edge_color_for(None));
                 EdgeStyle {
                     tint,
+                    dash: edge_dash_for(label),
                     ..EdgeStyle::default()
                 }
             },
@@ -533,12 +568,42 @@ impl GraphModel {
             |source, target| edge_labels.get(&(source.index(), target.index())).cloned(),
             |_, _| EDGE_LABEL_SIZE,
         );
+
+        // Overview map anchored to the bottom-right of the viewport, built
+        // from the same positions and camera so it tracks zoom and layout.
+        let minimap_rect = Rect::new(
+            Point2::new(
+                (self.viewport.x - MINIMAP_SIZE - MINIMAP_MARGIN).max(MINIMAP_MARGIN),
+                (self.viewport.y - MINIMAP_SIZE - MINIMAP_MARGIN).max(MINIMAP_MARGIN),
+            ),
+            Vec2::new(MINIMAP_SIZE, MINIMAP_SIZE),
+        );
+        let minimap = build_minimap(
+            positions,
+            &self.camera,
+            self.viewport,
+            minimap_rect,
+            compograph_render::NODE_SIDE,
+            FIT_PADDING,
+        );
+
+        let subtitles = self
+            .labels
+            .iter()
+            .filter_map(|(node, label)| {
+                let (_, tag) = label.split_once(" · ")?;
+                (!tag.is_empty()).then(|| (*node, tag.to_string()))
+            })
+            .collect();
+
         CanvasPlans {
             nodes,
             edges,
             arrows,
             labels: painted_labels,
             edge_labels: painted_edge_labels,
+            minimap: Some(minimap),
+            subtitles,
         }
     }
 
@@ -558,9 +623,33 @@ fn display_label(node: &GraphNode) -> String {
     }
 }
 
+/// Graph colour tokens derived from the active gpui-kit theme.
+///
+/// Kept behind this helper so views do not need to reach into the component
+/// theme module; the canvas follows the application's light/dark mode.
+pub fn graph_tokens(cx: &App) -> GraphTokens {
+    from_kit(gpui_kit::component::theme::Theme::global(cx))
+}
+
 /// Builds the native compograph canvas element from one frame of plans.
-pub fn render_canvas_frame(plans: CanvasPlans) -> impl IntoElement {
-    graph_view(
+///
+/// Theme tokens come from the active gpui-kit theme so the graph follows the
+/// application's light/dark mode; the node-content callback exposes each
+/// vertex tag as a subtitle beneath its label.
+pub fn render_canvas_frame<'a>(
+    plans: CanvasPlans,
+    images: &'a ImageCache,
+    tokens: &'a GraphTokens,
+) -> impl IntoElement + use<'a> {
+    let subtitles = plans.subtitles.clone();
+    let content_of = move |node: NodeIndex| {
+        let content = subtitles.get(&node)?;
+        Some(NodeContent {
+            subtitle: Some(content.clone()),
+            ..NodeContent::default()
+        })
+    };
+    compograph_host_gpui::graph_view(
         Vec::new(),
         plans.nodes,
         plans.edges,
@@ -568,5 +657,9 @@ pub fn render_canvas_frame(plans: CanvasPlans) -> impl IntoElement {
         plans.labels,
         plans.edge_labels,
         None,
+        images,
+        tokens,
+        content_of,
+        plans.minimap,
     )
 }

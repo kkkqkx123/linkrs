@@ -149,7 +149,7 @@ pub fn tokens(source: &str) -> Vec<Token> {
     let mut cursor = QueryCursor::new();
     let mut matches = cursor.matches(&query, outcome.tree.root_node(), source.as_bytes());
     while let Some(m) = matches.next() {
-        for capture in m.captures {
+        for capture in m.captures() {
             let node = capture.node;
             let class: &'static str = match capture_names
                 .get(capture.index as usize)

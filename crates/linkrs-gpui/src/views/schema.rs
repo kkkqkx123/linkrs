@@ -1,5 +1,6 @@
 use compograph_graph::GraphStore;
-use compograph_layout::{CircleLayout, CircleOptions, LayoutDriver};
+use compograph_host_gpui::{GraphHub, LayoutDriver};
+use compograph_layout::{CircleLayout, CircleOptions};
 use compograph_types::Point2;
 use gpui_kit::assets::IconName;
 use gpui_kit::base::dock::PanelEvent;
@@ -145,14 +146,16 @@ impl SchemaPanel {
                 .placeholder(crate::i18n::t("schema.erSearchPlaceholder", locale))
         });
         let store = cx.new(|_| GraphStore::new());
+        let hub = cx.new(|_| GraphHub);
         let layout = cx.new(|cx| {
             LayoutDriver::new(
                 cx,
                 &store,
+                &hub,
                 Box::new(CircleLayout::with_options(CircleOptions::default())),
             )
         });
-        let er_model = GraphModel::new(store, layout, cx);
+        let er_model = GraphModel::new(store, hub, layout, cx);
         let ver_space = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder(crate::i18n::t("schema.versionSpacePlaceholder", locale))
@@ -447,8 +450,7 @@ impl SchemaPanel {
                     this.message = None;
                 }
                 Err(error) => {
-                    this.message =
-                        Some(schema_message(&error, crate::i18n::locale(cx)).into());
+                    this.message = Some(schema_message(&error, crate::i18n::locale(cx)).into());
                 }
             })
             .ok();
@@ -498,12 +500,8 @@ impl SchemaPanel {
                 match outcome {
                     Ok(()) => {
                         this.message = Some(
-                            crate::i18n::tf(
-                                "common.finished",
-                                crate::i18n::locale(cx),
-                                label,
-                            )
-                            .into(),
+                            crate::i18n::tf("common.finished", crate::i18n::locale(cx), label)
+                                .into(),
                         );
                         this.refresh(cx);
                     }
@@ -511,8 +509,7 @@ impl SchemaPanel {
                         if connection_service::is_session_expired(&error) {
                             connection_service::invalidate_session(cx);
                         }
-                        this.message =
-                            Some(schema_message(&error, crate::i18n::locale(cx)).into());
+                        this.message = Some(schema_message(&error, crate::i18n::locale(cx)).into());
                     }
                 }
                 cx.notify();
@@ -811,8 +808,7 @@ impl SchemaPanel {
                         if connection_service::is_session_expired(&error) {
                             connection_service::invalidate_session(cx);
                         }
-                        this.message =
-                            Some(schema_message(&error, crate::i18n::locale(cx)).into());
+                        this.message = Some(schema_message(&error, crate::i18n::locale(cx)).into());
                     }
                 }
                 cx.notify();
@@ -1076,14 +1072,17 @@ impl SchemaPanel {
                             })),
                     ),
             )
-            .when_some(self.selected_label(crate::i18n::locale(cx)), |section, label| {
-                section.child(
-                    div()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(SharedString::from(format!("Selected: {label}"))),
-                )
-            })
+            .when_some(
+                self.selected_label(crate::i18n::locale(cx)),
+                |section, label| {
+                    section.child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(SharedString::from(format!("Selected: {label}"))),
+                    )
+                },
+            )
     }
 
     fn render_alter_section(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1580,9 +1579,7 @@ fn unfold_error(error: &ClientError) -> (Option<String>, Vec<TreeItem>) {
 /// Short, user-facing sentence for schema fetch failures.
 fn schema_message(error: &ClientError, locale: crate::settings::Locale) -> String {
     match error {
-        ClientError::NotConnected => {
-            crate::i18n::t("schema.connectToBrowse", locale).to_string()
-        }
+        ClientError::NotConnected => crate::i18n::t("schema.connectToBrowse", locale).to_string(),
         ClientError::NoSpaceSelected => {
             crate::i18n::t("schema.selectSpaceFirst", locale).to_string()
         }
@@ -1680,9 +1677,7 @@ impl SchemaPanel {
             empty_state(
                 IconName::Network,
                 crate::i18n::t("schema.emptyTitle", crate::i18n::locale(cx)),
-                Some(
-                    crate::i18n::t("schema.emptyHint", crate::i18n::locale(cx)).into(),
-                ),
+                Some(crate::i18n::t("schema.emptyHint", crate::i18n::locale(cx)).into()),
                 cx,
             )
         } else {
@@ -1750,6 +1745,8 @@ impl SchemaPanel {
         self.er_model
             .set_viewport(f32::from(size.width), f32::from(size.height));
         let plans = self.er_model.plans(cx);
+        let tokens = crate::components::graph_tokens(cx);
+        let canvas = render_canvas_frame(plans, self.er_model.images(), &tokens);
 
         div()
             .id("schema-er-canvas")
@@ -1761,7 +1758,7 @@ impl SchemaPanel {
             .border_1()
             .border_color(cx.theme().border)
             .bg(cx.theme().muted.opacity(0.12))
-            .child(render_canvas_frame(plans))
+            .child(canvas)
             .child(
                 div()
                     .absolute()
