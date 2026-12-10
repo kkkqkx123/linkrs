@@ -31,6 +31,11 @@ pub struct StatisticsManager {
     /// generation; a committed write bumps the data epoch held by the storage
     /// engine.  Both must match for a cache hit.
     space_versions: Arc<DashMap<String, (u64, u64)>>,
+    /// Counts-only stamp `(schema_version, data_epoch)` for spaces whose
+    /// latest collection covered tag/edge counts alone (no property stats).
+    /// Count-shaped plans consult this stamp so a wide table pays no
+    /// property sampling; detailed plans ignore it and use `space_versions`.
+    space_counts_versions: Arc<DashMap<String, (u64, u64)>>,
     /// Index catalog for cost-based index selection, keyed by
     /// `"{space}.{tag_name}"` → (tag_id, available indexes). Registered
     /// per query from the planning metadata context.
@@ -51,6 +56,7 @@ impl StatisticsManager {
             property_stats: Arc::new(DashMap::new()),
             property_combo_stats: Arc::new(DashMap::new()),
             space_versions: Arc::new(DashMap::new()),
+            space_counts_versions: Arc::new(DashMap::new()),
             index_catalog: Arc::new(DashMap::new()),
             degree_sketches: Arc::new(DashMap::new()),
         }
@@ -69,13 +75,17 @@ impl StatisticsManager {
     /// Mark the statistics for `space` as stale (forces re-collection).
     pub fn mark_space_dirty(&self, space: &str) {
         self.space_versions.remove(space);
+        self.space_counts_versions.remove(space);
     }
 
     /// Invalidate statistics for a space (`None` = all spaces).
     pub fn invalidate_space(&self, space: Option<&str>) {
         match space {
             Some(space) => self.mark_space_dirty(space),
-            None => self.space_versions.clear(),
+            None => {
+                self.space_versions.clear();
+                self.space_counts_versions.clear();
+            }
         }
     }
 
@@ -123,6 +133,24 @@ impl StatisticsManager {
             return;
         }
         self.space_versions
+            .insert(space.to_string(), (schema_version, data_epoch));
+    }
+
+    /// The counts-only `(schema_version, data_epoch)` stamp for `space`, if
+    /// a counts-only collection has covered it.
+    pub fn counts_stamp(&self, space: &str) -> Option<(u64, u64)> {
+        self.space_counts_versions.get(space).map(|v| *v)
+    }
+
+    /// Record the stamp at which `space` was last counts-collected. A full
+    /// collection also refreshes this stamp since counts are a subset of it.
+    /// Zero versions are never cached, mirroring [`Self::set_space_stamp`].
+    pub fn set_counts_stamp(&self, space: &str, schema_version: u64, data_epoch: u64) {
+        if schema_version == 0 || data_epoch == 0 {
+            self.space_counts_versions.remove(space);
+            return;
+        }
+        self.space_counts_versions
             .insert(space.to_string(), (schema_version, data_epoch));
     }
 
@@ -249,6 +277,7 @@ impl StatisticsManager {
         self.property_stats.clear();
         self.property_combo_stats.clear();
         self.space_versions.clear();
+        self.space_counts_versions.clear();
         self.index_catalog.clear();
     }
 
@@ -335,6 +364,7 @@ impl Clone for StatisticsManager {
             property_stats: Arc::clone(&self.property_stats),
             property_combo_stats: Arc::clone(&self.property_combo_stats),
             space_versions: Arc::clone(&self.space_versions),
+            space_counts_versions: Arc::clone(&self.space_counts_versions),
             index_catalog: Arc::clone(&self.index_catalog),
             degree_sketches: Arc::clone(&self.degree_sketches),
         }
@@ -672,5 +702,25 @@ mod tests {
         manager.invalidate_space(None);
         assert_eq!(manager.space_stamp("a"), None);
         assert_eq!(manager.space_stamp("b"), None);
+    }
+
+    #[test]
+    fn test_counts_stamp_lifecycle() {
+        let manager = StatisticsManager::new();
+        assert_eq!(manager.counts_stamp(TEST_SPACE), None);
+
+        manager.set_counts_stamp(TEST_SPACE, 3, 100);
+        assert_eq!(manager.counts_stamp(TEST_SPACE), Some((3, 100)));
+
+        manager.set_counts_stamp(TEST_SPACE, 0, 100);
+        assert_eq!(manager.counts_stamp(TEST_SPACE), None);
+
+        manager.set_counts_stamp(TEST_SPACE, 3, 100);
+        manager.mark_space_dirty(TEST_SPACE);
+        assert_eq!(manager.counts_stamp(TEST_SPACE), None);
+
+        manager.set_counts_stamp("a", 1, 10);
+        manager.invalidate_space(None);
+        assert_eq!(manager.counts_stamp("a"), None);
     }
 }

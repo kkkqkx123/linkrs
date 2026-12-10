@@ -185,11 +185,151 @@ impl StatisticsCollector {
         }
 
         manager.set_space_stamp(space, schema_version, data_epoch);
+        // Counts are a subset of every collection, so a full collection
+        // also satisfies the counts-only stamp.
+        manager.set_counts_stamp(space, schema_version, data_epoch);
         // set_space_stamp drops unknown (zero) versions internally so a
         // zero-version space is always re-collected on the next call.
         Ok(CollectedSummary::collected_with_props(
             tags, edge_types, properties,
         ))
+    }
+
+    /// Counts-only collection for count-shaped plans over wide tables.
+    ///
+    /// Collects per-tag/per-edge counts, table snapshots and per-tag degree
+    /// means for edge-touched tags, skipping the property phase (NDV,
+    /// histograms, combinations), degree sketches and the endpoint census.
+    /// The property phase dominates wide-table collection cost while count
+    /// plans make no NDV-, degree- or census-driven optimization choice, so
+    /// this keeps first-run planning cheap without changing plan quality.
+    /// Sets only the counts stamp; detailed plans still run a full pass.
+    pub fn collect_counts_only(
+        manager: &StatisticsManager,
+        storage: &Arc<RwLock<dyn QueryStorage>>,
+        space: &str,
+        schema_version: u64,
+        data_epoch: u64,
+        sample_limit: usize,
+    ) -> Result<CollectedSummary, String> {
+        let version_known = schema_version != 0 && data_epoch != 0;
+        if version_known && manager.counts_stamp(space) == Some((schema_version, data_epoch)) {
+            return Ok(CollectedSummary::cached());
+        }
+
+        let storage = storage.read();
+        // TEMP-DIAG: counts-only timing; remove together with the phased
+        // diag in `collect_space` after the stats tax is fixed.
+        let cdiag = std::env::var("LINKRS_STATS_PHASES").is_ok();
+        let t_counts = cdiag.then(std::time::Instant::now);
+        let tag_infos = storage
+            .list_tags(space)
+            .map_err(|e| format!("Failed to list tags for space '{}': {}", space, e))?;
+        for tag_info in &tag_infos {
+            manager.register_tag_id(space, tag_info.tag_id as i32, tag_info.tag_name.clone());
+        }
+        let incident_tags = Self::incident_tags(&*storage, space);
+        let tag_has_edges = |tag_name: &str| -> bool {
+            incident_tags
+                .as_ref()
+                .is_none_or(|incident| incident.contains(tag_name))
+        };
+        let mut tags = 0usize;
+        for tag_info in &tag_infos {
+            let vertex_count = storage
+                .count_vertices_by_tag(space, &tag_info.tag_name)
+                .map_err(|e| {
+                    format!(
+                        "Failed to count vertices for tag '{}': {}",
+                        tag_info.tag_name, e
+                    )
+                })?;
+            let tag_sample_limit =
+                Self::capped_sample_limit(sample_limit, tag_info.properties.len());
+            let (avg_out_degree, avg_in_degree) = if tag_has_edges(&tag_info.tag_name) {
+                Self::sample_tag_degrees(
+                    &*storage,
+                    space,
+                    &tag_info.tag_name,
+                    tag_sample_limit,
+                    Self::vertex_tag_offset(
+                        vertex_count as usize,
+                        tag_sample_limit,
+                        data_epoch,
+                        &tag_info.tag_name,
+                    ),
+                )?
+            } else {
+                (0.0, 0.0)
+            };
+            let mut stats = TagStatistics::new(tag_info.tag_name.clone());
+            stats.vertex_count = vertex_count;
+            stats.avg_out_degree = avg_out_degree;
+            stats.avg_in_degree = avg_in_degree;
+            stats.apply_table_snapshot(
+                storage
+                    .vertex_table_stats(space, &tag_info.tag_name)
+                    .as_deref(),
+            );
+            manager.update_tag_stats(space, stats.with_version(space.to_string(), schema_version));
+            tags += 1;
+        }
+        let edge_type_infos = storage
+            .list_edge_types(space)
+            .map_err(|e| format!("Failed to list edge types for space '{}': {}", space, e))?;
+        let mut edge_types = 0usize;
+        for info in &edge_type_infos {
+            let edge_count = storage
+                .count_edges_by_type(space, &info.edge_type_name)
+                .map_err(|e| {
+                    format!(
+                        "Failed to count edges for edge type '{}': {}",
+                        info.edge_type_name, e
+                    )
+                })?;
+            let mut stats = EdgeTypeStatistics::new(info.edge_type_name.clone());
+            stats.edge_count = edge_count;
+            stats.apply_table_snapshot(
+                storage
+                    .edge_table_stats(space, &info.edge_type_name)
+                    .as_deref(),
+            );
+            manager.update_edge_stats(space, stats.with_version(space.to_string(), schema_version));
+            edge_types += 1;
+        }
+        manager.set_counts_stamp(space, schema_version, data_epoch);
+        if cdiag {
+            eprintln!(
+                "STATS-DIAG counts_only={}us tags={} edge_types={}",
+                t_counts.map(|t| t.elapsed().as_micros()).unwrap_or(0),
+                tags,
+                edge_types,
+            );
+        }
+        Ok(CollectedSummary::collected_with_props(tags, edge_types, 0))
+    }
+
+    /// Tags at least one edge type touches. `None` means unknown (listing
+    /// failed or an untyped endpoint may touch any tag): callers keep
+    /// degree sampling on rather than silently dropping join inputs.
+    fn incident_tags(
+        storage: &dyn QueryStorage,
+        space: &str,
+    ) -> Option<std::collections::HashSet<String>> {
+        storage.list_edge_types(space).ok().and_then(|edge_infos| {
+            if edge_infos
+                .iter()
+                .any(|info| info.src_tag_name.is_empty() || info.dst_tag_name.is_empty())
+            {
+                return None;
+            }
+            Some(
+                edge_infos
+                    .iter()
+                    .flat_map(|info| [info.src_tag_name.clone(), info.dst_tag_name.clone()])
+                    .collect(),
+            )
+        })
     }
 
     fn collect_tags(
@@ -210,30 +350,7 @@ impl StatisticsCollector {
         // sampling and sketches, recording only counts and snapshots. A
         // failed edge-type listing leaves the incident set unknown, so
         // sampling stays on rather than silently dropping join inputs.
-        let incident_tags: Option<std::collections::HashSet<String>> = storage
-            .list_edge_types(space)
-            .ok()
-            .and_then(|edge_infos| {
-                // An unnamed endpoint leaves the incident set unknown: an
-                // untyped edge type may touch any tag, so sampling stays on.
-                if edge_infos
-                    .iter()
-                    .any(|info| info.src_tag_name.is_empty() || info.dst_tag_name.is_empty())
-                {
-                    return None;
-                }
-                Some(
-                    edge_infos
-                        .iter()
-                        .flat_map(|info| {
-                            [
-                                info.src_tag_name.clone(),
-                                info.dst_tag_name.clone(),
-                            ]
-                        })
-                        .collect(),
-                )
-            });
+        let incident_tags = Self::incident_tags(storage, space);
         let tag_has_edges = |tag_name: &str| -> bool {
             incident_tags
                 .as_ref()

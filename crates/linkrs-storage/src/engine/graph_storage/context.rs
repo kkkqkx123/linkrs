@@ -385,6 +385,10 @@ pub struct GraphStorageContext {
     /// extra walk, never a wrong limit.
     memory_window_bytes: Arc<AtomicU64>,
     memory_window_remaining: Arc<AtomicU64>,
+    /// Structural generation fenced with the cached reading: background
+    /// maintenance progress plus the bulk flag. A mismatch forces a fresh
+    /// walk even when the statement window has not expired.
+    memory_window_struct: Arc<AtomicU64>,
 }
 
 // ──────────────────────────────────────────────────────────────────────────────
@@ -435,6 +439,7 @@ impl GraphStorageContext {
             admission_check_no: Arc::new(AtomicU64::new(0)),
             memory_window_bytes: Arc::new(AtomicU64::new(0)),
             memory_window_remaining: Arc::new(AtomicU64::new(0)),
+            memory_window_struct: Arc::new(AtomicU64::new(0)),
         }
         .with_default_index_gc()
         .with_default_background_freeze()

@@ -80,11 +80,37 @@ impl GraphStorageContext {
         Self::admission_check_due(call_no, interval)
     }
 
+    /// Structural generation fencing the memory-window cache: background
+    /// maintenance progress (freeze/compaction physically reshapes tables)
+    /// in the high bits, the bulk-load flag in the low bit. Per-statement
+    /// inserts only move the byte count by kilobytes against megabyte
+    /// budgets, so they reuse the cached reading; structural events force
+    /// a fresh walk. Saturated so the shift never wraps. Reads the progress
+    /// atomic directly: the full diagnostics snapshot takes locks and would
+    /// cost more per statement than the walk it saves.
+    fn memory_window_structural_key(&self) -> u64 {
+        let progress = self
+            .runtime
+            .background_maintenance_task
+            .progress_runs()
+            .min(u64::MAX >> 1);
+        let bulk = self.persistent.persistence.as_ref().is_some_and(
+            |coordinator| coordinator.read().bulk_load_active(),
+        );
+        (progress << 1) | u64::from(bulk)
+    }
+
     /// Reuse the cached table-bytes reading when the memory window still
-    /// holds snapshots, recording it under the Data category. Returns
-    /// `true` when the caller may skip the full table walk.
+    /// holds snapshots and no structural change landed since the store,
+    /// recording it under the Data category. Returns `true` when the
+    /// caller may skip the full table walk.
     fn memory_window_lookup(&self, window: u64) -> bool {
         if window == 0 {
+            return false;
+        }
+        if self.memory_window_struct.load(Ordering::Relaxed)
+            != self.memory_window_structural_key()
+        {
             return false;
         }
         loop {
@@ -116,7 +142,9 @@ impl GraphStorageContext {
         if window == 0 {
             return;
         }
+        let key = self.memory_window_structural_key();
         self.memory_window_bytes.store(bytes, Ordering::Relaxed);
+        self.memory_window_struct.store(key, Ordering::Relaxed);
         self.memory_window_remaining
             .store(window, Ordering::Relaxed);
     }
@@ -390,6 +418,11 @@ impl GraphStorageContext {
         if resources.write_admission_large_statement_entities > 0
             && entities >= resources.write_admission_large_statement_entities
         {
+            // A giant statement is a structural-scale change on its own:
+            // drop any cached window reading so this check walks fresh
+            // instead of reusing pre-growth bytes. The walk re-arms the
+            // window for the statements that follow.
+            self.memory_window_remaining.store(0, Ordering::Relaxed);
             return self.check_write_admission_inner();
         }
         self.check_write_admission()
@@ -525,6 +558,7 @@ impl GraphStorageContext {
 #[cfg(test)]
 mod tests {
     use super::GraphStorageContext;
+    use crate::engine::config::PropertyGraphConfig;
 
     #[test]
     fn admission_cadence_interval_one_checks_every_statement() {
@@ -586,5 +620,71 @@ mod tests {
     fn admission_weighted_disabled_threshold_follows_cadence() {
         assert!(!GraphStorageContext::admission_check_due_weighted(2, 8, 1_000_000, 0));
         assert!(GraphStorageContext::admission_check_due_weighted(1, 8, 1_000_000, 0));
+    }
+
+    #[test]
+    fn memory_window_reuses_reading_without_structural_change() {
+        use std::sync::atomic::Ordering;
+        let mut config = PropertyGraphConfig::test();
+        config.resources.memory_window_cache_statements = 4;
+        let ctx =
+            GraphStorageContext::new_with_config(config).expect("storage context");
+        // Hermetic test config runs no idle maintenance, so the structural
+        // key (maintenance progress plus bulk flag) stays put.
+        let key = ctx.memory_window_structural_key();
+        assert_eq!(key, ctx.memory_window_structural_key());
+        ctx.memory_window_store(4, 12345);
+        assert_eq!(
+            ctx.memory_window_remaining.load(Ordering::Relaxed),
+            4,
+            "store arms the full statement window"
+        );
+        assert!(
+            ctx.memory_window_lookup(4),
+            "unchanged structure must reuse the cached reading"
+        );
+        assert_eq!(ctx.memory_window_remaining.load(Ordering::Relaxed), 3);
+        // A structural change (maintenance progress, bulk transition)
+        // forces a fresh walk even inside the statement window.
+        ctx.memory_window_struct
+            .store(key.wrapping_add(2), Ordering::Relaxed);
+        assert!(
+            !ctx.memory_window_lookup(4),
+            "structural change must invalidate the cached reading"
+        );
+        assert_eq!(
+            ctx.memory_window_remaining.load(Ordering::Relaxed),
+            3,
+            "invalidation must not consume window budget"
+        );
+    }
+
+    #[test]
+    fn memory_window_disabled_walks_every_snapshot() {
+        let ctx = GraphStorageContext::new_with_config(PropertyGraphConfig::test())
+            .expect("storage context");
+        assert!(!ctx.memory_window_lookup(0));
+        ctx.memory_window_store(0, 999);
+        assert!(!ctx.memory_window_lookup(0));
+    }
+
+    #[test]
+    fn memory_window_giant_statement_forces_fresh_walk() {
+        use std::sync::atomic::Ordering;
+        let mut config = PropertyGraphConfig::test();
+        config.resources.memory_window_cache_statements = 4;
+        let ctx =
+            GraphStorageContext::new_with_config(config).expect("storage context");
+        ctx.memory_window_store(4, 12345);
+        assert_eq!(ctx.memory_window_remaining.load(Ordering::Relaxed), 4);
+        // A giant statement drops the window so its check walks fresh;
+        // the walk re-arms the full window instead of consuming it.
+        ctx.check_write_admission_weighted(10_000)
+            .expect("empty storage admits");
+        assert_eq!(
+            ctx.memory_window_remaining.load(Ordering::Relaxed),
+            4,
+            "giant check must re-arm the window, not consume it"
+        );
     }
 }

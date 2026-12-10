@@ -12,6 +12,7 @@
 //! “Feedback” – A module for collecting runtime statistics and feedback.
 
 pub mod collector;
+pub mod counts_gate;
 pub mod degree_sketch;
 pub mod edge;
 pub mod feedback;
@@ -23,6 +24,7 @@ pub mod view;
 
 // Re-export the main types from the feedback module.
 pub use collector::{CollectedSummary, StatisticsCollector};
+pub use counts_gate::plan_is_counts_only;
 pub use degree_sketch::{split_weighted_ranges, DegreeSketchSample};
 pub use edge::{EdgeEndpointCensus, EdgeTypeStatistics, HotVertexInfo, SkewnessLevel};
 pub use feedback::{

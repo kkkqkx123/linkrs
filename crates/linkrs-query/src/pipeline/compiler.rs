@@ -92,10 +92,12 @@ impl<S: QueryStorage + 'static> QueryPipelineManager<S> {
     ) -> DBResult<(crate::planning::plan::ExecutionPlan, CompileTimes)> {
         // Statistics freshness gate: missing or stale stamps trigger one
         // best-effort collection, never blocking the query on failure.
-        // The elapsed time belongs to this query only; cache hits that
-        // never reach this gate report zero through the caller.
+        // Count-shaped plans collect counts alone, skipping the property
+        // phase; all other plans take the full collection path. The elapsed
+        // time belongs to this query only; cache hits that never reach
+        // this gate report zero through the caller.
         let statistics_us = if let Some(space) = space_name {
-            self.ensure_statistics(space)
+            self.ensure_statistics_for_plan(space, &plan)
         } else {
             0
         };

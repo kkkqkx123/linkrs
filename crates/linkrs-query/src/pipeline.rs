@@ -376,17 +376,28 @@ impl<S: QueryStorage + 'static> QueryPipelineManager<S> {
         result
     }
 
-    /// Ensure statistics for `space` are fresh before planning.
-    ///
-    /// Missing stamps trigger one best-effort collection; small data-epoch
-    /// advances below `statistics_min_epoch_delta` reuse the last collection
-    /// so write-heavy workloads do not re-sample on every commit. Failures
-    /// degrade to no-statistics fallbacks and never block the query. Explicit
-    /// ANALYZE remains the manual forced-refresh entry via
-    /// `collect_statistics(space, true)`.
-    /// Returns the wall time spent collecting for this query. Fresh stamps,
-    /// contention skips and failures all report zero.
-    pub(crate) fn ensure_statistics(&self, space: &str) -> u64 {
+    /// Plan-aware statistics gate: count-shaped plans (bare scans feeding a
+    /// distinct-free, group-free aggregate) consult the counts-only stamp
+    /// and collect counts alone, skipping the property phase that dominates
+    /// wide-table collection cost. All other plans take the full path.
+    /// Returns the wall time spent collecting for this query.
+    pub(crate) fn ensure_statistics_for_plan(
+        &self,
+        space: &str,
+        plan: &crate::planning::plan::ExecutionPlan,
+    ) -> u64 {
+        self.ensure_statistics_inner(
+            space,
+            crate::optimizer::stats::plan_is_counts_only(plan),
+        )
+    }
+
+    /// Shared freshness gate: missing stamps trigger one best-effort
+    /// collection; small data-epoch advances below
+    /// `statistics_min_epoch_delta` reuse the last collection so
+    /// write-heavy workloads do not re-sample on every commit. Failures
+    /// degrade to no-statistics fallbacks and never block the query.
+    fn ensure_statistics_inner(&self, space: &str, counts_only: bool) -> u64 {
         let stats_manager = self.optimizer_engine.stats_manager();
         let schema_version = self
             .schema_generation
@@ -396,7 +407,12 @@ impl<S: QueryStorage + 'static> QueryPipelineManager<S> {
             None => return 0,
         };
         if schema_version != 0 && data_epoch != 0 {
-            match stats_manager.space_stamp(space) {
+            let stamp = if counts_only {
+                stats_manager.counts_stamp(space)
+            } else {
+                stats_manager.space_stamp(space)
+            };
+            match stamp {
                 None => {}
                 Some((stamped_schema, stamped_epoch))
                     if stamped_schema == schema_version && stamped_epoch == data_epoch =>
@@ -413,7 +429,12 @@ impl<S: QueryStorage + 'static> QueryPipelineManager<S> {
                 _ => {}
             }
         }
-        match self.collect_statistics(space, false) {
+        let result = if counts_only {
+            self.collect_counts(space)
+        } else {
+            self.collect_statistics(space, false)
+        };
+        match result {
             Ok(summary) => summary.elapsed_us,
             Err(error) => {
                 log::warn!(
@@ -424,6 +445,77 @@ impl<S: QueryStorage + 'static> QueryPipelineManager<S> {
                 0
             }
         }
+    }
+
+    /// Counts-only collection for count-shaped plans: per-tag/per-edge
+    /// counts, table snapshots and per-tag degree means, without the
+    /// property phase. Contention on the shared collection lock skips like
+    /// the full path; failures degrade to no-stats fallbacks upstream.
+    pub fn collect_counts(
+        &self,
+        space: &str,
+    ) -> Result<crate::optimizer::stats::CollectedSummary, String> {
+        let start = std::time::Instant::now();
+        let _guard = match self.statistics_collect_lock.try_lock() {
+            Some(guard) => guard,
+            None => {
+                self.statistics_collection_skips
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                log::debug!(
+                    "Counts collection for space '{}' skipped: collector busy",
+                    space
+                );
+                return Ok(crate::optimizer::stats::CollectedSummary {
+                    cached: true,
+                    ..Default::default()
+                });
+            }
+        };
+        self.plan_stats_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let stats_manager = self.optimizer_engine.stats_manager().clone();
+        let schema_version = self
+            .schema_generation
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let storage: Arc<RwLock<dyn QueryStorage>> = self
+            .storage
+            .as_ref()
+            .ok_or_else(|| "No storage binding available for counts collection".to_string())?
+            .clone();
+        let data_epoch = storage.read().stats_epoch();
+        let mut result = crate::optimizer::stats::StatisticsCollector::collect_counts_only(
+            &stats_manager,
+            &storage,
+            space,
+            schema_version,
+            data_epoch,
+            self.statistics_sample_limit,
+        );
+        let elapsed_us = start.elapsed().as_micros() as u64;
+        if let Ok(summary) = result.as_mut() {
+            summary.elapsed_us = if summary.cached { 0 } else { elapsed_us };
+        }
+        self.last_statistics_collection_us
+            .store(elapsed_us, std::sync::atomic::Ordering::Relaxed);
+        match &result {
+            Ok(summary) => {
+                log::info!(
+                    "Counts collection for space '{}': {} tags, {} edge types{}",
+                    space,
+                    summary.tags,
+                    summary.edge_types,
+                    if summary.cached { " (cached)" } else { "" }
+                );
+            }
+            Err(error) => {
+                log::warn!(
+                    "Counts collection for space '{}' failed: {}",
+                    space,
+                    error
+                );
+            }
+        }
+        result
     }
 
     pub fn with_query_registry(mut self, registry: Arc<QueryRegistry>) -> Self {
