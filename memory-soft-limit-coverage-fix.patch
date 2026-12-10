@@ -1,0 +1,902 @@
+From 748f8b430a3291a9772f1ca47513e9dfa183ab9e Mon Sep 17 00:00:00 2001
+From: kkkqkx123 <kkkqkx123@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 19:56:19 +0800
+Subject: [PATCH] =?UTF-8?q?feat:=20=E5=88=86=E6=9E=90=E9=A1=B9=E7=9B=AE?=
+ =?UTF-8?q?=E5=86=85=E5=AD=98=E8=BD=AF=E4=B8=8A=E9=99=90=E6=9C=BA=E5=88=B6?=
+ =?UTF-8?q?=E8=A6=86=E7=9B=96?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Co-authored-by: traeagent <traeagent@users.noreply.github.com>
+---
+ crates/linkrs-api/src/embedded/database.rs    |  38 +++--
+ .../src/executor/base/execution_context.rs    |   4 +-
+ .../src/executor/base/memory_budget.rs        | 130 +++++++++++++++--
+ crates/linkrs-query/src/pipeline/execution.rs |   4 +-
+ .../engine/graph_storage/context/freeze.rs    |   3 +
+ .../context/resource_admission.rs             | 131 +++++++++++++-----
+ .../graph_storage/tests/soft_relief_tests.rs  |  58 ++++++++
+ .../graph_storage/tests/vertex_tests.rs       |  46 ++++++
+ docs/plan/memory-soft-limit-coverage-fix.md   | 127 +++++++++++++++++
+ 9 files changed, 482 insertions(+), 59 deletions(-)
+ create mode 100644 docs/plan/memory-soft-limit-coverage-fix.md
+
+diff --git a/crates/linkrs-api/src/embedded/database.rs b/crates/linkrs-api/src/embedded/database.rs
+index 6e666f9..00d6c23 100644
+--- a/crates/linkrs-api/src/embedded/database.rs
++++ b/crates/linkrs-api/src/embedded/database.rs
+@@ -275,8 +275,16 @@ impl GraphDatabase<GraphStorage> {
+                 CoreError::Internal(format!("Failed to create tokio runtime: {}", e))
+             })?);
+ 
++        let budget_config = config.memory_budget_mb.map(|budget_mb| {
++            let max_memory_bytes = (budget_mb as u64)
++                .saturating_mul(1024 * 1024)
++                .max(64 * 1024 * 1024);
++            PropertyGraphConfig::default().with_memory_budget(max_memory_bytes)
++        });
++
+         let (storage, _enable_wal, _sync_policy) = if config.is_memory() {
+-            let storage = GraphStorage::new().map_err(|e| {
++            let property_config = budget_config.clone().unwrap_or_default();
++            let storage = GraphStorage::new_with_config(property_config).map_err(|e| {
+                 CoreError::StorageError(format!("Failed to initialize memory store: {}", e))
+             })?;
+             (storage, true, Some(SyncPolicy::EveryWrite))
+@@ -301,13 +309,8 @@ impl GraphDatabase<GraphStorage> {
+             if let Some(cap) = config.max_wal_bytes {
+                 persistence_config.max_wal_size = cap;
+             }
+-            if let Some(budget_mb) = config.memory_budget_mb {
+-                let max_memory_bytes =
+-                    (budget_mb as u64).saturating_mul(1024 * 1024).max(64 * 1024 * 1024);
+-                let property_config =
+-                    PropertyGraphConfig::default().with_memory_budget(max_memory_bytes);
+-                persistence_config =
+-                    persistence_config.with_property_graph_config(property_config);
++            if let Some(property_config) = budget_config {
++                persistence_config = persistence_config.with_property_graph_config(property_config);
+             }
+             let storage =
+                 GraphStorage::open_with_persistence_config(path.to_path_buf(), persistence_config)
+@@ -986,6 +989,25 @@ mod tests {
+         assert!(!config.is_memory());
+     }
+ 
++    #[test]
++    fn memory_database_applies_configured_memory_budget() {
++        let db = GraphDatabase::<GraphStorage>::open_with_config(
++            DatabaseConfig::memory().with_memory_budget_mb(96),
++        )
++        .unwrap();
++        let max = 96u64 * 1024 * 1024;
++        let snapshot = db.inner.storage.read().resource_snapshot();
++        assert_eq!(snapshot.budget.max_memory_bytes, max);
++        assert_eq!(
++            snapshot.budget.soft_limit_bytes,
++            (max as f64 * 0.80).round() as u64
++        );
++        assert_eq!(
++            snapshot.budget.hard_limit_bytes,
++            (max as f64 * 0.95).round() as u64
++        );
++    }
++
+     #[test]
+     fn persistence_diagnostics_is_read_only_for_file_database() {
+         let directory = tempfile::TempDir::new().unwrap();
+diff --git a/crates/linkrs-query/src/executor/base/execution_context.rs b/crates/linkrs-query/src/executor/base/execution_context.rs
+index 74ff618..632dd7c 100644
+--- a/crates/linkrs-query/src/executor/base/execution_context.rs
++++ b/crates/linkrs-query/src/executor/base/execution_context.rs
+@@ -163,9 +163,9 @@ impl ExecutionContext {
+         max_memory_per_query: u64,
+     ) -> Self {
+         let budget = if max_memory_per_query > 0 {
+-            MemoryBudget::new(max_memory_per_query as usize)
++            MemoryBudget::new_tracked(max_memory_per_query as usize)
+         } else {
+-            MemoryBudget::default_budget()
++            MemoryBudget::default_budget_tracked()
+         };
+         let mut ctx = new_base(expression_context);
+         ctx.memory_budget = budget;
+diff --git a/crates/linkrs-query/src/executor/base/memory_budget.rs b/crates/linkrs-query/src/executor/base/memory_budget.rs
+index e18aa34..b6b9e42 100644
+--- a/crates/linkrs-query/src/executor/base/memory_budget.rs
++++ b/crates/linkrs-query/src/executor/base/memory_budget.rs
+@@ -5,6 +5,7 @@
+ 
+ use linkrs_core::error::QueryError;
+ use linkrs_core::Value;
++use linkrs_storage::memory_watermark;
+ use std::sync::Arc;
+ 
+ static BUDGET_COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+@@ -47,19 +48,53 @@ impl SpillMode {
+ pub struct MemoryBudget {
+     /// Maximum bytes this query may use in blocking operators.
+     pub max_bytes: usize,
+-    /// Number of bytes already accounted for.
+-    allocated: Arc<std::sync::atomic::AtomicUsize>,
++    /// Shared account state; dropping the last clone returns any remaining
++    /// watermark reservation so cancelled queries cannot leak the process
++    /// ceiling.
++    state: Arc<BudgetState>,
+     /// Unique ID for debugging budget leaks.
+     pub(crate) id: usize,
+ }
+ 
++struct BudgetState {
++    /// Number of bytes already accounted for.
++    allocated: std::sync::atomic::AtomicUsize,
++    /// Mirror reservations into the process-wide memory watermark so query
++    /// execution participates in the aggregate pressure signal and shares
++    /// one process ceiling. Off for standalone/test budgets.
++    watermark_tracked: bool,
++}
++
++impl BudgetState {
++    fn new(watermark_tracked: bool) -> Self {
++        Self {
++            allocated: std::sync::atomic::AtomicUsize::new(0),
++            watermark_tracked,
++        }
++    }
++}
++
++impl Drop for BudgetState {
++    fn drop(&mut self) {
++        if self.watermark_tracked {
++            let remaining = *self.allocated.get_mut();
++            if remaining > 0 {
++                memory_watermark::release(remaining as u64);
++            }
++        }
++    }
++}
++
+ impl std::fmt::Debug for MemoryBudget {
+     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+         f.debug_struct("MemoryBudget")
+             .field("max_bytes", &self.max_bytes)
+             .field(
+                 "allocated",
+-                &self.allocated.load(std::sync::atomic::Ordering::Relaxed),
++                &self
++                    .state
++                    .allocated
++                    .load(std::sync::atomic::Ordering::Relaxed),
+             )
+             .field("id", &self.id)
+             .finish()
+@@ -71,10 +106,24 @@ impl MemoryBudget {
+     pub const DEFAULT_MAX: usize = 512 * 1024 * 1024;
+ 
+     /// Create a new budget with `max_bytes` limit.
++    ///
++    /// The budget only enforces its own limit. Use [`Self::new_tracked`] for
++    /// query execution so reservations also count against the process
++    /// watermark.
+     pub fn new(max_bytes: usize) -> Self {
+         Self {
+             max_bytes,
+-            allocated: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
++            state: Arc::new(BudgetState::new(false)),
++            id: BUDGET_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
++        }
++    }
++
++    /// Create a budget whose reservations also count against the process
++    /// memory watermark.
++    pub fn new_tracked(max_bytes: usize) -> Self {
++        Self {
++            max_bytes,
++            state: Arc::new(BudgetState::new(true)),
+             id: BUDGET_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+         }
+     }
+@@ -84,6 +133,11 @@ impl MemoryBudget {
+         Self::new(Self::DEFAULT_MAX)
+     }
+ 
++    /// Create a watermark-tracked budget with the default per-query limit.
++    pub fn default_budget_tracked() -> Self {
++        Self::new_tracked(Self::DEFAULT_MAX)
++    }
++
+     /// Try to reserve `bytes` additional memory.
+     ///
+     /// Uses compare-and-swap so that the counter is only updated when the
+@@ -93,7 +147,10 @@ impl MemoryBudget {
+     /// Returns `Ok(true)` on success, `Err` when the budget would be exceeded
+     /// or the request causes integer overflow.
+     pub fn try_reserve(&self, bytes: usize) -> Result<bool, QueryError> {
+-        let mut prev = self.allocated.load(std::sync::atomic::Ordering::Relaxed);
++        let mut prev = self
++            .state
++            .allocated
++            .load(std::sync::atomic::Ordering::Relaxed);
+         loop {
+             let total = prev.checked_add(bytes).ok_or_else(|| {
+                 QueryError::execution(format!(
+@@ -107,13 +164,23 @@ impl MemoryBudget {
+                     bytes, total, self.max_bytes,
+                 )));
+             }
+-            match self.allocated.compare_exchange_weak(
++            match self.state.allocated.compare_exchange_weak(
+                 prev,
+                 total,
+                 std::sync::atomic::Ordering::Relaxed,
+                 std::sync::atomic::Ordering::Relaxed,
+             ) {
+-                Ok(_) => return Ok(true),
++                Ok(_) => {
++                    if self.state.watermark_tracked && !memory_watermark::try_reserve(bytes as u64)
++                    {
++                        self.release_local(bytes);
++                        return Err(QueryError::execution(format!(
++                            "Process memory budget exceeded: request {} bytes",
++                            bytes
++                        )));
++                    }
++                    return Ok(true);
++                }
+                 Err(current) => prev = current,
+             }
+         }
+@@ -121,16 +188,28 @@ impl MemoryBudget {
+ 
+     /// Release `bytes` from the budget, clamped to the current reservation.
+     pub fn release(&self, bytes: usize) {
+-        let mut prev = self.allocated.load(std::sync::atomic::Ordering::Relaxed);
++        let freed = self.release_local(bytes);
++        if self.state.watermark_tracked && freed > 0 {
++            memory_watermark::release(freed as u64);
++        }
++    }
++
++    /// Release from the local counter only, returning the actual decrement.
++    fn release_local(&self, bytes: usize) -> usize {
++        let mut prev = self
++            .state
++            .allocated
++            .load(std::sync::atomic::Ordering::Relaxed);
+         loop {
+             let next = prev.saturating_sub(bytes);
+-            match self.allocated.compare_exchange_weak(
++            let freed = prev - next;
++            match self.state.allocated.compare_exchange_weak(
+                 prev,
+                 next,
+                 std::sync::atomic::Ordering::Relaxed,
+                 std::sync::atomic::Ordering::Relaxed,
+             ) {
+-                Ok(_) => return,
++                Ok(_) => return freed,
+                 Err(current) => prev = current,
+             }
+         }
+@@ -138,7 +217,9 @@ impl MemoryBudget {
+ 
+     /// Current allocated bytes.
+     pub fn current(&self) -> usize {
+-        self.allocated.load(std::sync::atomic::Ordering::Relaxed)
++        self.state
++            .allocated
++            .load(std::sync::atomic::Ordering::Relaxed)
+     }
+ 
+     /// Rough estimate of the memory used by a single row (Vec<Value> heap + Value deep data).
+@@ -384,6 +465,33 @@ mod tests {
+         assert_eq!(budget.current(), 0);
+     }
+ 
++    #[test]
++    fn budget_watermark_tracking_is_opt_in() {
++        let before = memory_watermark::reserved();
++
++        let standalone = MemoryBudget::new(64 * 1024 * 1024);
++        standalone
++            .try_reserve(4096)
++            .expect("reserve standalone budget");
++        assert_eq!(memory_watermark::reserved(), before);
++        standalone.release(4096);
++        assert_eq!(memory_watermark::reserved(), before);
++
++        let tracked = MemoryBudget::new_tracked(64 * 1024 * 1024);
++        tracked.try_reserve(4096).expect("reserve tracked budget");
++        assert_eq!(memory_watermark::reserved(), before + 4096);
++        tracked.release(4096);
++        assert_eq!(memory_watermark::reserved(), before);
++
++        // A dropped budget must return whatever the caller never released.
++        {
++            let cancelled = MemoryBudget::new_tracked(64 * 1024 * 1024);
++            cancelled.try_reserve(2048).expect("reserve tracked budget");
++            assert_eq!(memory_watermark::reserved(), before + 2048);
++        }
++        assert_eq!(memory_watermark::reserved(), before);
++    }
++
+     #[test]
+     fn tracked_reservation_releases_budget_and_tracker() {
+         let budget = MemoryBudget::new(64);
+diff --git a/crates/linkrs-query/src/pipeline/execution.rs b/crates/linkrs-query/src/pipeline/execution.rs
+index cc65f0b..5d5fcb7 100644
+--- a/crates/linkrs-query/src/pipeline/execution.rs
++++ b/crates/linkrs-query/src/pipeline/execution.rs
+@@ -439,9 +439,9 @@ impl<S: QueryStorage + 'static> QueryPipelineManager<S> {
+             ..ExecutionContext::default()
+         };
+         context.memory_budget = if request.memory_budget_bytes > 0 {
+-            MemoryBudget::new(request.memory_budget_bytes as usize)
++            MemoryBudget::new_tracked(request.memory_budget_bytes as usize)
+         } else {
+-            MemoryBudget::default_budget()
++            MemoryBudget::default_budget_tracked()
+         };
+         context.spill_config = request.spill_config.clone().unwrap_or_default();
+         context.shared_scheduler = self.shared_scheduler.clone();
+diff --git a/crates/linkrs-storage/src/engine/graph_storage/context/freeze.rs b/crates/linkrs-storage/src/engine/graph_storage/context/freeze.rs
+index 4dcf2b8..e53b18a 100644
+--- a/crates/linkrs-storage/src/engine/graph_storage/context/freeze.rs
++++ b/crates/linkrs-storage/src/engine/graph_storage/context/freeze.rs
+@@ -123,6 +123,9 @@ impl GraphStorageContext {
+             log::debug!("Idle maintenance suppressed in bulk-load statement gap");
+             return;
+         }
++        // Read-only growth has no write admission to trigger relief; shed
++        // evictable memory here so the soft band still converges.
++        self.idle_soft_relief();
+         self.schedule_background_maintenance();
+     }
+ 
+diff --git a/crates/linkrs-storage/src/engine/graph_storage/context/resource_admission.rs b/crates/linkrs-storage/src/engine/graph_storage/context/resource_admission.rs
+index 4ac0b31..5cf975b 100644
+--- a/crates/linkrs-storage/src/engine/graph_storage/context/resource_admission.rs
++++ b/crates/linkrs-storage/src/engine/graph_storage/context/resource_admission.rs
+@@ -23,6 +23,20 @@ impl GraphStorageContext {
+         vertices + edges
+     }
+ 
++    /// Total MVCC version-chain bytes pinned across vertex tables.
++    ///
++    /// Tombstones alone miss history retained for long-lived snapshots, so
++    /// the Mvcc category must include both to keep pressure accounting
++    /// honest.
++    pub(crate) fn version_chain_memory_bytes(&self) -> u64 {
++        self.persistent.data_store.with_vertex_tables(|tables| {
++            tables
++                .values()
++                .map(|table| table.version_chain_memory_bytes() as u64)
++                .sum()
++        })
++    }
++
+     pub(crate) fn used_storage_size(&self) -> usize {
+         let vertices = self.persistent.data_store.with_vertex_tables(|tables| {
+             tables
+@@ -94,9 +108,11 @@ impl GraphStorageContext {
+             .background_maintenance_task
+             .progress_runs()
+             .min(u64::MAX >> 1);
+-        let bulk = self.persistent.persistence.as_ref().is_some_and(
+-            |coordinator| coordinator.read().bulk_load_active(),
+-        );
++        let bulk = self
++            .persistent
++            .persistence
++            .as_ref()
++            .is_some_and(|coordinator| coordinator.read().bulk_load_active());
+         (progress << 1) | u64::from(bulk)
+     }
+ 
+@@ -108,8 +124,7 @@ impl GraphStorageContext {
+         if window == 0 {
+             return false;
+         }
+-        if self.memory_window_struct.load(Ordering::Relaxed)
+-            != self.memory_window_structural_key()
++        if self.memory_window_struct.load(Ordering::Relaxed) != self.memory_window_structural_key()
+         {
+             return false;
+         }
+@@ -152,7 +167,10 @@ impl GraphStorageContext {
+     fn resource_snapshot_inner(&self, include_tables: bool) -> ResourceSnapshot {
+         if include_tables
+             && !self.memory_window_lookup(
+-                self.persistent.config.resources.memory_window_cache_statements,
++                self.persistent
++                    .config
++                    .resources
++                    .memory_window_cache_statements,
+             )
+         {
+             let fresh = self.used_storage_size() as u64;
+@@ -160,7 +178,10 @@ impl GraphStorageContext {
+                 .resource_accounting
+                 .report_usage(MemoryCategory::Data, fresh);
+             self.memory_window_store(
+-                self.persistent.config.resources.memory_window_cache_statements,
++                self.persistent
++                    .config
++                    .resources
++                    .memory_window_cache_statements,
+                 fresh,
+             );
+         }
+@@ -178,9 +199,11 @@ impl GraphStorageContext {
+             .read()
+             .cached_tombstone_count() as usize;
+         let tombstone_memory_bytes = (tombstone_count as u64).saturating_mul(64);
++        let version_chain_bytes = self.version_chain_memory_bytes();
++        let mvcc_memory_bytes = tombstone_memory_bytes.saturating_add(version_chain_bytes);
+         self.persistent
+             .resource_accounting
+-            .report_usage(MemoryCategory::Mvcc, tombstone_memory_bytes);
++            .report_usage(MemoryCategory::Mvcc, mvcc_memory_bytes);
+         let _ = self.persistent.cache_manager.refresh_memory_usage();
+         // Periodic export point: push collected bloom pre-check counters to
+         // the StatsManager alongside the other resource metrics.
+@@ -289,6 +312,28 @@ impl GraphStorageContext {
+         current
+     }
+ 
++    /// Idle-path pressure relief.
++    ///
++    /// Write admission is the only other trigger, so a read-only workload
++    /// that keeps warming caches (or background growth) would otherwise sit
++    /// above the soft limit indefinitely. The idle driver calls this once per
++    /// period; the shared interval throttle keeps it cheap.
++    pub(crate) fn idle_soft_relief(&self) {
++        let snapshot = self.resource_snapshot();
++        if snapshot.hard_limit_exceeded() {
++            let _ = self.relieve_memory_pressure(&snapshot);
++        } else if snapshot.soft_limit_exceeded() {
++            let relieved = self.relieve_soft_pressure_throttled(&snapshot);
++            log::debug!(
++                "Idle memory relief: {} -> {} bytes (soft {} / hard {})",
++                snapshot.total_current_bytes,
++                relieved.total_current_bytes,
++                snapshot.budget.soft_limit_bytes,
++                snapshot.budget.hard_limit_bytes,
++            );
++        }
++    }
++
+     /// Throttled entry to soft relief for the write path. Sustained soft
+     /// pressure must not pay a full table walk on every admission check,
+     /// so passes are spaced by `soft_relief_min_interval`; a skipped pass
+@@ -404,6 +449,17 @@ impl GraphStorageContext {
+         self.persistent
+             .resource_accounting
+             .report_usage(MemoryCategory::Index, index_bytes);
++        let tombstone_count = self
++            .persistent
++            .index_data_manager
++            .read()
++            .cached_tombstone_count() as u64;
++        let mvcc_bytes = tombstone_count
++            .saturating_mul(64)
++            .saturating_add(self.version_chain_memory_bytes());
++        self.persistent
++            .resource_accounting
++            .report_usage(MemoryCategory::Mvcc, mvcc_bytes);
+         let _ = self.persistent.cache_manager.refresh_memory_usage();
+         self.persistent.resource_accounting.snapshot()
+     }
+@@ -445,7 +501,10 @@ impl GraphStorageContext {
+             .saturating_add(1);
+         if !Self::admission_check_due(
+             call_no,
+-            self.persistent.config.resources.write_admission_check_interval,
++            self.persistent
++                .config
++                .resources
++                .write_admission_check_interval,
+         ) {
+             return Ok(());
+         }
+@@ -456,10 +515,7 @@ impl GraphStorageContext {
+     /// statements run the full check regardless of cadence (the decimation
+     /// counter is untouched: forced checks are extra, cadence stays
+     /// approximate by design).
+-    pub fn check_write_admission_weighted(
+-        &self,
+-        entities: u64,
+-    ) -> linkrs_core::StorageResult<()> {
++    pub fn check_write_admission_weighted(&self, entities: u64) -> linkrs_core::StorageResult<()> {
+         if self.write_admission_read_only_violated() {
+             return Err(linkrs_core::StorageError::invalid_operation(
+                 "Read-only transaction cannot perform writes",
+@@ -492,9 +548,11 @@ impl GraphStorageContext {
+         // pieces. Rejecting bulk writes on committed-table size would cap
+         // every import at the budget, so bulk windows are admitted on the
+         // non-table categories only. OLTP keeps the full check.
+-        let bulk_window = self.persistent.persistence.as_ref().is_some_and(|coordinator| {
+-            coordinator.read().bulk_load_active()
+-        });
++        let bulk_window = self
++            .persistent
++            .persistence
++            .as_ref()
++            .is_some_and(|coordinator| coordinator.read().bulk_load_active());
+         // The table-bytes walk scales with database size; bulk admission
+         // ignores that category, so bulk batches use the walk-free variant.
+         let snapshot = self.resource_snapshot_for_admission(bulk_window);
+@@ -504,9 +562,9 @@ impl GraphStorageContext {
+             // the first step that brings usage back below the hard limit.
+             let relieved = self.relieve_memory_pressure(&snapshot);
+             if relieved.hard_limit_exceeded() {
+-                let non_table = relieved
+-                    .total_current_bytes
+-                    .saturating_sub(relieved.categories[MemoryCategory::Data as usize].current_bytes);
++                let non_table = relieved.total_current_bytes.saturating_sub(
++                    relieved.categories[MemoryCategory::Data as usize].current_bytes,
++                );
+                 if !bulk_window || non_table >= relieved.budget.hard_limit_bytes {
+                     return Err(linkrs_core::StorageError::new(
+                         linkrs_core::error::storage::StorageErrorKind::CapacityExceeded,
+@@ -652,7 +710,9 @@ mod tests {
+                 "below-threshold statements must follow the cadence at call {call_no}"
+             );
+         }
+-        assert!(GraphStorageContext::admission_check_due_weighted(1, 8, 0, 10_000));
++        assert!(GraphStorageContext::admission_check_due_weighted(
++            1, 8, 0, 10_000
++        ));
+     }
+ 
+     #[test]
+@@ -671,8 +731,12 @@ mod tests {
+ 
+     #[test]
+     fn admission_weighted_disabled_threshold_follows_cadence() {
+-        assert!(!GraphStorageContext::admission_check_due_weighted(2, 8, 1_000_000, 0));
+-        assert!(GraphStorageContext::admission_check_due_weighted(1, 8, 1_000_000, 0));
++        assert!(!GraphStorageContext::admission_check_due_weighted(
++            2, 8, 1_000_000, 0
++        ));
++        assert!(GraphStorageContext::admission_check_due_weighted(
++            1, 8, 1_000_000, 0
++        ));
+     }
+ 
+     #[test]
+@@ -680,8 +744,7 @@ mod tests {
+         use std::sync::atomic::Ordering;
+         let mut config = PropertyGraphConfig::test();
+         config.resources.memory_window_cache_statements = 4;
+-        let ctx =
+-            GraphStorageContext::new_with_config(config).expect("storage context");
++        let ctx = GraphStorageContext::new_with_config(config).expect("storage context");
+         // Hermetic test config runs no idle maintenance, so the structural
+         // key (maintenance progress plus bulk flag) stays put.
+         let key = ctx.memory_window_structural_key();
+@@ -726,8 +789,7 @@ mod tests {
+         use std::sync::atomic::Ordering;
+         let mut config = PropertyGraphConfig::test();
+         config.resources.memory_window_cache_statements = 4;
+-        let ctx =
+-            GraphStorageContext::new_with_config(config).expect("storage context");
++        let ctx = GraphStorageContext::new_with_config(config).expect("storage context");
+         ctx.memory_window_store(4, 12345);
+         assert_eq!(ctx.memory_window_remaining.load(Ordering::Relaxed), 4);
+         // A giant statement drops the window so its check walks fresh;
+@@ -772,8 +834,8 @@ mod tests {
+ 
+     #[test]
+     fn soft_relief_below_soft_returns_input_unchanged() {
+-        let ctx =
+-            GraphStorageContext::new_with_config(PropertyGraphConfig::test()).expect("storage context");
++        let ctx = GraphStorageContext::new_with_config(PropertyGraphConfig::test())
++            .expect("storage context");
+         let calm = soft_relief_snapshot(10);
+         let relieved = ctx.relieve_soft_pressure(&calm);
+         assert_eq!(relieved.total_current_bytes, 10);
+@@ -784,8 +846,8 @@ mod tests {
+ 
+     #[test]
+     fn soft_relief_releases_nothing_evictable_on_empty_storage() {
+-        let ctx =
+-            GraphStorageContext::new_with_config(PropertyGraphConfig::test()).expect("storage context");
++        let ctx = GraphStorageContext::new_with_config(PropertyGraphConfig::test())
++            .expect("storage context");
+         // 85 sits between soft (80) and hard (95); empty storage holds
+         // nothing evictable, so the pass can only refresh totals downward.
+         let pressured = soft_relief_snapshot(85);
+@@ -802,8 +864,7 @@ mod tests {
+         use std::time::Duration;
+         let mut config = PropertyGraphConfig::test();
+         config.resources.soft_relief_min_interval = Duration::from_secs(3600);
+-        let ctx =
+-            GraphStorageContext::new_with_config(config).expect("storage context");
++        let ctx = GraphStorageContext::new_with_config(config).expect("storage context");
+         let pressured = soft_relief_snapshot(85);
+         let first = ctx.relieve_soft_pressure_throttled(&pressured);
+         assert!(
+@@ -823,8 +884,7 @@ mod tests {
+         use std::time::Duration;
+         let mut config = PropertyGraphConfig::test();
+         config.resources.soft_relief_min_interval = Duration::ZERO;
+-        let ctx =
+-            GraphStorageContext::new_with_config(config).expect("storage context");
++        let ctx = GraphStorageContext::new_with_config(config).expect("storage context");
+         let pressured = soft_relief_snapshot(85);
+         for _ in 0..2 {
+             let relieved = ctx.relieve_soft_pressure_throttled(&pressured);
+@@ -841,8 +901,7 @@ mod tests {
+         use std::time::Duration;
+         let mut config = PropertyGraphConfig::test();
+         config.resources.soft_relief_min_interval = Duration::ZERO;
+-        let ctx =
+-            GraphStorageContext::new_with_config(config).expect("storage context");
++        let ctx = GraphStorageContext::new_with_config(config).expect("storage context");
+         let critical = soft_relief_snapshot(96);
+         let passed = ctx.relieve_soft_pressure_throttled(&critical);
+         assert_eq!(
+diff --git a/crates/linkrs-storage/src/engine/graph_storage/tests/soft_relief_tests.rs b/crates/linkrs-storage/src/engine/graph_storage/tests/soft_relief_tests.rs
+index 1e98981..7b8d65d 100644
+--- a/crates/linkrs-storage/src/engine/graph_storage/tests/soft_relief_tests.rs
++++ b/crates/linkrs-storage/src/engine/graph_storage/tests/soft_relief_tests.rs
+@@ -110,6 +110,64 @@ fn soft_band_relieves_cache_and_admits_without_hard_rejection() {
+     );
+ }
+ 
++/// The idle driver is the only relief trigger for read-only growth; it must
++/// shed the same evictable band the write path would.
++#[test]
++fn idle_relief_sheds_soft_pressure_without_write_admission() {
++    let mut storage =
++        GraphStorage::new_with_config(small_soft_budget_config()).expect("small storage");
++    setup_space(&mut storage);
++    setup_person_tag(&mut storage);
++
++    let soft = storage.ctx.resource_snapshot().budget.soft_limit_bytes;
++    let mut rows = 0u32;
++    loop {
++        insert_padded_rows(&mut storage, 1000 + rows as i64, 50);
++        rows += 50;
++        if storage.ctx.used_storage_size() as u64 >= 1100 * 1024 {
++            break;
++        }
++        assert!(
++            rows < 3000,
++            "table bytes did not reach the soft band after {rows} rows"
++        );
++    }
++    for id in 1000..1000 + rows as i64 {
++        let _ = storage
++            .get_vertex(
++                "test_space",
++                "Person",
++                &VertexId::try_from_int64(id).expect("test vertex id"),
++            )
++            .unwrap();
++    }
++
++    let pressured = storage.ctx.resource_snapshot();
++    assert!(
++        pressured.soft_limit_exceeded(),
++        "fixture must reach the soft band: total={} soft={}",
++        pressured.total_current_bytes,
++        soft,
++    );
++    let before = pressured.spill_relief_triggers
++        + pressured.cache_relief_triggers
++        + pressured.index_relief_triggers;
++
++    storage.ctx.idle_soft_relief();
++
++    let relieved = storage.ctx.resource_snapshot();
++    assert!(
++        relieved.total_current_bytes < soft,
++        "idle relief must pull usage back below soft: total={} soft={}",
++        relieved.total_current_bytes,
++        soft,
++    );
++    let after = relieved.spill_relief_triggers
++        + relieved.cache_relief_triggers
++        + relieved.index_relief_triggers;
++    assert!(after > before, "idle relief must record a relief pass");
++}
++
+ fn small_soft_budget_config() -> PropertyGraphConfig {
+     let mut config = PropertyGraphConfig::test();
+     config.resources.max_memory_bytes = 2 * 1024 * 1024;
+diff --git a/crates/linkrs-storage/src/engine/graph_storage/tests/vertex_tests.rs b/crates/linkrs-storage/src/engine/graph_storage/tests/vertex_tests.rs
+index a81a3df..3dd5313 100644
+--- a/crates/linkrs-storage/src/engine/graph_storage/tests/vertex_tests.rs
++++ b/crates/linkrs-storage/src/engine/graph_storage/tests/vertex_tests.rs
+@@ -33,6 +33,52 @@ fn test_insert_and_get_vertex() {
+     assert_eq!(v.property_value("name"), Some(Value::string("Alice")));
+ }
+ 
++#[test]
++fn version_chain_bytes_are_reported_in_mvcc_category() {
++    use crate::engine::resource_budget::MemoryCategory;
++
++    let mut storage = create_test_storage();
++    setup_space(&mut storage);
++    setup_person_tag(&mut storage);
++
++    let id = VertexId::try_from_int64(211).expect("test vertex id");
++    let make_vertex = |name: &str, age: i64| {
++        Vertex::new(
++            id,
++            linkrs_core::vertex_edge_path::Tag::new(
++                "Person".into(),
++                vec![
++                    ("name".into(), Value::string(name)),
++                    ("age".into(), Value::BigInt(age)),
++                ]
++                .into_iter()
++                .collect(),
++            ),
++        )
++    };
++
++    storage
++        .insert_vertex("test_space", make_vertex("Alice", 30))
++        .unwrap();
++    storage
++        .update_vertex("test_space", make_vertex("AliceUpdated", 31))
++        .unwrap();
++
++    let version_bytes = storage.ctx.version_chain_memory_bytes();
++    assert!(
++        version_bytes > 0,
++        "an update without GC must retain a before-image version chain"
++    );
++
++    let snapshot = storage.ctx.resource_snapshot();
++    let mvcc_bytes = snapshot.categories[MemoryCategory::Mvcc as usize].current_bytes;
++    assert_eq!(
++        mvcc_bytes,
++        snapshot.tombstone_memory_bytes + version_bytes,
++        "Mvcc accounting must combine tombstone estimate and version chains"
++    );
++}
++
+ #[test]
+ fn test_update_vertex() {
+     let mut storage = create_test_storage();
+diff --git a/docs/plan/memory-soft-limit-coverage-fix.md b/docs/plan/memory-soft-limit-coverage-fix.md
+new file mode 100644
+index 0000000..1641e4a
+--- /dev/null
++++ b/docs/plan/memory-soft-limit-coverage-fix.md
+@@ -0,0 +1,127 @@
++# 内存软上限覆盖补齐方案
++
++## 一、背景
++
++`soft-memory-limit-design.md` 已把软限语义落到存储写准入：软限与硬限之间只做可淘汰释放，
++不拒绝写入。当前实现可以处理"写入驱动的存储侧压力"，但进一步检查发现软上限的覆盖
++并不完整：查询侧压力信号没有数据源、查询内存与实例预算相互独立、只读/后台增长不触发
++卸载、部分内存消费者完全在账外。本文先列完整问题清单，再给出本轮可落地的修改方案与
++后续架构项。
++
++## 二、完整问题清单
++
++### 2.1 已确认缺陷
++
++1. 进程水位没有数据源
++   `memory_watermark` 提供了 `try_reserve/release/pressure`，但生产代码只读取
++   `pressure()` 做 columnar 降级判断，从未调用 `try_reserve`。`reserved` 恒为 0，
++   水位恒为 `Low`，查询侧降级门槛实际不生效。
++
++2. 查询内存没有全局上限
++   每个查询使用独立的 `MemoryBudget`，默认 512MiB，等于实例默认总预算；
++   多个并发查询相加可以任意超过实例 soft/hard。`DatabaseMemoryPool` 已实现但未接入
++   生产路径，`max_concurrent_queries` 只有配置校验、没有运行期约束。
++
++3. 软压力只在写准入触发
++   `relieve_soft_pressure` 只挂在 `check_write_admission*`。只读查询持续填充
++   record cache、或后台维护增长内存时，即使超过软限也不会触发卸载。
++
++4. MVCC 版本链内存未计入
++   `Mvcc` 分类只按 `tombstone_count * 64` 估算；长事务 pin 住的 version chain
++   只在超过 64MiB 时打 warn，不参与总额与软硬判定。
++
++5. 查询侧缓存不在预算内
++   plan cache（默认 50MiB）与 CTE cache（默认 64MiB）各自独立，不参与实例记账，
++   也不受软压力联动收缩。
++
++6. Embedded 内存模式忽略 `memory_budget_mb`
++   `memory_budget_mb` 只在持久化分支应用；`is_memory()` 分支直接使用默认
++   512MiB 实例预算。
++
++7. 账外内存种类仍然较多
++   spill 暂存、fulltext/vector 索引、checkpoint/WAL 写缓冲、mmap/page cache、
++   分配器开销与线程栈均不在逻辑记账内。
++
++### 2.2 设计约束（非缺陷，但会影响"完整"的判断）
++
++8. 硬限不是进程硬保护
++   硬限只拒绝新的写准入，不中止已运行查询或后台分配；`report_usage` 仍可把账面
++   推过 hard。这与 `memory-control-design.md` 的"不做 RLIMIT/cgroup 硬杀"一致。
++
++9. 各子预算的"上限"不是"预留"
++   `cache <= soft`、`freeze < soft` 只是各自上限，叠加后仍可能超过 soft。
++
++## 三、本轮修改方案
++
++### 3.1 把查询预算接入进程水位（对应问题 1、2）
++
++- `MemoryBudget` 增加可选的 `watermark_tracked` 标记。
++  - `MemoryBudget::new` 保持不跟踪，避免影响库内单测与工具场景。
++  - 新增 `MemoryBudget::new_tracked` / `default_budget_tracked`。
++  - `try_reserve` 成功占用本地预算后，向 `memory_watermark::try_reserve` 申请；
++    申请失败则回滚本地占用并返回执行错误，从而给所有查询内存一个进程级上限。
++  - `release` 计算实际释放量后，对称调用 `memory_watermark::release`。
++- 生产执行路径改用跟踪构造：
++  - `crates/linkrs-query/src/pipeline/execution.rs` 的请求预算构造。
++  - `ExecutionContext::with_memory_limit`。
++- 保持 `DatabaseMemoryPool` 为后续统一内存域的实现基础；本轮的全局上限由 watermark 提供。
++
++### 3.2 空闲驱动补一次软压力卸载（对应问题 3）
++
++- 在 `IdleMaintenanceDriver` 的周期回调中，先做一次软压力检查与卸载，再调度 CSR 维护。
++- 卸载复用现有的 `relieve_soft_pressure_throttled`（沿用 `soft_relief_min_interval`
++  节流），因此读负载/后台增长也能在空闲周期把总占用拉回软限以下。
++- 批量导入语句间隙仍沿用既有抑制逻辑，避免导入期间做全表维护。
++
++### 3.3 把版本链内存计入 Mvcc（对应问题 4）
++
++- 快照刷新时把所有顶点表的 `version_chain_memory_bytes()` 累加进 `Mvcc` 分类，
++  与 tombstone 估算合并上报。
++- 软/硬判定与 `ResourceSnapshot` 总量随之包含版本链；tombstone 专用上限与字段保持不变。
++
++### 3.4 修复 Embedded 内存模式预算（对应问题 6）
++
++- `is_memory()` 分支在 `memory_budget_mb` 存在时构造
++  `PropertyGraphConfig::default().with_memory_budget(...)`，再走 `new_with_config`，
++  使内存模式与持久化模式使用同一预算入口。
++
++### 3.5 后续项（本轮不修改代码）
++
++- 查询缓存接入统一预算：需要把 plan cache/CTE cache 的加权大小转为可释放的预算域，
++  与 `MemoryDomain` 一并为后续工作。
++- `max_concurrent_queries` 运行期执行：属于请求准入层，放在内存域统一实现，
++  避免与 watermark 双重限流。
++- spill 暂存、fulltext/vector、checkpoint/WAL 缓冲记账：随 `memory-control-design.md`
++  的 MemoryDomain 分期落地。
++- 硬限语义与子预算预留规则：保持现有文档化约束，不在软上限范围内扩张。
++
++## 四、实施顺序
++
++1. 查询预算接入进程水位 + 单测。
++2. 空闲驱动软压力卸载 + 单测。
++3. 版本链计入 Mvcc + 快照测试补充。
++4. Embedded 内存模式预算修复 + 单测。
++
++## 五、验收
++
++- `cargo test -p linkrs-query --lib` 中 `MemoryBudget` 相关用例通过。
++- 新增测试证明：跟踪预算的占用/释放与 `memory_watermark::reserved` 同步；
++  空闲驱动在软压力下记录一次软卸载。
++- 存储快照测试证明：版本链字节进入 `Mvcc` 分类。
++- Embedded 内存模式在给定预算下使用非默认 `max_memory_bytes`。
++- 现有存储软带测试（`soft_relief_tests.rs`）保持全绿。
++
++## 六、实施记录
++
++已完成：
++
++| 修改 | 位置 | 验证 |
++|---|---|---|
++| 查询预算接入进程水位（可选跟踪构造 + 预留/释放镜像 + 最后一个句柄释放兜底） | `linkrs-query/src/executor/base/memory_budget.rs`、`pipeline/execution.rs`、`execution_context.rs` | `budget_watermark_tracking_is_opt_in` 通过 |
++| 空闲驱动软/硬压力卸载 | `resource_admission.rs` 新增 `idle_soft_relief`，`freeze.rs` 空闲回调调用 | `idle_relief_sheds_soft_pressure_without_write_admission` 通过 |
++| 版本链计入 Mvcc | `resource_admission.rs` 快照与刷新路径 | `version_chain_bytes_are_reported_in_mvcc_category` 通过 |
++| Embedded 内存模式应用预算 | `linkrs-api/src/embedded/database.rs` | `memory_database_applies_configured_memory_budget` 通过 |
++
++回归结果：存储软带 9 项、查询预算 7 项、版本链 1 项、Embedded 预算 1 项全部通过；
++受影响三个 crate 在 nightly 工具链下 `cargo check` 通过。仓库当前依赖 nightly
++（`linkrs-metrics` 使用 `atomic_try_update`），验证使用 `cargo +nightly`。
+-- 
+2.43.0
+
