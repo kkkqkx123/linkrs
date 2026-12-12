@@ -64,27 +64,20 @@
 <div
 	class="min-h-screen flex items-center justify-center bg-page transition-colors duration-300"
 >
-	<div class="ui-card shadow-lg p-8 w-full max-w-[380px] transition-colors duration-300">
-		<h1
-			class="text-xl font-bold text-center text-ink mb-1.5"
-		>
+	<div class="ui-card p-8 w-full max-w-[380px] transition-colors duration-300">
+		<h1 class="ui-section-title text-center">
 			{t('app.title')}
 		</h1>
-		<p class="text-xs text-center text-muted mb-8">
-			Linkrs Studio
-		</p>
+		<p class="text-xs text-center text-muted mb-8">Linkrs Studio</p>
 		<form onsubmit={handleSubmit}>
 			{#if errorMsg}
-				<div
-					class="ui-alert ui-alert-error mb-5 text-sm"
-				>
+				<div class="ui-alert ui-alert-error mb-5 text-sm">
 					{errorMsg}
 				</div>
 			{/if}
 			<div class="mb-5">
-				<label
-					class="block text-sm font-medium text-ink mb-1.5"
-					for="username">{t('common.username')}</label
+				<label class="block text-sm font-medium text-ink mb-1.5" for="username"
+					>{t('common.username')}</label
 				>
 				<input
 					id="username"
@@ -96,9 +89,8 @@
 				/>
 			</div>
 			<div class="mb-5">
-				<label
-					class="block text-sm font-medium text-ink mb-1.5"
-					for="password">{t('common.password')}</label
+				<label class="block text-sm font-medium text-ink mb-1.5" for="password"
+					>{t('common.password')}</label
 				>
 				<input
 					id="password"
@@ -110,14 +102,8 @@
 				/>
 			</div>
 			<div class="mb-6">
-				<label
-					class="flex items-center gap-2 text-sm text-muted"
-				>
-					<input
-						type="checkbox"
-						bind:checked={rememberMe}
-						class="rounded bg-surface"
-					/>
+				<label class="flex items-center gap-2 text-sm text-muted">
+					<input type="checkbox" bind:checked={rememberMe} />
 					{t('common.rememberMe')}
 				</label>
 			</div>
@@ -129,18 +115,14 @@
 				{isLoading ? t('common.loading') : t('common.login')}
 			</button>
 		</form>
-		<div
-			class="mt-6 pt-4 border-t border-line text-xs text-muted"
-		>
+		<div class="mt-6 pt-4 border-t border-line text-xs text-muted">
 			<div class="flex items-center justify-between mb-1">
 				<span>{t('common.healthCheck')}</span>
 				{#if serverUnreachable}
 					<span class="text-error">{t('common.disconnected')}</span>
 				{:else if serverStatus}
 					<span
-						class={serverStatus === 'healthy'
-							? 'text-success'
-							: 'text-warning'}
+						class={serverStatus === 'healthy' ? 'text-success' : 'text-warning'}
 					>
 						{serverStatus === 'healthy'
 							? t('common.healthy')
@@ -153,15 +135,11 @@
 			{#if serverService || serverVersion}
 				<div class="flex items-center justify-between">
 					<span>{t('common.service')}</span>
-					<span class="font-mono text-ink"
-						>{serverService ?? '—'}</span
-					>
+					<span class="font-mono text-ink">{serverService ?? '—'}</span>
 				</div>
 				<div class="flex items-center justify-between">
 					<span>{t('common.version')}</span>
-					<span class="font-mono text-ink"
-						>{serverVersion ?? '—'}</span
-					>
+					<span class="font-mono text-ink">{serverVersion ?? '—'}</span>
 				</div>
 			{/if}
 		</div>

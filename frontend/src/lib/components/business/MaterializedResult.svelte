@@ -1,10 +1,7 @@
 <script lang="ts">
 	import { t } from '$i18n';
 	import { Clock, Check, X, Database, AlertTriangle } from '@lucide/svelte';
-	import {
-		formatLatencyMs,
-		formatRowCount,
-	} from '$utils/metricsFormat';
+	import { formatLatencyMs, formatRowCount } from '$utils/metricsFormat';
 	import { queryResultToGraph } from '$utils/cytoscapeConfig';
 	import { exportToCSV, exportToJSON } from '$utils/export';
 	import VirtualTable from '$components/common/VirtualTable.svelte';
@@ -68,13 +65,11 @@
 	}
 </script>
 
-<div class="flex-1 ui-card ui-card-flush shadow-sm overflow-hidden flex flex-col">
+<div class="flex-1 ui-card ui-card-flush overflow-hidden flex flex-col">
 	{#if isExecuting}
 		<LoadingState large message={t('common.loading')} class="flex-1" />
 	{:else if error && results.length === 0}
-		<div
-			class="ui-alert ui-alert-error m-5 p-5"
-		>
+		<div class="ui-alert ui-alert-error m-5 p-5">
 			<p class="text-error font-medium text-sm">
 				{error.code}
 			</p>
@@ -94,10 +89,11 @@
 			{/if}
 		</div>
 	{:else if isMultiResult || (results.length === 1 && !currentResult)}
-		<div
-			class="ui-result-head"
-		>
-			<span><Clock size={12} /> {t('console.time')}: {formatLatencyMs(executionTime)}</span>
+		<div class="ui-result-head">
+			<span
+				><Clock size={12} />
+				{t('console.time')}: {formatLatencyMs(executionTime)}</span
+			>
 			<span>|</span>
 			<span
 				>{results.length}
@@ -108,19 +104,17 @@
 		</div>
 		<div class="flex-1 overflow-auto p-5 flex flex-col gap-3">
 			{#each results as entry, index (index)}
-				<details
-					class="border border-line rounded overflow-hidden"
-				>
+				<details class="border border-line rounded-md overflow-hidden">
 					<summary
 						class="px-3 py-2 bg-secondary flex items-center gap-2 text-xs text-muted cursor-pointer"
 					>
 						<span class={entry.success ? 'text-success' : 'text-error'}
-							>{#if entry.success}<Check size={14} />{:else}<X size={14} />{/if}</span
+							>{#if entry.success}<Check size={14} />{:else}<X
+									size={14}
+								/>{/if}</span
 						>
 						<span class="text-muted">#{index + 1}</span>
-						<span
-							class="font-mono truncate flex-1 text-ink"
-							>{entry.query}</span
+						<span class="font-mono truncate flex-1 text-ink">{entry.query}</span
 						>
 						<span title={entry.stages ? stageDetail(entry) : undefined}
 							>{formatLatencyMs(entry.executionTime)}</span
@@ -133,10 +127,9 @@
 						{#if entry.result}
 							<span>{formatRowCount(entry.result.rowCount)}</span>
 							{#if entry.truncated}
-								<span
-									class="text-warning"
-									title={t('console.rowLimitHint')}
-									><AlertTriangle size={12} /> {t('console.resultTruncated')}</span
+								<span class="text-warning" title={t('console.rowLimitHint')}
+									><AlertTriangle size={12} />
+									{t('console.resultTruncated')}</span
 								>
 							{/if}
 						{/if}
@@ -176,36 +169,30 @@
 			{/each}
 		</div>
 	{:else if currentResult}
-		<div
-			class="ui-result-head"
-		>
+		<div class="ui-result-head">
 			<span
 				title={primaryEntry?.stages
 					? `${t('console.stages')}: ${stageDetail(primaryEntry)}`
 					: undefined}
-				><Clock size={12} /> {t('console.time')}: {formatLatencyMs(executionTime)}</span
+				><Clock size={12} />
+				{t('console.time')}: {formatLatencyMs(executionTime)}</span
 			>
 			{#if primaryEntry?.traceId}
-				<span
-					class="font-mono text-xs text-muted"
-					title={primaryEntry.traceId}
+				<span class="font-mono text-xs text-muted" title={primaryEntry.traceId}
 					><Database size={12} /> {primaryEntry.traceId.slice(0, 8)}</span
 				>
 			{/if}
 			<span>|</span>
 			<span>{formatRowCount(currentResult.rowCount)}</span>
 			{#if currentResult.truncated}
-				<span
-					class="text-warning"
-					title={t('console.rowLimitHint')}
+				<span class="text-warning" title={t('console.rowLimitHint')}
 					><AlertTriangle size={12} /> {t('console.resultTruncated')}</span
 				>
 			{/if}
 			<div class="flex-1"></div>
 			<ResultViewTabs {activeView} {onViewChange} />
-			<button
-				class="ui-link text-xs"
-				onclick={() => exportToCSV(currentResult)}>CSV</button
+			<button class="ui-link text-xs" onclick={() => exportToCSV(currentResult)}
+				>CSV</button
 			>
 			<button
 				class="ui-link text-xs"
@@ -219,10 +206,7 @@
 						{t('common.ok')}
 					</div>
 				{:else}
-					<VirtualTable
-						columns={currentResult.columns}
-						rows={indexedRows}
-					/>
+					<VirtualTable columns={currentResult.columns} rows={indexedRows} />
 				{/if}
 			{:else if activeView === 'json'}
 				<JsonPreview

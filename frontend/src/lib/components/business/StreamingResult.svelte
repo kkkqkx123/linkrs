@@ -96,9 +96,7 @@
 	{@const model = cardModel(card)}
 	{@const synthetic = syntheticOf(card, model.dense)}
 	{#if card.error}
-		<div
-			class="ui-alert ui-alert-error mb-3"
-		>
+		<div class="ui-alert ui-alert-error mb-3">
 			<p class="text-error font-medium text-sm">
 				{card.error.code}
 			</p>
@@ -134,101 +132,103 @@
 	{/if}
 {/snippet}
 
-<div class="flex-1 ui-card ui-card-flush shadow-sm overflow-hidden flex flex-col">
-<div
-	class="ui-result-head"
->
-	<span
-		class="inline-block w-2 h-2 rounded-full {stream.status === 'failed'
-			? 'bg-error'
-			: stream.status === 'cancelled'
-				? 'bg-warning'
-				: stream.status === 'completed'
-					? 'bg-success'
-					: 'bg-info animate-pulse'}"
-	></span>
-	<span>{t(statusKey)}</span>
-	<span>|</span>
-	{#if stream.executionTime > 0}
+<div class="flex-1 ui-card ui-card-flush overflow-hidden flex flex-col">
+	<div class="ui-result-head">
 		<span
-			><Clock size={12} /> {t('console.time')}: {formatLatencyMs(stream.executionTime)}</span
-		>
+			class="ui-dot {stream.status === 'failed'
+				? 'ui-dot-bad'
+				: stream.status === 'cancelled'
+					? 'ui-dot-warn'
+					: stream.status === 'completed'
+						? 'ui-dot-ok'
+						: 'ui-dot-info animate-pulse'}"
+		></span>
+		<span>{t(statusKey)}</span>
 		<span>|</span>
-	{/if}
-	<span>{formatRowCount(totalRows)}</span>
-	{#if stream.batch}
-		<span>|</span>
-		<span>{t('console.streamBatchCount', { count: stream.cards.length })}</span>
-	{/if}
-	{#if isActive}
-		<button
-			class="ml-2 ui-btn ui-btn-danger-outline ui-btn-sm"
-			onclick={onCancel}
-		>
-			{t('common.cancel')}
-		</button>
-	{/if}
-	<div class="flex-1"></div>
-	<ResultViewTabs {activeView} {onViewChange} />
-	{#if !stream.batch && stream.cards.length === 1}
-		<ServerExportButtons query={stream.cards[0].query} />
-	{/if}
-</div>
+		{#if stream.executionTime > 0}
+			<span
+				><Clock size={12} />
+				{t('console.time')}: {formatLatencyMs(stream.executionTime)}</span
+			>
+			<span>|</span>
+		{/if}
+		<span>{formatRowCount(totalRows)}</span>
+		{#if stream.batch}
+			<span>|</span>
+			<span
+				>{t('console.streamBatchCount', { count: stream.cards.length })}</span
+			>
+		{/if}
+		{#if isActive}
+			<button
+				class="ml-2 ui-btn ui-btn-danger-outline ui-btn-sm"
+				onclick={onCancel}
+			>
+				{t('common.cancel')}
+			</button>
+		{/if}
+		<div class="flex-1"></div>
+		<ResultViewTabs {activeView} {onViewChange} />
+		{#if !stream.batch && stream.cards.length === 1}
+			<ServerExportButtons query={stream.cards[0].query} />
+		{/if}
+	</div>
 
-<div class="flex-1 overflow-auto p-5">
-	{#if stream.error && !stream.batch}
-		<div
-			class="ui-alert ui-alert-error mb-3"
-		>
-			<p class="text-error font-medium text-sm">
-				{stream.error.code}
-			</p>
-			<p class="text-error text-sm mt-1">
-				{stream.error.message}
-			</p>
-		</div>
-	{/if}
-	{#if stream.batch}
-		<div class="flex flex-col gap-3">
-			{#each stream.cards as card (card.index)}
-				<div
-					class="border border-line rounded overflow-hidden"
-				>
-					<div
-						class="px-3 py-2 bg-secondary flex items-center gap-2 text-xs text-muted"
-					>
-						<span
-							class={card.status === 'failed'
-								? 'text-error'
-								: card.status === 'cancelled'
-									? 'text-warning'
-									: card.status === 'completed'
-										? 'text-success'
-										: 'text-info'}
-							>{#if card.status === 'failed'}<X size={14} />{:else if card.status === 'completed'}<Check size={14} />{:else if card.status === 'cancelled'}<Ban size={14} />{:else}…{/if}</span
+	<div class="flex-1 overflow-auto p-5">
+		{#if stream.error && !stream.batch}
+			<div class="ui-alert ui-alert-error mb-3">
+				<p class="text-error font-medium text-sm">
+					{stream.error.code}
+				</p>
+				<p class="text-error text-sm mt-1">
+					{stream.error.message}
+				</p>
+			</div>
+		{/if}
+		{#if stream.batch}
+			<div class="flex flex-col gap-3">
+				{#each stream.cards as card (card.index)}
+					<div class="border border-line rounded-md overflow-hidden">
+						<div
+							class="px-3 py-2 bg-secondary flex items-center gap-2 text-xs text-muted"
 						>
-						<span class="text-muted">#{card.index + 1}</span>
-						<span
-							class="font-mono truncate flex-1 text-ink"
-							>{card.query}</span
-						>
-						<span>{t(cardStatusKey(card.status))}</span>
-						{#if card.executionTime > 0}
-							<span>{formatLatencyMs(card.executionTime)}</span>
-						{/if}
-						<span>{formatRowCount(card.receivedCount)}</span>
-						<ServerExportButtons query={card.query} />
+							<span
+								class={card.status === 'failed'
+									? 'text-error'
+									: card.status === 'cancelled'
+										? 'text-warning'
+										: card.status === 'completed'
+											? 'text-success'
+											: 'text-info'}
+								>{#if card.status === 'failed'}<X
+										size={14}
+									/>{:else if card.status === 'completed'}<Check
+										size={14}
+									/>{:else if card.status === 'cancelled'}<Ban
+										size={14}
+									/>{:else}…{/if}</span
+							>
+							<span class="text-muted">#{card.index + 1}</span>
+							<span class="font-mono truncate flex-1 text-ink"
+								>{card.query}</span
+							>
+							<span>{t(cardStatusKey(card.status))}</span>
+							{#if card.executionTime > 0}
+								<span>{formatLatencyMs(card.executionTime)}</span>
+							{/if}
+							<span>{formatRowCount(card.receivedCount)}</span>
+							<ServerExportButtons query={card.query} />
+						</div>
+						<div class="p-3">
+							{@render cardBody(card)}
+						</div>
 					</div>
-					<div class="p-3">
-						{@render cardBody(card)}
-					</div>
-				</div>
-			{/each}
-		</div>
-	{:else if stream.cards.length === 1}
-		{@render cardBody(stream.cards[0])}
-	{:else}
-		<EmptyState message={t('console.noResult')} />
-	{/if}
-</div>
+				{/each}
+			</div>
+		{:else if stream.cards.length === 1}
+			{@render cardBody(stream.cards[0])}
+		{:else}
+			<EmptyState message={t('console.noResult')} />
+		{/if}
+	</div>
 </div>

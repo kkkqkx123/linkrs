@@ -99,10 +99,7 @@
 		}
 	}
 
-	function applyStatus(
-		status: BatchStatus,
-		next: BatchProgress | null,
-	) {
+	function applyStatus(status: BatchStatus, next: BatchProgress | null) {
 		lastStatus = status;
 		if (next) progress = next;
 		if (isTerminalStatus(status)) stopPolling();
@@ -254,11 +251,11 @@
 	<p class="text-xs text-muted mb-4">{t('batch.hint')}</p>
 
 	{#if !allowed.current}
-		<section class="ui-card shadow-sm p-6">
+		<section class="ui-card p-6">
 			<p class="text-sm text-muted">{t('batch.requiresAdmin')}</p>
 		</section>
 	{:else}
-		<section class="ui-card shadow-sm p-6">
+		<section class="ui-card p-6">
 			<h2 class="ui-section-title">{t('batch.create')}</h2>
 			<p class="text-xs text-muted mb-3">{t('batch.lifecycle')}</p>
 			<div class="grid md:grid-cols-3 gap-2 text-sm mb-3">
@@ -298,22 +295,18 @@
 			</button>
 		</section>
 
-		<section class="ui-card shadow-sm p-6">
+		<section class="ui-card p-6">
 			<h2 class="ui-section-title">{t('batch.manage')}</h2>
 			<label class="ui-field mb-3">
 				{t('batch.id')}
-				<input
-					class="ui-input ui-input-sm font-mono"
-					bind:value={batchId}
-				/>
+				<input class="ui-input ui-input-sm font-mono" bind:value={batchId} />
 			</label>
 			<label class="ui-field mb-3">
 				{t('batch.items')}
 				<textarea
 					rows="6"
 					class="ui-input ui-input-sm font-mono"
-					bind:value={itemsText}
-				></textarea>
+					bind:value={itemsText}></textarea>
 				<span class="text-xs text-faint">
 					{readyCount}
 				</span>
@@ -354,9 +347,7 @@
 					onclick={() => void refreshStatus(false)}
 					disabled={refreshing || !trimmedId}
 				>
-					{refreshing || polling
-						? t('common.loading')
-						: t('common.status')}
+					{refreshing || polling ? t('common.loading') : t('common.status')}
 				</button>
 				<button
 					class="ui-btn ui-btn-warn ui-btn-sm"
@@ -376,7 +367,7 @@
 		</section>
 
 		{#if lastStatus}
-			<section class="ui-card shadow-sm p-6">
+			<section class="ui-card p-6">
 				<h2 class="ui-section-title">{t('batch.statusTitle')}</h2>
 				<p class="text-sm mb-2">
 					<span class="font-mono">{trimmedId}</span>
@@ -398,9 +389,11 @@
 		{/if}
 
 		{#if result}
-			<section class="ui-card shadow-sm p-6">
+			<section class="ui-card p-6">
 				<h2 class="ui-section-title">{t('batch.resultTitle')}</h2>
-				<div class="grid grid-cols-2 md:grid-cols-3 gap-2 text-sm font-mono mb-3">
+				<div
+					class="grid grid-cols-2 md:grid-cols-3 gap-2 text-sm font-mono mb-3"
+				>
 					<div>v_inserted: {result.vertices_inserted ?? 0}</div>
 					<div>e_inserted: {result.edges_inserted ?? 0}</div>
 					<div>v_updated: {result.vertices_updated ?? 0}</div>
@@ -415,7 +408,7 @@
 					<p class="text-xs text-muted">{t('batch.noErrors')}</p>
 				{:else}
 					<ul class="text-xs font-mono space-y-1">
-						{#each shownErrors as item (item.index + ":" + item.item_type)}
+						{#each shownErrors as item (item.index + ':' + item.item_type)}
 							<li>
 								#{item.index} [{item.item_type}] {item.error}
 							</li>
@@ -426,7 +419,7 @@
 		{/if}
 
 		{#if rawText}
-			<section class="ui-card shadow-sm p-6">
+			<section class="ui-card p-6">
 				<details>
 					<summary class="text-xs text-muted cursor-pointer">
 						{t('common.detail')}

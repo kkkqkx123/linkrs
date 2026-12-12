@@ -1,4 +1,5 @@
 <script lang="ts">
+	import EmptyState from '$components/common/EmptyState.svelte';
 	import { t } from '$i18n';
 	import { formatCount } from '$utils/metricsFormat';
 	import type { RetrievalSnapshot } from '$services/retrieval';
@@ -35,7 +36,7 @@
 	}
 </script>
 
-<section class="ui-card shadow-sm p-6">
+<section class="ui-card p-6">
 	<h2 class="ui-section-title">
 		{t('monitoring.retrieval')}
 	</h2>
@@ -47,15 +48,11 @@
 				</h3>
 				<ul class="ui-kv-list font-mono">
 					<li>
-						<span class="text-muted"
-							>{t('monitoring.retrievalEngine')}</span
-						>
+						<span class="text-muted">{t('monitoring.retrievalEngine')}</span>
 						<span>{textOrDash(retrieval.vector.engine)}</span>
 					</li>
 					<li>
-						<span class="text-muted"
-							>{t('monitoring.retrievalEndpoint')}</span
-						>
+						<span class="text-muted">{t('monitoring.retrievalEndpoint')}</span>
 						<span
 							>{textOrDash(retrieval.vector.endpoint)}{#if retrieval.vector.tls}
 								(TLS)
@@ -63,29 +60,21 @@
 						>
 					</li>
 					<li>
-						<span class="text-muted"
-							>{t('monitoring.retrievalProbe')}</span
-						>
+						<span class="text-muted">{t('monitoring.retrievalProbe')}</span>
 						<span class={probeClass(retrieval.vector.probe)}
 							>{probeLabel(retrieval.vector.probe)}</span
 						>
 					</li>
 					<li>
-						<span class="text-muted"
-							>{t('monitoring.retrievalIndexes')}</span
-						>
+						<span class="text-muted">{t('monitoring.retrievalIndexes')}</span>
 						<span>{formatCount(retrieval.vector.indexCount)}</span>
 					</li>
 					<li>
-						<span class="text-muted"
-							>{t('monitoring.retrievalEmbedding')}</span
-						>
+						<span class="text-muted">{t('monitoring.retrievalEmbedding')}</span>
 						<span>{configuredLabel(retrieval.embeddingConfigured)}</span>
 					</li>
 					<li>
-						<span class="text-muted"
-							>{t('monitoring.retrievalRerank')}</span
-						>
+						<span class="text-muted">{t('monitoring.retrievalRerank')}</span>
 						<span>{configuredLabel(retrieval.rerankConfigured)}</span>
 					</li>
 				</ul>
@@ -96,15 +85,11 @@
 				</h3>
 				<ul class="ui-kv-list font-mono">
 					<li>
-						<span class="text-muted"
-							>{t('monitoring.retrievalEngine')}</span
-						>
+						<span class="text-muted">{t('monitoring.retrievalEngine')}</span>
 						<span>{textOrDash(retrieval.fulltext.engine)}</span>
 					</li>
 					<li>
-						<span class="text-muted"
-							>{t('monitoring.retrievalProbe')}</span
-						>
+						<span class="text-muted">{t('monitoring.retrievalProbe')}</span>
 						<span class={probeClass(retrieval.fulltext.probe)}
 							>{probeLabel(retrieval.fulltext.probe)}</span
 						>
@@ -123,6 +108,6 @@
 			</div>
 		</div>
 	{:else}
-		<p class="text-sm text-muted">{t('monitoring.noData')}</p>
+		<EmptyState message={t('monitoring.noData')} />
 	{/if}
 </section>

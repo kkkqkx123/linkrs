@@ -29,16 +29,28 @@
 </script>
 
 {#if open}
-	<div class="fixed inset-0 z-50 flex items-center justify-center" role="dialog" aria-labelledby={titleId}>
-		<div role="presentation" class="absolute inset-0 bg-mask" onclick={onClose}></div>
-		<div class="relative ui-card shadow-lg p-6 w-96 max-h-[85vh] overflow-y-auto {klass}">
-			<div class="flex items-center justify-between gap-2 mb-4">
-				<h2 id={titleId} class="text-base font-semibold text-ink">{title}</h2>
+	<div
+		class="fixed inset-0 z-50 flex items-center justify-center"
+		role="dialog"
+		aria-labelledby={titleId}
+	>
+		<div
+			role="presentation"
+			class="absolute inset-0 bg-mask"
+			onclick={onClose}
+		></div>
+		<div
+			class="relative ui-card ui-card-flush shadow-lg w-96 max-h-[85vh] flex flex-col {klass}"
+		>
+			<div class="ui-card-head">
+				<h2 id={titleId}>{title}</h2>
 				<IconButton onclick={onClose} label={t('common.close')} size={18} />
 			</div>
-			{@render children()}
+			<div class="p-6 overflow-y-auto">
+				{@render children()}
+			</div>
 			{#if footer}
-				<div class="mt-4 flex justify-end gap-2">
+				<div class="px-6 py-4 border-t border-line flex justify-end gap-2">
 					{@render footer()}
 				</div>
 			{/if}

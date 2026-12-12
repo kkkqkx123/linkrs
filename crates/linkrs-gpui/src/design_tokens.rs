@@ -123,9 +123,11 @@ pub fn font_family() -> &'static str {
     &token_file().desktop.font_family
 }
 
-/// Parse a pixel-valued metric from the shared `:root` block.
+/// Parse a pixel-valued metric from the shared token catalogue, preferring
+/// the `:root` block and falling back to the theme block that feeds the web
+/// build's utility classes.
 pub fn metric(name: &str) -> f32 {
-    let raw = lookup(&token_file().root, None, name);
+    let raw = lookup(&token_file().root, Some(&token_file().theme), name);
     let digits = raw.trim().trim_end_matches("px").trim();
     digits
         .parse::<f32>()
@@ -138,9 +140,9 @@ pub fn metric(name: &str) -> f32 {
 pub fn card_shadow(dark: bool) -> Vec<BoxShadow> {
     let file = token_file();
     let raw = if dark {
-        lookup(&file.dark, Some(&file.root), "--shadow-sm")
+        lookup(&file.dark, Some(&file.theme), "--shadow-sm")
     } else {
-        lookup(&file.root, None, "--shadow-sm")
+        lookup(&file.theme, None, "--shadow-sm")
     };
 
     let lengths: Vec<f32> = raw

@@ -1,9 +1,13 @@
 <script lang="ts">
+	import EmptyState from '$components/common/EmptyState.svelte';
 	import { t } from '$i18n';
 	import { formatCount } from '$utils/metricsFormat';
 	import { operationsService } from '$services/operations';
 	import type { ActiveTransaction } from '$services/operations';
-	import type { OverviewResponse, TransactionMetrics } from '$services/statistics';
+	import type {
+		OverviewResponse,
+		TransactionMetrics,
+	} from '$services/statistics';
 
 	let {
 		overview,
@@ -34,7 +38,8 @@
 		try {
 			internalTransactions = await operationsService.transactions();
 		} catch (err) {
-			txError = err instanceof Error ? err.message : t('notification.requestFailed');
+			txError =
+				err instanceof Error ? err.message : t('notification.requestFailed');
 		} finally {
 			txLoading = false;
 		}
@@ -49,7 +54,8 @@
 			await operationsService.killTransaction(id);
 			await loadActiveTransactions();
 		} catch (err) {
-			txError = err instanceof Error ? err.message : t('notification.requestFailed');
+			txError =
+				err instanceof Error ? err.message : t('notification.requestFailed');
 		}
 	}
 
@@ -73,7 +79,10 @@
 	const outcomeRows = [
 		{ label: t('monitoring.begun'), value: outcome('begun') },
 		{ label: t('monitoring.committed'), value: outcome('committed') },
-		{ label: t('monitoring.rolledBack'), value: outcome('rolled_back') ?? outcome('aborted') },
+		{
+			label: t('monitoring.rolledBack'),
+			value: outcome('rolled_back') ?? outcome('aborted'),
+		},
 		{ label: t('monitoring.active'), value: outcome('active') },
 		{ label: t('monitoring.conflict'), value: outcome('conflict') },
 		{ label: t('monitoring.timeout'), value: outcome('timeout') },
@@ -81,14 +90,23 @@
 
 	const resourceRows = [
 		{ label: t('monitoring.pendingWrites'), value: resource('pending_writes') },
-		{ label: t('monitoring.stagedWalBytes'), value: resource('staged_wal_bytes') },
+		{
+			label: t('monitoring.stagedWalBytes'),
+			value: resource('staged_wal_bytes'),
+		},
 		{ label: t('monitoring.undoBytes'), value: resource('undo_bytes') },
-		{ label: t('monitoring.frontierLag'), value: resource('committed_frontier_lag') },
-		{ label: t('monitoring.activeSnapshots'), value: resource('active_snapshots') },
+		{
+			label: t('monitoring.frontierLag'),
+			value: resource('committed_frontier_lag'),
+		},
+		{
+			label: t('monitoring.activeSnapshots'),
+			value: resource('active_snapshots'),
+		},
 	];
 </script>
 
-<section class="ui-card shadow-sm p-6">
+<section class="ui-card p-6">
 	<h2 class="ui-section-title">
 		{t('monitoring.transactions')}
 	</h2>
@@ -113,24 +131,33 @@
 
 	<div class="mt-4 space-y-2">
 		<div class="flex items-center justify-between">
-			<h3 class="text-sm font-semibold">{t('monitoring.activeTransactions')}</h3>
+			<h3 class="text-sm font-semibold">
+				{t('monitoring.activeTransactions')}
+			</h3>
 			{#if !managedExternally}
-				<button class="ui-btn ui-btn-secondary text-xs" onclick={loadActiveTransactions} disabled={txLoading}>
+				<button
+					class="ui-btn ui-btn-ghost text-xs"
+					onclick={loadActiveTransactions}
+					disabled={txLoading}
+				>
 					{txLoading ? '...' : t('common.refresh')}
 				</button>
 			{/if}
 		</div>
 		{#if txError}
-			<p class="text-xs text-red-500">{txError}</p>
+			<p class="ui-error-text">{txError}</p>
 		{/if}
 		{#if visibleTransactions.length === 0}
-			<p class="text-xs text-muted">{t('monitoring.noData')}</p>
+			<EmptyState message={t('monitoring.noData')} />
 		{:else}
 			<ul class="space-y-1 text-xs font-mono">
 				{#each visibleTransactions as tx (tx.transaction_id)}
 					<li class="flex items-center justify-between gap-2">
 						<span>#{tx.transaction_id} {tx.state} {tx.owner}</span>
-						<button class="ui-btn ui-btn-danger text-xs" onclick={() => killTransaction(tx.transaction_id)}>
+						<button
+							class="ui-btn ui-btn-danger text-xs"
+							onclick={() => killTransaction(tx.transaction_id)}
+						>
 							{t('monitoring.kill')}
 						</button>
 					</li>

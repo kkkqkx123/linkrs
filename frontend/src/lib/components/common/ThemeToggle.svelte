@@ -7,7 +7,7 @@
 </script>
 
 <button
-	class="relative w-9 h-9 rounded-full flex items-center justify-center text-muted hover:bg-hover transition-all duration-300 cursor-pointer focus:outline-none"
+	class="ui-icon-btn relative"
 	onclick={toggleTheme}
 	aria-label={t('theme.toggle')}
 	title={themeState.current === 'light'
@@ -16,7 +16,7 @@
 >
 	<!-- Sun icon -->
 	<svg
-		class="w-5 h-5 absolute transition-all duration-300 {themeState.current ===
+		class="w-4 h-4 absolute transition-all duration-300 {themeState.current ===
 		'light'
 			? 'rotate-0 scale-100 opacity-100'
 			: 'rotate-90 scale-0 opacity-0'}"
@@ -54,7 +54,7 @@
 	</svg>
 	<!-- Moon icon -->
 	<svg
-		class="w-5 h-5 absolute transition-all duration-300 {themeState.current ===
+		class="w-4 h-4 absolute transition-all duration-300 {themeState.current ===
 		'dark'
 			? 'rotate-0 scale-100 opacity-100'
 			: '-rotate-90 scale-0 opacity-0'}"

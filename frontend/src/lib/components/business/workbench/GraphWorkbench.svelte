@@ -5,11 +5,7 @@
 	import { t } from '$i18n';
 	import { Link2, Undo2, AlertTriangle } from '@lucide/svelte';
 	import IconButton from '$components/common/IconButton.svelte';
-	import {
-		graphStore,
-		type EdgeDetail,
-		type NodeDetail,
-	} from '$stores/graph';
+	import { graphStore, type EdgeDetail, type NodeDetail } from '$stores/graph';
 	import { schemaStore } from '$stores/schema';
 	import { notificationStore } from '$stores/notification';
 	import { graphService } from '$services/graph';
@@ -29,7 +25,9 @@
 	let exportOpen = $state(false);
 	let sceneOpen = $state(false);
 	let sceneName = $state('');
-	let scenes = $state<Array<{ name: string; savedAt: number; data: GraphData }>>(
+	let scenes = $state<
+		Array<{ name: string; savedAt: number; data: GraphData }>
+	>(
 		storage.get<Array<{ name: string; savedAt: number; data: GraphData }>>(
 			'graph.scenes',
 			[],
@@ -485,15 +483,14 @@
 </script>
 
 <div class="ui-page">
-	<div class="ui-card shadow-sm px-5 py-3 flex items-center gap-3 flex-wrap">
+	<div class="ui-card px-5 py-3 flex items-center gap-3 flex-wrap">
 		<h2
 			class="ui-page-title text-base flex items-center gap-2 whitespace-nowrap"
 		>
 			<span><Link2 size={18} /></span>
 			{t('graph.title')}
 			{#if graphData}
-				<span
-					class="hidden lg:inline text-xs font-normal text-muted"
+				<span class="hidden lg:inline text-xs font-normal text-muted"
 					>{t('graphPreview.summary', {
 						nodes: graphData.nodes.length,
 						edges: graphData.edges.length,
@@ -501,7 +498,8 @@
 				>
 			{/if}
 			{#if isExpanding}
-				<span class="text-xs font-normal text-info">{t('graph.expanding')}</span>
+				<span class="text-xs font-normal text-info">{t('graph.expanding')}</span
+				>
 			{/if}
 		</h2>
 		<div class="flex items-center gap-2 ml-auto flex-wrap">
@@ -637,7 +635,7 @@
 
 	{#if filterPanelOpen && graphData}
 		<div
-			class="ui-card shadow-sm px-6 py-4 grid grid-cols-2 gap-4 max-h-48 overflow-y-auto"
+			class="ui-card px-6 py-4 grid grid-cols-2 gap-4 max-h-48 overflow-y-auto"
 		>
 			<div>
 				<h2 class="text-sm font-medium text-ink mb-2">
@@ -674,9 +672,7 @@
 				</div>
 			</div>
 			<div class="col-span-2 flex items-center gap-3">
-				<label
-					class="flex items-center gap-2 text-sm text-ink cursor-pointer"
-				>
+				<label class="flex items-center gap-2 text-sm text-ink cursor-pointer">
 					<input
 						type="checkbox"
 						checked={simplifiedMode}
@@ -688,9 +684,7 @@
 					/>
 					{t('graph.simplifiedMode')}
 				</label>
-				<span class="text-xs text-muted"
-					>{t('graph.simplifiedModeHint')}</span
-				>
+				<span class="text-xs text-muted">{t('graph.simplifiedModeHint')}</span>
 				<button
 					class="ml-auto px-3 py-1 text-xs text-muted hover:text-ink cursor-pointer"
 					onclick={() => graphStore.clearFilters()}
@@ -703,7 +697,7 @@
 
 	{#if stylePanelOpen && graphData}
 		<div
-			class="ui-card shadow-sm px-6 py-4 grid grid-cols-2 gap-4 max-h-48 overflow-y-auto"
+			class="ui-card px-6 py-4 grid grid-cols-2 gap-4 max-h-48 overflow-y-auto"
 		>
 			<div>
 				<h2 class="text-sm font-medium text-ink mb-2">
@@ -720,9 +714,7 @@
 								})}
 							class="w-8 h-6 cursor-pointer"
 						/>
-						<span class="text-ink font-mono text-xs"
-							>{tag}</span
-						>
+						<span class="text-ink font-mono text-xs">{tag}</span>
 						<select
 							class="ml-auto ui-input ui-input-sm max-w-28 truncate"
 							value={style.labelProperty}
@@ -754,9 +746,7 @@
 								})}
 							class="w-8 h-6 cursor-pointer"
 						/>
-						<span class="text-ink font-mono text-xs"
-							>{type}</span
-						>
+						<span class="text-ink font-mono text-xs">{type}</span>
 						<select
 							class="ml-auto ui-input ui-input-sm max-w-28 truncate"
 							value={style.labelProperty}
@@ -773,16 +763,12 @@
 					</div>
 				{/each}
 			</div>
-			<div
-				class="col-span-2 border-t border-line pt-3 mt-2"
-			>
+			<div class="col-span-2 border-t border-line pt-3 mt-2">
 				<h2 class="text-sm font-medium text-ink mb-2">
 					{t('graph.layoutLabel')}
 				</h2>
 				<div class="grid grid-cols-3 gap-3">
-					<label
-						class="flex flex-col gap-1 text-xs text-muted"
-					>
+					<label class="flex flex-col gap-1 text-xs text-muted">
 						{t('graph.nodeRepulsion')}
 						<input
 							type="number"
@@ -794,9 +780,7 @@
 								})}
 						/>
 					</label>
-					<label
-						class="flex flex-col gap-1 text-xs text-muted"
-					>
+					<label class="flex flex-col gap-1 text-xs text-muted">
 						{t('graph.gravity')}
 						<input
 							type="number"
@@ -809,9 +793,7 @@
 								})}
 						/>
 					</label>
-					<label
-						class="flex flex-col gap-1 text-xs text-muted"
-					>
+					<label class="flex flex-col gap-1 text-xs text-muted">
 						{t('graph.numIter')}
 						<input
 							type="number"
@@ -829,7 +811,7 @@
 	{/if}
 
 	{#if sceneOpen}
-		<div class="ui-card shadow-sm px-6 py-4">
+		<div class="ui-card px-6 py-4">
 			<h2 class="text-sm font-medium text-ink mb-2">
 				{t('graph.sceneTitle')}
 			</h2>
@@ -874,11 +856,11 @@
 						</li>
 					{/each}
 				</ul>
-				{/if}
+			{/if}
 		</div>
 	{/if}
 
-	<div class="flex-1 ui-card ui-card-flush shadow-sm flex overflow-hidden">
+	<div class="flex-1 ui-card ui-card-flush flex overflow-hidden">
 		<div class="flex-1 relative">
 			{#if graphData}
 				<CytoscapeCanvas
@@ -898,7 +880,7 @@
 				/>
 				{#if searchMatches.items.length > 0}
 					<nav
-						class="absolute bottom-2 left-2 w-64 max-h-64 overflow-y-auto bg-surface/95 shadow-lg rounded border border-line text-sm"
+						class="absolute bottom-2 left-2 w-64 max-h-64 overflow-y-auto ui-card shadow-lg text-sm"
 						aria-label={t('graph.matchList')}
 					>
 						<p
@@ -918,9 +900,11 @@
 										onclick={() => jumpToMatch(match.id)}
 									>
 										<span class="block truncate font-mono text-xs text-ink"
-											>{match.id}</span>
+											>{match.id}</span
+										>
 										<span class="block truncate text-xs text-muted"
-											>{match.tag}</span>
+											>{match.tag}</span
+										>
 									</button>
 								</li>
 							{/each}
@@ -928,7 +912,7 @@
 					</nav>
 				{/if}
 				<div
-					class="absolute bottom-2 right-2 text-xs text-muted bg-surface/80 px-2 py-1 rounded"
+					class="absolute bottom-2 right-2 text-xs text-muted bg-surface/80 px-2 py-1 rounded-sm"
 				>
 					{t('graph.nodes')}: {graphData.nodes.length}/{nodeTotal} |
 					{t('graph.edges')}: {graphData.edges.length}/{edgeTotal}
@@ -942,7 +926,7 @@
 			{:else if initError}
 				<div class="absolute inset-0 flex items-center justify-center">
 					<div class="text-center text-error">
-						<p class="text-4xl mb-3"><AlertTriangle size={40} /></p>
+						<p class="text-headline mb-3"><AlertTriangle size={40} /></p>
 						<p class="font-medium">{t('graph.initError')}</p>
 						<p class="text-sm mt-1">{initError}</p>
 					</div>
@@ -950,7 +934,7 @@
 			{:else}
 				<div class="absolute inset-0 flex items-center justify-center">
 					<div class="text-center text-muted">
-						<p class="text-4xl mb-3"><Link2 size={40} /></p>
+						<p class="text-headline mb-3"><Link2 size={40} /></p>
 						<p class="font-medium">{t('graph.noData')}</p>
 						<p class="text-sm mt-1">{t('graph.noDataHint')}</p>
 					</div>
@@ -959,9 +943,7 @@
 		</div>
 
 		{#if detailPanelVisible && detailData}
-			<div
-				class="w-80 border-l border-line p-5 overflow-y-auto flex-shrink-0"
-			>
+			<div class="w-80 border-l border-line p-5 overflow-y-auto flex-shrink-0">
 				<div class="flex items-center justify-between mb-4">
 					<h2 class="text-base font-semibold text-ink">
 						{detailType === 'node'
@@ -978,33 +960,24 @@
 					{#each Object.entries(detailData) as [key, value] (key)}
 						{#if key !== 'properties'}
 							<div class="text-sm">
-								<span
-									class="text-muted block text-xs uppercase tracking-wide"
+								<span class="text-muted block text-xs uppercase tracking-wide"
 									>{key}</span
 								>
-								<span
-									class="text-ink font-mono text-xs break-all"
+								<span class="text-ink font-mono text-xs break-all"
 									>{String(value)}</span
 								>
 							</div>
 						{/if}
 					{/each}
 					{#if detailData.properties && Object.keys(detailData.properties).length > 0}
-						<div
-							class="mt-4 pt-4 border-t border-line"
-						>
-							<h3
-								class="text-sm font-medium text-ink mb-2"
-							>
+						<div class="mt-4 pt-4 border-t border-line">
+							<h3 class="text-sm font-medium text-ink mb-2">
 								{t('common.properties')}
 							</h3>
 							{#each Object.entries(detailData.properties) as [k, v] (k)}
 								<div class="text-sm mb-2">
-									<span class="text-muted block text-xs"
-										>{k}</span
-									>
-									<span
-										class="text-ink font-mono text-xs break-all"
+									<span class="text-muted block text-xs">{k}</span>
+									<span class="text-ink font-mono text-xs break-all"
 										>{typeof v === 'object'
 											? JSON.stringify(v)
 											: String(v)}</span
@@ -1014,9 +987,7 @@
 						</div>
 					{/if}
 					{#if detailType === 'node' && failedNodes.has(detailData.id)}
-						<div
-							class="mt-4 pt-4 border-t border-line"
-						>
+						<div class="mt-4 pt-4 border-t border-line">
 							<button
 								class="w-full ui-btn ui-btn-ghost"
 								onclick={() => retryExpand(detailData.id)}

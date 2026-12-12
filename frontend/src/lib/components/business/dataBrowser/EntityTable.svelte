@@ -1,4 +1,7 @@
-<script lang="ts" generics="T extends { id: string; properties: Record<string, unknown> }">
+<script
+	lang="ts"
+	generics="T extends { id: string; properties: Record<string, unknown> }"
+>
 	import { t } from '$i18n';
 	import type { LucideIcon } from '@lucide/svelte';
 	import EmptyState from '$components/common/EmptyState.svelte';
@@ -66,7 +69,11 @@
 </script>
 
 <div class="mb-4">
-	<select class="ui-input" value={selectedFilter || ''} onchange={onFilterChange}>
+	<select
+		class="ui-input"
+		value={selectedFilter || ''}
+		onchange={onFilterChange}
+	>
 		<option value="">-- {filterLabel} --</option>
 		{#each filterOptions as opt (opt)}
 			<option value={opt}>{opt}</option>
@@ -78,9 +85,9 @@
 	<LoadingState />
 {:else if rows.length > 0}
 	<div class="overflow-x-auto">
-		<table class="ui-table w-full border-collapse">
+		<table class="ui-table w-full">
 			<thead>
-				<tr class="bg-secondary">
+				<tr>
 					<th>{t('dataBrowser.batch.deletedColumn')}</th>
 					<th>ID</th>
 					{#each columns as col (col.header)}
@@ -113,9 +120,7 @@
 							>
 						{/each}
 						<td>
-							<button
-								class="ui-link text-xs"
-								onclick={() => onViewDetail(row)}
+							<button class="ui-link text-xs" onclick={() => onViewDetail(row)}
 								>{t('dataBrowser.viewDetail')}</button
 							>
 							<button
@@ -125,8 +130,7 @@
 							>
 							<button
 								class="ml-2 text-muted hover:text-ink text-xs cursor-pointer"
-								onclick={() => onCopyId(row)}
-								>{t('dataBrowser.copyId')}</button
+								onclick={() => onCopyId(row)}>{t('dataBrowser.copyId')}</button
 							>
 							<button
 								class="ml-2 text-warning hover:text-warning text-xs cursor-pointer"
@@ -161,7 +165,7 @@
 		</div>
 	</div>
 {:else if selectedFilter}
-	<EmptyState icon={icon} message={emptyFiltered} hint={emptyHint} />
+	<EmptyState {icon} message={emptyFiltered} hint={emptyHint} />
 {:else}
-	<EmptyState icon={icon} message={emptyNoSelection} />
+	<EmptyState {icon} message={emptyNoSelection} />
 {/if}

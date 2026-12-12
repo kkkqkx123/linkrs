@@ -49,7 +49,7 @@
 	}
 </script>
 
-<section class="ui-card shadow-sm p-6">
+<section class="ui-card p-6">
 	<h2 class="ui-section-title">
 		{t('monitoring.queries')}
 	</h2>
@@ -101,9 +101,7 @@
 						{#each Object.entries(queries.errors_by_type ?? {}) as [kind, count] (kind)}
 							<li class="flex justify-between font-mono">
 								<span class="text-muted">{kind}</span>
-								<span class="text-ink"
-									>{formatCount(count)}</span
-								>
+								<span class="text-ink">{formatCount(count)}</span>
 							</li>
 						{/each}
 					</ul>
@@ -120,9 +118,7 @@
 						{#each Object.entries(queries.errors_by_phase ?? {}) as [phase, count] (phase)}
 							<li class="flex justify-between font-mono">
 								<span class="text-muted">{phase}</span>
-								<span class="text-ink"
-									>{formatCount(count)}</span
-								>
+								<span class="text-ink">{formatCount(count)}</span>
 							</li>
 						{/each}
 					</ul>

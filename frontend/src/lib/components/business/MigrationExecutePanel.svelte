@@ -18,10 +18,8 @@
 	}: Props = $props();
 </script>
 
-<section
-	class="ui-card shadow-sm p-6"
->
-	<h2 class="text-lg font-semibold text-ink mb-4">
+<section class="ui-card p-6">
+	<h2 class="ui-section-title">
 		{t('migration.execute')}
 	</h2>
 	<label class="flex flex-col gap-1 text-xs text-muted mb-3">
@@ -29,10 +27,9 @@
 		<textarea
 			rows="4"
 			class="ui-input ui-input-sm font-mono"
-			bind:value={planJson}
-		></textarea>
+			bind:value={planJson}></textarea>
 	</label>
-	<div class="flex flex-wrap gap-2">
+	<div class="ui-toolbar">
 		<button
 			class="ui-btn ui-btn-warn ui-btn-xs"
 			onclick={onDryRun}

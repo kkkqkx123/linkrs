@@ -30,10 +30,14 @@
 
 {#if open}
 	<div class="fixed inset-0 z-50 flex justify-end">
-		<div role="presentation" class="absolute inset-0 bg-mask" onclick={onClose}></div>
+		<div
+			role="presentation"
+			class="absolute inset-0 bg-mask"
+			onclick={onClose}
+		></div>
 		<div class="ui-drawer {klass}" role="dialog" aria-labelledby={titleId}>
-			<div class="p-5 border-b border-line flex items-center justify-between">
-				<h2 id={titleId} class="text-base font-semibold text-ink">{title}</h2>
+			<div class="ui-card-head">
+				<h2 id={titleId}>{title}</h2>
 				<IconButton onclick={onClose} label={t('common.close')} size={18} />
 			</div>
 			<div class="p-4">

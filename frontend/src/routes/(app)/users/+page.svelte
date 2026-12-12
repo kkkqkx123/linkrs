@@ -1,4 +1,5 @@
 <script lang="ts">
+	import EmptyState from '$components/common/EmptyState.svelte';
 	import { onMount } from 'svelte';
 	import { goto } from '$app/navigation';
 	import { get } from 'svelte/store';
@@ -7,7 +8,7 @@
 	import { notificationStore } from '$stores/notification';
 	import PageHeader from '$components/layout/PageHeader.svelte';
 	import ConfirmDialog from '$components/common/ConfirmDialog.svelte';
-		import { usersService, type ManagedUser } from '$services/users';
+	import { usersService, type ManagedUser } from '$services/users';
 
 	let users = $state<ManagedUser[]>([]);
 	let fallback = $state(false);
@@ -48,7 +49,10 @@
 
 	/** Shared wrapper: one loading/error path for every mutating action, with an
 	 * optional success toast so success and failure feedback stay symmetric. */
-	async function runAction(action: () => Promise<void>, successKey?: MessageKey) {
+	async function runAction(
+		action: () => Promise<void>,
+		successKey?: MessageKey,
+	) {
 		loading = true;
 		try {
 			await action();
@@ -85,7 +89,8 @@
 	function requestToggle(user: ManagedUser, enabled: boolean) {
 		if (enabled) {
 			void runAction(
-				() => usersService.setEnabled(user.username, true).then(() => loadUsers()),
+				() =>
+					usersService.setEnabled(user.username, true).then(() => loadUsers()),
 				'users.statusSuccess',
 			);
 			return;
@@ -132,7 +137,11 @@
 	async function submitGrant(user: ManagedUser) {
 		if (!roleSpace.trim() || !roleName.trim()) return;
 		await runAction(async () => {
-			await usersService.grant(user.username, roleName.trim(), roleSpace.trim());
+			await usersService.grant(
+				user.username,
+				roleName.trim(),
+				roleSpace.trim(),
+			);
 			roleTarget = null;
 			await loadUsers();
 		}, 'users.roleSuccess');
@@ -141,7 +150,11 @@
 	async function submitRevoke(user: ManagedUser) {
 		if (!roleSpace.trim() || !roleName.trim()) return;
 		await runAction(async () => {
-			await usersService.revoke(user.username, roleName.trim(), roleSpace.trim());
+			await usersService.revoke(
+				user.username,
+				roleName.trim(),
+				roleSpace.trim(),
+			);
 			roleTarget = null;
 			await loadUsers();
 		}, 'users.roleSuccess');
@@ -164,7 +177,11 @@
 
 <div class="ui-page-doc animate-fade-in">
 	<PageHeader title={t('users.title')}>
-		<button class="ui-btn ui-btn-primary ui-btn-sm" onclick={loadUsers} disabled={loading}>
+		<button
+			class="ui-btn ui-btn-primary ui-btn-sm"
+			onclick={loadUsers}
+			disabled={loading}
+		>
 			{loading ? t('common.loading') : t('common.refresh')}
 		</button>
 	</PageHeader>
@@ -175,7 +192,7 @@
 		</p>
 	{/if}
 
-	<section class="ui-card shadow-sm p-6">
+	<section class="ui-card p-6">
 		<h2 class="ui-section-title">
 			{t('users.create')}
 		</h2>
@@ -193,7 +210,8 @@
 				bind:value={newPassword}
 				disabled={loading}
 			/>
-			<button class="ui-btn ui-btn-primary ui-btn-sm"
+			<button
+				class="ui-btn ui-btn-primary ui-btn-sm"
 				onclick={createUser}
 				disabled={loading || !newUsername.trim() || !newPassword.trim()}
 			>
@@ -202,7 +220,7 @@
 		</div>
 	</section>
 
-	<section class="ui-card shadow-sm p-6">
+	<section class="ui-card p-6">
 		<h2 class="ui-section-title">
 			{t('users.changeOwnPassword')}
 		</h2>
@@ -228,7 +246,8 @@
 				bind:value={ownConfirmPassword}
 				disabled={loading}
 			/>
-			<button class="ui-btn ui-btn-primary ui-btn-sm"
+			<button
+				class="ui-btn ui-btn-primary ui-btn-sm"
 				onclick={submitOwnPassword}
 				disabled={loading || !ownOldPassword.trim() || !ownNewPassword.trim()}
 			>
@@ -237,8 +256,8 @@
 		</div>
 	</section>
 
-	<section class="ui-card shadow-sm p-6">
-		<div class="mb-3">
+	<section class="ui-card p-6">
+		<div class="ui-toolbar">
 			<input
 				class="ui-input w-full"
 				placeholder={t('users.search')}
@@ -246,7 +265,7 @@
 			/>
 		</div>
 		{#if filtered.length === 0}
-			<p class="text-sm text-muted">{t('users.empty')}</p>
+			<EmptyState message={t('users.empty')} />
 		{:else}
 			<div class="overflow-x-auto">
 				<table class="ui-table w-full">
@@ -269,91 +288,99 @@
 								</td>
 								<td>{user.lastActive ?? '—'}</td>
 								<td>
-								 <div class="flex flex-wrap gap-2">
-								  <button class="ui-btn ui-btn-ghost ui-btn-sm"
-								   onclick={() =>
-								    (resetTarget =
-								     resetTarget === user.username ? null : user.username)}
-								  >
-								   {t('users.resetPassword')}
-								  </button>
-								  {#if !fallback}
-								   <button class="ui-btn ui-btn-ghost ui-btn-sm"
-								    onclick={() => requestToggle(user, false)}
-								    disabled={loading}
-								   >
-								    {t('users.disable')}
-								   </button>
-								   <button class="ui-btn ui-btn-ghost ui-btn-sm"
-								    onclick={() => requestToggle(user, true)}
-								    disabled={loading}
-								   >
-								    {t('users.enable')}
-								   </button>
-								  {/if}
-								  <button class="ui-btn ui-btn-ghost ui-btn-sm"
-								   onclick={() =>
-								    (roleTarget =
-								     roleTarget === user.username ? null : user.username)}
-								  >
-								   {t('users.grant')}
-								  </button>
-								  <button class="ui-btn ui-btn-danger-outline ui-btn-xs"
-								   onclick={() => requestDeleteUser(user)}
-								   disabled={loading}
-								  >
-								   {t('users.deleteUser')}
-								  </button>
-								 </div>
-								 {#if roleTarget === user.username}
-								  <div class="mt-2 flex flex-wrap gap-2">
-								   <input
-								    class="ui-input ui-input-sm"
-								    placeholder={t('users.space')}
-								    bind:value={roleSpace}
-								    disabled={loading}
-								   />
-								   <input
-								    class="ui-input ui-input-sm"
-								    placeholder={t('users.role')}
-								    bind:value={roleName}
-								    disabled={loading}
-								   />
-								   <button class="ui-btn ui-btn-primary ui-btn-sm"
-								    onclick={() => submitGrant(user)}
-								    disabled={loading ||
-								     !roleSpace.trim() ||
-								     !roleName.trim()}
-								   >
-								    {t('users.grant')}
-								   </button>
-								   <button class="ui-btn ui-btn-ghost ui-btn-sm"
-								    onclick={() => submitRevoke(user)}
-								    disabled={loading ||
-								     !roleSpace.trim() ||
-								     !roleName.trim()}
-								   >
-								    {t('users.revoke')}
-								   </button>
-								  </div>
-								 {/if}
-								 {#if resetTarget === user.username}
-								  <div class="mt-2 flex gap-2">
-								   <input
-								    type="password"
-								    class="ui-input ui-input-sm"
-								    placeholder={t('common.password')}
-								    bind:value={resetPassword}
-								    disabled={loading}
-								   />
-								   <button class="ui-btn ui-btn-primary ui-btn-sm"
-								    onclick={() => submitReset(user)}
-								    disabled={loading || !resetPassword.trim()}
-								   >
-								    {t('common.save')}
-								   </button>
-								  </div>
-								 {/if}
+									<div class="flex flex-wrap gap-2">
+										<button
+											class="ui-btn ui-btn-ghost ui-btn-sm"
+											onclick={() =>
+												(resetTarget =
+													resetTarget === user.username ? null : user.username)}
+										>
+											{t('users.resetPassword')}
+										</button>
+										{#if !fallback}
+											<button
+												class="ui-btn ui-btn-ghost ui-btn-sm"
+												onclick={() => requestToggle(user, false)}
+												disabled={loading}
+											>
+												{t('users.disable')}
+											</button>
+											<button
+												class="ui-btn ui-btn-ghost ui-btn-sm"
+												onclick={() => requestToggle(user, true)}
+												disabled={loading}
+											>
+												{t('users.enable')}
+											</button>
+										{/if}
+										<button
+											class="ui-btn ui-btn-ghost ui-btn-sm"
+											onclick={() =>
+												(roleTarget =
+													roleTarget === user.username ? null : user.username)}
+										>
+											{t('users.grant')}
+										</button>
+										<button
+											class="ui-btn ui-btn-danger-outline ui-btn-xs"
+											onclick={() => requestDeleteUser(user)}
+											disabled={loading}
+										>
+											{t('users.deleteUser')}
+										</button>
+									</div>
+									{#if roleTarget === user.username}
+										<div class="mt-2 flex flex-wrap gap-2">
+											<input
+												class="ui-input ui-input-sm"
+												placeholder={t('users.space')}
+												bind:value={roleSpace}
+												disabled={loading}
+											/>
+											<input
+												class="ui-input ui-input-sm"
+												placeholder={t('users.role')}
+												bind:value={roleName}
+												disabled={loading}
+											/>
+											<button
+												class="ui-btn ui-btn-primary ui-btn-sm"
+												onclick={() => submitGrant(user)}
+												disabled={loading ||
+													!roleSpace.trim() ||
+													!roleName.trim()}
+											>
+												{t('users.grant')}
+											</button>
+											<button
+												class="ui-btn ui-btn-ghost ui-btn-sm"
+												onclick={() => submitRevoke(user)}
+												disabled={loading ||
+													!roleSpace.trim() ||
+													!roleName.trim()}
+											>
+												{t('users.revoke')}
+											</button>
+										</div>
+									{/if}
+									{#if resetTarget === user.username}
+										<div class="mt-2 flex gap-2">
+											<input
+												type="password"
+												class="ui-input ui-input-sm"
+												placeholder={t('common.password')}
+												bind:value={resetPassword}
+												disabled={loading}
+											/>
+											<button
+												class="ui-btn ui-btn-primary ui-btn-sm"
+												onclick={() => submitReset(user)}
+												disabled={loading || !resetPassword.trim()}
+											>
+												{t('common.save')}
+											</button>
+										</div>
+									{/if}
 								</td>
 							</tr>
 						{/each}
@@ -365,11 +392,11 @@
 </div>
 
 <ConfirmDialog
-			open={pendingConfirm !== null}
-			title={pendingConfirm?.title ?? ''}
-			message={pendingConfirm?.message ?? ''}
-			danger
-			busy={loading}
-			onConfirm={confirmPending}
-			onClose={() => (pendingConfirm = null)}
-		/>
+	open={pendingConfirm !== null}
+	title={pendingConfirm?.title ?? ''}
+	message={pendingConfirm?.message ?? ''}
+	danger
+	busy={loading}
+	onConfirm={confirmPending}
+	onClose={() => (pendingConfirm = null)}
+/>

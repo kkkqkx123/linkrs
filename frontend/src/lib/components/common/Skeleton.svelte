@@ -3,26 +3,23 @@
 		class: className = '',
 		width = '100%',
 		height = '1rem',
-		rounded = 'md',
+		radius = 'md',
 	}: {
 		class?: string;
 		width?: string;
 		height?: string;
-		rounded?: 'sm' | 'md' | 'lg' | 'xl' | 'full';
+		radius?: 'sm' | 'md' | 'lg' | 'full';
 	} = $props();
 
 	const roundMap: Record<string, string> = {
 		sm: 'rounded-sm',
 		md: 'rounded-md',
 		lg: 'rounded-lg',
-		xl: 'rounded-xl',
 		full: 'rounded-full',
 	};
 </script>
 
 <div
-	class="animate-pulse bg-line {roundMap[
-		rounded
-	]} {className}"
+	class="animate-pulse bg-line {roundMap[radius]} {className}"
 	style="width: {width}; height: {height}"
 ></div>

@@ -13,9 +13,7 @@
 
 	const densityState = fromStore(density);
 	function densityLabel(d: 'comfortable' | 'dense'): string {
-		return d === 'dense'
-			? t('ui.density.dense')
-			: t('ui.density.comfortable');
+		return d === 'dense' ? t('ui.density.dense') : t('ui.density.comfortable');
 	}
 
 	const store = fromStore(connectionStore);
@@ -33,9 +31,7 @@
 	style="height: var(--comp-height-top)"
 >
 	<div class="flex items-center gap-3">
-		<span class="text-base font-semibold text-ink"
-			>{t('app.title')}</span
-		>
+		<span class="text-base font-semibold text-ink">{t('app.title')}</span>
 		{#if store.current.isVerified}
 			<div class="h-4 w-px bg-line"></div>
 			<SpaceSelector />
@@ -44,16 +40,13 @@
 	<div class="flex items-center gap-3">
 		<button
 			type="button"
-			class="ui-btn ui-btn-ghost !px-3 !py-1 flex items-center gap-2"
+			class="ui-btn ui-btn-ghost ui-btn-sm"
 			onclick={openCommandPalette}
 			title={t('palette.open')}
 			aria-label={t('palette.open')}
 		>
 			<Search size={16} />
-			<kbd
-				class="hidden md:inline text-xs font-mono text-faint border border-line rounded px-1"
-				>Ctrl K</kbd
-			>
+			<kbd class="ui-kbd hidden md:inline-flex">Ctrl K</kbd>
 		</button>
 		<LanguageSwitcher />
 		<ThemeToggle />
@@ -69,9 +62,7 @@
 		</button>
 		{#if store.current.isVerified}
 			{#if store.current.mustChangePassword}
-				<span
-					class="ui-badge bg-warning-light text-warning border-warning/40"
-				>
+				<span class="ui-badge ui-badge-warn">
 					{t('login.mustChangePassword')}
 				</span>
 			{/if}
@@ -80,14 +71,12 @@
 				{store.current.connectionInfo.username}
 			</span>
 			{#if store.current.role}
-				<span
-					class="ui-badge bg-info-light text-info border-info/40"
-				>
+				<span class="ui-badge ui-badge-info">
 					{roleLabel(store.current.role)}
 				</span>
 			{/if}
 			<button
-				class="ui-btn ui-btn-ghost !px-3 !py-1"
+				class="ui-btn ui-btn-ghost ui-btn-sm"
 				onclick={async () => {
 					await connectionStore.logout();
 					goto('/login');

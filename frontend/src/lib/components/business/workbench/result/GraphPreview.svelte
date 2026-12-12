@@ -34,7 +34,7 @@
 			onTogglePreview={handlePreviewToggle}
 		/>
 		{#if previewActive}
-			<div class="h-80 rounded border border-line relative overflow-hidden">
+			<div class="h-80 rounded-md border border-line relative overflow-hidden">
 				<LazyCytoscapeCanvas data={graph} {isDark} />
 			</div>
 		{/if}

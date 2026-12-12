@@ -33,14 +33,11 @@
 		onStopStream,
 	}: Props = $props();
 
-	const inputClass =
-		'ui-input ui-input-sm font-mono';
+	const inputClass = 'ui-input ui-input-sm font-mono';
 </script>
 
-<section
-	class="ui-card shadow-sm p-6"
->
-	<h2 class="text-lg font-semibold text-ink mb-4">
+<section class="ui-card p-6">
+	<h2 class="ui-section-title">
 		{t('migration.plan')}
 	</h2>
 	<div class="grid md:grid-cols-4 gap-2 text-sm mb-3">
@@ -71,7 +68,7 @@
 			{t('migration.expandContract')}
 		</label>
 	</div>
-	<div class="flex flex-wrap gap-2">
+	<div class="ui-toolbar">
 		<button
 			class="ui-btn ui-btn-primary ui-btn-sm"
 			onclick={onCreatePlan}
@@ -94,10 +91,7 @@
 			{t('migration.history')}
 		</button>
 		{#if streaming}
-			<button
-				class="ui-btn ui-btn-danger ui-btn-sm"
-				onclick={onStopStream}
-			>
+			<button class="ui-btn ui-btn-danger ui-btn-sm" onclick={onStopStream}>
 				{t('common.cancel')}
 			</button>
 		{:else}

@@ -10,10 +10,7 @@
 	} from '$stores/ui';
 	import { canManageUsers } from '$stores/connection';
 	import { toggleTheme } from '$stores/theme';
-	import {
-		filterCommands,
-		type PaletteCommand,
-	} from '$utils/commandPalette';
+	import { filterCommands, type PaletteCommand } from '$utils/commandPalette';
 
 	const open = fromStore(commandPaletteOpen);
 	const managesUsers = fromStore(canManageUsers);
@@ -106,7 +103,7 @@
 		onclick={closeCommandPalette}
 	>
 		<div
-			class="ui-card shadow-xl w-full max-w-lg overflow-hidden"
+			class="ui-card w-full max-w-lg overflow-hidden"
 			role="dialog"
 			tabindex="-1"
 			aria-modal="true"
@@ -118,7 +115,7 @@
 				bind:this={inputEl}
 				bind:value={query}
 				type="text"
-				class="ui-input w-full !border-0 !rounded-none px-4 py-3 text-sm"
+				class="ui-input w-full border-0 rounded-none px-4 py-3 text-sm"
 				placeholder={t('palette.placeholder')}
 				aria-label={t('palette.placeholder')}
 			/>
@@ -141,10 +138,7 @@
 						>
 							<span class="flex-1 truncate">{command.label()}</span>
 							{#if i === activeIndex}
-								<kbd
-									class="text-xs font-mono text-faint border border-line rounded px-1"
-									>↵</kbd
-								>
+								<kbd class="ui-kbd">↵</kbd>
 							{/if}
 						</button>
 					</li>
@@ -157,9 +151,9 @@
 			<div
 				class="flex items-center gap-3 px-4 py-2 border-t border-line text-xs text-muted"
 			>
-				<span><kbd class="font-mono">↑↓</kbd> {t('palette.navigate')}</span>
-				<span><kbd class="font-mono">↵</kbd> {t('palette.run')}</span>
-				<span><kbd class="font-mono">Esc</kbd> {t('common.close')}</span>
+				<span><kbd class="ui-kbd">↑↓</kbd> {t('palette.navigate')}</span>
+				<span><kbd class="ui-kbd">↵</kbd> {t('palette.run')}</span>
+				<span><kbd class="ui-kbd">Esc</kbd> {t('common.close')}</span>
 			</div>
 		</div>
 	</div>

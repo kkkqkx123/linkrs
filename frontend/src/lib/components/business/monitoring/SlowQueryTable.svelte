@@ -99,9 +99,11 @@
 					{(row.data as SlowRow).query}
 				</button>
 			{:else if column === 'duration'}
-				<span class="font-mono">{formatLatencyMs((row.data as SlowRow).duration_ms)}</span>
+				<span class="font-mono"
+					>{formatLatencyMs((row.data as SlowRow).duration_ms)}</span
+				>
 			{:else}
-				<span class="font-mono text-muted">{(row.data as SlowRow).trace_id}</span>
+				<span class="ui-copyable">{(row.data as SlowRow).trace_id}</span>
 			{/if}
 		{/snippet}
 	</VirtualTable>

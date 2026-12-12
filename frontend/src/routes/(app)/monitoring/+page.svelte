@@ -1,8 +1,13 @@
 <script lang="ts">
+	import EmptyState from '$components/common/EmptyState.svelte';
 	import { onDestroy, onMount } from 'svelte';
 	import { get, fromStore } from 'svelte/store';
 	import { t } from '$i18n';
-	import { appendAuditLog, loadAuditLog, type AuditEntry } from '$utils/auditLog';
+	import {
+		appendAuditLog,
+		loadAuditLog,
+		type AuditEntry,
+	} from '$utils/auditLog';
 	import {
 		monitoringStore,
 		type MonitoringSnapshots,
@@ -20,10 +25,7 @@
 	import SearchPanel from '$components/business/monitoring/SearchPanel.svelte';
 	import PageHeader from '$components/layout/PageHeader.svelte';
 	import { formatCount } from '$utils/metricsFormat';
-	import {
-		TREND_RANGES,
-		type TrendRange,
-	} from '$utils/timeWindow';
+	import { TREND_RANGES, type TrendRange } from '$utils/timeWindow';
 
 	const monitorState = fromStore(monitoringStore);
 	const snapshots = $derived(
@@ -34,9 +36,7 @@
 
 	const overview = $derived(snapshots.overview);
 	const system = $derived(snapshots.system ?? overview?.system ?? null);
-	const database = $derived(
-		snapshots.database ?? overview?.database ?? null,
-	);
+	const database = $derived(snapshots.database ?? overview?.database ?? null);
 	const queries = $derived(snapshots.queries);
 	const search = $derived(snapshots.search);
 	const retrieval = $derived(snapshots.retrieval);
@@ -126,19 +126,16 @@
 <div class="ui-page-doc animate-fade-in">
 	<PageHeader title={t('sidebar.monitoring')}>
 		{#if monitorState.current.streamStatus === 'live'}
-			<span class="flex items-center gap-1.5 text-xs font-medium text-success">
-				<span class="relative flex h-2 w-2">
-					<span
-						class="absolute inline-flex h-full w-full animate-ping rounded-full bg-success opacity-60"
-					></span>
-					<span class="relative inline-flex h-2 w-2 rounded-full bg-success"></span>
-				</span>
+			<span class="ui-status ui-status-ok">
 				{t('monitoring.streamLive')}
 			</span>
 		{:else if monitorState.current.streamStatus === 'connecting'}
 			<span class="text-xs text-muted">{t('monitoring.streamConnecting')}</span>
 		{:else if monitorState.current.streamStatus === 'unavailable'}
-			<span class="text-xs text-warning" title={t('monitoring.streamUnavailableHint')}>
+			<span
+				class="text-xs text-warning"
+				title={t('monitoring.streamUnavailableHint')}
+			>
 				{t('monitoring.streamUnavailable')}
 			</span>
 		{/if}
@@ -155,9 +152,7 @@
 				class="ui-input ui-input-sm"
 				value={monitorState.current.timeRange}
 				onchange={(event) =>
-					monitoringStore.setTimeRange(
-						event.currentTarget.value as TrendRange,
-					)}
+					monitoringStore.setTimeRange(event.currentTarget.value as TrendRange)}
 			>
 				{#each TREND_RANGES as range (range)}
 					<option value={range}>{t(`monitoring.range_${range}`)}</option>
@@ -165,26 +160,24 @@
 			</select>
 		</label>
 		<button class="ui-btn ui-btn-soft ui-btn-sm" onclick={togglePaused}>
-			{monitorState.current.paused ? t('monitoring.resume') : t('monitoring.pause')}
+			{monitorState.current.paused
+				? t('monitoring.resume')
+				: t('monitoring.pause')}
 		</button>
 		<button
 			class="ui-btn ui-btn-primary ui-btn-sm"
 			onclick={() => monitoringStore.refresh()}
 			disabled={monitorState.current.loading}
 		>
-			{monitorState.current.loading ? t('monitoring.loading') : t('common.refresh')}
+			{monitorState.current.loading
+				? t('monitoring.loading')
+				: t('common.refresh')}
 		</button>
 	</PageHeader>
 
-	<section
-		class="ui-card shadow-sm px-6 py-4 flex items-center gap-4 flex-wrap text-sm"
-	>
-		<span class="font-medium text-ink"
-			>{t('monitoring.thresholds')}</span
-		>
-		<label
-			class="flex items-center gap-1 text-xs text-muted"
-		>
+	<section class="ui-card px-6 py-4 flex items-center gap-4 flex-wrap text-sm">
+		<span class="font-medium text-ink">{t('monitoring.thresholds')}</span>
+		<label class="flex items-center gap-1 text-xs text-muted">
 			{t('monitoring.cpu')} &gt;
 			<input
 				type="checkbox"
@@ -201,12 +194,11 @@
 				max="100"
 				class="w-16 ui-input ui-input-sm font-mono"
 				bind:value={thresholds.cpuPercent}
-				onchange={() => logThreshold('threshold', `cpu > ${thresholds.cpuPercent}%`)}
+				onchange={() =>
+					logThreshold('threshold', `cpu > ${thresholds.cpuPercent}%`)}
 			/>%
 		</label>
-		<label
-			class="flex items-center gap-1 text-xs text-muted"
-		>
+		<label class="flex items-center gap-1 text-xs text-muted">
 			{t('monitoring.memory')} &gt;
 			<input
 				type="checkbox"
@@ -223,12 +215,11 @@
 				max="100"
 				class="w-16 ui-input ui-input-sm font-mono"
 				bind:value={thresholds.memPercent}
-				onchange={() => logThreshold('threshold', `memory > ${thresholds.memPercent}%`)}
+				onchange={() =>
+					logThreshold('threshold', `memory > ${thresholds.memPercent}%`)}
 			/>%
 		</label>
-		<label
-			class="flex items-center gap-1 text-xs text-muted"
-		>
+		<label class="flex items-center gap-1 text-xs text-muted">
 			{t('monitoring.slowQueries')} &gt;
 			<input
 				type="checkbox"
@@ -244,7 +235,8 @@
 				min="1"
 				class="w-20 ui-input ui-input-sm font-mono"
 				bind:value={thresholds.slowMs}
-				onchange={() => logThreshold('threshold', `slow queries > ${thresholds.slowMs}ms`)}
+				onchange={() =>
+					logThreshold('threshold', `slow queries > ${thresholds.slowMs}ms`)}
 			/>ms
 		</label>
 		{#if cpuExceeded || memExceeded}
@@ -262,47 +254,41 @@
 
 	<!-- Overview -->
 	<OverviewCards
-		overview={overview}
-		system={system}
-		database={database}
-		queries={queries}
+		{overview}
+		{system}
+		{database}
+		{queries}
 		timeRange={monitorState.current.timeRange}
 	/>
 
 	<!-- Resources + Storage -->
 	<SystemPanel
-		system={system}
-		database={database}
-		cpuRatio={cpuRatio}
-		memRatio={memRatio}
-		cpuExceeded={cpuExceeded}
-		memExceeded={memExceeded}
+		{system}
+		{database}
+		{cpuRatio}
+		{memRatio}
+		{cpuExceeded}
+		{memExceeded}
 	/>
 
 	<!-- Queries -->
-	<QueryStatsPanel
-		queries={queries}
-		database={database}
-		patterns={patterns}
-		executors={executors}
-	/>
+	<QueryStatsPanel {queries} {database} {patterns} {executors} />
 
 	<h2 class="text-xs font-medium text-muted mb-1">
 		{t('monitoring.slowQueries')}
 	</h2>
 	<SlowQueryTable
 		rows={slowRows}
-		slowMs={thresholds.slowEnabled === false ? Number.POSITIVE_INFINITY : thresholds.slowMs}
+		slowMs={thresholds.slowEnabled === false
+			? Number.POSITIVE_INFINITY
+			: thresholds.slowMs}
 		onselect={(traceId) => (selectedTrace = traceId)}
 	/>
 
 	<!-- Transactions + sync summary + search -->
 	<div class="grid md:grid-cols-3 gap-4">
-		<TransactionPanel
-			overview={overview}
-			transactionSnapshot={snapshots.transaction}
-		/>
-		<section class="ui-card shadow-sm p-6">
+		<TransactionPanel {overview} transactionSnapshot={snapshots.transaction} />
+		<section class="ui-card p-6">
 			<div class="flex items-center justify-between mb-3">
 				<h2 class="ui-section-title mb-0">
 					{t('monitoring.sync')}
@@ -328,28 +314,28 @@
 				</div>
 			</div>
 		</section>
-		<SearchPanel search={search} byIndex={byIndex} />
+		<SearchPanel {search} {byIndex} />
 	</div>
 
 	<!-- Retrieval services -->
-	<RetrievalPanel retrieval={retrieval} />
+	<RetrievalPanel {retrieval} />
 
 	<!-- Operations -->
 	<OpsPanel />
 
 	<!-- Audit: readonly event stream over query stats plus local maintenance -->
-	<section class="ui-card shadow-sm p-6">
+	<section class="ui-card p-6">
 		<h2 class="ui-section-title">
 			{t('monitoring.audit')}
 		</h2>
 		<p class="text-xs text-muted mb-3">{t('monitoring.auditHint')}</p>
 		{#if auditEvents.length === 0}
-			<p class="text-sm text-muted">{t('monitoring.noData')}</p>
+			<EmptyState message={t('monitoring.noData')} />
 		{:else}
 			<div class="overflow-x-auto max-h-64 overflow-y-auto">
-				<table class="ui-table w-full border-collapse">
+				<table class="ui-table w-full">
 					<thead>
-						<tr class="bg-secondary">
+						<tr>
 							<th>{t('monitoring.auditTime')}</th>
 							<th>{t('common.type')}</th>
 							<th>{t('monitoring.query')}</th>

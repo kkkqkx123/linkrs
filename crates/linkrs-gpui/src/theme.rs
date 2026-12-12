@@ -200,12 +200,13 @@ pub fn apply(cx: &mut App) {
         theme.colors.chart_bullish = palette.success;
         theme.colors.chart_bearish = palette.danger;
 
-        theme.font_size = px(design_tokens::metric("--font-size-base"));
+        theme.font_size = px(design_tokens::metric("--text-sm"));
         theme.font_family = SharedString::from(design_tokens::font_family());
         // Controls use the compact radius; cards keep their own 6px radius via
-        // `metrics::CARD_RADIUS`, matching the web studio's 3px/6px split.
+        // `metrics::CARD_RADIUS`, matching the web studio's 3px/6px split;
+        // larger panels take the 12px tier.
         theme.radius = px(design_tokens::metric("--radius-sm"));
-        theme.radius_lg = px(design_tokens::metric("--radius-xl"));
+        theme.radius_lg = px(design_tokens::metric("--radius-lg"));
         theme.mono_font_size = px(13.);
         theme.shadow = true;
         theme.focus_ring = true;

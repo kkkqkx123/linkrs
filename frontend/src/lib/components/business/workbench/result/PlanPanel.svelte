@@ -185,8 +185,7 @@
 				</div>
 			{/if}
 		{:else}
-			<pre
-				class="m-0 max-h-96 overflow-auto whitespace-pre rounded border border-line bg-secondary p-3 font-mono text-xs leading-relaxed text-ink">{planText}</pre>
+			<pre class="ui-pre whitespace-pre">{planText}</pre>
 		{/if}
 	{:else}
 		<div class="text-xs text-success">

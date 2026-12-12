@@ -35,7 +35,7 @@
 	);
 </script>
 
-<section class="ui-card shadow-sm p-6">
+<section class="ui-card p-6">
 	<h2 class="ui-section-title">
 		{t('monitoring.overview')}
 	</h2>
@@ -83,9 +83,7 @@
 			</div>
 		</div>
 		<div>
-			<div class="text-muted text-xs">
-				p50 / p95 / p99
-			</div>
+			<div class="text-muted text-xs">p50 / p95 / p99</div>
 			<div class="font-mono text-ink">
 				{formatLatencyUs(overview?.query_latency_us?.p50)} /
 				{formatLatencyUs(overview?.query_latency_us?.p95)} /

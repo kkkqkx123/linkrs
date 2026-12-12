@@ -43,7 +43,7 @@
 
 {#if classified.shape === 'records'}
 	<div class="overflow-x-auto">
-		<table class="ui-table w-full border-collapse">
+		<table class="ui-table w-full">
 			<thead>
 				<tr class="bg-secondary">
 					{#each columns as col (col)}

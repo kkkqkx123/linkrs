@@ -7,9 +7,7 @@
 	} from '$utils/metricsFormat';
 	import type { SearchStatsResponse } from '$services/statistics';
 
-	type ByIndexEntry = NonNullable<
-		SearchStatsResponse['by_index']
-	>[number];
+	type ByIndexEntry = NonNullable<SearchStatsResponse['by_index']>[number];
 
 	let {
 		search,
@@ -28,7 +26,7 @@
 	}
 </script>
 
-<section class="ui-card shadow-sm p-6">
+<section class="ui-card p-6">
 	<h2 class="ui-section-title">
 		{t('common.search')}
 	</h2>
@@ -52,13 +50,19 @@
 				<span>
 					{formatCount(search.vector.total_queries)}
 					<span class="text-muted">
-						({t('monitoring.errorCount', { count: formatCount(search.vector.total_errors) })})
+						({t('monitoring.errorCount', {
+							count: formatCount(search.vector.total_errors),
+						})})
 					</span>
 				</span>
 			</li>
 			<li>
 				<span class="text-muted">{t('monitoring.vectorAvgLatency')}</span>
-				<span>{formatLatencyMs(avgMs(search.vector.total_latency_ms, search.vector.total_queries))}</span>
+				<span
+					>{formatLatencyMs(
+						avgMs(search.vector.total_latency_ms, search.vector.total_queries),
+					)}</span
+				>
 			</li>
 		{/if}
 		{#if search?.embedding}
@@ -67,13 +71,22 @@
 				<span>
 					{formatCount(search.embedding.total_operations)}
 					<span class="text-muted">
-						({t('monitoring.errorCount', { count: formatCount(search.embedding.total_errors) })})
+						({t('monitoring.errorCount', {
+							count: formatCount(search.embedding.total_errors),
+						})})
 					</span>
 				</span>
 			</li>
 			<li>
 				<span class="text-muted">{t('monitoring.embeddingAvgLatency')}</span>
-				<span>{formatLatencyMs(avgMs(search.embedding.total_latency_ms, search.embedding.total_operations))}</span>
+				<span
+					>{formatLatencyMs(
+						avgMs(
+							search.embedding.total_latency_ms,
+							search.embedding.total_operations,
+						),
+					)}</span
+				>
 			</li>
 		{/if}
 		{#if search?.rerank}
@@ -82,20 +95,27 @@
 				<span>
 					{formatCount(search.rerank.total_operations)}
 					<span class="text-muted">
-						({t('monitoring.errorCount', { count: formatCount(search.rerank.total_errors) })})
+						({t('monitoring.errorCount', {
+							count: formatCount(search.rerank.total_errors),
+						})})
 					</span>
 				</span>
 			</li>
 			<li>
 				<span class="text-muted">{t('monitoring.rerankAvgLatency')}</span>
-				<span>{formatLatencyMs(avgMs(search.rerank.total_latency_ms, search.rerank.total_operations))}</span>
+				<span
+					>{formatLatencyMs(
+						avgMs(
+							search.rerank.total_latency_ms,
+							search.rerank.total_operations,
+						),
+					)}</span
+				>
 			</li>
 		{/if}
 	</ul>
 	{#if byIndex.length > 0}
-		<p
-			class="text-xs font-medium text-muted mt-3 mb-1"
-		>
+		<p class="text-xs font-medium text-muted mt-3 mb-1">
 			{t('monitoring.byIndex')}
 		</p>
 		<div class="overflow-x-auto">

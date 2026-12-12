@@ -2,7 +2,10 @@
 	import { t } from '$i18n';
 	import { goto } from '$app/navigation';
 	import { consoleStore } from '$stores/console';
-	import { statisticsService, type QueryProfileDetailResponse } from '$services/statistics';
+	import {
+		statisticsService,
+		type QueryProfileDetailResponse,
+	} from '$services/statistics';
 	import { formatCount, formatLatencyMs } from '$utils/metricsFormat';
 	import { copyToClipboard } from '$utils/function';
 	import Drawer from '$components/common/Drawer.svelte';
@@ -46,16 +49,18 @@
 	}
 </script>
 
-<Drawer title={t('monitoring.portrait')} onClose={onclose} class="w-full max-w-md">
+<Drawer
+	title={t('monitoring.portrait')}
+	onClose={onclose}
+	class="w-full max-w-md"
+>
 	{#if portraitLoading}
 		<p class="text-sm text-muted">{t('monitoring.loading')}</p>
 	{:else if portraitError}
 		<p class="text-sm text-error">{portraitError}</p>
 	{:else if portrait}
 		<div class="space-y-3 text-sm">
-			<div class="font-mono text-xs break-all bg-secondary rounded p-2">
-				{portrait.trace_id}
-			</div>
+			<div class="ui-pre ui-pre-sm break-all">{portrait.trace_id}</div>
 			<div class="flex gap-2">
 				<button class="ui-btn ui-btn-soft ui-btn-xs" onclick={copyTrace}>
 					{copied ? t('monitoring.copied') : t('monitoring.copyTrace')}
@@ -64,24 +69,25 @@
 					{t('monitoring.backToConsole')}
 				</button>
 			</div>
-			<div class="font-mono text-xs break-words bg-secondary rounded p-2">
-				{portrait.query}
-			</div>
+			<div class="ui-pre ui-pre-sm break-words">{portrait.query}</div>
 			<div class="grid grid-cols-2 gap-2 font-mono">
 				<div>
-					<span class="text-muted">{t('monitoring.duration')}: </span
-					>{formatLatencyMs(portrait.duration_ms)}
+					<span class="text-muted"
+						>{t('monitoring.duration')}:
+					</span>{formatLatencyMs(portrait.duration_ms)}
 				</div>
 				<div>
 					<span class="text-muted">status: </span>{portrait.status}
 				</div>
 				<div>
-					<span class="text-muted">{t('monitoring.resultCount')}: </span
-					>{formatCount(portrait.result_count)}
+					<span class="text-muted"
+						>{t('monitoring.resultCount')}:
+					</span>{formatCount(portrait.result_count)}
 				</div>
 				<div>
-					<span class="text-muted">{t('monitoring.planNodes')}: </span
-					>{formatCount(portrait.plan_node_count)}
+					<span class="text-muted"
+						>{t('monitoring.planNodes')}:
+					</span>{formatCount(portrait.plan_node_count)}
 				</div>
 			</div>
 			{#if portrait.stages}
@@ -142,9 +148,7 @@
 					<p class="text-xs font-medium text-muted mb-1">
 						{t('monitoring.errorDetail')}
 					</p>
-					<p
-						class="font-mono text-xs text-error break-words bg-error-light rounded p-2"
-					>
+					<p class="ui-alert ui-alert-error font-mono break-words">
 						{portrait.error}
 					</p>
 				</div>

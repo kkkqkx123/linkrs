@@ -8,16 +8,13 @@
 </svelte:head>
 
 <div class="flex flex-col items-center justify-center gap-3 py-24 text-center">
-	<p class="text-5xl font-semibold text-faint">
+	<p class="text-headline font-semibold text-faint">
 		{page.status}
 	</p>
 	<p class="text-sm text-muted">
 		{page.error?.message ?? t('common.notFound')}
 	</p>
-	<a
-		href="/"
-		class="ui-btn ui-btn-primary"
-	>
+	<a href="/" class="ui-btn ui-btn-primary">
 		{t('common.backHome')}
 	</a>
 </div>

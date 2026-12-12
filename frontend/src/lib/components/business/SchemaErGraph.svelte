@@ -90,7 +90,13 @@
 			...graph,
 			nodes: graph.nodes.map((n) =>
 				matchIds.has(n.id) || !matchIds.has(n.id)
-					? { ...n, properties: { ...(n.properties ?? {}), _dim: matchIds.has(n.id) ? '0' : '1' } }
+					? {
+							...n,
+							properties: {
+								...(n.properties ?? {}),
+								_dim: matchIds.has(n.id) ? '0' : '1',
+							},
+						}
 					: n,
 			),
 		};
@@ -100,11 +106,11 @@
 <div class="flex flex-col gap-3 h-[calc(100vh-280px)] min-h-[400px]">
 	<div class="flex items-center gap-4 text-xs text-muted">
 		<span class="flex items-center gap-1.5">
-			<span class="inline-block w-3 h-3 rounded-full bg-info"></span>
+			<span class="ui-dot ui-dot-info"></span>
 			{t('schema.erLegendTag')}
 		</span>
 		<span class="flex items-center gap-1.5">
-			<span class="inline-block w-3 h-3 rounded-full bg-alt"></span>
+			<span class="ui-dot ui-dot-accent"></span>
 			{t('schema.erLegendEdge')}
 		</span>
 		<input
@@ -121,7 +127,7 @@
 	</div>
 
 	<div
-		class="flex-1 relative rounded border border-line overflow-hidden bg-secondary"
+		class="flex-1 relative rounded-md border border-line overflow-hidden bg-secondary"
 	>
 		{#if isEmpty}
 			<div
@@ -142,13 +148,9 @@
 	</div>
 
 	{#if selected}
-		<div
-			class="ui-card px-4 py-3 text-sm"
-		>
+		<div class="ui-card px-4 py-3 text-sm">
 			<div class="flex items-center justify-between">
-				<span class="font-medium text-ink"
-					>{selected.id}</span
-				>
+				<span class="font-medium text-ink">{selected.id}</span>
 				<div class="flex items-center gap-2">
 					{#if selected.kind === 'tag' && onAlterTag}
 						<button

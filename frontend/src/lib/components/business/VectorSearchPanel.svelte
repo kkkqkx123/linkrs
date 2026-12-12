@@ -193,39 +193,39 @@
 	{#if searched && !loading && !error}
 		{#if rows.length > 0}
 			<div class="overflow-x-auto">
-				<table class="ui-table w-full border-collapse">
+				<table class="ui-table w-full">
 					<thead>
-						<tr class="bg-secondary">
-		{#each columns as col (col)}
-							<th>{col}</th>
-						{/each}
-							<th>{t('common.actions')}</th>
-					</tr>
-				</thead>
-				<tbody>
-					{#each rows as row, i (i)}
-						<tr class={i === 0 ? 'bg-primary-light' : ''}>
+						<tr>
 							{#each columns as col (col)}
-								<td class="max-w-60 truncate font-mono text-xs">
-									{col === scoreColumn
-										? formatScore(row[col])
-										: String(row[col] ?? '')}
-								</td>
-							<td>
-								{#if onViewInGraph && retrievalHitId(row)}
-									<button
-										type="button"
-										class="ui-btn ui-btn-ghost ui-btn-xs"
-										onclick={() => onViewInGraph?.(row)}
-									>
-										{t('dataBrowser.retrieval.viewInGraph')}
-									</button>
-								{/if}
-							</td>
+								<th>{col}</th>
 							{/each}
+							<th>{t('common.actions')}</th>
 						</tr>
-					{/each}
-				</tbody>
+					</thead>
+					<tbody>
+						{#each rows as row, i (i)}
+							<tr class={i === 0 ? 'bg-primary-light' : ''}>
+								{#each columns as col (col)}
+									<td class="max-w-60 truncate font-mono text-xs">
+										{col === scoreColumn
+											? formatScore(row[col])
+											: String(row[col] ?? '')}
+									</td>
+									<td>
+										{#if onViewInGraph && retrievalHitId(row)}
+											<button
+												type="button"
+												class="ui-btn ui-btn-ghost ui-btn-xs"
+												onclick={() => onViewInGraph?.(row)}
+											>
+												{t('dataBrowser.retrieval.viewInGraph')}
+											</button>
+										{/if}
+									</td>
+								{/each}
+							</tr>
+						{/each}
+					</tbody>
 				</table>
 			</div>
 		{:else}
@@ -234,9 +234,9 @@
 	{/if}
 
 	<!-- Migrated index management -->
-	<section class="ui-card shadow-sm p-4 mt-4">
+	<section class="ui-card p-4 mt-4">
 		<h2 class="ui-section-title mb-3">{t('vector.manage')}</h2>
-		<div class="flex flex-wrap gap-2 mb-3">
+		<div class="ui-toolbar">
 			<button
 				class="ui-btn ui-btn-primary ui-btn-sm"
 				onclick={() => runManage(() => vectorService.list())}
@@ -245,11 +245,11 @@
 				{manageLoading ? t('common.loading') : t('vector.list')}
 			</button>
 		</div>
-	<div class="grid md:grid-cols-4 gap-2 text-sm mb-3">
-		<div class="ui-field">
-			<span class="text-xs text-muted">{t('vector.spaceId')}</span>
-			<SpaceIdSelect bind:spaceId {currentSpace} />
-		</div>
+		<div class="grid md:grid-cols-4 gap-2 text-sm mb-3">
+			<div class="ui-field">
+				<span class="text-xs text-muted">{t('vector.spaceId')}</span>
+				<SpaceIdSelect bind:spaceId {currentSpace} />
+			</div>
 			<label class="ui-field">
 				{t('vector.tag')}
 				<input class="ui-input ui-input-sm font-mono" bind:value={tagName} />
@@ -300,14 +300,16 @@
 			</button>
 			<button
 				class="ui-btn ui-btn-ghost ui-btn-sm"
-				onclick={() => runManage(() => vectorService.info(spaceId, tagName, fieldName))}
+				onclick={() =>
+					runManage(() => vectorService.info(spaceId, tagName, fieldName))}
 				disabled={manageLoading}
 			>
 				{t('common.detail')}
 			</button>
 			<button
 				class="ui-btn ui-btn-danger ui-btn-sm"
-				onclick={() => runManage(() => vectorService.drop(spaceId, tagName, fieldName))}
+				onclick={() =>
+					runManage(() => vectorService.drop(spaceId, tagName, fieldName))}
 				disabled={manageLoading}
 			>
 				{t('common.delete')}

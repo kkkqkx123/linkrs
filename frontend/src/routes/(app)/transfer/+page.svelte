@@ -42,7 +42,10 @@
 		storage.remove(RECORDS_KEY);
 	}
 
-	function reportError(err: unknown, key: MessageKey = 'notification.requestFailed') {
+	function reportError(
+		err: unknown,
+		key: MessageKey = 'notification.requestFailed',
+	) {
 		notificationStore.error(
 			key,
 			undefined,
@@ -75,7 +78,10 @@
 				file,
 			});
 			resultText = stringify(payload);
-			pushRecord('import', `${format} -> ${targetType} ${targetName} (${file.name})`);
+			pushRecord(
+				'import',
+				`${format} -> ${targetType} ${targetName} (${file.name})`,
+			);
 		} catch (err) {
 			reportError(err);
 		} finally {
@@ -129,7 +135,7 @@
 <div class="ui-page-doc animate-fade-in">
 	<PageHeader title={t('sidebar.transfer')} />
 
-	<section class="ui-card shadow-sm p-6">
+	<section class="ui-card p-6">
 		<h2 class="ui-section-title">
 			{t('transfer.import')}
 		</h2>
@@ -179,7 +185,7 @@
 				/>
 			</label>
 		</div>
-		<div class="flex flex-wrap gap-2">
+		<div class="ui-toolbar">
 			<button
 				class="ui-btn ui-btn-primary ui-btn-sm"
 				onclick={runImport}
@@ -202,7 +208,7 @@
 		</div>
 	</section>
 
-	<section class="ui-card shadow-sm p-6">
+	<section class="ui-card p-6">
 		<h2 class="ui-section-title">
 			{t('transfer.export')}
 		</h2>
@@ -229,12 +235,12 @@
 	</section>
 
 	{#if resultText}
-		<section class="ui-card shadow-sm p-6">
+		<section class="ui-card p-6">
 			<pre class="ui-pre">{resultText}</pre>
 		</section>
 	{/if}
 
-	<section class="ui-card shadow-sm p-6">
+	<section class="ui-card p-6">
 		<div class="flex items-center justify-between mb-1">
 			<h2 class="ui-section-title mb-0">
 				{t('transfer.records')}
@@ -252,9 +258,9 @@
 			<p class="text-sm text-muted">{t('transfer.recordsEmpty')}</p>
 		{:else}
 			<div class="overflow-x-auto">
-				<table class="ui-table w-full border-collapse">
+				<table class="ui-table w-full">
 					<thead>
-						<tr class="bg-secondary">
+						<tr>
 							<th>{t('transfer.recordTime')}</th>
 							<th>{t('common.type')}</th>
 							<th>{t('transfer.recordSummary')}</th>

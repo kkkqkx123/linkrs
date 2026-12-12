@@ -29,23 +29,19 @@
 	function tone(event: MigrationProgressEvent): string {
 		switch (event.kind) {
 			case 'failed':
-				return 'bg-error-light text-error';
+				return 'ui-badge-error';
 			case 'completed':
-				return event.success
-					? 'bg-success-light text-success'
-					: 'bg-warning-light text-warning';
+				return event.success ? 'ui-badge-ok' : 'ui-badge-warn';
 			case 'rolled_back':
-				return 'bg-alt-light text-alt';
+				return 'ui-badge-accent';
 			default:
-				return 'bg-info-light text-info';
+				return 'ui-badge-info';
 		}
 	}
 </script>
 
-<section
-	class="ui-card shadow-sm p-6"
->
-	<h2 class="text-lg font-semibold text-ink mb-4">
+<section class="ui-card p-6">
+	<h2 class="ui-section-title">
 		{t('migration.stream')}
 		{#if streaming}
 			<span class="ml-2 text-xs font-normal text-muted">…</span>
@@ -57,7 +53,7 @@
 		<ul class="space-y-1 max-h-96 overflow-auto">
 			{#each events as event, i (i)}
 				<li class="flex items-center gap-2 text-xs font-mono">
-					<span class="px-1.5 py-0.5 rounded {tone(event)}">{event.kind}</span>
+					<span class="ui-badge {tone(event)}">{event.kind}</span>
 					<span class="text-ink">{describe(event)}</span>
 				</li>
 			{/each}

@@ -6,16 +6,20 @@
 	import { canManageUsers } from '$stores/connection';
 	import PageHeader from '$components/layout/PageHeader.svelte';
 	import ConfirmDialog from '$components/common/ConfirmDialog.svelte';
+	import EmptyState from '$components/common/EmptyState.svelte';
 	import {
 		connectionService,
 		type SessionListItem,
 	} from '$services/connection';
 	import { notificationStore } from '$stores/notification';
-	
+
 	let sessions = $state<SessionListItem[]>([]);
 	let loading = $state(false);
 
-	function reportError(err: unknown, key: MessageKey = 'notification.requestFailed') {
+	function reportError(
+		err: unknown,
+		key: MessageKey = 'notification.requestFailed',
+	) {
 		notificationStore.error(
 			key,
 			undefined,
@@ -78,16 +82,18 @@
 
 <div class="ui-page-doc animate-fade-in">
 	<PageHeader title={t('sessions.title')}>
-		<button class="ui-btn ui-btn-primary ui-btn-sm" onclick={loadSessions} disabled={loading}>
+		<button
+			class="ui-btn ui-btn-primary ui-btn-sm"
+			onclick={loadSessions}
+			disabled={loading}
+		>
 			{loading ? t('common.loading') : t('common.refresh')}
 		</button>
 	</PageHeader>
 
-	<section class="ui-card shadow-sm p-6">
+	<section class="ui-card p-6">
 		{#if sessions.length === 0}
-			<p class="text-sm text-muted">
-				{t('sessions.empty')}
-			</p>
+			<EmptyState message={t('sessions.empty')} />
 		{:else}
 			<div class="overflow-x-auto">
 				<table class="ui-table w-full">
@@ -103,7 +109,7 @@
 					<tbody>
 						{#each sessions as session (session.session_id)}
 							<tr>
-								<td class="font-mono">{session.session_id}</td>
+								<td><span class="ui-copyable">{session.session_id}</span></td>
 								<td class="font-mono">{session.username}</td>
 								<td>{session.space_name ?? '—'}</td>
 								<td>{session.graph_addr ?? '—'}</td>

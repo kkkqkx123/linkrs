@@ -6,37 +6,29 @@
 </script>
 
 <div class="w-64 border-l border-line p-5 bg-secondary overflow-y-auto">
-	<h2 class="text-base font-semibold text-ink mb-3">
+	<h2 class="ui-section-title">
 		{t('dataBrowser.statistics')}
 	</h2>
 	{#if statistics}
 		<div class="space-y-2 text-sm">
 			<div class="flex justify-between">
-				<span class="text-muted"
-					>{t('dataBrowser.vertices')}:</span
-				><span class="font-medium text-ink"
-					>{statistics.totalVertices ?? '-'}</span
+				<span class="text-muted">{t('dataBrowser.vertices')}:</span><span
+					class="font-medium text-ink">{statistics.totalVertices ?? '-'}</span
 				>
 			</div>
 			<div class="flex justify-between">
-				<span class="text-muted"
-					>{t('dataBrowser.edges')}:</span
-				><span class="font-medium text-ink"
-					>{statistics.totalEdges ?? '-'}</span
+				<span class="text-muted">{t('dataBrowser.edges')}:</span><span
+					class="font-medium text-ink">{statistics.totalEdges ?? '-'}</span
 				>
 			</div>
 			<div class="flex justify-between">
-				<span class="text-muted"
-					>{t('dataBrowser.tags')}:</span
-				><span class="font-medium text-ink"
-					>{statistics.tagCount ?? '-'}</span
+				<span class="text-muted">{t('dataBrowser.tags')}:</span><span
+					class="font-medium text-ink">{statistics.tagCount ?? '-'}</span
 				>
 			</div>
 			<div class="flex justify-between">
-				<span class="text-muted"
-					>{t('dataBrowser.edgeTypes')}:</span
-				><span class="font-medium text-ink"
-					>{statistics.edgeTypeCount ?? '-'}</span
+				<span class="text-muted">{t('dataBrowser.edgeTypes')}:</span><span
+					class="font-medium text-ink">{statistics.edgeTypeCount ?? '-'}</span
 				>
 			</div>
 		</div>

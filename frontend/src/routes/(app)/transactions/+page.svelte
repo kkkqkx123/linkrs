@@ -1,14 +1,22 @@
 <script lang="ts">
+	import EmptyState from '$components/common/EmptyState.svelte';
 	import { onMount } from 'svelte';
 	import { t } from '$i18n';
 	import PageHeader from '$components/layout/PageHeader.svelte';
 	import ConfirmDialog from '$components/common/ConfirmDialog.svelte';
 	import TransactionPanel from '$components/business/monitoring/TransactionPanel.svelte';
-	import { statisticsService, type OverviewResponse, type TransactionMetrics } from '$services/statistics';
-	import { operationsService, type ActiveTransaction } from '$services/operations';
+	import {
+		statisticsService,
+		type OverviewResponse,
+		type TransactionMetrics,
+	} from '$services/statistics';
+	import {
+		operationsService,
+		type ActiveTransaction,
+	} from '$services/operations';
 	import { formatLatencyMs } from '$utils/metricsFormat';
 	import { notificationStore } from '$stores/notification';
-	
+
 	let overview = $state<OverviewResponse | null>(null);
 	let transactionSnapshot = $state<TransactionMetrics | null>(null);
 	let activeTransactions = $state<ActiveTransaction[]>([]);
@@ -91,7 +99,11 @@
 	}
 
 	function hasBlockingReason(tx: ActiveTransaction): boolean {
-		return tx.blocking_reason !== null && tx.blocking_reason !== undefined && String(tx.blocking_reason).length > 0;
+		return (
+			tx.blocking_reason !== null &&
+			tx.blocking_reason !== undefined &&
+			String(tx.blocking_reason).length > 0
+		);
 	}
 
 	onMount(load);
@@ -99,24 +111,28 @@
 
 <div class="ui-page-doc animate-fade-in">
 	<PageHeader title={t('sidebar.transactions')}>
-		<button class="ui-btn ui-btn-primary ui-btn-sm" onclick={load} disabled={loading}>
+		<button
+			class="ui-btn ui-btn-primary ui-btn-sm"
+			onclick={load}
+			disabled={loading}
+		>
 			{loading ? t('monitoring.loading') : t('common.refresh')}
 		</button>
 	</PageHeader>
 
 	<TransactionPanel
-		overview={overview}
-		transactionSnapshot={transactionSnapshot}
+		{overview}
+		{transactionSnapshot}
 		transactions={activeTransactions}
 		onKill={killTransaction}
 	/>
 
-	<section class="ui-card shadow-sm p-6">
+	<section class="ui-card p-6">
 		<h3 class="ui-section-title">
 			{t('monitoring.activeTransactions')} ({activeTransactions.length})
 		</h3>
 		{#if activeTransactions.length === 0}
-			<p class="text-sm text-muted">{t('monitoring.noData')}</p>
+			<EmptyState message={t('monitoring.noData')} />
 		{:else}
 			<div class="overflow-x-auto">
 				<table class="ui-table ui-table-dense min-w-full font-mono">
@@ -141,7 +157,11 @@
 								<td>{formatLatencyMs(txn.elapsed_ms)}</td>
 								<td>{txn.staged_bytes}</td>
 								<td>{txn.undo_bytes}</td>
-								<td>{hasBlockingReason(txn) ? String(txn.blocking_reason) : '—'}</td>
+								<td
+									>{hasBlockingReason(txn)
+										? String(txn.blocking_reason)
+										: '—'}</td
+								>
 								<td>
 									<button
 										class="ui-link-danger"

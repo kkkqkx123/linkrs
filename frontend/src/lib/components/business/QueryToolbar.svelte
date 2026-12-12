@@ -12,8 +12,17 @@
 		resultMode: string | null;
 		executionPreference: ExecutionPreference;
 		autoStreamThreshold: number;
-		autoDecision: { path: string; estimatedRows: number | null; threshold: number } | null;
-		streamEligibility: { eligible: boolean; mode: string | null; reason: string | null; count: number };
+		autoDecision: {
+			path: string;
+			estimatedRows: number | null;
+			threshold: number;
+		} | null;
+		streamEligibility: {
+			eligible: boolean;
+			mode: string | null;
+			reason: string | null;
+			count: number;
+		};
 		parametersCount: number;
 		historyCount: number;
 		favoritesCount: number;
@@ -71,10 +80,7 @@
 		{isExecuting ? t('console.executing') : t('console.execute')}
 	</button>
 	{#if isExecuting && resultMode === 'materialized'}
-		<button
-			class="ui-btn ui-btn-danger"
-			onclick={onCancel}
-		>
+		<button class="ui-btn ui-btn-danger" onclick={onCancel}>
 			{t('console.cancel')}
 		</button>
 	{/if}
@@ -130,7 +136,8 @@
 	<select
 		class="ui-input ui-input-sm cursor-pointer"
 		value={executionPreference}
-		onchange={(e) => onPreferenceChange(e.currentTarget.value as ExecutionPreference)}
+		onchange={(e) =>
+			onPreferenceChange(e.currentTarget.value as ExecutionPreference)}
 		title={t('console.execPreferenceHint')}
 	>
 		<option value="materialized">{t('console.execMaterialized')}</option>
@@ -151,31 +158,25 @@
 			/>
 		</label>
 	{/if}
-	<button
-		class="ui-btn ui-btn-ghost"
-		onclick={onClear}
-	>
+	<button class="ui-btn ui-btn-ghost" onclick={onClear}>
 		{t('common.clear')}
 	</button>
 	<div class="flex-1"></div>
-	<button
-		class="ui-btn ui-btn-ghost"
-		onclick={onToggleHistory}
-	>
-		<History size={16} /> {t('console.history')} ({historyCount})
+	<button class="ui-btn ui-btn-ghost" onclick={onToggleHistory}>
+		<History size={16} />
+		{t('console.history')} ({historyCount})
 	</button>
-	<button
-		class="ui-btn ui-btn-ghost"
-		onclick={onToggleFavorites}
-	>
-		<Star size={16} /> {t('console.favorites')} ({favoritesCount})
+	<button class="ui-btn ui-btn-ghost" onclick={onToggleFavorites}>
+		<Star size={16} />
+		{t('console.favorites')} ({favoritesCount})
 	</button>
 	<button
 		class="ui-btn ui-btn-ghost"
 		onclick={onSaveFavorite}
 		disabled={!editorContent.trim()}
 	>
-		<Save size={16} /> {t('common.save')}
+		<Save size={16} />
+		{t('common.save')}
 	</button>
 </div>
 {#if autoDecision}

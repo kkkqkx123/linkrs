@@ -18,10 +18,20 @@
 
 其中 `theme`、`root`、`dense`、`dark` 四块与 `frontend/src/app.css` 同步；`desktop` 块存放桌面端专属的字体栈与按下态颜色。
 
+四个块的划分不是按“客户端”而是按 **CSS 变量的声明位置**：
+
+- `theme`：声明在 `@theme` 里，既生成 Tailwind 工具类（`rounded-md`、`text-sm`、`shadow-lg`、`bg-primary`）又被组件类引用。颜色、字号阶梯、圆角、阴影都在这里，改动它等于同时改工具类和组件样式。
+- `root`：声明在 `:root` 里，只被手写 CSS 与桌面端 `metric()` 读取。间距阶梯（`--size-*`）、控件高度、焦点环、表格单元格内边距在这里。
+- `dense`：`:root[data-density='dense']` 的紧凑模式覆盖值。
+- `dark`：`.dark` 的暗色覆盖值。
+
+因此新增或迁移 token 时，先确定它“是否需要生成工具类”：需要就放 `@theme`（`theme` 块），不需要才放 `:root`（`root` 块）。把需要生成工具类的 token 放进 `:root` 会导致工具类走 Tailwind 默认值，两边静默不一致。
+
 如需修改设计 token，请同时更新 `frontend/src/app.css` 与本文件，并运行：
 
 ```sh
 cd frontend && npm run check:tokens
+cd frontend && npm run check:ui   # 组件类、圆角/字号档位、手写浮层
 ```
 
 以及桌面端构建检查：

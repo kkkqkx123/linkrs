@@ -18,7 +18,8 @@
 
 <div class="flex flex-col items-center gap-2">
 	<p>
-		<Link2 size={16} /> {graph.stats.truncated
+		<Link2 size={16} />
+		{graph.stats.truncated
 			? t('graphPreview.summaryTruncated', {
 					nodes: graph.nodes.length,
 					edges: graph.edges.length,
@@ -34,10 +35,7 @@
 		</p>
 	{/if}
 	<div class="flex gap-2">
-		<button
-			class="ui-btn ui-btn-primary"
-			onclick={onOpenInGraph}
-		>
+		<button class="ui-btn ui-btn-primary" onclick={onOpenInGraph}>
 			{t('graphPreview.openInGraph')}
 		</button>
 		<button

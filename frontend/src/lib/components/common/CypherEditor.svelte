@@ -157,9 +157,12 @@
 		instance.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyZ, () => {
 			instance.trigger('keyboard', 'undo', null);
 		});
-		instance.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyMod.Shift | monaco.KeyCode.KeyZ, () => {
-			instance.trigger('keyboard', 'redo', null);
-		});
+		instance.addCommand(
+			monaco.KeyMod.CtrlCmd | monaco.KeyMod.Shift | monaco.KeyCode.KeyZ,
+			() => {
+				instance.trigger('keyboard', 'redo', null);
+			},
+		);
 		instance.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyY, () => {
 			instance.trigger('keyboard', 'redo', null);
 		});
@@ -180,7 +183,7 @@
 		return 160;
 	}
 
-	function onResizeMove(event: MouseEvent) {
+	function onResizeMove(event: PointerEvent) {
 		const next = Math.min(
 			600,
 			Math.max(80, dragStartHeight + event.clientY - dragStartY),
@@ -189,14 +192,18 @@
 	}
 
 	function onResizeEnd() {
-		window.removeEventListener('mousemove', onResizeMove);
+		window.removeEventListener('pointermove', onResizeMove);
+		document.body.style.userSelect = '';
 	}
 
-	function onResizeStart(event: MouseEvent) {
+	function onResizeStart(event: PointerEvent) {
+		event.preventDefault();
 		dragStartY = event.clientY;
 		dragStartHeight = parseHeightPx(currentHeight);
-		window.addEventListener('mousemove', onResizeMove);
-		window.addEventListener('mouseup', onResizeEnd, { once: true });
+		// Dragging a splitter must not select the editor text underneath.
+		document.body.style.userSelect = 'none';
+		window.addEventListener('pointermove', onResizeMove);
+		window.addEventListener('pointerup', onResizeEnd, { once: true });
 	}
 
 	/**
@@ -265,7 +272,7 @@
 	});
 
 	onDestroy(() => {
-		window.removeEventListener('mousemove', onResizeMove);
+		window.removeEventListener('pointermove', onResizeMove);
 		completionsDisposable?.dispose();
 		historyDisposable?.dispose();
 		editor?.dispose();
@@ -273,9 +280,7 @@
 	});
 </script>
 
-<div
-	class="w-full border border-[color:var(--color-border)] rounded-md overflow-hidden"
->
+<div class="w-full border border-line rounded-md overflow-hidden">
 	<div
 		class="w-full overflow-hidden"
 		style="height: {currentHeight};"
@@ -284,8 +289,8 @@
 	<!-- svelte-ignore a11y_no_static_element_interactions -->
 	<div
 		class="h-2 cursor-row-resize bg-secondary hover:bg-hover flex items-center justify-center"
-		onmousedown={onResizeStart}
+		onpointerdown={onResizeStart}
 	>
-		<div class="w-8 h-0.5 bg-edge rounded"></div>
+		<div class="w-8 h-0.5 bg-edge rounded-sm"></div>
 	</div>
 </div>

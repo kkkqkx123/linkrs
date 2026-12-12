@@ -117,17 +117,18 @@
 					await loadOps();
 				} catch (err) {
 					opsError =
-						err instanceof Error ? err.message : t('notification.requestFailed');
+						err instanceof Error
+							? err.message
+							: t('notification.requestFailed');
 				} finally {
 					configBusy = { ...configBusy, [entry]: false };
 				}
 			},
 		};
 	}
-
 </script>
 
-<section class="ui-card shadow-sm p-6">
+<section class="ui-card p-6">
 	<div class="flex items-center justify-between mb-3">
 		<h2 class="ui-section-title mb-0">
 			{t('monitoring.operations')}
@@ -147,59 +148,59 @@
 		<p class="text-xs font-medium text-muted mb-1">
 			{t('monitoring.config')}
 		</p>
-			{#if configMessage}
-				<p class="text-xs text-success mb-2">
-					{configMessage}
-				</p>
-			{/if}
-			{#if Object.keys(configSections).length > 0}
-				<div class="space-y-3 max-h-96 overflow-auto">
-					{#each Object.entries(configSections) as [section, values] (section)}
-						<details
-							class="border border-line rounded"
-							open={section === 'monitoring'}
+		{#if configMessage}
+			<p class="text-xs text-success mb-2">
+				{configMessage}
+			</p>
+		{/if}
+		{#if Object.keys(configSections).length > 0}
+			<div class="space-y-3 max-h-96 overflow-auto">
+				{#each Object.entries(configSections) as [section, values] (section)}
+					<details
+						class="border border-line rounded-md"
+						open={section === 'monitoring'}
+					>
+						<summary
+							class="px-3 py-1.5 text-xs font-medium bg-secondary cursor-pointer text-ink"
 						>
-							<summary
-								class="px-3 py-1.5 text-xs font-medium bg-secondary cursor-pointer text-ink"
-							>
-								{section}
-							</summary>
-							<div class="p-2 space-y-2">
-								{#each Object.keys(values) as key (key)}
-									{@const entry = configEntryKey(section, key)}
-									<div class="flex items-center gap-2 text-xs">
-										<span class="font-mono w-40 shrink-0 truncate" title={key}
-											>{key}</span
-										>
-										<input
-											class="flex-1 ui-input ui-input-sm font-mono"
-											bind:value={configDrafts[entry]}
-										/>
-										<button
-											class="ui-btn ui-btn-primary ui-btn-sm"
-											onclick={() => saveConfigKey(section, key)}
-											disabled={configBusy[entry] === true}
-										>
-											{t('common.save')}
-										</button>
-										<button
-											class="ui-btn ui-btn-soft ui-btn-xs"
-											onclick={() => resetConfigKey(section, key)}
-											disabled={configBusy[entry] === true}
-										>
-											{t('common.clear')}
-										</button>
-									</div>
-								{/each}
-							</div>
-						</details>
-					{/each}
-				</div>
-			{:else if configText}
-				<pre class="ui-pre max-h-64">{configText}</pre>
-			{:else}
-				<p class="text-sm text-muted">{t('monitoring.configHint')}</p>
-			{/if}
+							{section}
+						</summary>
+						<div class="p-2 space-y-2">
+							{#each Object.keys(values) as key (key)}
+								{@const entry = configEntryKey(section, key)}
+								<div class="flex items-center gap-2 text-xs">
+									<span class="font-mono w-40 shrink-0 truncate" title={key}
+										>{key}</span
+									>
+									<input
+										class="flex-1 ui-input ui-input-sm font-mono"
+										bind:value={configDrafts[entry]}
+									/>
+									<button
+										class="ui-btn ui-btn-primary ui-btn-sm"
+										onclick={() => saveConfigKey(section, key)}
+										disabled={configBusy[entry] === true}
+									>
+										{t('common.save')}
+									</button>
+									<button
+										class="ui-btn ui-btn-soft ui-btn-xs"
+										onclick={() => resetConfigKey(section, key)}
+										disabled={configBusy[entry] === true}
+									>
+										{t('common.clear')}
+									</button>
+								</div>
+							{/each}
+						</div>
+					</details>
+				{/each}
+			</div>
+		{:else if configText}
+			<pre class="ui-pre max-h-64">{configText}</pre>
+		{:else}
+			<p class="text-sm text-muted">{t('monitoring.configHint')}</p>
+		{/if}
 	</div>
 </section>
 

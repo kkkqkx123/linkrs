@@ -3,10 +3,13 @@
 	import { t } from '$i18n';
 	import PageHeader from '$components/layout/PageHeader.svelte';
 	import SyncPanel from '$components/business/monitoring/SyncPanel.svelte';
-	import { statisticsService, type OverviewResponse } from '$services/statistics';
+	import {
+		statisticsService,
+		type OverviewResponse,
+	} from '$services/statistics';
 	import type { SyncStatusResponse } from '$services/sync';
 	import { notificationStore } from '$stores/notification';
-	
+
 	let syncPanel: SyncPanel | null = null;
 
 	let overview = $state<OverviewResponse | null>(null);
@@ -39,10 +42,14 @@
 
 <div class="ui-page-doc animate-fade-in">
 	<PageHeader title={t('sidebar.sync')}>
-		<button class="ui-btn ui-btn-primary ui-btn-sm" onclick={load} disabled={loading}>
+		<button
+			class="ui-btn ui-btn-primary ui-btn-sm"
+			onclick={load}
+			disabled={loading}
+		>
 			{loading ? t('monitoring.loading') : t('common.refresh')}
 		</button>
 	</PageHeader>
 
-	<SyncPanel bind:this={syncPanel} overview={overview} syncSnapshot={syncSnapshot} />
+	<SyncPanel bind:this={syncPanel} {overview} {syncSnapshot} />
 </div>

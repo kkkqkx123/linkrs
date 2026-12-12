@@ -53,8 +53,10 @@
 		// half-typed number does not flip the diff back and forth.
 		let parsed: unknown = raw;
 		const trimmed = raw.trim();
-		if (trimmed !== '' && Number.isFinite(Number(trimmed))) parsed = Number(trimmed);
-		else if (trimmed === 'true' || trimmed === 'false') parsed = trimmed === 'true';
+		if (trimmed !== '' && Number.isFinite(Number(trimmed)))
+			parsed = Number(trimmed);
+		else if (trimmed === 'true' || trimmed === 'false')
+			parsed = trimmed === 'true';
 		onEditedChange({ ...edited, [key]: parsed });
 	}
 </script>
@@ -64,7 +66,7 @@
 		{#each keys as key (key)}
 			{@const isChanged = changed(key)}
 			<div
-				class="text-sm rounded px-2 py-1.5 {isChanged
+				class="text-sm rounded-sm px-2 py-1.5 {isChanged
 					? 'bg-warning-light border border-warning/40'
 					: ''}"
 			>
@@ -94,8 +96,7 @@
 		<h3 class="text-sm font-medium text-ink mb-1">
 			{t('dataBrowser.edit.statement')}
 		</h3>
-		<pre
-			class="ui-pre ui-pre-sm whitespace-pre-wrap">{statement}</pre>
+		<pre class="ui-pre ui-pre-sm whitespace-pre-wrap">{statement}</pre>
 	</div>
 
 	{#if errorMessage}

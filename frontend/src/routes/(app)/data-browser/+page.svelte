@@ -1,7 +1,15 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import { t } from '$i18n';
-	import { RefreshCw, Search, Package, ArrowLeftRight, VectorSquare, FileSearch, Plus } from '@lucide/svelte';
+	import {
+		RefreshCw,
+		Search,
+		Package,
+		ArrowLeftRight,
+		VectorSquare,
+		FileSearch,
+		Plus,
+	} from '@lucide/svelte';
 	import { get, fromStore } from 'svelte/store';
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
@@ -22,6 +30,7 @@
 	} from '$utils/cypherTemplates';
 	import PageSkeleton from '$components/common/PageSkeleton.svelte';
 	import ConfirmDialog from '$components/common/ConfirmDialog.svelte';
+	import Modal from '$components/common/Modal.svelte';
 	import StatisticsPanel from '$components/business/dataBrowser/StatisticsPanel.svelte';
 	import DetailModal from '$components/business/dataBrowser/DetailModal.svelte';
 	import EntityTable from '$components/business/dataBrowser/EntityTable.svelte';
@@ -497,15 +506,21 @@
 	let createBusy = $state(false);
 	let createError = $state<string | null>(null);
 
-	const createKind = $derived<'vertex' | 'edge'>(activeTab === 'edges' ? 'edge' : 'vertex');
+	const createKind = $derived<'vertex' | 'edge'>(
+		activeTab === 'edges' ? 'edge' : 'vertex',
+	);
 
 	function parseCreateProps(): Record<string, unknown> | null {
 		try {
 			const parsed: unknown = JSON.parse(createPropsText.trim() || '{}');
-			if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
+			if (
+				parsed !== null &&
+				typeof parsed === 'object' &&
+				!Array.isArray(parsed)
+			) {
 				return parsed as Record<string, unknown>;
 			}
-		return null;
+			return null;
 		} catch {
 			return null;
 		}
@@ -522,7 +537,13 @@
 		}
 		const type = createEdgeType || selectedEdgeType || '';
 		if (!createSrc.trim() || !createDst.trim() || !type) return '';
-		return buildEdgeInsert(type, createSrc.trim(), createDst.trim(), createRank, props);
+		return buildEdgeInsert(
+			type,
+			createSrc.trim(),
+			createDst.trim(),
+			createRank,
+			props,
+		);
 	});
 
 	function openCreate() {
@@ -550,7 +571,7 @@
 			const outcome = await queryService.execute({ query: createStatement });
 			if (!outcome.success) {
 				createError = outcome.error?.message ?? t('errors.executeQuery');
-			return;
+				return;
 			}
 			createOpen = false;
 			if (createKind === 'vertex') loadVertices();
@@ -620,17 +641,20 @@
 	<div class="ui-page">
 		<PageHeader title={t('sidebar.dataBrowser')}>
 			<button class="ui-btn ui-btn-ghost ui-btn-sm" onclick={loadStatistics}>
-				<RefreshCw size={16} /> {t('common.refresh')}
+				<RefreshCw size={16} />
+				{t('common.refresh')}
 			</button>
 			{#if activeTab === 'vertices' || activeTab === 'edges'}
 				<button
 					class="ui-chip {filterPanelVisible ? 'ui-chip-active' : ''}"
 					onclick={() => dataBrowserStore.toggleFilterPanel()}
 				>
-					<Search size={16} /> {t('dataBrowser.filter')}
+					<Search size={16} />
+					{t('dataBrowser.filter')}
 				</button>
 				<button class="ui-btn ui-btn-primary ui-btn-sm" onclick={openCreate}>
-					<Plus size={16} /> {t('common.create')}
+					<Plus size={16} />
+					{t('common.create')}
 				</button>
 			{/if}
 		</PageHeader>
@@ -673,40 +697,50 @@
 			</div>
 		{/if}
 
-		<div class="flex-1 ui-card ui-card-flush shadow-sm overflow-hidden flex">
+		<div class="flex-1 ui-card ui-card-flush overflow-hidden flex">
 			<div class="flex-1 flex flex-col overflow-hidden">
 				<div class="flex border-b border-line">
 					<button
 						class="ui-tab {activeTab === 'vertices' ? 'ui-tab-active' : ''}"
 						onclick={() => handleTabChange('vertices')}
 					>
-						<Package size={16} /> {t('dataBrowser.vertices')}
+						<Package size={16} />
+						{t('dataBrowser.vertices')}
 					</button>
 					<button
 						class="ui-tab {activeTab === 'edges' ? 'ui-tab-active' : ''}"
 						onclick={() => handleTabChange('edges')}
 					>
-						<ArrowLeftRight size={16} /> {t('sidebar.edges')}
+						<ArrowLeftRight size={16} />
+						{t('sidebar.edges')}
 					</button>
 					<button
 						class="ui-tab {activeTab === 'vector' ? 'ui-tab-active' : ''}"
 						onclick={() => handleTabChange('vector')}
 					>
-						<VectorSquare size={16} /> {t('dataBrowser.vectorTab')}
+						<VectorSquare size={16} />
+						{t('dataBrowser.vectorTab')}
 					</button>
 					<button
 						class="ui-tab {activeTab === 'fulltext' ? 'ui-tab-active' : ''}"
 						onclick={() => handleTabChange('fulltext')}
 					>
-						<FileSearch size={16} /> {t('dataBrowser.fulltextTab')}
+						<FileSearch size={16} />
+						{t('dataBrowser.fulltextTab')}
 					</button>
 				</div>
 
 				<div class="p-5 flex-1 overflow-auto">
 					{#if activeTab === 'vector'}
-						<VectorSearchPanel {currentSpace} onViewInGraph={viewRetrievalHitInGraph} />
+						<VectorSearchPanel
+							{currentSpace}
+							onViewInGraph={viewRetrievalHitInGraph}
+						/>
 					{:else if activeTab === 'fulltext'}
-						<FulltextSearchPanel {currentSpace} onViewInGraph={viewRetrievalHitInGraph} />
+						<FulltextSearchPanel
+							{currentSpace}
+							onViewInGraph={viewRetrievalHitInGraph}
+						/>
 					{:else if activeTab === 'vertices'}
 						<EntityTable
 							filterOptions={tags.map((tg) => tg.name)}
@@ -720,7 +754,7 @@
 							total={vertexTotal}
 							page={vertexPage}
 							pageSize={vertexPageSize}
-							selectedIds={selectedIds}
+							{selectedIds}
 							icon={Package}
 							emptyNoSelection={t('dataBrowser.selectTag')}
 							emptyFiltered={t('schema.noTags')}
@@ -750,15 +784,23 @@
 							rows={edges}
 							columns={[
 								{ header: t('common.type'), value: (e) => e.type },
-								{ header: t('dataBrowser.source'), value: (e) => e.src, mono: true },
-								{ header: t('dataBrowser.target'), value: (e) => e.dst, mono: true },
+								{
+									header: t('dataBrowser.source'),
+									value: (e) => e.src,
+									mono: true,
+								},
+								{
+									header: t('dataBrowser.target'),
+									value: (e) => e.dst,
+									mono: true,
+								},
 								{ header: t('dataBrowser.rank'), value: (e) => e.rank },
 							]}
 							properties={edgeProperties}
 							total={edgeTotal}
 							page={edgePage}
 							pageSize={edgePageSize}
-							selectedIds={selectedIds}
+							{selectedIds}
 							icon={ArrowLeftRight}
 							emptyNoSelection={t('dataBrowser.selectEdgeType')}
 							emptyFiltered={t('schema.noEdges')}
@@ -783,11 +825,11 @@
 			</div>
 
 			<!-- Statistics Panel -->
-			<StatisticsPanel statistics={statistics} />
+			<StatisticsPanel {statistics} />
 		</div>
 	</div>
 {:else}
-	<div class="ui-card shadow-sm p-8 text-center">
+	<div class="ui-card p-8 text-center">
 		<p class="text-muted">
 			{t('common.select')}
 			{t('sidebar.spaces')}
@@ -798,7 +840,7 @@
 
 <!-- Detail Modal -->
 {#if detailModalVisible && detailData}
-	<DetailModal detailData={detailData} detailType={detailType} />
+	<DetailModal {detailData} {detailType} />
 {/if}
 
 <!-- Edit Preview Modal -->
@@ -817,216 +859,185 @@
 	onEditedChange={(values) => (editedProps = values)}
 />
 
-<!-- Conflict Modal -->
-{#if editOpen && conflictState === 'detected'}
-	<div class="fixed inset-0 z-50 flex items-center justify-center">
-		<div
-			role="presentation"
-			class="absolute inset-0 bg-mask"
-			onclick={() => (conflictState = 'none')}
-		></div>
-		<div
-			class="relative ui-card shadow-lg p-6 w-[28rem] max-h-[85vh] overflow-y-auto"
-		>
-			<h2 class="text-base font-semibold text-ink mb-2">
-				{t('dataBrowser.edit.changed')}
-			</h2>
-			<p class="text-sm text-muted mb-3">
-				{t('dataBrowser.edit.conflict')}
-			</p>
-			<div class="space-y-1">
-				{#each Object.keys(editOriginalProps) as key (key)}
-					<div class="text-xs flex gap-2 font-mono">
-						<span class="text-muted w-24 truncate"
-							>{key}</span
-						>
-						<span class="text-ink flex-1 truncate"
-							>{String(editOriginalProps[key] ?? '')}</span
-						>
-						<span class="text-warning flex-1 truncate"
-							>{String(editedProps[key] ?? '')}</span
-						>
-					</div>
-				{/each}
-			</div>
-			<div class="mt-4 flex justify-end gap-2">
-				<button class="ui-btn ui-btn-ghost" onclick={closeEdit}
-					>{t('dataBrowser.edit.conflictDiscard')}</button
+<Modal
+	open={editOpen && conflictState === 'detected'}
+	title={t('dataBrowser.edit.changed')}
+	onClose={() => (conflictState = 'none')}
+	class="w-[28rem]"
+>
+	<p class="text-sm text-muted mb-3">
+		{t('dataBrowser.edit.conflict')}
+	</p>
+	<div class="space-y-1">
+		{#each Object.keys(editOriginalProps) as key (key)}
+			<div class="text-xs flex gap-2 font-mono">
+				<span class="text-muted w-24 truncate">{key}</span>
+				<span class="text-ink flex-1 truncate"
+					>{String(editOriginalProps[key] ?? '')}</span
 				>
-				<button
-					class="ui-btn ui-btn-primary"
-					disabled={editBusy}
-					onclick={() => confirmEdit(true)}
+				<span class="text-warning flex-1 truncate"
+					>{String(editedProps[key] ?? '')}</span
 				>
-					{t('dataBrowser.edit.conflictRebase')}
-				</button>
 			</div>
-		</div>
+		{/each}
 	</div>
-{/if}
-
-<!-- Create Modal -->
-{#if createOpen}
-	<div class="fixed inset-0 z-50 flex items-center justify-center">
-		<div
-			role="presentation"
-			class="absolute inset-0 bg-mask"
-			onclick={closeCreate}
-		></div>
-		<div
-			class="relative ui-card shadow-lg p-6 w-[28rem] max-h-[85vh] overflow-y-auto"
+	{#snippet footer()}
+		<button class="ui-btn ui-btn-ghost" onclick={closeEdit}
+			>{t('dataBrowser.edit.conflictDiscard')}</button
 		>
-			<h2 class="text-base font-semibold text-ink mb-2">
-				{createKind === 'vertex'
-					? t('dataBrowser.create.titleVertex')
-					: t('dataBrowser.create.titleEdge')}
-			</h2>
-			<div class="space-y-3 text-sm">
-				{#if createKind === 'vertex'}
-					<label class="ui-field">
-						{t('dataBrowser.create.tag')}
-						<select class="ui-input ui-input-sm font-mono" bind:value={createTag}>
-							<option value="">-- {t('common.select')} --</option>
-							{#each tags as tag (tag.name)}
-								<option value={tag.name}>{tag.name}</option>
-							{/each}
-						</select>
-					</label>
-					<label class="ui-field">
-						{t('dataBrowser.create.vid')}
-						<input
-							class="ui-input ui-input-sm font-mono"
-							bind:value={createVid}
-						/>
-					</label>
-				{:else}
-					<label class="ui-field">
-						{t('dataBrowser.create.edgeType')}
-						<select
-							class="ui-input ui-input-sm font-mono"
-							bind:value={createEdgeType}
-						>
-							<option value="">-- {t('common.select')} --</option>
-							{#each edgeTypes as et (et.name)}
-								<option value={et.name}>{et.name}</option>
-							{/each}
-						</select>
-					</label>
-					<div class="grid grid-cols-2 gap-2">
-						<label class="ui-field">
-							{t('dataBrowser.source')}
-							<input
-								class="ui-input ui-input-sm font-mono"
-								bind:value={createSrc}
-							/>
-						</label>
-						<label class="ui-field">
-							{t('dataBrowser.target')}
-							<input
-								class="ui-input ui-input-sm font-mono"
-								bind:value={createDst}
-							/>
-						</label>
-					</div>
-					<label class="ui-field">
-						{t('dataBrowser.rank')}
-						<input
-							type="number"
-							class="ui-input ui-input-sm font-mono"
-							bind:value={createRank}
-						/>
-					</label>
-				{/if}
+		<button
+			class="ui-btn ui-btn-primary"
+			disabled={editBusy}
+			onclick={() => confirmEdit(true)}
+		>
+			{t('dataBrowser.edit.conflictRebase')}
+		</button>
+	{/snippet}
+</Modal>
+
+<Modal
+	open={createOpen}
+	title={createKind === 'vertex'
+		? t('dataBrowser.create.titleVertex')
+		: t('dataBrowser.create.titleEdge')}
+	onClose={closeCreate}
+	class="w-[28rem]"
+>
+	<div class="space-y-3 text-sm">
+		{#if createKind === 'vertex'}
+			<label class="ui-field">
+				{t('dataBrowser.create.tag')}
+				<select class="ui-input ui-input-sm font-mono" bind:value={createTag}>
+					<option value="">-- {t('common.select')} --</option>
+					{#each tags as tag (tag.name)}
+						<option value={tag.name}>{tag.name}</option>
+					{/each}
+				</select>
+			</label>
+			<label class="ui-field">
+				{t('dataBrowser.create.vid')}
+				<input class="ui-input ui-input-sm font-mono" bind:value={createVid} />
+			</label>
+		{:else}
+			<label class="ui-field">
+				{t('dataBrowser.create.edgeType')}
+				<select
+					class="ui-input ui-input-sm font-mono"
+					bind:value={createEdgeType}
+				>
+					<option value="">-- {t('common.select')} --</option>
+					{#each edgeTypes as et (et.name)}
+						<option value={et.name}>{et.name}</option>
+					{/each}
+				</select>
+			</label>
+			<div class="grid grid-cols-2 gap-2">
 				<label class="ui-field">
-					{t('dataBrowser.create.properties')}
-					<textarea
-						rows="3"
+					{t('dataBrowser.source')}
+					<input
 						class="ui-input ui-input-sm font-mono"
-						bind:value={createPropsText}
-					></textarea>
-					<span class="text-xs text-muted">{t('dataBrowser.create.propertiesHint')}</span>
+						bind:value={createSrc}
+					/>
 				</label>
-				<div>
-					<p class="text-xs font-medium text-muted mb-1">
-						{t('dataBrowser.edit.statement')}
-					</p>
-					{#if createStatement}
-						<pre class="ui-pre ui-pre-sm whitespace-pre-wrap">{createStatement}</pre>
-					{:else}
-						<p class="text-xs text-warning">{t('dataBrowser.create.invalidInput')}</p>
-					{/if}
-				</div>
-				{#if createError}
-					<div class="ui-alert ui-alert-error text-sm">{createError}</div>
-				{/if}
+				<label class="ui-field">
+					{t('dataBrowser.target')}
+					<input
+						class="ui-input ui-input-sm font-mono"
+						bind:value={createDst}
+					/>
+				</label>
 			</div>
-			<div class="mt-4 flex justify-end gap-2">
-				<button class="ui-btn ui-btn-ghost" onclick={closeCreate}>
-					{t('common.cancel')}
-				</button>
-				<button
-					class="ui-btn ui-btn-primary"
-					disabled={createBusy || !createStatement}
-					onclick={confirmCreate}
-				>
-					{createBusy ? t('console.executing') : t('common.create')}
-				</button>
-			</div>
-		</div>
-	</div>
-{/if}
-
-<!-- Delete Confirm Modal -->
-{#if deleteConfirm}
-	<div class="fixed inset-0 z-50 flex items-center justify-center">
-		<div
-			role="presentation"
-			class="absolute inset-0 bg-mask"
-			onclick={() => (deleteConfirm = null)}
-		></div>
-		<div
-			class="relative ui-card shadow-lg p-6 w-[26rem] max-h-[85vh] overflow-y-auto"
-		>
-			<h2 class="text-base font-semibold text-ink mb-2">
-				{t('common.delete')}
-			</h2>
-			<p class="text-sm text-muted">
-				{t('dataBrowser.delete.confirm', {
-					kind:
-						deleteConfirm.kind === 'vertex'
-							? t('dataBrowser.vertices')
-							: t('sidebar.edges'),
-				})}
+			<label class="ui-field">
+				{t('dataBrowser.rank')}
+				<input
+					type="number"
+					class="ui-input ui-input-sm font-mono"
+					bind:value={createRank}
+				/>
+			</label>
+		{/if}
+		<label class="ui-field">
+			{t('dataBrowser.create.properties')}
+			<textarea
+				rows="3"
+				class="ui-input ui-input-sm font-mono"
+				bind:value={createPropsText}></textarea>
+			<span class="text-xs text-muted"
+				>{t('dataBrowser.create.propertiesHint')}</span
+			>
+		</label>
+		<div>
+			<p class="text-xs font-medium text-muted mb-1">
+				{t('dataBrowser.edit.statement')}
 			</p>
-			{#if deleteConfirm.kind === 'vertex' && deleteConfirm.edgeCount !== null && deleteConfirm.edgeCount > 0}
-				<p class="text-sm text-warning mt-2">
-					{t('dataBrowser.delete.vertexWithEdges', {
-						count: deleteConfirm.edgeCount,
-					})}
+			{#if createStatement}
+				<pre
+					class="ui-pre ui-pre-sm whitespace-pre-wrap">{createStatement}</pre>
+			{:else}
+				<p class="text-xs text-warning">
+					{t('dataBrowser.create.invalidInput')}
 				</p>
 			{/if}
-			<pre
-				class="ui-pre ui-pre-sm whitespace-pre-wrap mt-3">{deleteConfirm.statement}</pre>
-			{#if deleteError}
-				<div class="ui-alert ui-alert-error mt-3">
-					{deleteError}
-				</div>
-			{/if}
-			<div class="mt-4 flex justify-end gap-2">
-				<button
-					class="ui-btn ui-btn-ghost"
-					onclick={() => (deleteConfirm = null)}>{t('common.cancel')}</button
-				>
-				<button
-					class="ui-btn ui-btn-danger"
-					disabled={deleteBusy}
-					onclick={confirmDelete}
-				>
-					{deleteBusy ? t('console.executing') : t('common.delete')}
-				</button>
-			</div>
 		</div>
+		{#if createError}
+			<div class="ui-alert ui-alert-error text-sm">{createError}</div>
+		{/if}
 	</div>
+	{#snippet footer()}
+		<button class="ui-btn ui-btn-ghost" onclick={closeCreate}>
+			{t('common.cancel')}
+		</button>
+		<button
+			class="ui-btn ui-btn-primary"
+			disabled={createBusy || !createStatement}
+			onclick={confirmCreate}
+		>
+			{createBusy ? t('console.executing') : t('common.create')}
+		</button>
+	{/snippet}
+</Modal>
+
+{#if deleteConfirm}
+	<Modal
+		title={t('common.delete')}
+		onClose={() => (deleteConfirm = null)}
+		class="w-[26rem]"
+	>
+		<p class="text-sm text-muted">
+			{t('dataBrowser.delete.confirm', {
+				kind:
+					deleteConfirm.kind === 'vertex'
+						? t('dataBrowser.vertices')
+						: t('sidebar.edges'),
+			})}
+		</p>
+		{#if deleteConfirm.kind === 'vertex' && deleteConfirm.edgeCount !== null && deleteConfirm.edgeCount > 0}
+			<p class="text-sm text-warning mt-2">
+				{t('dataBrowser.delete.vertexWithEdges', {
+					count: deleteConfirm.edgeCount,
+				})}
+			</p>
+		{/if}
+		<pre
+			class="ui-pre ui-pre-sm whitespace-pre-wrap mt-3">{deleteConfirm.statement}</pre>
+		{#if deleteError}
+			<div class="ui-alert ui-alert-error mt-3">
+				{deleteError}
+			</div>
+		{/if}
+		{#snippet footer()}
+			<button class="ui-btn ui-btn-ghost" onclick={() => (deleteConfirm = null)}
+				>{t('common.cancel')}</button
+			>
+			<button
+				class="ui-btn ui-btn-danger"
+				disabled={deleteBusy}
+				onclick={confirmDelete}
+			>
+				{deleteBusy ? t('console.executing') : t('common.delete')}
+			</button>
+		{/snippet}
+	</Modal>
 {/if}
 
 <ConfirmDialog

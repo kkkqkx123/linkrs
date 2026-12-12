@@ -1,0 +1,171 @@
+#!/usr/bin/env node
+/**
+ * Enforces the UI conventions that the shared component layer relies on.
+ *
+ * The design tokens keep colours and metrics in sync, but nothing stops a
+ * component from hand-rolling a lookalike: a fourth corner radius, an
+ * off-ladder font size, a `ui-*` class that was never defined, or a modal
+ * overlay that bypasses the shared shell. Those are the drifts that make two
+ * screens disagree, so they are checked here instead of in review.
+ */
+import { readFileSync, readdirSync, statSync } from 'node:fs';
+import { join, relative } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const frontend = fileURLToPath(new URL('..', import.meta.url));
+const srcDir = join(frontend, 'src');
+const cssPath = join(srcDir, 'app.css');
+
+function walk(dir) {
+	const out = [];
+	for (const entry of readdirSync(dir)) {
+		const full = join(dir, entry);
+		if (statSync(full).isDirectory()) out.push(...walk(full));
+		else if (entry.endsWith('.svelte')) out.push(full);
+	}
+	return out;
+}
+
+const files = walk(srcDir);
+const css = readFileSync(cssPath, 'utf8');
+
+/* ---------------------------------------------------------------- classes -- */
+
+/** Component classes declared in the stylesheet (`@layer components`). */
+function declaredUiClasses() {
+	const layer = css.slice(css.indexOf('@layer components'));
+	const names = new Set();
+	for (const match of layer.matchAll(/\.(ui-[a-z0-9-]+)/g)) names.add(match[1]);
+	return names;
+}
+
+const declared = declaredUiClasses();
+const used = new Set();
+for (const file of files) {
+	const text = readFileSync(file, 'utf8');
+	for (const match of text.matchAll(/\bui-[a-z0-9-]+/g)) used.add(match[0]);
+}
+
+const problems = [];
+
+for (const name of used) {
+	if (!declared.has(name))
+		problems.push(
+			`undefined class "${name}" (used but not declared in app.css)`,
+		);
+}
+for (const name of declared) {
+	if (!used.has(name))
+		problems.push(`unused class "${name}" (declared but never used)`);
+}
+
+/* ---------------------------------------------------------------- radius --- */
+
+// Three tiers plus the round/pill exceptions; anything else is unapproved.
+const RADIUS = /^(xs|sm|md|lg)$/;
+const RADIUS_EXCEPTIONS = new Set(['rounded-full', 'rounded-none']);
+
+/* ------------------------------------------------------------------ type --- */
+
+const TEXT_SIZE = /^(xs|sm|base|headline)$/;
+
+/* ------------------------------------------------------------------ files -- */
+
+// Chrome that renders the one mask + panel pattern. Every other component
+// renders dialogs through Modal/Drawer so focus, mask and header stay equal.
+const OVERLAY_OWNERS = new Set([
+	'lib/components/common/Modal.svelte',
+	'lib/components/common/Drawer.svelte',
+	'lib/components/common/CommandPalette.svelte',
+]);
+
+const HEX = /#[0-9a-fA-F]{3,8}\b/;
+const ALLOWED_CSS_COLOURS = new Set(['#fff', '#ffffff']);
+// Shimmer highlights are a white sheen over any surface, not a theme colour.
+const ALLOWED_RGBA = /rgba\(\s*255,\s*255,\s*255,/;
+
+for (const file of files) {
+	const rel = relative(srcDir, file);
+	const text = readFileSync(file, 'utf8');
+	const lines = text.split('\n');
+
+	lines.forEach((line, index) => {
+		const where = `${rel}:${index + 1}`;
+		if (line.includes('fixed inset-0') && !OVERLAY_OWNERS.has(rel)) {
+			problems.push(
+				`${where}: hand-rolled overlay — render through Modal or Drawer`,
+			);
+		}
+		// Only utility tokens inside class attributes are styling decisions;
+		// component props such as `rounded="md"` are part of a component API.
+		const classes = [...line.matchAll(/class="([^"]*)"/g)]
+			.map((m) => m[1])
+			.join(' ');
+		if (classes === '') return;
+
+		for (const match of classes.matchAll(/\brounded(-[a-z0-9[\]]+)?\b/g)) {
+			const token = match[0];
+			if (RADIUS_EXCEPTIONS.has(token)) continue;
+			if (token === 'rounded') {
+				problems.push(
+					`${where}: bare "rounded" — pick rounded-sm/md/lg (tokens live in @theme)`,
+				);
+				continue;
+			}
+			const tier = token.slice('rounded-'.length);
+			if (!RADIUS.test(tier))
+				problems.push(`${where}: "${token}" is outside the xs/sm/md/lg ladder`);
+		}
+
+		for (const match of classes.matchAll(
+			/\btext-(xs|sm|base|headline|lg|xl|2xl|3xl|[4-9]xl)\b/g,
+		)) {
+			if (!TEXT_SIZE.test(match[1])) {
+				problems.push(
+					`${where}: "${match[0]}" is outside the xs/sm/base/headline ladder`,
+				);
+			}
+		}
+
+		if (/\binline-block w-[\d.]+ h-[\d.]+ rounded-full/.test(classes)) {
+			problems.push(
+				`${where}: hand-rolled status dot — use .ui-dot with a tone`,
+			);
+		}
+	});
+}
+
+/* -------------------------------------------------------------- app.css ---- */
+
+const layered = css.slice(css.indexOf('@layer base'));
+layered.split('\n').forEach((line, index) => {
+	const hex = line.match(HEX);
+	if (hex && !ALLOWED_CSS_COLOURS.has(hex[0].toLowerCase())) {
+		problems.push(
+			`app.css (layer section) line ${index + 1}: literal colour "${hex[0]}" — use a token`,
+		);
+	}
+	const rgba = line.match(/rgba?\(/);
+	if (
+		rgba &&
+		!ALLOWED_RGBA.test(line) &&
+		!line.includes('--focus-ring') &&
+		!line.includes('--shadow')
+	) {
+		problems.push(
+			`app.css (layer section) line ${index + 1}: literal rgba() colour — use color-mix over a token`,
+		);
+	}
+});
+
+/* ------------------------------------------------------------------ report - */
+
+if (problems.length > 0) {
+	console.error(`ui convention check failed (${problems.length} problem(s)):`);
+	for (const problem of problems) console.error(`  ${problem}`);
+	process.exit(1);
+}
+
+console.log(
+	`ui convention check passed: ${declared.size} component classes, ${files.length} components, ${problems.length} problems`,
+);

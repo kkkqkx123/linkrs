@@ -66,13 +66,8 @@
 <!-- Result Section -->
 {#if workbenchOpen}
 	<div class="flex items-center justify-between mb-2">
-		<span class="text-sm font-medium text-ink"
-			>{t('graph.title')}</span
-		>
-		<button
-			class="ui-btn ui-btn-ghost ui-btn-sm"
-			onclick={onCloseWorkbench}
-		>
+		<span class="text-sm font-medium text-ink">{t('graph.title')}</span>
+		<button class="ui-btn ui-btn-ghost ui-btn-sm" onclick={onCloseWorkbench}>
 			{t('common.close')}
 		</button>
 	</div>
@@ -107,6 +102,6 @@
 		{isDark}
 		{onViewChange}
 		{onOpenInGraph}
-		onJumpToError={onJumpToError}
+		{onJumpToError}
 	/>
 {/if}

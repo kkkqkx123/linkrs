@@ -12,6 +12,7 @@
 	import LoadingState from '$components/common/LoadingState.svelte';
 	import EmptyState from '$components/common/EmptyState.svelte';
 	import ConfirmDialog from '$components/common/ConfirmDialog.svelte';
+	import Modal from '$components/common/Modal.svelte';
 	import SchemaAlterModal from '$components/business/SchemaAlterModal.svelte';
 	import type { Space, Tag, EdgeType } from '$types/schema';
 	import type { components } from '$lib/api/schema';
@@ -437,12 +438,14 @@
 				name: modelName.trim(),
 				properties: modelProps.filter((p) => p.name.trim()),
 			};
-			if (modelKind === 'tag') await schemaStore.createTag(currentSpace, params);
+			if (modelKind === 'tag')
+				await schemaStore.createTag(currentSpace, params);
 			else await schemaStore.createEdgeType(currentSpace, params);
 			modelName = '';
 			modelProps = [];
 		} catch (err) {
-			modelError = err instanceof Error ? err.message : t('notification.requestFailed');
+			modelError =
+				err instanceof Error ? err.message : t('notification.requestFailed');
 		} finally {
 			modelBusy = false;
 		}
@@ -469,7 +472,7 @@
 		<PageHeader title={t('schema.title')} />
 
 		<!-- Space Selector -->
-		<div class="ui-card shadow-sm px-6 py-4">
+		<div class="ui-card px-6 py-4">
 			<div class="flex items-center gap-4">
 				<span class="text-sm font-medium text-muted"
 					>{t('sidebar.spaces')}:</span
@@ -496,9 +499,7 @@
 		</div>
 
 		<!-- Tabs -->
-		<div
-			class="ui-card ui-card-flush shadow-sm flex flex-col flex-1 overflow-hidden"
-		>
+		<div class="ui-card ui-card-flush flex flex-col flex-1 overflow-hidden">
 			<div class="flex border-b border-line">
 				{#each TABS as tab (tab.id)}
 					<a
@@ -519,9 +520,9 @@
 						<EmptyState message={t('schema.noSpaces')} />
 					{:else}
 						<div class="overflow-x-auto">
-							<table class="ui-table w-full border-collapse">
+							<table class="ui-table w-full">
 								<thead>
-									<tr class="bg-secondary">
+									<tr>
 										<th>{t('common.name')}</th>
 										<th>{t('schema.vidType')}</th>
 										<th>{t('common.actions')}</th>
@@ -530,8 +531,7 @@
 								<tbody>
 									{#each spaces as space (space.name)}
 										<tr
-											class="hover:bg-hover {currentSpace ===
-											space.name
+											class="hover:bg-hover {currentSpace === space.name
 												? 'bg-info-light'
 												: ''}"
 										>
@@ -568,9 +568,9 @@
 						<EmptyState message={t('schema.noTags')} />
 					{:else}
 						<div class="overflow-x-auto">
-							<table class="ui-table w-full border-collapse">
+							<table class="ui-table w-full">
 								<thead>
-									<tr class="bg-secondary">
+									<tr>
 										<th>{t('common.name')}</th>
 										<th>{t('common.properties')}</th>
 										<th>{t('common.actions')}</th>
@@ -629,9 +629,9 @@
 						<EmptyState message={t('schema.noEdges')} />
 					{:else}
 						<div class="overflow-x-auto">
-							<table class="ui-table w-full border-collapse">
+							<table class="ui-table w-full">
 								<thead>
-									<tr class="bg-secondary">
+									<tr>
 										<th>{t('common.name')}</th>
 										<th>{t('common.properties')}</th>
 										<th>{t('common.actions')}</th>
@@ -690,9 +690,9 @@
 						<EmptyState message={t('schema.noIndexes')} />
 					{:else}
 						<div class="overflow-x-auto">
-							<table class="ui-table w-full border-collapse">
+							<table class="ui-table w-full">
 								<thead>
-									<tr class="bg-secondary">
+									<tr>
 										<th>{t('common.name')}</th>
 										<th>{t('common.type')}</th>
 										<th>{t('common.entity')}</th>
@@ -774,9 +774,9 @@
 						<EmptyState message={t('functions.empty')} />
 					{:else}
 						<div class="overflow-x-auto mb-4">
-							<table class="ui-table w-full border-collapse">
+							<table class="ui-table w-full">
 								<thead>
-									<tr class="bg-secondary">
+									<tr>
 										<th>{t('common.name')}</th>
 										<th>{t('common.actions')}</th>
 									</tr>
@@ -846,7 +846,7 @@
 					{#if versionsError}
 						<p class="text-xs text-error mb-2">{versionsError}</p>
 					{/if}
-					<div class="flex flex-wrap gap-2 mb-4">
+					<div class="ui-toolbar">
 						<button
 							class="ui-btn ui-btn-primary"
 							onclick={() =>
@@ -862,7 +862,7 @@
 							{t('versions.history')}
 						</button>
 						<button
-							class="px-3 py-1.5 bg-secondary text-ink text-sm rounded cursor-pointer disabled:opacity-50"
+							class="ui-btn ui-btn-soft ui-btn-sm"
 							onclick={() =>
 								runVersionQuery(() =>
 									schemaVersionsService.changes(
@@ -902,7 +902,7 @@
 						<EmptyState message={t('versions.hint')} />
 					{/if}
 				{:else if activeTab === 'visualization'}
-					<div class="mb-3 ui-card shadow-sm px-4 py-3">
+					<div class="mb-3 ui-card px-4 py-3">
 						<button
 							class="ui-btn ui-btn-ghost ui-btn-sm"
 							onclick={() => (showModelAssist = !showModelAssist)}
@@ -933,8 +933,8 @@
 										onclick={() => addProp(modelProps)}
 									>
 										+ {t('common.addProperty')}
-								</button>
-							</div>
+									</button>
+								</div>
 							</div>
 							{#each modelProps as prop, i (i)}
 								<div class="mt-2 flex gap-2 items-start">
@@ -944,19 +944,24 @@
 										class="ui-input ui-input-sm"
 										placeholder={t('common.name')}
 									/>
-									<select bind:value={prop.data_type} class="ui-input ui-input-sm">
+									<select
+										bind:value={prop.data_type}
+										class="ui-input ui-input-sm"
+									>
 										{#each dataTypes as dt (dt)}
 											<option value={dt}>{dt}</option>
 										{/each}
 									</select>
 									<button
 										class="ui-link-danger px-1"
-										onclick={() => removeProp(modelProps, i)}><X size={12} /></button
+										onclick={() => removeProp(modelProps, i)}
+										><X size={12} /></button
 									>
 								</div>
 							{/each}
 							{#if modelStatement}
-								<pre class="ui-pre ui-pre-sm mt-3 whitespace-pre-wrap">{modelStatement}</pre>
+								<pre
+									class="ui-pre ui-pre-sm mt-3 whitespace-pre-wrap">{modelStatement}</pre>
 							{:else}
 								<p class="text-xs text-muted mt-3">{t('schema.model.hint')}</p>
 							{/if}
@@ -991,371 +996,255 @@
 	</div>
 {/if}
 
-<!-- Create Space Modal -->
-{#if showCreateSpace}
-	<div
-		class="fixed inset-0 z-50 flex items-center justify-center"
-		role="dialog"
-		aria-labelledby="create-space-title"
-	>
-		<div
-			class="absolute inset-0 bg-mask cursor-pointer"
-			role="button"
-			tabindex="0"
-			aria-label={t('common.close')}
-			onclick={() => (showCreateSpace = false)}
-			onkeydown={(e) => {
-				if (e.key === 'Enter' || e.key === ' ') showCreateSpace = false;
-			}}
-		></div>
-		<!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
-		<div
-			class="relative ui-card shadow-lg p-6 w-96"
-			role="application"
-			tabindex="-1"
-			onkeydown={(e) => e.stopPropagation()}
-			onclick={(e) => e.stopPropagation()}
-		>
-			<h2
-				id="create-space-title"
-				class="font-semibold text-ink mb-4"
+<Modal
+	open={showCreateSpace}
+	title={t('schema.createSpace')}
+	onClose={() => (showCreateSpace = false)}
+	class="w-96"
+>
+	<div class="space-y-3">
+		<div>
+			<label for="space-name" class="block text-sm text-muted mb-1"
+				>{t('common.name')}</label
 			>
-				{t('schema.createSpace')}
-			</h2>
-			<div class="space-y-3">
-				<div>
-					<label
-						for="space-name"
-						class="block text-sm text-muted mb-1"
-						>{t('common.name')}</label
-					>
+			<input
+				id="space-name"
+				type="text"
+				bind:value={newSpaceName}
+				class="ui-input w-full"
+				placeholder={t('sidebar.spaces')}
+			/>
+		</div>
+		<div>
+			<label for="space-vid-type" class="block text-sm text-muted mb-1"
+				>{t('schema.vidType')}</label
+			>
+			<select
+				id="space-vid-type"
+				bind:value={newSpaceVidType}
+				class="ui-input w-full"
+			>
+				<option value="INT64">INT64</option>
+				<option value="FIXED_STRING(32)">FIXED_STRING(32)</option>
+			</select>
+		</div>
+		<div>
+			<label for="space-partition-num" class="block text-sm text-muted mb-1"
+				>{t('schema.partitionNum')}</label
+			>
+			<input
+				id="space-partition-num"
+				type="number"
+				bind:value={newSpacePartitionNum}
+				class="ui-input w-full"
+			/>
+		</div>
+		<div>
+			<label for="space-replica-factor" class="block text-sm text-muted mb-1"
+				>{t('schema.replicaFactor')}</label
+			>
+			<input
+				id="space-replica-factor"
+				type="number"
+				bind:value={newSpaceReplicaFactor}
+				class="ui-input w-full"
+			/>
+		</div>
+	</div>
+	{#snippet footer()}
+		<button
+			class="ui-btn ui-btn-ghost"
+			onclick={() => (showCreateSpace = false)}>{t('common.cancel')}</button
+		>
+		<button class="ui-btn ui-btn-primary" onclick={createSpace}
+			>{t('common.create')}</button
+		>
+	{/snippet}
+</Modal>
+
+<Modal
+	open={showCreateTag}
+	title={t('schema.createTag')}
+	onClose={() => (showCreateTag = false)}
+	class="w-96"
+>
+	<div class="space-y-3">
+		<div>
+			<label for="tag-name" class="block text-sm text-muted mb-1"
+				>{t('common.name')}</label
+			>
+			<input
+				id="tag-name"
+				type="text"
+				bind:value={newTagName}
+				class="ui-input w-full"
+				placeholder={t('sidebar.tags')}
+			/>
+		</div>
+		<div>
+			<!-- svelte-ignore a11y_label_has_associated_control -->
+			<label class="block text-sm text-muted mb-1"
+				>{t('common.properties')}</label
+			>
+			{#each newTagProps as prop, i (i)}
+				<div class="flex gap-2 mb-2 items-start">
 					<input
-						id="space-name"
 						type="text"
-						bind:value={newSpaceName}
-						class="ui-input w-full"
-						placeholder={t('sidebar.spaces')}
+						bind:value={prop.name}
+						class="ui-input"
+						placeholder={t('common.name')}
 					/>
-				</div>
-				<div>
-					<label
-						for="space-vid-type"
-						class="block text-sm text-muted mb-1"
-						>{t('schema.vidType')}</label
-					>
-					<select
-						id="space-vid-type"
-						bind:value={newSpaceVidType}
-						class="ui-input w-full focus:outline-none focus:border-info/40"
-					>
-						<option value="INT64">INT64</option>
-						<option value="FIXED_STRING(32)">FIXED_STRING(32)</option>
+					<select bind:value={prop.data_type} class="ui-input">
+						{#each dataTypes as dt (dt)}
+							<option value={dt}>{dt}</option>
+						{/each}
 					</select>
-				</div>
-				<div>
-					<label
-						for="space-partition-num"
-						class="block text-sm text-muted mb-1"
-						>{t('schema.partitionNum')}</label
+					<button
+						class="ui-link-danger px-1"
+						onclick={() => removeProp(newTagProps, i)}><X size={12} /></button
 					>
-					<input
-						id="space-partition-num"
-						type="number"
-						bind:value={newSpacePartitionNum}
-						class="ui-input w-full"
-					/>
 				</div>
-				<div>
-					<label
-						for="space-replica-factor"
-						class="block text-sm text-muted mb-1"
-						>{t('schema.replicaFactor')}</label
-					>
-					<input
-						id="space-replica-factor"
-						type="number"
-						bind:value={newSpaceReplicaFactor}
-						class="ui-input w-full"
-					/>
-				</div>
-			</div>
-			<div class="flex justify-end gap-2 mt-4">
-				<button
-					class="ui-btn ui-btn-ghost"
-					onclick={() => (showCreateSpace = false)}>{t('common.cancel')}</button
-				>
-				<button class="ui-btn ui-btn-primary" onclick={createSpace}
-					>{t('common.create')}</button
-				>
-			</div>
-		</div>
-	</div>
-{/if}
-
-<!-- Create Tag Modal -->
-{#if showCreateTag}
-	<div
-		class="fixed inset-0 z-50 flex items-center justify-center"
-		role="dialog"
-		aria-labelledby="create-tag-title"
-	>
-		<div
-			class="absolute inset-0 bg-mask cursor-pointer"
-			role="button"
-			tabindex="0"
-			aria-label={t('common.close')}
-			onclick={() => (showCreateTag = false)}
-			onkeydown={(e) => {
-				if (e.key === 'Enter' || e.key === ' ') showCreateTag = false;
-			}}
-		></div>
-		<!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
-		<div
-			class="relative ui-card shadow-lg p-6 w-96 max-h-[80vh] overflow-y-auto"
-			role="application"
-			tabindex="-1"
-			onkeydown={(e) => e.stopPropagation()}
-			onclick={(e) => e.stopPropagation()}
-		>
-			<h2
-				id="create-tag-title"
-				class="font-semibold text-ink mb-4"
+			{/each}
+			<button class="ui-link text-xs" onclick={() => addProp(newTagProps)}
+				>+ {t('common.addProperty')}</button
 			>
-				{t('schema.createTag')}
-			</h2>
-			<div class="space-y-3">
-				<div>
-					<label
-						for="tag-name"
-						class="block text-sm text-muted mb-1"
-						>{t('common.name')}</label
-					>
-					<input
-						id="tag-name"
-						type="text"
-						bind:value={newTagName}
-						class="ui-input w-full"
-						placeholder={t('sidebar.tags')}
-					/>
-				</div>
-				<div>
-					<!-- svelte-ignore a11y_label_has_associated_control -->
-					<label class="block text-sm text-muted mb-1"
-						>{t('common.properties')}</label
-					>
-					{#each newTagProps as prop, i (i)}
-						<div class="flex gap-2 mb-2 items-start">
-							<input
-								type="text"
-								bind:value={prop.name}
-								class="ui-input"
-								placeholder={t('common.name')}
-							/>
-							<select bind:value={prop.data_type} class="ui-input">
-								{#each dataTypes as dt (dt)}
-									<option value={dt}>{dt}</option>
-								{/each}
-							</select>
-							<button
-								class="ui-link-danger px-1"
-								onclick={() => removeProp(newTagProps, i)}><X size={12} /></button
-							>
-						</div>
-					{/each}
-					<button class="ui-link text-xs" onclick={() => addProp(newTagProps)}
-						>+ {t('common.addProperty')}</button
-					>
-				</div>
-			</div>
-			<div class="flex justify-end gap-2 mt-4">
-				<button
-					class="ui-btn ui-btn-ghost"
-					onclick={() => (showCreateTag = false)}>{t('common.cancel')}</button
-				>
-				<button class="ui-btn ui-btn-primary" onclick={createTag}
-					>{t('common.create')}</button
-				>
-			</div>
 		</div>
 	</div>
-{/if}
-
-<!-- Create Edge Modal -->
-{#if showCreateEdge}
-	<div
-		class="fixed inset-0 z-50 flex items-center justify-center"
-		role="dialog"
-		aria-labelledby="create-edge-title"
-	>
-		<div
-			class="absolute inset-0 bg-mask cursor-pointer"
-			role="button"
-			tabindex="0"
-			aria-label={t('common.close')}
-			onclick={() => (showCreateEdge = false)}
-			onkeydown={(e) => {
-				if (e.key === 'Enter' || e.key === ' ') showCreateEdge = false;
-			}}
-		></div>
-		<!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
-		<div
-			class="relative ui-card shadow-lg p-6 w-96 max-h-[80vh] overflow-y-auto"
-			role="application"
-			tabindex="-1"
-			onkeydown={(e) => e.stopPropagation()}
-			onclick={(e) => e.stopPropagation()}
+	{#snippet footer()}
+		<button class="ui-btn ui-btn-ghost" onclick={() => (showCreateTag = false)}
+			>{t('common.cancel')}</button
 		>
-			<h2
-				id="create-edge-title"
-				class="font-semibold text-ink mb-4"
+		<button class="ui-btn ui-btn-primary" onclick={createTag}
+			>{t('common.create')}</button
+		>
+	{/snippet}
+</Modal>
+
+<Modal
+	open={showCreateEdge}
+	title={t('schema.createEdge')}
+	onClose={() => (showCreateEdge = false)}
+	class="w-96"
+>
+	<div class="space-y-3">
+		<div>
+			<label for="edge-name" class="block text-sm text-muted mb-1"
+				>{t('common.name')}</label
 			>
-				{t('schema.createEdge')}
-			</h2>
-			<div class="space-y-3">
-				<div>
-					<label
-						for="edge-name"
-						class="block text-sm text-muted mb-1"
-						>{t('common.name')}</label
-					>
-					<input
-						id="edge-name"
-						type="text"
-						bind:value={newEdgeName}
-						class="ui-input w-full"
-						placeholder={t('sidebar.edges')}
-					/>
-				</div>
-				<div>
-					<!-- svelte-ignore a11y_label_has_associated_control -->
-					<label class="block text-sm text-muted mb-1"
-						>{t('common.properties')}</label
-					>
-					{#each newEdgeProps as prop, i (i)}
-						<div class="flex gap-2 mb-2">
-							<input
-								type="text"
-								bind:value={prop.name}
-								class="ui-input"
-								placeholder={t('common.name')}
-							/>
-							<select bind:value={prop.data_type} class="ui-input">
-								{#each dataTypes as dt (dt)}
-									<option value={dt}>{dt}</option>
-								{/each}
-							</select>
-							<button
-								class="ui-link-danger"
-								onclick={() => removeProp(newEdgeProps, i)}><X size={12} /></button
-							>
-						</div>
-					{/each}
-					<button class="ui-link text-xs" onclick={() => addProp(newEdgeProps)}
-						>+ {t('common.addProperty')}</button
-					>
-				</div>
-			</div>
-			<div class="flex justify-end gap-2 mt-4">
-				<button
-					class="ui-btn ui-btn-ghost"
-					onclick={() => (showCreateEdge = false)}>{t('common.cancel')}</button
-				>
-				<button class="ui-btn ui-btn-primary" onclick={createEdge}
-					>{t('common.create')}</button
-				>
-			</div>
+			<input
+				id="edge-name"
+				type="text"
+				bind:value={newEdgeName}
+				class="ui-input w-full"
+				placeholder={t('sidebar.edges')}
+			/>
 		</div>
-	</div>
-{/if}
-
-<!-- Create Index Modal -->
-{#if showCreateIndex}
-	<!-- svelte-ignore a11y_click_events_have_key_events -->
-	<div
-		role="presentation"
-		class="fixed inset-0 z-50 flex items-center justify-center"
-		onclick={() => (showCreateIndex = false)}
-	>
-		<div class="absolute inset-0 bg-mask"></div>
-		<!-- svelte-ignore a11y_no_static_element_interactions -->
-		<div
-			class="relative ui-card shadow-lg p-6 w-96"
-			onclick={(e) => e.stopPropagation()}
-		>
-			<h2 class="text-lg font-semibold text-ink mb-4">
-				{t('schema.createIndex')}
-			</h2>
-			<div class="space-y-3">
-				<div>
-					<label
-						for="index-name"
-						class="block text-sm text-muted mb-1"
-						>{t('common.name')}</label
-					>
+		<div>
+			<!-- svelte-ignore a11y_label_has_associated_control -->
+			<label class="block text-sm text-muted mb-1"
+				>{t('common.properties')}</label
+			>
+			{#each newEdgeProps as prop, i (i)}
+				<div class="flex gap-2 mb-2">
 					<input
-						id="index-name"
 						type="text"
-						bind:value={newIndexName}
-						class="ui-input w-full"
-						placeholder={t('sidebar.indexes')}
+						bind:value={prop.name}
+						class="ui-input"
+						placeholder={t('common.name')}
 					/>
-				</div>
-				<div>
-					<label
-						for="index-entity-type"
-						class="block text-sm text-muted mb-1"
-						>{t('common.entityType')}</label
-					>
-					<select
-						id="index-entity-type"
-						bind:value={newIndexEntityType}
-						class="ui-input w-full"
-					>
-						<option value="TAG">TAG</option>
-						<option value="EDGE">EDGE</option>
+					<select bind:value={prop.data_type} class="ui-input">
+						{#each dataTypes as dt (dt)}
+							<option value={dt}>{dt}</option>
+						{/each}
 					</select>
-				</div>
-				<div>
-					<label
-						for="index-entity-name"
-						class="block text-sm text-muted mb-1"
-						>{t('common.entityName')}</label
+					<button
+						class="ui-link-danger"
+						onclick={() => removeProp(newEdgeProps, i)}><X size={12} /></button
 					>
-					<input
-						id="index-entity-name"
-						type="text"
-						bind:value={newIndexEntityName}
-						class="ui-input w-full"
-						placeholder="{t('sidebar.tags')} / {t('sidebar.edges')}"
-					/>
 				</div>
-				<div>
-					<label
-						for="index-fields"
-						class="block text-sm text-muted mb-1"
-						>{t('common.fields')}</label
-					>
-					<input
-						id="index-fields"
-						type="text"
-						bind:value={newIndexFields}
-						class="ui-input w-full"
-						placeholder={t('schema.fieldPlaceholder')}
-					/>
-				</div>
-			</div>
-			<div class="flex justify-end gap-2 mt-4">
-				<button
-					class="ui-btn ui-btn-ghost"
-					onclick={() => (showCreateIndex = false)}>{t('common.cancel')}</button
-				>
-				<button class="ui-btn ui-btn-primary" onclick={createIndex}
-					>{t('common.create')}</button
-				>
-			</div>
+			{/each}
+			<button class="ui-link text-xs" onclick={() => addProp(newEdgeProps)}
+				>+ {t('common.addProperty')}</button
+			>
 		</div>
 	</div>
-{/if}
+	{#snippet footer()}
+		<button class="ui-btn ui-btn-ghost" onclick={() => (showCreateEdge = false)}
+			>{t('common.cancel')}</button
+		>
+		<button class="ui-btn ui-btn-primary" onclick={createEdge}
+			>{t('common.create')}</button
+		>
+	{/snippet}
+</Modal>
+
+<Modal
+	open={showCreateIndex}
+	title={t('schema.createIndex')}
+	onClose={() => (showCreateIndex = false)}
+	class="w-96"
+>
+	<div class="space-y-3">
+		<div>
+			<label for="index-name" class="block text-sm text-muted mb-1"
+				>{t('common.name')}</label
+			>
+			<input
+				id="index-name"
+				type="text"
+				bind:value={newIndexName}
+				class="ui-input w-full"
+				placeholder={t('sidebar.indexes')}
+			/>
+		</div>
+		<div>
+			<label for="index-entity-type" class="block text-sm text-muted mb-1"
+				>{t('common.entityType')}</label
+			>
+			<select
+				id="index-entity-type"
+				bind:value={newIndexEntityType}
+				class="ui-input w-full"
+			>
+				<option value="TAG">TAG</option>
+				<option value="EDGE">EDGE</option>
+			</select>
+		</div>
+		<div>
+			<label for="index-entity-name" class="block text-sm text-muted mb-1"
+				>{t('common.entityName')}</label
+			>
+			<input
+				id="index-entity-name"
+				type="text"
+				bind:value={newIndexEntityName}
+				class="ui-input w-full"
+				placeholder="{t('sidebar.tags')} / {t('sidebar.edges')}"
+			/>
+		</div>
+		<div>
+			<label for="index-fields" class="block text-sm text-muted mb-1"
+				>{t('common.fields')}</label
+			>
+			<input
+				id="index-fields"
+				type="text"
+				bind:value={newIndexFields}
+				class="ui-input w-full"
+				placeholder={t('schema.fieldPlaceholder')}
+			/>
+		</div>
+	</div>
+	{#snippet footer()}
+		<button
+			class="ui-btn ui-btn-ghost"
+			onclick={() => (showCreateIndex = false)}>{t('common.cancel')}</button
+		>
+		<button class="ui-btn ui-btn-primary" onclick={createIndex}
+			>{t('common.create')}</button
+		>
+	{/snippet}
+</Modal>
 
 <SchemaAlterModal
 	title={alterTagName ? `${t('schema.alterTag')}: ${alterTagName}` : ''}

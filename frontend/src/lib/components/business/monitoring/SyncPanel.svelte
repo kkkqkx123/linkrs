@@ -2,7 +2,12 @@
 	import { onMount } from 'svelte';
 	import { t } from '$i18n';
 	import ConfirmDialog from '$components/common/ConfirmDialog.svelte';
-	import { syncService, type SyncStatusResponse, type DeadLetterRow, type DegradedRangeRow } from '$services/sync';
+	import {
+		syncService,
+		type SyncStatusResponse,
+		type DeadLetterRow,
+		type DegradedRangeRow,
+	} from '$services/sync';
 	import {
 		formatBytes,
 		formatCount,
@@ -14,9 +19,14 @@
 		overview,
 		syncSnapshot,
 	}: {
-		overview:
-			| { sync?: { is_running?: unknown; outbox_pending?: unknown; outbox_retries?: unknown; outbox_dead_lettered?: unknown } }
-			| null;
+		overview: {
+			sync?: {
+				is_running?: unknown;
+				outbox_pending?: unknown;
+				outbox_retries?: unknown;
+				outbox_dead_lettered?: unknown;
+			};
+		} | null;
 		syncSnapshot: SyncStatusResponse | null;
 	} = $props();
 
@@ -134,7 +144,9 @@
 		return {
 			target: filterTarget.trim() || undefined,
 			index_id: filterIndexId.trim() ? Number(filterIndexId) : undefined,
-			generation: filterGeneration.trim() ? Number(filterGeneration) : undefined,
+			generation: filterGeneration.trim()
+				? Number(filterGeneration)
+				: undefined,
 			limit: pageLimit,
 			offset: pageOffset,
 		};
@@ -204,7 +216,9 @@
 					await loadSyncDiagnostics();
 				} catch (err) {
 					syncError =
-						err instanceof Error ? err.message : t('notification.requestFailed');
+						err instanceof Error
+							? err.message
+							: t('notification.requestFailed');
 				} finally {
 					syncLoading = false;
 				}
@@ -230,7 +244,9 @@
 					await loadSyncDiagnostics();
 				} catch (err) {
 					syncError =
-						err instanceof Error ? err.message : t('notification.requestFailed');
+						err instanceof Error
+							? err.message
+							: t('notification.requestFailed');
 				} finally {
 					syncLoading = false;
 				}
@@ -274,18 +290,20 @@
 				syncLoading = true;
 				syncError = null;
 				try {
-				const result = await syncService.clearDegraded({
-					target: clearTarget.trim(),
-					index_id: indexId,
-					generation,
-					start_lsn: startLsn,
-					end_lsn: endLsn,
-				});
+					const result = await syncService.clearDegraded({
+						target: clearTarget.trim(),
+						index_id: indexId,
+						generation,
+						start_lsn: startLsn,
+						end_lsn: endLsn,
+					});
 					syncMessage = stringifyPayload(result);
 					await loadSyncDiagnostics();
 				} catch (err) {
 					syncError =
-						err instanceof Error ? err.message : t('notification.requestFailed');
+						err instanceof Error
+							? err.message
+							: t('notification.requestFailed');
 				} finally {
 					syncLoading = false;
 				}
@@ -308,7 +326,7 @@
 	onMount(loadSyncDiagnostics);
 </script>
 
-<section class="ui-card shadow-sm p-6">
+<section class="ui-card p-6">
 	<p class="text-xs text-muted mb-3">{t('monitoring.dlqExplainer')}</p>
 	<div class="mb-3">
 		<p class="text-xs font-medium text-muted mb-1">{t('common.status')}</p>
@@ -318,15 +336,10 @@
 					<span class="text-muted">{row.label}</span>
 					{#if row.tone}
 						<span
-							class="font-mono flex items-center gap-1.5 {row.tone === 'success'
-								? 'text-success'
-								: 'text-error'}"
+							class="font-mono ui-status {row.tone === 'success'
+								? 'ui-status-ok'
+								: 'ui-status-bad'}"
 						>
-							<span
-								class="inline-block w-1.5 h-1.5 rounded-full {row.tone === 'success'
-									? 'bg-success'
-									: 'bg-error'}"
-							></span>
 							{row.value}
 						</span>
 					{:else}
@@ -342,7 +355,7 @@
 	{#if syncMessage}
 		<pre class="ui-pre ui-pre-sm max-h-32 mb-2">{syncMessage}</pre>
 	{/if}
-	<div class="flex flex-wrap gap-2 mb-3">
+	<div class="ui-toolbar">
 		<button
 			class="ui-btn ui-btn-primary ui-btn-sm"
 			onclick={retryOutbox}
@@ -389,21 +402,21 @@
 					bind:value={filterGeneration}
 				/>
 				<button
-					class="ui-btn ui-btn-secondary ui-btn-xs"
+					class="ui-btn ui-btn-ghost ui-btn-xs"
 					onclick={applyDeadLetterFilter}
 					disabled={syncLoading}
 				>
 					{t('monitoring.applyFilter')}
 				</button>
 				<button
-					class="ui-btn ui-btn-secondary ui-btn-xs"
+					class="ui-btn ui-btn-ghost ui-btn-xs"
 					onclick={() => changeDeadLetterPage(-pageLimit)}
 					disabled={syncLoading || pageOffset === 0}
 				>
 					{t('monitoring.prevPage')}
 				</button>
 				<button
-					class="ui-btn ui-btn-secondary ui-btn-xs"
+					class="ui-btn ui-btn-ghost ui-btn-xs"
 					onclick={() => changeDeadLetterPage(pageLimit)}
 					disabled={syncLoading}
 				>
@@ -436,7 +449,9 @@
 									<td>{cell(row as Record<string, unknown>, 'generation')}</td>
 									<td>{cell(row as Record<string, unknown>, 'lsn')}</td>
 									<td>{cell(row as Record<string, unknown>, 'attempts')}</td>
-									<td class="max-w-48 truncate">{cell(row as Record<string, unknown>, 'last_error')}</td>
+									<td class="max-w-48 truncate"
+										>{cell(row as Record<string, unknown>, 'last_error')}</td
+									>
 									<td>
 										<button
 											class="ui-link"

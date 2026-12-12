@@ -71,75 +71,67 @@
 	);
 </script>
 
-<div class="flex-1 ui-card ui-card-flush shadow-sm overflow-hidden flex flex-col">
-<div
-	class="ui-result-head"
->
-	<span
-		class="inline-block w-2 h-2 rounded-full {cursor.status === 'failed'
-			? 'bg-error'
-			: cursor.status === 'exhausted'
-				? 'bg-success'
-				: 'bg-info animate-pulse'}"
-	></span>
-	<span>{t(statusKey)}</span>
-	<span>|</span>
-	<span>{formatRowCount(cursor.receivedCount)}{cursor.hasMore ? '+' : ''}</span>
-	{#if cursor.hasMore && cursor.status === 'open'}
-		<button
-			class="ml-2 ui-btn ui-btn-ghost ui-btn-sm"
-			onclick={onLoadMore}
+<div class="flex-1 ui-card ui-card-flush overflow-hidden flex flex-col">
+	<div class="ui-result-head">
+		<span
+			class="ui-dot {cursor.status === 'failed'
+				? 'ui-dot-bad'
+				: cursor.status === 'exhausted'
+					? 'ui-dot-ok'
+					: 'ui-dot-info animate-pulse'}"
+		></span>
+		<span>{t(statusKey)}</span>
+		<span>|</span>
+		<span
+			>{formatRowCount(cursor.receivedCount)}{cursor.hasMore ? '+' : ''}</span
 		>
-			{t('console.cursorLoadMore')}
+		{#if cursor.hasMore && cursor.status === 'open'}
+			<button class="ml-2 ui-btn ui-btn-ghost ui-btn-sm" onclick={onLoadMore}>
+				{t('console.cursorLoadMore')}
+			</button>
+		{/if}
+		<button class="ui-btn ui-btn-ghost ui-btn-sm" onclick={onClose}>
+			{t('common.close')}
 		</button>
-	{/if}
-	<button
-		class="ui-btn ui-btn-ghost ui-btn-sm"
-		onclick={onClose}
-	>
-		{t('common.close')}
-	</button>
-	<div class="flex-1"></div>
-	<ResultViewTabs {activeView} {onViewChange} />
-	<ServerExportButtons query={cursor.query} />
-</div>
+		<div class="flex-1"></div>
+		<ResultViewTabs {activeView} {onViewChange} />
+		<ServerExportButtons query={cursor.query} />
+	</div>
 
-<div class="flex-1 overflow-auto p-5">
-	{#if cursor.error}
-		<div
-			class="ui-alert ui-alert-error mb-3"
-		>
-			<p class="text-error font-medium text-sm">
-				{cursor.error.code}
-			</p>
-			<p class="text-error text-sm mt-1">
-				{cursor.error.message}
-			</p>
-		</div>
-	{/if}
-	{#if loading && cursor.rows.length === 0}
-		<EmptyState message={t('common.loading')} />
-	{:else if activeView === 'table'}
-		{#if cursor.columns.length === 0}
-			<EmptyState message={t('console.streamWaitingColumns')} />
-		{:else}
-			<VirtualTable columns={cursor.columns} rows={indexed} />
-			{#if loading}
-				<p class="mt-2 text-xs text-muted">{t('common.loading')}</p>
+	<div class="flex-1 overflow-auto p-5">
+		{#if cursor.error}
+			<div class="ui-alert ui-alert-error mb-3">
+				<p class="text-error font-medium text-sm">
+					{cursor.error.code}
+				</p>
+				<p class="text-error text-sm mt-1">
+					{cursor.error.message}
+				</p>
+			</div>
+		{/if}
+		{#if loading && cursor.rows.length === 0}
+			<EmptyState message={t('common.loading')} />
+		{:else if activeView === 'table'}
+			{#if cursor.columns.length === 0}
+				<EmptyState message={t('console.streamWaitingColumns')} />
+			{:else}
+				<VirtualTable columns={cursor.columns} rows={indexed} />
+				{#if loading}
+					<p class="mt-2 text-xs text-muted">{t('common.loading')}</p>
+				{/if}
 			{/if}
-		{/if}
-	{:else if activeView === 'json'}
-		{#if cursor.rows.length === 0}
-			<EmptyState message={t('console.noResult')} />
+		{:else if activeView === 'json'}
+			{#if cursor.rows.length === 0}
+				<EmptyState message={t('console.noResult')} />
+			{:else}
+				<JsonPreview
+					columns={cursor.columns}
+					rows={cursor.rows}
+					rowCount={cursor.receivedCount}
+				/>
+			{/if}
 		{:else}
-			<JsonPreview
-				columns={cursor.columns}
-				rows={cursor.rows}
-				rowCount={cursor.receivedCount}
-			/>
+			<GraphPreview {graph} result={synthetic} {isDark} {onOpenInGraph} />
 		{/if}
-	{:else}
-		<GraphPreview {graph} result={synthetic} {isDark} {onOpenInGraph} />
-	{/if}
-</div>
+	</div>
 </div>

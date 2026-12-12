@@ -85,14 +85,12 @@
 	}
 </script>
 
-<div
-	class="ui-card p-4 flex flex-col gap-3"
->
+<div class="ui-card p-4 flex flex-col gap-3">
 	<div class="flex items-center justify-between">
-		<h2 class="text-sm font-semibold text-ink">
+		<h2 class="ui-section-title mb-0">
 			{t('dataBrowser.filterPanel.title')}
 		</h2>
-		<div class="flex items-center gap-1 text-xs">
+		<div class="ui-seg-group">
 			<button
 				class="ui-seg {logic === 'AND' ? 'ui-seg-active' : ''}"
 				onclick={() => handleLogicChange('AND')}
@@ -162,22 +160,14 @@
 	{/if}
 
 	<div class="flex items-center gap-2">
-		<button
-			class="ui-link text-xs"
-			onclick={addCondition}
+		<button class="ui-link text-xs" onclick={addCondition}
 			>+ {t('dataBrowser.filterPanel.addCondition')}</button
 		>
 		<div class="flex-1"></div>
-		<button
-			class="ui-btn ui-btn-ghost ui-btn-sm"
-			onclick={handleClear}
-		>
+		<button class="ui-btn ui-btn-ghost ui-btn-sm" onclick={handleClear}>
 			{t('common.clear')}
 		</button>
-		<button
-			class="ui-btn ui-btn-primary ui-btn-sm"
-			onclick={handleApply}
-		>
+		<button class="ui-btn ui-btn-primary ui-btn-sm" onclick={handleApply}>
 			{t('dataBrowser.filterPanel.apply')}
 		</button>
 	</div>

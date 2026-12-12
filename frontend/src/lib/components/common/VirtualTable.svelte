@@ -76,12 +76,12 @@
 </script>
 
 <div
-	class="overflow-auto border border-line rounded"
+	class="ui-table-frame"
 	style="height: {height}px;"
 	bind:this={containerEl}
 	onscroll={onScroll}
 >
-	<table class="ui-table w-full border-collapse" style="table-layout: fixed;">
+	<table class="ui-table w-full" style="table-layout: fixed;">
 		<colgroup>
 			<col style="width: 64px;" />
 			{#each widths as width, i (i)}
@@ -89,14 +89,11 @@
 			{/each}
 		</colgroup>
 		<thead>
-			<tr class="bg-secondary">
-				<th
-					class="px-3 py-2 text-left font-medium text-muted border-b border-line whitespace-nowrap sticky top-0 bg-secondary z-10"
-					>#</th
-				>
+			<tr>
+				<th class="sticky top-0 z-10">#</th>
 				{#each columns as column (column)}
 					<th
-						class="sticky top-0 bg-page z-10 overflow-hidden text-ellipsis"
+						class="sticky top-0 z-10 overflow-hidden text-ellipsis"
 						title={column}
 					>
 						{#if header}{@render header(column)}{:else}{column}{/if}
@@ -115,7 +112,7 @@
 			{/if}
 			{#each visible as entry (entry.index)}
 				<tr
-					class="even:bg-hover {rowClass ? rowClass(entry.row) : ''}"
+					class={rowClass ? rowClass(entry.row) : ''}
 					style="height: {rowHeight}px;"
 				>
 					<td class="text-muted whitespace-nowrap overflow-hidden"
@@ -126,7 +123,10 @@
 							class="whitespace-nowrap overflow-hidden text-ellipsis"
 							title={formatCellValue(entry.row[column])}
 						>
-							{#if cell}{@render cell(column, entry.row)}{:else}{formatCellValue(entry.row[column])}{/if}
+							{#if cell}{@render cell(
+									column,
+									entry.row,
+								)}{:else}{formatCellValue(entry.row[column])}{/if}
 						</td>
 					{/each}
 				</tr>

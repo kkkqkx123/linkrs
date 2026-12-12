@@ -70,7 +70,11 @@
 				},
 			});
 			if (outcome.streamError)
-				notificationStore.error('notification.requestFailed', undefined, outcome.streamError);
+				notificationStore.error(
+					'notification.requestFailed',
+					undefined,
+					outcome.streamError,
+				);
 		} catch (err) {
 			reportError(err);
 		} finally {
@@ -121,7 +125,7 @@
 	/>
 
 	{#if resultText}
-		<section class="ui-card shadow-sm p-6">
+		<section class="ui-card p-6">
 			<pre class="ui-pre">{resultText}</pre>
 		</section>
 	{/if}

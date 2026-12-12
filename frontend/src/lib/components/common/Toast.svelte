@@ -57,7 +57,7 @@
 			{@const colors = colorMap[notif.type]}
 			{@const Icon = iconMap[notif.type]}
 			<div
-				class="pointer-events-auto {colors.bg} {colors.border} border rounded-lg shadow-lg p-4 flex items-start gap-3 animate-slide-in-right"
+				class="pointer-events-auto ui-card {colors.bg} {colors.border} rounded-md shadow-lg p-4 flex items-start gap-3 animate-slide-in-right"
 				role="alert"
 			>
 				<span

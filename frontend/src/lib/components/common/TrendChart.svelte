@@ -81,9 +81,16 @@
 		return visible.map((s) => {
 			const idx = Math.min(
 				s.values.length - 1,
-				Math.round((base / Math.max(1, pointCount - 1)) * (s.values.length - 1)),
+				Math.round(
+					(base / Math.max(1, pointCount - 1)) * (s.values.length - 1),
+				),
 			);
-			return { key: s.key, label: s.label, color: s.color, value: s.values[idx] };
+			return {
+				key: s.key,
+				label: s.label,
+				color: s.color,
+				value: s.values[idx],
+			};
 		});
 	});
 
@@ -97,7 +104,9 @@
 	}
 
 	const hoverXPos = $derived(
-		hoverIndex === null ? null : (hoverIndex / Math.max(1, pointCount - 1)) * width,
+		hoverIndex === null
+			? null
+			: (hoverIndex / Math.max(1, pointCount - 1)) * width,
 	);
 
 	function formatNum(v: number): string {
@@ -112,12 +121,17 @@
 	<div class="flex items-center gap-3 mb-1 flex-wrap">
 		{#each series as s (s.key)}
 			<button
-				class="flex items-center gap-1 text-xs cursor-pointer {hiddenKeys.includes(s.key)
+				class="flex items-center gap-1 text-xs cursor-pointer {hiddenKeys.includes(
+					s.key,
+				)
 					? 'opacity-40'
 					: ''}"
 				onclick={() => toggle(s.key)}
 			>
-				<span class="w-3 h-2 rounded-sm inline-block" style="background: {s.color}"></span>
+				<span
+					class="w-3 h-2 rounded-sm inline-block"
+					style="background: {s.color}"
+				></span>
 				<span class="text-muted">{s.label}</span>
 			</button>
 		{/each}
@@ -134,7 +148,7 @@
 	</div>
 	<svg
 		viewBox="0 0 {width} {height}"
-		class="w-full bg-secondary rounded"
+		class="w-full bg-secondary rounded-sm"
 		style="height: {height}px"
 		preserveAspectRatio="none"
 		role="img"

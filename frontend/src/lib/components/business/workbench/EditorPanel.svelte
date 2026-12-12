@@ -53,9 +53,7 @@
 	}: Props = $props();
 
 	let resultMode = $derived(consoleState.current.resultMode);
-	let executionPreference = $derived(
-		consoleState.current.executionPreference,
-	);
+	let executionPreference = $derived(consoleState.current.executionPreference);
 	let autoStreamThreshold = $derived(consoleState.current.autoStreamThreshold);
 	let autoDecision = $derived(consoleState.current.autoDecision);
 	let streamEligibility = $derived(getStreamEligibility(editorContent));
@@ -78,7 +76,9 @@
 	let favoritesCount = $derived(historyState.current.favorites.length);
 
 	// ---- Binding rows: owned here, synced back to the console store. ----
-	let parameters = $state<ParamRow[]>(rowsFromRecord(get(consoleStore).parameters));
+	let parameters = $state<ParamRow[]>(
+		rowsFromRecord(get(consoleStore).parameters),
+	);
 	let sessionVariables = $state<ParamRow[]>(
 		rowsFromRecord(get(consoleStore).sessionVariables),
 	);
@@ -225,7 +225,10 @@
 	$effect(() => {
 		const content = editorContent;
 		if (saveDraftTimer) clearTimeout(saveDraftTimer);
-		saveDraftTimer = setTimeout(() => consoleStore.setEditorContent(content), 300);
+		saveDraftTimer = setTimeout(
+			() => consoleStore.setEditorContent(content),
+			300,
+		);
 	});
 
 	function handleFormat() {
@@ -258,14 +261,14 @@
 	}
 </script>
 
-<div class="ui-card ui-card-flush shadow-sm flex flex-col">
+<div class="ui-card ui-card-flush flex flex-col">
 	<div class="p-5 pb-3">
 		<CypherEditor
 			bind:this={editorRef}
 			bind:value={editorContent}
 			{isDark}
 			placeholder="{t('console.queryPlaceholder')} {t('console.executeHint')}"
-			onExecute={onExecute}
+			{onExecute}
 			onCursorStatement={(text) => (cursorStatement = text)}
 			historyProvider={() => history.map((item) => item.query)}
 		/>
@@ -284,7 +287,7 @@
 		parametersCount={parameters.length}
 		historyCount={history.length}
 		{favoritesCount}
-		onExecute={onExecute}
+		{onExecute}
 		{onCancel}
 		{onStreamExecute}
 		{onCursorExecute}
@@ -316,11 +319,9 @@
 {/if}
 {#if planOpen}
 	<div
-		class="mx-4 mb-3 rounded border border-alt/40 bg-alt-light overflow-hidden"
+		class="mx-4 mb-3 rounded-md border border-alt/40 bg-alt-light overflow-hidden"
 	>
-		<div
-			class="px-3 py-2 flex items-center gap-2 text-sm text-alt"
-		>
+		<div class="px-3 py-2 flex items-center gap-2 text-sm text-alt">
 			<span class="font-medium">{t('console.planTitle')}</span>
 			<div class="flex-1"></div>
 			<button

@@ -48,7 +48,9 @@
 			healthData = result;
 			lastCheckTime = new Date().toLocaleTimeString();
 			if (result.status !== 'healthy') {
-				checkError = t('errors.healthCheckFailed', { status: result.status ?? 'unknown' });
+				checkError = t('errors.healthCheckFailed', {
+					status: result.status ?? 'unknown',
+				});
 			}
 		} catch (err) {
 			latency = Math.round(performance.now() - start);
@@ -78,16 +80,16 @@
 
 <div class="relative" bind:this={panelEl}>
 	<button
-		class="flex items-center gap-1.5 px-2 py-1 rounded hover:bg-hover transition-colors cursor-pointer text-sm"
+		class="ui-btn ui-btn-ghost ui-btn-sm"
 		onclick={togglePanel}
 		title={t('common.healthCheck')}
 	>
 		<span
-			class="inline-block w-2 h-2 rounded-full {isChecking
-				? 'bg-warning animate-pulse'
+			class="ui-dot {isChecking
+				? 'ui-dot-warn animate-pulse'
 				: isConnected
-					? 'bg-success'
-					: 'bg-error'}"
+					? 'ui-dot-ok'
+					: 'ui-dot-bad'}"
 		></span>
 		<span class="hidden sm:inline text-muted">
 			{isChecking
@@ -104,7 +106,7 @@
 		>
 			<div class="p-4">
 				<div class="flex items-center justify-between mb-3">
-					<h3 class="font-semibold text-ink text-sm">
+					<h3 class="text-base font-semibold text-ink">
 						{t('common.healthCheck')}
 					</h3>
 					<button
@@ -118,14 +120,9 @@
 
 				<div class="space-y-2 text-sm">
 					<div class="flex justify-between items-center">
-						<span class="text-muted"
-							>{t('common.status')}</span
-						>
+						<span class="text-muted">{t('common.status')}</span>
 						<span class="flex items-center gap-1.5">
-							<span
-								class="inline-block w-1.5 h-1.5 rounded-full {isConnected
-									? 'bg-success'
-									: 'bg-error'}"
+							<span class="ui-dot {isConnected ? 'ui-dot-ok' : 'ui-dot-bad'}"
 							></span>
 							<span
 								class="{isConnected
@@ -139,25 +136,15 @@
 
 					{#if healthData}
 						<div class="flex justify-between">
-							<span class="text-muted"
-								>{t('common.service')}</span
-							>
-							<span class="text-ink font-mono"
-								>{healthData.service}</span
-							>
+							<span class="text-muted">{t('common.service')}</span>
+							<span class="text-ink font-mono">{healthData.service}</span>
 						</div>
 						<div class="flex justify-between">
-							<span class="text-muted"
-								>{t('common.version')}</span
-							>
-							<span class="text-ink font-mono"
-								>{healthData.version}</span
-							>
+							<span class="text-muted">{t('common.version')}</span>
+							<span class="text-ink font-mono">{healthData.version}</span>
 						</div>
 						<div class="flex justify-between">
-							<span class="text-muted"
-								>{t('common.healthStatus')}</span
-							>
+							<span class="text-muted">{t('common.healthStatus')}</span>
 							<span
 								class="font-medium {healthData.status === 'healthy'
 									? 'text-success'
@@ -172,12 +159,9 @@
 
 					{#if latency !== null}
 						<div class="flex justify-between">
-							<span class="text-muted"
-								>{t('common.latency')}</span
-							>
+							<span class="text-muted">{t('common.latency')}</span>
 							<span
-								class="text-ink font-mono {latency >
-								1000
+								class="text-ink font-mono {latency > 1000
 									? 'text-warning'
 									: latency > 500
 										? 'text-warning'
@@ -190,9 +174,7 @@
 
 					{#if systemData}
 						<div class="flex justify-between">
-							<span class="text-muted"
-								>{t('common.processMemory')}</span
-							>
+							<span class="text-muted">{t('common.processMemory')}</span>
 							<span class="text-ink font-mono">
 								{systemData.process_memory_bytes != null
 									? formatBytes(systemData.process_memory_bytes)
@@ -200,9 +182,7 @@
 							</span>
 						</div>
 						<div class="flex justify-between">
-							<span class="text-muted"
-								>{t('common.diskUsage')}</span
-							>
+							<span class="text-muted">{t('common.diskUsage')}</span>
 							<span class="text-ink font-mono">
 								{systemData.data_dir_size_bytes != null
 									? formatBytes(systemData.data_dir_size_bytes)
@@ -210,9 +190,7 @@
 							</span>
 						</div>
 						<div class="flex justify-between">
-							<span class="text-muted"
-								>{t('common.activeConnections')}</span
-							>
+							<span class="text-muted">{t('common.activeConnections')}</span>
 							<span class="text-ink font-mono">
 								{systemData.connections?.active ?? '—'}
 							</span>
@@ -221,19 +199,13 @@
 
 					{#if lastCheckTime}
 						<div class="flex justify-between">
-							<span class="text-muted"
-								>{t('common.lastCheck')}</span
-							>
-							<span class="text-muted text-xs"
-								>{lastCheckTime}</span
-							>
+							<span class="text-muted">{t('common.lastCheck')}</span>
+							<span class="text-muted text-xs">{lastCheckTime}</span>
 						</div>
 					{/if}
 
 					{#if checkError}
-						<div
-							class="ui-alert ui-alert-error mt-2"
-						>
+						<div class="ui-alert ui-alert-error mt-2">
 							{checkError}
 						</div>
 					{/if}

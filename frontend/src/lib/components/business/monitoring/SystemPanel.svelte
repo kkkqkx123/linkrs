@@ -29,7 +29,7 @@
 </script>
 
 <!-- Resources -->
-<section class="ui-card shadow-sm p-6">
+<section class="ui-card p-6">
 	<h2 class="ui-section-title">
 		{t('monitoring.resources')}
 	</h2>
@@ -61,9 +61,7 @@
 				{#if memRatio !== null}({formatPercent(memRatio)}){/if}
 			</div>
 			{#if memRatio !== null}
-				<div
-					class="h-1.5 mt-1 bg-secondary rounded overflow-hidden"
-				>
+				<div class="h-1.5 mt-1 bg-secondary rounded-sm overflow-hidden">
 					<div
 						class="h-full bg-info"
 						style="width: {Math.min(100, memRatio * 100)}%"
@@ -107,7 +105,7 @@
 </section>
 
 <!-- Storage -->
-<section class="ui-card shadow-sm p-6">
+<section class="ui-card p-6">
 	<h2 class="ui-section-title">
 		{t('monitoring.storage')}
 	</h2>
