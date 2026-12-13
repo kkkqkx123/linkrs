@@ -1,5 +1,4 @@
-import { call, client, isMockMode } from '$lib/api/client';
-import { getApiBaseUrl, getSessionHeaders } from '$utils/http';
+import { call, client, rawFetch } from '$lib/api/client';
 
 export interface ImportParams {
 	space: string;
@@ -13,22 +12,11 @@ export interface ImportParams {
 /**
  * Data transfer: multipart import plus the synchronous import-status
  * contract and the re-executing server export (`GET /v1/export`).
- * Multipart upload uses raw fetch because openapi-fetch cannot model
- * the file part; polling uses the typed client.
+ * Multipart upload and download use the raw transport because openapi-fetch
+ * cannot model a file part or a blob response; polling uses the typed client.
  */
 export const transferService = {
 	importFile: async (params: ImportParams): Promise<unknown> => {
-		if (isMockMode) {
-			return {
-				job_id: 'mock-import-1',
-				status: 'completed',
-				rows_imported: 4,
-				rows_failed: 0,
-				space: params.space,
-				target_type: params.target_type,
-				target_name: params.target_name,
-			};
-		}
 		const form = new FormData();
 		form.append('space', params.space);
 		form.append('format', params.format);
@@ -38,11 +26,8 @@ export const transferService = {
 			form.append('batch_size', String(params.batch_size));
 		}
 		form.append('file', params.file);
-		const headers = getSessionHeaders();
-		const sessionHeader = (headers as Record<string, string>)['X-Session-ID'];
-		const response = await fetch(`${getApiBaseUrl()}/v1/import`, {
+		const response = await rawFetch('/v1/import', {
 			method: 'POST',
-			headers: sessionHeader ? { 'X-Session-ID': sessionHeader } : {},
 			body: form,
 		});
 		if (!response.ok) {
@@ -71,10 +56,7 @@ export const transferService = {
 			format,
 			query,
 		});
-		const response = await fetch(
-			`${getApiBaseUrl()}/v1/export?${params.toString()}`,
-			{ headers: { ...getSessionHeaders() } },
-		);
+		const response = await rawFetch(`/v1/export?${params.toString()}`);
 		if (!response.ok) {
 			const detail = await response.text().catch(() => '');
 			throw new Error(

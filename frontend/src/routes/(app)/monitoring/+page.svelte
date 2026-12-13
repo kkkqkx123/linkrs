@@ -328,7 +328,6 @@
 		<h2 class="ui-section-title">
 			{t('monitoring.audit')}
 		</h2>
-		<p class="text-xs text-muted mb-3">{t('monitoring.auditHint')}</p>
 		{#if auditEvents.length === 0}
 			<EmptyState message={t('monitoring.noData')} />
 		{:else}

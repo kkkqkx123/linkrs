@@ -1,5 +1,11 @@
 import { call, client } from '$lib/api/client';
 
+export interface SavepointInfo {
+	id: number;
+	name: string | null;
+	created_at: string;
+}
+
 export interface ActiveTransaction {
 	transaction_id: number;
 	state: string;
@@ -74,6 +80,33 @@ export const operationsService = {
 			.map(toTransaction);
 	},
 
+	beginTransaction: async (options?: {
+		readOnly?: boolean;
+		isolationLevel?: string;
+	}): Promise<{ transaction_id: number; status: string }> =>
+		call(
+			client.POST('/v1/transactions', {
+				body: {
+					read_only: options?.readOnly === true,
+					isolation_level: options?.isolationLevel ?? null,
+				} as never,
+			}),
+		),
+
+	commitTransaction: async (id: number): Promise<unknown> =>
+		call(
+			client.POST('/v1/transactions/{id}/commit', {
+				params: { path: { id } },
+			}),
+		),
+
+	rollbackTransaction: async (id: number): Promise<unknown> =>
+		call(
+			client.POST('/v1/transactions/{id}/rollback', {
+				params: { path: { id } },
+			}),
+		),
+
 	killTransaction: async (id: number): Promise<void> => {
 		await call(
 			client.POST('/v1/transactions/{id}/kill', {
@@ -88,6 +121,26 @@ export const operationsService = {
 				params: { path: { id } },
 			}),
 		),
+
+	savepoints: async (id: number): Promise<SavepointInfo[]> => {
+		const payload = await call<unknown>(
+			client.GET('/v1/transactions/{id}/savepoints', {
+				params: { path: { id } },
+			}),
+		);
+		if (!Array.isArray(payload)) return [];
+		return payload
+			.filter(
+				(entry): entry is Record<string, unknown> =>
+					typeof entry === 'object' && entry !== null,
+			)
+			.map((entry) => ({
+				id: typeof entry.id === 'number' ? entry.id : 0,
+				name: typeof entry.name === 'string' ? entry.name : null,
+				created_at:
+					typeof entry.created_at === 'string' ? entry.created_at : '',
+			}));
+	},
 
 	createSavepoint: async (id: number, name?: string): Promise<unknown> =>
 		call(

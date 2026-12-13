@@ -10,7 +10,7 @@
 		"build:analyze": "VITE_BUNDLE_REPORT=1 vite build",
 		"build:mock": "vite build --mode mock",
 		"preview": "vite preview",
-		"check": "npm run check:i18n && npm run check:tokens && npm run check:ui && npm run gen:i18n && svelte-kit sync && svelte-check --tsconfig ./tsconfig.json && npm run check:mock",
+		"check": "npm run check:i18n && npm run check:tokens && npm run check:ui && npm run gen:i18n && svelte-kit sync && svelte-check --tsconfig ./tsconfig.json && npm run check:mock && npm run check:mock:semantics",
 		"check:i18n": "node scripts/check-i18n.mjs",
 		"check:tokens": "node scripts/check-design-tokens.mjs",
 		"check:ui": "node scripts/check-ui-conventions.mjs",
@@ -25,7 +25,8 @@
 		"dev:preview": "vite dev --mode preview",
 		"build:preview": "vite build --mode preview",
 		"check:preview": "npm run check:i18n && npm run gen:i18n && svelte-kit sync && svelte-check --tsconfig ./tsconfig.preview.json",
-		"check:mock": "node scripts/check-mock-coverage.mjs"
+		"check:mock": "node scripts/check-mock-coverage.mjs",
+		"check:mock:semantics": "node scripts/check-mock-semantics.mjs"
 	},
 	"devDependencies": {
 		"@eslint/js": "^10.0.1",

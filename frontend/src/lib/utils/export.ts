@@ -1,9 +1,6 @@
 import type { QueryResult } from '$types/query';
-import {
-	getApiBaseUrl,
-	getSessionHeaders,
-	resolveSessionId,
-} from '$utils/http';
+import { resolveSessionId } from '$utils/http';
+import { rawFetch } from '$lib/api/client';
 import { t } from '$i18n';
 
 function saveBlob(blob: Blob, filename: string): void {
@@ -94,13 +91,9 @@ export const exportStreamViaServer = async (
 		format,
 		query,
 	});
-	const response = await fetch(
-		`${getApiBaseUrl()}/v1/export?${params.toString()}`,
-		{
-			method: 'GET',
-			headers: { ...getSessionHeaders() },
-		},
-	);
+	const response = await rawFetch(`/v1/export?${params.toString()}`, {
+		method: 'GET',
+	});
 	if (!response.ok) {
 		const detail = await response.text().catch(() => '');
 		throw new Error(

@@ -54,9 +54,28 @@ to `src/lib/api/client.preview.ts`); it is not a runtime flag.
 ## Mock layer
 
 `src/lib/mock` implements the API surface the UI consumes, so the whole app can
-be exercised without a backend. Scenarios let reviewers reach loading, error and
-empty states without touching component code — pass `?scenario=slow|error|empty`
-or set `localStorage.mockScenario`.
+be exercised without a backend. It is a small in-memory backend, not a set of
+frozen fixtures:
+
+- `store.ts` holds the mutable dataset (spaces, tags, vertices, edges, users,
+  sessions, transactions, indexes, batches) seeded from `fixtures.ts`. Reloading
+  the page reseeds it; nothing is persisted.
+- `engine.ts` executes the statement subset the studio emits (schema DDL, vertex
+  and edge DML, `BEGIN`/`COMMIT`/`ROLLBACK`/`SAVEPOINT`, `MATCH ... RETURN`,
+  `SEARCH INDEX`/`SEARCH VECTOR`, `SHOW ...`). Statements outside that subset
+  fail with `UNSUPPORTED_STATEMENT` instead of reporting an empty success.
+- Handlers read and write that store, so a write is visible to the next read:
+  editing a row in the data browser, creating a tag or committing a transaction
+  changes what the graph and query pages return.
+- Streams and file transfer go through the API client's `rawFetch`, which the
+  preview client answers with real SSE frames and real CSV/JSONL bodies. The
+  services therefore run their production parsers in preview mode too.
+
+Scenarios reach loading, error and empty states without touching components:
+`?scenario=slow|error|empty` (or `localStorage.mockScenario`), plus a
+per-domain failure switch `?fail=query,transaction,data,monitoring,transfer,stream,schema`
+and `?latency=<ms>`. `npm run check:mock:semantics` asserts the closed loop
+(write → read, transaction discard/persist, paging/filtering, retrieval hits).
 
 ## Security notes
 

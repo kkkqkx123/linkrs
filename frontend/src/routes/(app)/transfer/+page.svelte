@@ -253,7 +253,6 @@
 				{t('common.clear')}
 			</button>
 		</div>
-		<p class="text-xs text-muted mb-3">{t('transfer.recordsHint')}</p>
 		{#if records.length === 0}
 			<p class="text-sm text-muted">{t('transfer.recordsEmpty')}</p>
 		{:else}

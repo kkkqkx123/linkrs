@@ -30,7 +30,6 @@
 	<h2 class="ui-section-title">
 		{t('common.search')}
 	</h2>
-	<p class="text-xs text-muted mb-2">{t('monitoring.retrievalSearchNote')}</p>
 	<ul class="ui-kv-list text-sm font-mono">
 		<li>
 			<span class="text-muted">{t('monitoring.totalQueries')}</span>

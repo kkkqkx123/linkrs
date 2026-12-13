@@ -24,9 +24,6 @@ import { clearSessionId } from '$utils/http';
 
 export const BASE_URL = API_BASE_URL;
 
-/** Whether requests are served by the mock layer instead of the backend. */
-export const isMockMode = false;
-
 const JSONBig = JSONBigint({ storeAsString: true });
 
 /** Backend auth failure codes that invalidate the local session. */
@@ -117,7 +114,10 @@ export async function call<T>(
 		const status = res.response?.status ?? 0;
 		// Drop the local session when the backend reports it dead, but keep
 		// it for password_change_required so the user can still rotate it.
-		if (status === 401 || (status === 403 && SESSION_DEAD_CODES.has(code ?? '')))
+		if (
+			status === 401 ||
+			(status === 403 && SESSION_DEAD_CODES.has(code ?? ''))
+		)
 			handleUnauthorized();
 		throw new ApiError(message, status, code);
 	}
@@ -167,3 +167,21 @@ networkClient.use({
 });
 
 export const client = networkClient;
+
+/**
+ * Transport for responses the typed client cannot model: SSE streams,
+ * multipart upload and file download. The session header is attached here so
+ * services never build auth headers themselves; `Content-Type` stays the
+ * caller's responsibility because multipart bodies set their own boundary.
+ */
+export async function rawFetch(
+	path: string,
+	init?: RequestInit,
+): Promise<Response> {
+	const headers = new Headers(init?.headers);
+	const sessionId = storage.get<string>(STORAGE_KEYS.SESSION_ID);
+	if (sessionId && !headers.has('X-Session-ID')) {
+		headers.set('X-Session-ID', sessionId);
+	}
+	return fetch(`${BASE_URL}${path}`, { ...init, headers });
+}

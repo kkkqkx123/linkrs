@@ -1,213 +1,297 @@
 /**
  * Mock handlers for query execution and cursor endpoints (`/v1/query**`).
- * Responses mirror the wire contract: `QueryResponse` for statements,
- * cursor open/fetch/close for paged reads.
+ *
+ * Statements run through the mock engine against the store. Unsupported
+ * statements return an explicit error instead of an empty success, so the
+ * console reports what the mock cannot do rather than pretending it worked.
  */
 
 import { MockFailure, type MockEntry, type MockRegistry } from '../index';
-import { scenarioIsEmpty } from '../scenario';
-import { demoVertices } from '../fixtures';
+import { faultFor, scenarioIsEmpty } from '../scenario';
+import {
+	planFor,
+	runStatement,
+	StatementError,
+	validateStatement,
+	type ExecContext,
+	type StatementResult,
+} from '../engine';
+import {
+	defaultSession,
+	findSession,
+	getStore,
+	nextId,
+	type MockSession,
+} from '../store';
 
-const SELECT_COLUMNS = ['vid', 'name', 'age'];
-
-// Plan fixture shaped like the backend table renderer: a single `plan`
-// column whose value is the whole ASCII plan, with a deps chain the workbench
-// can turn into a collapsible operator tree.
-const MOCK_PLAN_TABLE = [
-	'Execution Model: Batch Pull',
-	'Parallel Workers: requested=1',
-	'',
-	'+------+------------------+------------+--------------------------------------------------+--------------------------------------------------+------------------+',
-	'| id   | name             | deps       | profiling_data                                    | operator_info                                    | output_var       |',
-	'+------+------------------+------------+--------------------------------------------------+--------------------------------------------------+------------------+',
-	'|    0 | ResultSink       | 1          | -                                                | est_rows:2                                       | __Value_2        |',
-	'+------+------------------+------------+--------------------------------------------------+--------------------------------------------------+------------------+',
-	'|    1 | Filter           | 2          | -                                                | predicate:(n.age > 30),est_rows:12               | __Filter_1       |',
-	'+------+------------------+------------+--------------------------------------------------+--------------------------------------------------+------------------+',
-	'|    2 | ScanVertices     | -          | -                                                | table:Person,est_rows:100                        | __Value_0        |',
-	'+------+------------------+------------+--------------------------------------------------+--------------------------------------------------+------------------+',
-].join('\n');
-
-function resultRows(): Record<string, unknown>[] {
-	if (scenarioIsEmpty()) return [];
-	return demoVertices.map((v) => ({
-		vid: v.id,
-		name: v.properties.name ?? v.properties.title ?? v.tag,
-		age: v.properties.age ?? null,
-		tag: v.tag,
-	}));
+interface QueryBody {
+	query?: unknown;
+	session_id?: unknown;
+	statements?: unknown;
+	parameters?: unknown;
+	session_variables?: unknown;
+	need_estimate?: unknown;
 }
 
-function queryResponse(query: string): unknown {
-	const trimmed = query.trim().toUpperCase();
-	if (trimmed.startsWith('SHOW USERS')) {
-		return {
-			success: true,
-			data: {
-				columns: ['username', 'role', 'status'],
-				rows: [
-					{ username: 'root', role: 'GOD', status: 'enabled' },
-					{ username: 'demo', role: 'ADMIN', status: 'enabled' },
-				],
-				row_count: 2,
-			},
-			metadata: {
-				execution_time_ms: 3,
-				result_row_count: 2,
-				plan_node_count: 1,
-			},
-		};
-	}
-	if (trimmed.startsWith('CREATE USER') || trimmed.startsWith('ALTER USER')) {
-		return {
-			success: true,
-			data: { columns: [], rows: [], row_count: 0 },
-			metadata: {
-				execution_time_ms: 3,
-				result_row_count: 0,
-				plan_node_count: 1,
-			},
-		};
-	}
-	if (trimmed.startsWith('SEARCH VECTOR') || trimmed.startsWith('SEARCH INDEX')) {
-		const rows = scenarioIsEmpty()
-			? []
-			: [
-					{ id: demoVertices[0].id, score: 0.98, payload: 'mock result 1' },
-					{ id: demoVertices[1].id, score: 0.87, payload: 'mock result 2' },
-				];
-		return {
-			success: true,
-			data: { columns: ['id', 'score', 'payload'], rows, row_count: rows.length },
-			metadata: { execution_time_ms: 8, result_row_count: rows.length, plan_node_count: 4 },
-		};
-	}
-	if (
-		trimmed.startsWith('SELECT') ||
-		trimmed.startsWith('MATCH') ||
-		trimmed.startsWith('FETCH')
-	) {
-		const rows = resultRows();
-		return {
-			success: true,
-			data: { columns: SELECT_COLUMNS, rows, row_count: rows.length },
-			metadata: {
-				execution_time_ms: 12,
-				result_row_count: rows.length,
-				plan_node_count: 6,
-			},
-		};
-	}
-	if (trimmed.startsWith('INVALID') || trimmed.startsWith('ERROR')) {
-		return {
-			success: false,
-			error: {
-				code: 'PARSE_ERROR',
-				message: 'Mock fixture: unparsable statement',
-			},
-		};
-	}
+function sessionFor(value: unknown): MockSession {
+	const id = typeof value === 'number' ? value : undefined;
+	return findSession(id) ?? defaultSession();
+}
+
+function contextFor(body: QueryBody): ExecContext {
+	return {
+		session: sessionFor(body.session_id),
+		parameters: (body.parameters ?? {}) as Record<string, unknown>,
+		sessionVariables: (body.session_variables ?? {}) as Record<string, unknown>,
+	};
+}
+
+function rowLimit(): number {
+	const configured = getStore().config.query?.row_limit;
+	return typeof configured === 'number' && configured > 0 ? configured : 10000;
+}
+
+function successResponse(
+	result: StatementResult,
+	startedAt: number,
+): Record<string, unknown> {
+	const limit = rowLimit();
+	const truncated = result.rows.length > limit;
+	const rows = truncated ? result.rows.slice(0, limit) : result.rows;
+	const elapsed = Math.max(1, Date.now() - startedAt);
 	return {
 		success: true,
-		data: { columns: [], rows: [], row_count: 0 },
-		metadata: { execution_time_ms: 3, result_row_count: 0, plan_node_count: 2 },
+		data: {
+			columns: result.columns,
+			rows,
+			row_count: rows.length,
+			column_types: [],
+		},
+		metadata: {
+			execution_time_ms: elapsed,
+			result_row_count: result.row_count,
+			rows_returned: rows.length,
+			plan_node_count: result.plan_node_count,
+			trace_id: `mock-trace-${nextId('query')}`,
+			truncated: truncated || undefined,
+			stages: {
+				parse_ms: 0.2,
+				validate_ms: 0.1,
+				plan_ms: 0.6,
+				optimize_ms: 0.3,
+				execute_ms: Math.max(0.1, elapsed - 1),
+			},
+		},
 	};
+}
+
+function errorResponse(error: unknown): Record<string, unknown> {
+	const statementError = error as StatementError;
+	return {
+		success: false,
+		error: {
+			code: statementError.code ?? 'EXECUTION_ERROR',
+			message: statementError.message,
+			position: statementError.position ?? null,
+		},
+		metadata: { execution_time_ms: 1, result_row_count: 0 },
+	};
+}
+
+function executeOne(
+	statement: string,
+	ctx: ExecContext,
+): Record<string, unknown> {
+	const fault = faultFor('query');
+	if (fault) {
+		return {
+			success: false,
+			error: { code: fault.code, message: fault.message, position: null },
+			metadata: { execution_time_ms: 1, result_row_count: 0 },
+		};
+	}
+	const startedAt = Date.now();
+	try {
+		const result = runStatement(statement, ctx);
+		// The `empty` scenario keeps the real columns but drops the rows, so
+		// empty-state rendering is exercised without a second fixture.
+		const rows = scenarioIsEmpty() ? [] : result.rows;
+		return successResponse(
+			{ ...result, rows, row_count: rows.length },
+			startedAt,
+		);
+	} catch (error) {
+		return errorResponse(error);
+	}
 }
 
 export const queryHandlers: MockRegistry = {
 	'POST /v1/query': ((ctx) => {
-		const body = (ctx.body ?? {}) as { query?: unknown };
-		return queryResponse(typeof body.query === 'string' ? body.query : '');
+		const body = (ctx.body ?? {}) as QueryBody;
+		const query = typeof body.query === 'string' ? body.query : '';
+		return executeOne(query, contextFor(body));
 	}) satisfies MockEntry,
 
 	'POST /v1/query/batch': ((ctx) => {
-		const body = (ctx.body ?? {}) as { statements?: unknown };
-		const statements = Array.isArray(body.statements) ? body.statements : [];
+		const body = (ctx.body ?? {}) as QueryBody;
+		const statements = Array.isArray(body.statements)
+			? body.statements.filter(
+					(entry): entry is string => typeof entry === 'string',
+				)
+			: [];
+		const context = contextFor(body);
 		return {
-			results: statements.map((q) =>
-				queryResponse(typeof q === 'string' ? q : String((q as { query?: string }).query ?? '')),
-			),
+			results: statements.map((statement) => executeOne(statement, context)),
 		};
 	}) satisfies MockEntry,
 
-	'POST /v1/query/validate': {
-		valid: true,
-		message: 'Mock fixture: valid query',
-		estimated_rows: null,
-	} satisfies MockEntry,
+	'POST /v1/query/validate': ((ctx) => {
+		const body = (ctx.body ?? {}) as QueryBody;
+		const query = typeof body.query === 'string' ? body.query : '';
+		if (!query.trim()) {
+			return {
+				valid: false,
+				message: 'Statement is empty',
+				estimated_rows: null,
+			};
+		}
+		const outcome = validateStatement(query, contextFor(body));
+		return {
+			valid: outcome.valid,
+			message: outcome.message,
+			estimated_rows:
+				body.need_estimate === true ? outcome.estimatedRows : null,
+		};
+	}) satisfies MockEntry,
 
 	'POST /v1/query/explain': ((ctx) => {
-		const body = (ctx.body ?? {}) as { query?: unknown };
+		const body = (ctx.body ?? {}) as QueryBody;
 		const query = typeof body.query === 'string' ? body.query : '';
-		if (query.trim().toUpperCase().startsWith('INVALID')) {
+		if (!query.trim()) {
 			return {
 				success: false,
 				error: {
-					code: 'PARSE_ERROR',
-					message: 'Mock fixture: unparsable statement',
+					code: 'EMPTY_QUERY',
+					message: 'EXPLAIN needs a statement',
+					position: null,
 				},
 			};
 		}
+		const plan = planFor(query);
 		return {
 			success: true,
-			data: {
-				columns: ['plan'],
-				rows: [{ plan: MOCK_PLAN_TABLE }],
-				row_count: 1,
-			},
+			data: { columns: ['plan'], rows: [{ plan: plan.text }], row_count: 1 },
 			metadata: {
-				execution_time_ms: 4,
+				execution_time_ms: 2,
 				result_row_count: 1,
-				plan_node_count: 3,
+				plan_node_count: plan.nodes,
+				trace_id: `mock-trace-${nextId('query')}`,
 				stages: {
-					parse_ms: 0.25,
-					validate_ms: 0.1,
-					plan_ms: 1.2,
-					optimize_ms: 0.8,
-					execute_ms: 1.5,
+					parse_ms: 0.2,
+					plan_ms: 0.6,
+					optimize_ms: 0.3,
+					execute_ms: 0,
 				},
 			},
 		};
 	}) satisfies MockEntry,
 
 	'POST /v1/query/cursor/open': ((ctx) => {
-		const body = (ctx.body ?? {}) as { query?: unknown };
+		const body = (ctx.body ?? {}) as QueryBody;
 		const query = typeof body.query === 'string' ? body.query : '';
 		if (!query.trim()) {
+			throw new MockFailure(400, 'EMPTY_QUERY', 'Cursor query is empty');
+		}
+		let result: StatementResult;
+		try {
+			result = runStatement(query, contextFor(body));
+		} catch (error) {
+			const statementError = error as StatementError;
 			throw new MockFailure(
 				400,
-				'EMPTY_QUERY',
-				'Mock fixture: empty cursor query',
+				statementError.code ?? 'EXECUTION_ERROR',
+				statementError.message,
 			);
 		}
-		return { cursor_id: 900001, columns: SELECT_COLUMNS };
+		const cursorId = nextId('cursor');
+		getStore().cursors[cursorId] = {
+			columns: result.columns,
+			rows: result.rows,
+			offset: 0,
+		};
+		return { cursor_id: cursorId, columns: result.columns };
 	}) satisfies MockEntry,
 
 	'POST /v1/query/cursor/fetch': ((ctx) => {
 		const body = (ctx.body ?? {}) as {
-			page_size?: unknown;
 			cursor_id?: unknown;
+			page_size?: unknown;
 		};
-		const pageSize = typeof body.page_size === 'number' ? body.page_size : 100;
-		const rows = resultRows();
-		// First fetch page (cursor_id 900001) returns everything; later pages empty.
-		const isFirstPage = body.cursor_id === 900001;
-		const page = isFirstPage ? rows.slice(0, pageSize) : [];
+		const cursorId = Number(body.cursor_id ?? 0);
+		const cursor = getStore().cursors[cursorId];
+		if (!cursor) {
+			throw new MockFailure(
+				400,
+				'CURSOR_NOT_FOUND',
+				`Cursor ${cursorId} is not open`,
+			);
+		}
+		const pageSize =
+			typeof body.page_size === 'number' && body.page_size > 0
+				? Math.floor(body.page_size)
+				: 100;
+		const rows = cursor.rows.slice(cursor.offset, cursor.offset + pageSize);
+		cursor.offset += rows.length;
 		return {
-			columns: SELECT_COLUMNS,
-			rows: page,
-			has_more: false,
-			returned: page.length,
+			columns: cursor.columns,
+			rows,
+			has_more: cursor.offset < cursor.rows.length,
+			returned: rows.length,
+			stages: null,
+			trace_id: `mock-trace-${cursorId}`,
 		};
 	}) satisfies MockEntry,
 
-	'POST /v1/query/cursor/close': { success: true } satisfies MockEntry,
+	'POST /v1/query/cursor/close': ((ctx) => {
+		const body = (ctx.body ?? {}) as { cursor_id?: unknown };
+		const cursorId = Number(body.cursor_id ?? 0);
+		const existed = cursorId in getStore().cursors;
+		delete getStore().cursors[cursorId];
+		return { closed: existed };
+	}) satisfies MockEntry,
 
-	'GET /v1/queries': { queries: [] } satisfies MockEntry,
+	'GET /v1/queries': (() => {
+		const rows = getStore()
+			.queries.filter((query) => query.status === 'running')
+			.map((query) => ({ ...query }));
+		return {
+			success: true,
+			data: {
+				columns: [
+					'query_id',
+					'session_id',
+					'user_name',
+					'space_name',
+					'status',
+					'duration_ms',
+					'query',
+				],
+				rows,
+				row_count: rows.length,
+			},
+			metadata: { execution_time_ms: 1, result_row_count: rows.length },
+		};
+	}) satisfies MockEntry,
 
-	'POST /v1/sessions/{id}/queries/{qid}/kill': ((ctx) => ({
-		session_id: Number(ctx.path.id ?? 0),
-		query_id: Number(ctx.path.qid ?? 0),
-		status: 'killed',
-	})) satisfies MockEntry,
+	'POST /v1/sessions/{id}/queries/{qid}/kill': ((ctx) => {
+		const queryId = Number(ctx.path.qid ?? 0);
+		getStore().queries = getStore().queries.filter(
+			(query) => query.query_id !== queryId,
+		);
+		return {
+			session_id: Number(ctx.path.id ?? 0),
+			query_id: queryId,
+			status: 'killed',
+		};
+	}) satisfies MockEntry,
 };

@@ -1,19 +1,14 @@
-import { API_BASE_URL } from '$app/env/public';
-
 /**
- * Session helpers for API access.
- * JSON calls go through the typed client in `$lib/api/client`; this module
- * keeps the session storage helpers plus the base URL / header builders used
- * by non-JSON transports (SSE streaming in `streamQuery`, file downloads in
- * `export`), which intentionally bypass codegen. Not covered by codegen.
+ * Session storage helpers for API access.
+ *
+ * Both transports read the session from here: the typed JSON client attaches
+ * `X-Session-ID` per request, and the API client's `rawFetch` does the same for
+ * SSE streams and file transfer. Components only need `resolveSessionId` when a
+ * request body must carry the numeric id.
  */
 
 import { STORAGE_KEYS } from '$config/constants';
 import { storage } from '$utils/storage';
-
-export function getApiBaseUrl(): string {
-	return API_BASE_URL;
-}
 
 /** Session id persistence via the unified storage helpers. */
 function getStoredSessionId(): string | null {
@@ -32,15 +27,6 @@ function clearStoredSessionId(): void {
 	} catch {
 		/* storage unavailable */
 	}
-}
-
-export function getSessionHeaders(): Record<string, string> {
-	const headers: Record<string, string> = {
-		'Content-Type': 'application/json',
-	};
-	const sessionId = getStoredSessionId();
-	if (sessionId) headers['X-Session-ID'] = sessionId;
-	return headers;
 }
 
 /** Numeric session id for request bodies; undefined when not logged in. */

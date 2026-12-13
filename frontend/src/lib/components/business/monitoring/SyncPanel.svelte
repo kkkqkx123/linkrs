@@ -73,23 +73,6 @@
 		}
 	}
 
-	// Status snapshot rendered as a labelled key-value list. Field values are
-	// merged by priority: the panel's own status fetch first, then the page
-	// snapshot, then the overview summary; missing fields render as an em dash.
-	const statusFields = [
-		'is_running',
-		'outbox_pending',
-		'outbox_leased',
-		'outbox_retries',
-		'outbox_dead_lettered',
-		'outbox_persist_operations',
-		'outbox_lock_wait_nanos',
-		'outbox_oldest_event_age_ms',
-		'outbox_write_amplification_bytes',
-		'dlq_size',
-		'unrecovered_dlq_size',
-	] as const satisfies readonly (keyof SyncStatusResponse)[];
-
 	const statusLabelKeys = {
 		is_running: 'monitoring.statusIsRunning',
 		outbox_pending: 'monitoring.statusOutboxPending',
@@ -102,43 +85,88 @@
 		outbox_write_amplification_bytes: 'monitoring.statusOutboxWriteAmp',
 		dlq_size: 'monitoring.statusDlqSize',
 		unrecovered_dlq_size: 'monitoring.statusUnrecoveredDlq',
-	} as const satisfies Record<(typeof statusFields)[number], string>;
+	} as const;
 
-	const statusRows = $derived(
-		statusFields.map((key) => {
-			const sources = [syncStatus, syncSnapshot, overview?.sync];
-			const value = sources
-				.map((src) =>
-					src && typeof src === 'object'
-						? (src as Record<string, unknown>)[key]
-						: undefined,
-				)
-				.find((v) => v !== undefined && v !== null);
-			let rendered = '—';
-			// Running state carries its own tone so a stopped worker is never
-			// confused with a missing snapshot; other gauges keep neutral ink.
-			let tone: 'success' | 'error' | null = null;
-			if (key === 'is_running') {
-				if (value === true) {
-					rendered = t('common.running');
-					tone = 'success';
-				} else if (value === false) {
-					rendered = t('common.stopped');
-					tone = 'error';
-				}
-			} else if (key === 'outbox_lock_wait_nanos') {
-				rendered =
-					typeof value === 'number' ? formatLatencyUs(value / 1000) : '—';
-			} else if (key === 'outbox_oldest_event_age_ms') {
-				rendered = formatLatencyMs(value);
-			} else if (key === 'outbox_write_amplification_bytes') {
-				rendered = formatBytes(value);
-			} else {
-				rendered = formatCount(value);
+	type StatusField = keyof typeof statusLabelKeys;
+
+	// Gauges are grouped by concern so one row carries a whole family of
+	// related counters instead of a single number.
+	const statusGroups = [
+		{
+			key: 'worker',
+			label: 'monitoring.statusIsRunning',
+			fields: ['is_running'],
+		},
+		{
+			key: 'queue',
+			label: 'monitoring.statusGroupQueue',
+			fields: [
+				'outbox_pending',
+				'outbox_leased',
+				'outbox_retries',
+				'outbox_dead_lettered',
+			],
+		},
+		{
+			key: 'cost',
+			label: 'monitoring.statusGroupCost',
+			fields: [
+				'outbox_oldest_event_age_ms',
+				'outbox_lock_wait_nanos',
+				'outbox_persist_operations',
+				'outbox_write_amplification_bytes',
+			],
+		},
+		{
+			key: 'dlq',
+			label: 'monitoring.statusGroupDlq',
+			fields: ['dlq_size', 'unrecovered_dlq_size'],
+		},
+	] as const satisfies readonly {
+		key: string;
+		label: string;
+		fields: readonly StatusField[];
+	}[];
+
+	// Gauge values merge by priority: the panel's own status fetch first, then
+	// the page snapshot, then the overview summary. Missing gauges render as an
+	// em dash, and only the running state carries a tone so a stopped worker is
+	// never confused with a missing snapshot.
+	function statusField(key: StatusField): {
+		label: string;
+		value: string;
+		tone: 'success' | 'error' | null;
+	} {
+		const sources = [syncStatus, syncSnapshot, overview?.sync];
+		const value = sources
+			.map((src) =>
+				src && typeof src === 'object'
+					? (src as Record<string, unknown>)[key]
+					: undefined,
+			)
+			.find((v) => v !== undefined && v !== null);
+		let rendered = '—';
+		let tone: 'success' | 'error' | null = null;
+		if (key === 'is_running') {
+			if (value === true) {
+				rendered = t('common.running');
+				tone = 'success';
+			} else if (value === false) {
+				rendered = t('common.stopped');
+				tone = 'error';
 			}
-			return { key, label: t(statusLabelKeys[key]), value: rendered, tone };
-		}),
-	);
+		} else if (key === 'outbox_lock_wait_nanos') {
+			rendered =
+				typeof value === 'number' ? formatLatencyUs(value / 1000) : '—';
+		} else if (key === 'outbox_oldest_event_age_ms') {
+			rendered = formatLatencyMs(value);
+		} else if (key === 'outbox_write_amplification_bytes') {
+			rendered = formatBytes(value);
+		} else {
+			rendered = formatCount(value);
+		}
+		return { label: t(statusLabelKeys[key]), value: rendered, tone };
+	}
 
 	function deadLetterParams() {
 		return {
@@ -327,35 +355,8 @@
 </script>
 
 <section class="ui-card p-6">
-	<p class="text-xs text-muted mb-3">{t('monitoring.dlqExplainer')}</p>
-	<div class="mb-3">
-		<p class="text-xs font-medium text-muted mb-1">{t('common.status')}</p>
-		<ul class="ui-kv-list text-sm">
-			{#each statusRows as row (row.key)}
-				<li>
-					<span class="text-muted">{row.label}</span>
-					{#if row.tone}
-						<span
-							class="font-mono ui-status {row.tone === 'success'
-								? 'ui-status-ok'
-								: 'ui-status-bad'}"
-						>
-							{row.value}
-						</span>
-					{:else}
-						<span class="font-mono text-ink">{row.value}</span>
-					{/if}
-				</li>
-			{/each}
-		</ul>
-	</div>
-	{#if syncError}
-		<p class="ui-error-text mb-2">{syncError}</p>
-	{/if}
-	{#if syncMessage}
-		<pre class="ui-pre ui-pre-sm max-h-32 mb-2">{syncMessage}</pre>
-	{/if}
-	<div class="ui-toolbar">
+	<div class="flex flex-wrap items-center justify-between gap-2 mb-4">
+		<h2 class="ui-section-title mb-0">{t('common.status')}</h2>
 		<button
 			class="ui-btn ui-btn-primary ui-btn-sm"
 			onclick={retryOutbox}
@@ -363,6 +364,46 @@
 		>
 			{t('monitoring.retryOutbox')}
 		</button>
+	</div>
+	<ul class="ui-kv-list text-sm">
+		{#each statusGroups as group (group.key)}
+			<li>
+				<span class="text-muted">{t(group.label)}</span>
+				<span class="flex flex-wrap items-baseline justify-end gap-x-5 gap-y-1">
+					{#each group.fields as field (field)}
+						{@const item = statusField(field)}
+						<span class="whitespace-nowrap">
+							{#if group.fields.length > 1}
+								<span class="text-xs text-muted">{item.label}</span>
+							{/if}
+							{#if item.tone}
+								<span
+									class="ml-1 font-mono ui-status {item.tone === 'success'
+										? 'ui-status-ok'
+										: 'ui-status-bad'}"
+								>
+									{item.value}
+								</span>
+							{:else}
+								<span class="ml-1 font-mono text-ink">{item.value}</span>
+							{/if}
+						</span>
+					{/each}
+				</span>
+			</li>
+		{/each}
+	</ul>
+	{#if syncError}
+		<p class="ui-error-text mt-2">{syncError}</p>
+	{/if}
+	{#if syncMessage}
+		<pre class="ui-pre ui-pre-sm mt-2">{syncMessage}</pre>
+	{/if}
+</section>
+
+<section class="ui-card p-6">
+	<div class="flex flex-wrap items-center justify-between gap-2 mb-3">
+		<h2 class="ui-section-title mb-0">{t('monitoring.deadLetters')}</h2>
 		<button
 			class="ui-btn ui-btn-warn ui-btn-xs"
 			onclick={requeueDeadLetters}
@@ -370,204 +411,197 @@
 		>
 			{t('monitoring.requeueAll')}
 		</button>
+	</div>
+	<div class="flex flex-wrap gap-1 mb-3">
+		<input
+			class="ui-input ui-input-xs w-36"
+			placeholder={t('monitoring.dlqFilterTarget')}
+			bind:value={filterTarget}
+		/>
+		<input
+			class="ui-input ui-input-xs w-36"
+			placeholder={t('monitoring.dlqFilterIndex')}
+			inputmode="numeric"
+			bind:value={filterIndexId}
+		/>
+		<input
+			class="ui-input ui-input-xs w-36"
+			placeholder={t('monitoring.dlqFilterGeneration')}
+			inputmode="numeric"
+			bind:value={filterGeneration}
+		/>
 		<button
-			class="ui-btn ui-btn-muted ui-btn-xs"
-			onclick={runRetention}
+			class="ui-btn ui-btn-ghost ui-btn-xs"
+			onclick={applyDeadLetterFilter}
 			disabled={syncLoading}
 		>
-			{t('monitoring.runRetention')}
+			{t('monitoring.applyFilter')}
+		</button>
+		<button
+			class="ui-btn ui-btn-ghost ui-btn-xs"
+			onclick={() => changeDeadLetterPage(-pageLimit)}
+			disabled={syncLoading || pageOffset === 0}
+		>
+			{t('monitoring.prevPage')}
+		</button>
+		<button
+			class="ui-btn ui-btn-ghost ui-btn-xs"
+			onclick={() => changeDeadLetterPage(pageLimit)}
+			disabled={syncLoading}
+		>
+			{t('monitoring.nextPage')}
 		</button>
 	</div>
-	<div class="grid md:grid-cols-2 gap-3 text-xs">
-		<div class="md:col-span-2">
-			<h2 class="font-medium text-muted mb-1">
-				{t('monitoring.deadLetters')}
-			</h2>
-			<div class="flex flex-wrap gap-1 mb-2">
-				<input
-					class="ui-input ui-input-xs"
-					placeholder={t('monitoring.dlqFilterTarget')}
-					bind:value={filterTarget}
-				/>
-				<input
-					class="ui-input ui-input-xs"
-					placeholder={t('monitoring.dlqFilterIndex')}
-					inputmode="numeric"
-					bind:value={filterIndexId}
-				/>
-				<input
-					class="ui-input ui-input-xs"
-					placeholder={t('monitoring.dlqFilterGeneration')}
-					inputmode="numeric"
-					bind:value={filterGeneration}
-				/>
-				<button
-					class="ui-btn ui-btn-ghost ui-btn-xs"
-					onclick={applyDeadLetterFilter}
-					disabled={syncLoading}
-				>
-					{t('monitoring.applyFilter')}
-				</button>
-				<button
-					class="ui-btn ui-btn-ghost ui-btn-xs"
-					onclick={() => changeDeadLetterPage(-pageLimit)}
-					disabled={syncLoading || pageOffset === 0}
-				>
-					{t('monitoring.prevPage')}
-				</button>
-				<button
-					class="ui-btn ui-btn-ghost ui-btn-xs"
-					onclick={() => changeDeadLetterPage(pageLimit)}
-					disabled={syncLoading}
-				>
-					{t('monitoring.nextPage')}
-				</button>
-			</div>
-			{#if deadRows.length === 0}
-				<p class="text-muted">{t('monitoring.noData')}</p>
-			{:else}
-				<div class="overflow-x-auto">
-					<table class="ui-table ui-table-dense min-w-full font-mono">
-						<thead>
-							<tr>
-								<th>event_id</th>
-								<th>target</th>
-								<th>index_id</th>
-								<th>generation</th>
-								<th>lsn</th>
-								<th>attempts</th>
-								<th>last_error</th>
-								<th>{t('common.actions')}</th>
-							</tr>
-						</thead>
-						<tbody>
-							{#each deadRows as row, i (String((row as Record<string, unknown>).event_id ?? i))}
-								<tr>
-									<td>{cell(row as Record<string, unknown>, 'event_id')}</td>
-									<td>{cell(row as Record<string, unknown>, 'target')}</td>
-									<td>{cell(row as Record<string, unknown>, 'index_id')}</td>
-									<td>{cell(row as Record<string, unknown>, 'generation')}</td>
-									<td>{cell(row as Record<string, unknown>, 'lsn')}</td>
-									<td>{cell(row as Record<string, unknown>, 'attempts')}</td>
-									<td class="max-w-48 truncate"
-										>{cell(row as Record<string, unknown>, 'last_error')}</td
-									>
-									<td>
-										<button
-											class="ui-link"
-											onclick={() => requeueRow(row)}
-											disabled={syncLoading}
-										>
-											{t('monitoring.requeueRow')}
-										</button>
-									</td>
-								</tr>
-							{/each}
-						</tbody>
-					</table>
-				</div>
-			{/if}
+	{#if deadRows.length === 0}
+		<p class="text-sm text-muted">{t('monitoring.noData')}</p>
+	{:else}
+		<div class="overflow-x-auto">
+			<table class="ui-table ui-table-dense min-w-full font-mono">
+				<thead>
+					<tr>
+						<th>event_id</th>
+						<th>target</th>
+						<th>index_id</th>
+						<th>generation</th>
+						<th>lsn</th>
+						<th>attempts</th>
+						<th>last_error</th>
+						<th>{t('common.actions')}</th>
+					</tr>
+				</thead>
+				<tbody>
+					{#each deadRows as row, i (String((row as Record<string, unknown>).event_id ?? i))}
+						<tr>
+							<td>{cell(row as Record<string, unknown>, 'event_id')}</td>
+							<td>{cell(row as Record<string, unknown>, 'target')}</td>
+							<td>{cell(row as Record<string, unknown>, 'index_id')}</td>
+							<td>{cell(row as Record<string, unknown>, 'generation')}</td>
+							<td>{cell(row as Record<string, unknown>, 'lsn')}</td>
+							<td>{cell(row as Record<string, unknown>, 'attempts')}</td>
+							<td class="max-w-48 truncate"
+								>{cell(row as Record<string, unknown>, 'last_error')}</td
+							>
+							<td>
+								<button
+									class="ui-link"
+									onclick={() => requeueRow(row)}
+									disabled={syncLoading}
+								>
+									{t('monitoring.requeueRow')}
+								</button>
+							</td>
+						</tr>
+					{/each}
+				</tbody>
+			</table>
 		</div>
-		<div>
-			<h2 class="font-medium text-muted mb-1">
-				{t('monitoring.degradedRanges')}
-			</h2>
-			{#if degradedRows.length === 0}
-				<p class="text-muted">{t('monitoring.noData')}</p>
-			{:else}
-				<div class="overflow-x-auto">
-					<table class="ui-table ui-table-dense min-w-full font-mono">
-						<thead>
-							<tr>
-								<th>target</th>
-								<th>index_id</th>
-								<th>generation</th>
-								<th>start_lsn</th>
-								<th>end_lsn</th>
-							</tr>
-						</thead>
-						<tbody>
-							{#each degradedRows as row, i (`${cell(row as Record<string, unknown>, 'target')}-${i}`)}
-								<tr>
-									<td>{cell(row as Record<string, unknown>, 'target')}</td>
-									<td>{cell(row as Record<string, unknown>, 'index_id')}</td>
-									<td>{cell(row as Record<string, unknown>, 'generation')}</td>
-									<td>{cell(row as Record<string, unknown>, 'start_lsn')}</td>
-									<td>{cell(row as Record<string, unknown>, 'end_lsn')}</td>
-								</tr>
-							{/each}
-						</tbody>
-					</table>
-				</div>
-			{/if}
-			<div class="grid grid-cols-2 gap-1 mt-2">
-				<input
-					class="ui-input ui-input-xs"
-					placeholder="target"
-					bind:value={clearTarget}
-				/>
-				<input
-					class="ui-input ui-input-xs"
-					placeholder="index_id"
-					inputmode="numeric"
-					bind:value={clearIndexId}
-				/>
-				<input
-					class="ui-input ui-input-xs"
-					placeholder="generation"
-					inputmode="numeric"
-					bind:value={clearGeneration}
-				/>
-				<input
-					class="ui-input ui-input-xs"
-					placeholder="start_lsn"
-					inputmode="numeric"
-					bind:value={clearStartLsn}
-				/>
-				<input
-					class="ui-input ui-input-xs col-span-2"
-					placeholder="end_lsn"
-					inputmode="numeric"
-					bind:value={clearEndLsn}
-				/>
-			</div>
+	{/if}
+</section>
+
+<section class="ui-card p-6">
+	<h2 class="ui-section-title">{t('monitoring.degradedRanges')}</h2>
+	{#if degradedRows.length === 0}
+		<p class="text-sm text-muted">{t('monitoring.noData')}</p>
+	{:else}
+		<div class="overflow-x-auto">
+			<table class="ui-table ui-table-dense min-w-full font-mono">
+				<thead>
+					<tr>
+						<th>target</th>
+						<th>index_id</th>
+						<th>generation</th>
+						<th>start_lsn</th>
+						<th>end_lsn</th>
+					</tr>
+				</thead>
+				<tbody>
+					{#each degradedRows as row, i (`${cell(row as Record<string, unknown>, 'target')}-${i}`)}
+						<tr>
+							<td>{cell(row as Record<string, unknown>, 'target')}</td>
+							<td>{cell(row as Record<string, unknown>, 'index_id')}</td>
+							<td>{cell(row as Record<string, unknown>, 'generation')}</td>
+							<td>{cell(row as Record<string, unknown>, 'start_lsn')}</td>
+							<td>{cell(row as Record<string, unknown>, 'end_lsn')}</td>
+						</tr>
+					{/each}
+				</tbody>
+			</table>
+		</div>
+	{/if}
+	<div class="grid grid-cols-2 gap-1 mt-3 max-w-xl">
+		<input
+			class="ui-input ui-input-xs"
+			placeholder="target"
+			bind:value={clearTarget}
+		/>
+		<input
+			class="ui-input ui-input-xs"
+			placeholder="index_id"
+			inputmode="numeric"
+			bind:value={clearIndexId}
+		/>
+		<input
+			class="ui-input ui-input-xs"
+			placeholder="generation"
+			inputmode="numeric"
+			bind:value={clearGeneration}
+		/>
+		<input
+			class="ui-input ui-input-xs"
+			placeholder="start_lsn"
+			inputmode="numeric"
+			bind:value={clearStartLsn}
+		/>
+		<input
+			class="ui-input ui-input-xs col-span-2"
+			placeholder="end_lsn"
+			inputmode="numeric"
+			bind:value={clearEndLsn}
+		/>
+	</div>
+	<button
+		class="ui-btn ui-btn-danger ui-btn-sm mt-2"
+		onclick={clearDegradedRange}
+		disabled={syncLoading}
+	>
+		{t('monitoring.clearDegraded')}
+	</button>
+</section>
+
+<div class="grid gap-3 md:grid-cols-2">
+	<section class="ui-card p-6">
+		<h2 class="ui-section-title">{t('monitoring.diagnostics')}</h2>
+		{#if syncDiagnostics}
+			<pre class="ui-pre ui-pre-sm">{syncDiagnostics}</pre>
+		{:else}
+			<p class="text-sm text-muted">{t('monitoring.noData')}</p>
+		{/if}
+	</section>
+	<section class="ui-card p-6">
+		<div class="flex flex-wrap items-center justify-between gap-2 mb-3">
+			<h2 class="ui-section-title mb-0">{t('monitoring.retention')}</h2>
 			<button
-				class="ui-btn ui-btn-danger ui-btn-sm"
-				onclick={clearDegradedRange}
+				class="ui-btn ui-btn-muted ui-btn-xs"
+				onclick={runRetention}
 				disabled={syncLoading}
 			>
-				{t('monitoring.clearDegraded')}
+				{t('monitoring.runRetention')}
 			</button>
 		</div>
-		<div>
-			<h2 class="font-medium text-muted mb-1">
-				{t('monitoring.diagnostics')}
-			</h2>
-			{#if syncDiagnostics}
-				<pre class="ui-pre ui-pre-sm">{syncDiagnostics}</pre>
-			{:else}
-				<p class="text-muted">{t('monitoring.noData')}</p>
-			{/if}
-		</div>
-		<div>
-			<h2 class="font-medium text-muted mb-1">
-				{t('monitoring.retention')}
-			</h2>
-			{#if retentionText}
-				<pre class="ui-pre ui-pre-sm">{retentionText}</pre>
-			{:else}
-				<p class="text-muted">{t('monitoring.noData')}</p>
-			{/if}
-		</div>
-	</div>
+		{#if retentionText}
+			<pre class="ui-pre ui-pre-sm">{retentionText}</pre>
+		{:else}
+			<p class="text-sm text-muted">{t('monitoring.noData')}</p>
+		{/if}
+	</section>
+</div>
 
-	<ConfirmDialog
-		open={pendingConfirm !== null}
-		title={pendingConfirm?.title ?? ''}
-		message={pendingConfirm?.message ?? ''}
-		danger
-		busy={syncLoading}
-		onConfirm={confirmPending}
-		onClose={() => (pendingConfirm = null)}
-	/>
-</section>
+<ConfirmDialog
+	open={pendingConfirm !== null}
+	title={pendingConfirm?.title ?? ''}
+	message={pendingConfirm?.message ?? ''}
+	danger
+	busy={syncLoading}
+	onConfirm={confirmPending}
+	onClose={() => (pendingConfirm = null)}
+/>

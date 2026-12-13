@@ -1,20 +1,57 @@
 /**
  * Mock handlers for auth and session endpoints (`/v1/auth/**`, `/v1/health`,
  * `/v1/sessions**`).
+ *
+ * Sessions live in the store, so session variables, the transaction page and
+ * the query channel all observe the same login instead of three fixtures.
  */
 
 import { MockFailure, type MockEntry, type MockRegistry } from '../index';
-
-const MOCK_SESSION_ID = 424242;
+import {
+	createSession,
+	datasetForSession,
+	defaultSession,
+	findSession,
+	getStore,
+	isoNow,
+	latestSession,
+	nowSeconds,
+	removeSession,
+	requireSession,
+} from '../store';
 
 interface LoginBody {
 	username?: unknown;
 	password?: unknown;
 }
 
+function sessionPayload(sessionId: number) {
+	const session = requireSession(sessionId);
+	return {
+		session_id: session.session_id,
+		username: session.username,
+		space_name: session.space_name,
+		graph_addr: session.graph_addr,
+		timezone: session.timezone,
+		created_at: session.created_at,
+	};
+}
+
 export const connectionHandlers: MockRegistry = {
 	'POST /v1/auth/login': ((ctx) => {
 		const body = (ctx.body ?? {}) as LoginBody;
+		const username = typeof body.username === 'string' ? body.username : 'demo';
+		const user = getStore().users.find((entry) => entry.username === username);
+		if (!user) {
+			throw new MockFailure(401, 'AUTH_FAILED', 'Unknown user (mock fixture)');
+		}
+		if (user.status !== 'enabled') {
+			throw new MockFailure(
+				403,
+				'account_locked',
+				`User ${username} is ${user.status}`,
+			);
+		}
 		if (body.password === 'wrong') {
 			throw new MockFailure(
 				401,
@@ -22,24 +59,41 @@ export const connectionHandlers: MockRegistry = {
 				'Invalid username or password (mock fixture)',
 			);
 		}
-		const username = typeof body.username === 'string' ? body.username : 'demo';
+		const session = createSession(
+			user.username,
+			getStore().spaces[0]?.name ?? 'social',
+		);
+		user.last_active = isoNow();
 		return {
-			session_id: MOCK_SESSION_ID,
-			username,
-			expires_at: Math.floor(Date.now() / 1000) + 3600,
-			role: username === 'root' ? 'GOD' : 'ADMIN',
-			display_role: username === 'root' ? 'GOD' : 'ADMIN',
+			session_id: session.session_id,
+			username: session.username,
+			expires_at: nowSeconds() + 3600,
+			role: user.role,
+			display_role: user.role,
 		};
 	}) satisfies MockEntry,
 
-	'POST /v1/auth/logout': { success: true } satisfies MockEntry,
+	'POST /v1/auth/logout': ((ctx) => {
+		const body = (ctx.body ?? {}) as { session_id?: unknown };
+		const session = findSession(
+			typeof body.session_id === 'number' ? body.session_id : undefined,
+		);
+		if (session) removeSession(session.session_id);
+		return { success: true };
+	}) satisfies MockEntry,
 
-	'GET /v1/auth/me': {
-		username: 'demo',
-		role: 'ADMIN',
-		display_role: 'ADMIN',
-		roles: ['ADMIN'],
-	} satisfies MockEntry,
+	'GET /v1/auth/me': (() => {
+		const session = latestSession() ?? defaultSession();
+		const user = getStore().users.find(
+			(entry) => entry.username === session.username,
+		);
+		return {
+			username: session.username,
+			role: user?.role ?? 'VIEWER',
+			display_role: user?.role ?? 'VIEWER',
+			roles: [user?.role ?? 'VIEWER'],
+		};
+	}) satisfies MockEntry,
 
 	'GET /v1/health': {
 		status: 'ok',
@@ -47,47 +101,70 @@ export const connectionHandlers: MockRegistry = {
 		uptime: 86400,
 	} satisfies MockEntry,
 
-	'POST /v1/sessions': {
-		session_id: MOCK_SESSION_ID,
-		username: 'demo',
-		space_name: 'social',
-		graph_addr: 'mock://graph',
-		timezone: 'UTC',
-		created_at: Math.floor(Date.now() / 1000),
-	} satisfies MockEntry,
+	'POST /v1/sessions': ((ctx) => {
+		const body = (ctx.body ?? {}) as { username?: unknown };
+		const username = typeof body.username === 'string' ? body.username : 'demo';
+		const session = createSession(
+			username,
+			getStore().spaces[0]?.name ?? 'social',
+		);
+		return sessionPayload(session.session_id);
+	}) satisfies MockEntry,
 
-	'GET /v1/sessions': {
-		sessions: [
-			{
-				session_id: MOCK_SESSION_ID,
-				username: 'demo',
-				space_name: 'social',
-				graph_addr: 'mock://graph',
-				active_queries: 0,
-			},
-		],
-	} satisfies MockEntry,
-
-	'GET /v1/sessions/{id}': ((ctx) => ({
-		session_id: Number(ctx.path.id ?? MOCK_SESSION_ID),
-		username: 'demo',
-		space_name: 'social',
-		graph_addr: 'mock://graph',
-		timezone: 'UTC',
+	'GET /v1/sessions': (() => ({
+		sessions: getStore().sessions.map((session) => ({
+			session_id: session.session_id,
+			username: session.username,
+			space_name: session.space_name,
+			graph_addr: session.graph_addr,
+			timezone: session.timezone,
+			active_queries: getStore().queries.filter(
+				(query) =>
+					query.session_id === session.session_id && query.status === 'running',
+			).length,
+			has_transaction: session.transaction_id !== null,
+		})),
 	})) satisfies MockEntry,
 
-	'DELETE /v1/sessions/{id}': { success: true } satisfies MockEntry,
+	'GET /v1/sessions/{id}': ((ctx) =>
+		sessionPayload(Number(ctx.path.id ?? 0))) satisfies MockEntry,
 
-	'GET /v1/sessions/{id}/variables': { variables: {} } satisfies MockEntry,
+	'DELETE /v1/sessions/{id}': ((ctx) => {
+		removeSession(Number(ctx.path.id ?? 0));
+		return { success: true };
+	}) satisfies MockEntry,
+
+	'GET /v1/sessions/{id}/variables': ((ctx) => {
+		const session = requireSession(Number(ctx.path.id ?? 0));
+		return { variables: { ...session.variables } };
+	}) satisfies MockEntry,
 
 	'POST /v1/sessions/{id}/variables': ((ctx) => {
+		const session = requireSession(Number(ctx.path.id ?? 0));
 		const body = (ctx.body ?? {}) as { name?: unknown; value?: unknown };
+		const name = String(body.name ?? '');
+		session.variables[name] = body.value ?? null;
 		return {
-			session_id: Number(ctx.path.id ?? MOCK_SESSION_ID),
-			name: String(body.name ?? ''),
-			value: body.value ?? null,
+			session_id: session.session_id,
+			name,
+			value: session.variables[name],
 		};
 	}) satisfies MockEntry,
 
-	'DELETE /v1/sessions/{id}/variables/{name}': { success: true } satisfies MockEntry,
+	'DELETE /v1/sessions/{id}/variables/{name}': ((ctx) => {
+		const session = requireSession(Number(ctx.path.id ?? 0));
+		delete session.variables[String(ctx.path.name ?? '')];
+		return { success: true };
+	}) satisfies MockEntry,
+
+	'GET /v1/statistics/sessions/{id}': ((ctx) => {
+		const session = requireSession(Number(ctx.path.id ?? 0));
+		return {
+			session_id: session.session_id,
+			username: session.username,
+			space_name: session.space_name,
+			vertices: datasetForSession(session).vertices.length,
+			transaction_id: session.transaction_id,
+		};
+	}) satisfies MockEntry,
 };

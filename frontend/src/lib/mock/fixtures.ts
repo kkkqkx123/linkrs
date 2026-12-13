@@ -1,9 +1,44 @@
 /**
- * Shared mock fixtures: a demo social graph used by the graph, query and
- * data-browser handlers so every page shows a coherent dataset.
- * Vertex ids are deliberately large integers (as strings) to exercise the
- * json-bigint path in the API client.
+ * Seed data for the in-memory mock graph.
+ *
+ * The mock store copies these values at startup (see `store.ts`), so every
+ * mutation performed through the mock API is discarded on reload. Vertex ids
+ * are deliberately large integers kept as strings to exercise the json-bigint
+ * path in the API client.
  */
+
+export interface PropertyField {
+	name: string;
+	data_type: string;
+	nullable: boolean;
+	default_value: unknown;
+}
+
+export interface MockTag {
+	id: number;
+	name: string;
+	fields: PropertyField[];
+	comment: string;
+	created_at: number;
+}
+
+export interface MockEdgeType {
+	id: number;
+	name: string;
+	fields: PropertyField[];
+	comment: string;
+	created_at: number;
+}
+
+export interface MockIndex {
+	id: number;
+	name: string;
+	index_type: string;
+	fields: string[];
+	status: string;
+	created_at: number;
+	progress: number | null;
+}
 
 export interface MockVertex {
 	id: string;
@@ -20,9 +55,16 @@ export interface MockEdge {
 	properties: Record<string, unknown>;
 }
 
+export interface MockUser {
+	username: string;
+	role: string;
+	status: string;
+	last_active: string;
+}
+
 export const demoSpace = 'social';
 
-export const demoTags = [
+export const demoTags: MockTag[] = [
 	{
 		id: 1,
 		name: 'person',
@@ -34,6 +76,18 @@ export const demoTags = [
 				default_value: null,
 			},
 			{ name: 'age', data_type: 'INT64', nullable: true, default_value: null },
+			{
+				name: 'content',
+				data_type: 'STRING',
+				nullable: true,
+				default_value: null,
+			},
+			{
+				name: 'embedding',
+				data_type: 'VECTOR(8)',
+				nullable: true,
+				default_value: null,
+			},
 		],
 		comment: 'demo person tag',
 		created_at: 1735689600,
@@ -54,7 +108,7 @@ export const demoTags = [
 	},
 ];
 
-export const demoEdgeTypes = [
+export const demoEdgeTypes: MockEdgeType[] = [
 	{
 		id: 1,
 		name: 'knows',
@@ -78,26 +132,63 @@ export const demoEdgeTypes = [
 	},
 ];
 
+export const demoIndexes: MockIndex[] = [
+	{
+		id: 1,
+		name: 'person_name_idx',
+		index_type: 'TAG',
+		fields: ['name'],
+		status: 'finished',
+		created_at: 1735689800,
+		progress: 100,
+	},
+	{
+		id: 2,
+		name: 'person_age_idx',
+		index_type: 'TAG',
+		fields: ['age'],
+		status: 'creating',
+		created_at: 1735689900,
+		progress: 45,
+	},
+];
+
 export const demoVertices: MockVertex[] = [
 	{
 		id: '9007199254740993',
 		tag: 'person',
-		properties: { name: 'Alice', age: 30 },
+		properties: {
+			name: 'Alice',
+			age: 30,
+			content: 'Alice builds graph databases.',
+		},
 	},
 	{
 		id: '9007199254740994',
 		tag: 'person',
-		properties: { name: 'Bob', age: 41 },
+		properties: {
+			name: 'Bob',
+			age: 41,
+			content: 'Bob writes storage engines.',
+		},
 	},
 	{
 		id: '9007199254740995',
 		tag: 'person',
-		properties: { name: 'Carol', age: 25 },
+		properties: {
+			name: 'Carol',
+			age: 25,
+			content: 'Carol tests query planners.',
+		},
 	},
 	{
 		id: '9007199254740997',
 		tag: 'person',
-		properties: { name: 'Dave', age: 36 },
+		properties: {
+			name: 'Dave',
+			age: 36,
+			content: 'Dave designs vector indexes.',
+		},
 	},
 	{
 		id: '9007199254740996',
@@ -141,6 +232,40 @@ export const demoEdges: MockEdge[] = [
 	},
 ];
 
-export function findVertex(vid: string): MockVertex | undefined {
-	return demoVertices.find((v) => v.id === vid);
-}
+export const demoUsers: MockUser[] = [
+	{
+		username: 'root',
+		role: 'GOD',
+		status: 'enabled',
+		last_active: '2026-10-07T00:00:00Z',
+	},
+	{
+		username: 'demo',
+		role: 'ADMIN',
+		status: 'enabled',
+		last_active: '2026-10-07T00:00:00Z',
+	},
+	{
+		username: 'viewer',
+		role: 'VIEWER',
+		status: 'disabled',
+		last_active: '2026-09-18T00:00:00Z',
+	},
+];
+
+/** Vector / fulltext indexes the retrieval panels can search. */
+export const demoVectorIndex = {
+	name: 'space_vec_1',
+	space_id: 1,
+	tag_name: 'person',
+	field_name: 'embedding',
+	vector_size: 8,
+	distance: 'Cosine',
+};
+
+export const demoFulltextIndex = {
+	name: 'person_content_idx',
+	space_id: 1,
+	tag_name: 'person',
+	field_name: 'content',
+};

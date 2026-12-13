@@ -8,7 +8,7 @@
  * `X-Session-ID` header is attached per request from localStorage.
  *
  * Preview-mode implementation: serves every request from the in-repo mock
- * layer (`$lib/mock`). Selected by Vite alias in preview mode.
+ * backend (`$lib/mock`). Selected by Vite alias in preview mode.
  */
 
 import { goto } from '$app/navigation';
@@ -25,6 +25,7 @@ import {
 	routeMock,
 	type MockContext,
 } from '$lib/mock/index';
+import { mockRawFetch } from '$lib/mock/http';
 import { connectionHandlers } from '$lib/mock/handlers/connection';
 import { dataBrowserHandlers } from '$lib/mock/handlers/dataBrowser';
 import { graphHandlers } from '$lib/mock/handlers/graph';
@@ -35,9 +36,6 @@ import { schemaHandlers } from '$lib/mock/handlers/schema';
 import { usersHandlers } from '$lib/mock/handlers/users';
 
 export const BASE_URL = API_BASE_URL;
-
-/** Preview mode always serves from the mock layer. */
-export const isMockMode = true;
 
 /** Backend auth failure codes that invalidate the local session. */
 const SESSION_DEAD_CODES = new Set(['unauthenticated', 'account_locked']);
@@ -105,7 +103,10 @@ export async function call<T>(
 		const status = res.response?.status ?? 0;
 		// Drop the local session when the backend reports it dead, but keep
 		// it for password_change_required so the user can still rotate it.
-		if (status === 401 || (status === 403 && SESSION_DEAD_CODES.has(code ?? '')))
+		if (
+			status === 401 ||
+			(status === 403 && SESSION_DEAD_CODES.has(code ?? ''))
+		)
 			handleUnauthorized();
 		throw new ApiError(message, status, code);
 	}
@@ -224,3 +225,10 @@ register({
 });
 
 export const client = mockClient as unknown as Client<paths>;
+
+/**
+ * Raw transport for SSE streams, multipart upload and file download. Served by
+ * the mock layer, but callers run the same frame parsers and error handling as
+ * against a real backend.
+ */
+export const rawFetch = mockRawFetch;

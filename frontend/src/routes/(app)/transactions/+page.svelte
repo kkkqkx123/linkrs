@@ -13,6 +13,7 @@
 	import {
 		operationsService,
 		type ActiveTransaction,
+		type SavepointInfo,
 	} from '$services/operations';
 	import { formatLatencyMs } from '$utils/metricsFormat';
 	import { notificationStore } from '$stores/notification';
@@ -21,6 +22,12 @@
 	let transactionSnapshot = $state<TransactionMetrics | null>(null);
 	let activeTransactions = $state<ActiveTransaction[]>([]);
 	let loading = $state(false);
+
+	// Savepoint inspector: the table row selects which transaction is expanded.
+	let savepointTxn = $state<number | null>(null);
+	let savepoints = $state<SavepointInfo[]>([]);
+	let savepointName = $state('');
+	let savepointBusy = $state(false);
 
 	function reportError(err: unknown) {
 		notificationStore.error(
@@ -55,11 +62,69 @@
 			overview = ov;
 			transactionSnapshot = metrics;
 			activeTransactions = txns;
+			if (
+				savepointTxn !== null &&
+				!txns.some((txn) => txn.transaction_id === savepointTxn)
+			) {
+				savepointTxn = null;
+				savepoints = [];
+			} else if (savepointTxn !== null) {
+				savepoints = await operationsService.savepoints(savepointTxn);
+			}
 		} catch (err) {
 			reportError(err);
 		} finally {
 			loading = false;
 		}
+	}
+
+	async function beginTransaction() {
+		loading = true;
+		try {
+			const created = await operationsService.beginTransaction();
+			savepointTxn = created.transaction_id;
+			await load();
+		} catch (err) {
+			reportError(err);
+		} finally {
+			loading = false;
+		}
+	}
+
+	function commitTransaction(id: number) {
+		pendingConfirm = {
+			title: t('monitoring.commit'),
+			message: t('monitoring.confirmCommit', { id: String(id) }),
+			run: async () => {
+				loading = true;
+				try {
+					await operationsService.commitTransaction(id);
+					await load();
+				} catch (err) {
+					reportError(err);
+				} finally {
+					loading = false;
+				}
+			},
+		};
+	}
+
+	function rollbackTransaction(id: number) {
+		pendingConfirm = {
+			title: t('monitoring.rollback'),
+			message: t('monitoring.confirmRollback', { id: String(id) }),
+			run: async () => {
+				loading = true;
+				try {
+					await operationsService.rollbackTransaction(id);
+					await load();
+				} catch (err) {
+					reportError(err);
+				} finally {
+					loading = false;
+				}
+			},
+		};
 	}
 
 	async function killTransaction(id: number) {
@@ -98,6 +163,62 @@
 		};
 	}
 
+	async function openSavepoints(id: number) {
+		savepointTxn = id;
+		savepointBusy = true;
+		try {
+			savepoints = await operationsService.savepoints(id);
+		} catch (err) {
+			reportError(err);
+		} finally {
+			savepointBusy = false;
+		}
+	}
+
+	async function createSavepoint() {
+		if (savepointTxn === null) return;
+		savepointBusy = true;
+		try {
+			await operationsService.createSavepoint(
+				savepointTxn,
+				savepointName.trim() || undefined,
+			);
+			savepointName = '';
+			savepoints = await operationsService.savepoints(savepointTxn);
+		} catch (err) {
+			reportError(err);
+		} finally {
+			savepointBusy = false;
+		}
+	}
+
+	async function rollbackToSavepoint(savepointId: number) {
+		if (savepointTxn === null) return;
+		savepointBusy = true;
+		try {
+			await operationsService.rollbackToSavepoint(savepointTxn, savepointId);
+			savepoints = await operationsService.savepoints(savepointTxn);
+			await load();
+		} catch (err) {
+			reportError(err);
+		} finally {
+			savepointBusy = false;
+		}
+	}
+
+	async function releaseSavepoint(savepointId: number) {
+		if (savepointTxn === null) return;
+		savepointBusy = true;
+		try {
+			await operationsService.releaseSavepoint(savepointTxn, savepointId);
+			savepoints = await operationsService.savepoints(savepointTxn);
+		} catch (err) {
+			reportError(err);
+		} finally {
+			savepointBusy = false;
+		}
+	}
+
 	function hasBlockingReason(tx: ActiveTransaction): boolean {
 		return (
 			tx.blocking_reason !== null &&
@@ -113,9 +234,12 @@
 	<PageHeader title={t('sidebar.transactions')}>
 		<button
 			class="ui-btn ui-btn-primary ui-btn-sm"
-			onclick={load}
+			onclick={beginTransaction}
 			disabled={loading}
 		>
+			{t('monitoring.beginTransaction')}
+		</button>
+		<button class="ui-btn ui-btn-sm" onclick={load} disabled={loading}>
 			{loading ? t('monitoring.loading') : t('common.refresh')}
 		</button>
 	</PageHeader>
@@ -162,7 +286,28 @@
 										? String(txn.blocking_reason)
 										: '—'}</td
 								>
-								<td>
+								<td class="flex flex-wrap gap-2">
+									<button
+										class="ui-link"
+										onclick={() => commitTransaction(txn.transaction_id)}
+										disabled={loading}
+									>
+										{t('monitoring.commit')}
+									</button>
+									<button
+										class="ui-link"
+										onclick={() => rollbackTransaction(txn.transaction_id)}
+										disabled={loading}
+									>
+										{t('monitoring.rollback')}
+									</button>
+									<button
+										class="ui-link"
+										onclick={() => openSavepoints(txn.transaction_id)}
+										disabled={savepointBusy}
+									>
+										{t('monitoring.savepoints')}
+									</button>
 									<button
 										class="ui-link-danger"
 										onclick={() => killTransaction(txn.transaction_id)}
@@ -172,7 +317,7 @@
 									</button>
 									{#if hasBlockingReason(txn)}
 										<button
-											class="ui-link ml-2"
+											class="ui-link"
 											onclick={() => retryTransactionOutbox(txn.transaction_id)}
 											disabled={loading}
 										>
@@ -187,6 +332,62 @@
 			</div>
 		{/if}
 	</section>
+
+	{#if savepointTxn !== null}
+		<section class="ui-card p-6">
+			<h3 class="ui-section-title">
+				{t('monitoring.savepoints')} · #{savepointTxn}
+			</h3>
+			<div class="flex flex-wrap items-end gap-2">
+				<label class="ui-field">
+					{t('monitoring.savepointName')}
+					<input
+						class="ui-input ui-input-sm font-mono"
+						bind:value={savepointName}
+						placeholder="sp1"
+					/>
+				</label>
+				<button
+					class="ui-btn ui-btn-primary ui-btn-sm"
+					onclick={createSavepoint}
+					disabled={savepointBusy}
+				>
+					{t('monitoring.createSavepoint')}
+				</button>
+			</div>
+			{#if savepoints.length === 0}
+				<EmptyState message={t('monitoring.noSavepoints')} />
+			{:else}
+				<ul class="mt-4 space-y-1 text-xs font-mono">
+					{#each savepoints as savepoint (savepoint.id)}
+						<li class="flex items-center justify-between gap-2">
+							<span
+								>#{savepoint.id}
+								{savepoint.name ?? '—'}
+								{savepoint.created_at}</span
+							>
+							<span class="flex gap-2">
+								<button
+									class="ui-link"
+									onclick={() => rollbackToSavepoint(savepoint.id)}
+									disabled={savepointBusy}
+								>
+									{t('monitoring.rollbackToSavepoint')}
+								</button>
+								<button
+									class="ui-link-danger"
+									onclick={() => releaseSavepoint(savepoint.id)}
+									disabled={savepointBusy}
+								>
+									{t('monitoring.releaseSavepoint')}
+								</button>
+							</span>
+						</li>
+					{/each}
+				</ul>
+			{/if}
+		</section>
+	{/if}
 </div>
 
 <ConfirmDialog
