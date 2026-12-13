@@ -27,7 +27,9 @@ impl VersionManager {
                         pr,
                         self.config.max_concurrent_reads,
                     );
+                    let wait_started = std::time::Instant::now();
                     self.read_condvar.wait(&mut guard);
+                    record_wait(wait_started);
                     continue;
                 }
                 self.read_pending.fetch_add(1, Ordering::Relaxed);
@@ -41,7 +43,9 @@ impl VersionManager {
                 }
                 return Ok(ts);
             }
+            let wait_started = std::time::Instant::now();
             self.read_condvar.wait(&mut guard);
+            record_wait(wait_started);
         }
     }
 
@@ -62,7 +66,9 @@ impl VersionManager {
                         return None;
                     }
                     let remaining = timeout - elapsed;
+                    let wait_started = std::time::Instant::now();
                     let result = self.read_condvar.wait_for(&mut guard, remaining);
+                    record_wait(wait_started);
                     if result.timed_out() {
                         return None;
                     }
@@ -85,7 +91,9 @@ impl VersionManager {
             }
 
             let remaining = timeout - elapsed;
+            let wait_started = std::time::Instant::now();
             let result = self.read_condvar.wait_for(&mut guard, remaining);
+            record_wait(wait_started);
             if result.timed_out() {
                 return None;
             }
@@ -130,5 +138,14 @@ impl Drop for ReadTimestampGuard {
     fn drop(&mut self) {
         self.version_manager
             .release_read_timestamp_at(self.timestamp);
+    }
+}
+
+/// Report one wait for a snapshot slot to the process statistics.
+///
+/// Only waits reach here: a reader that finds a free slot pays one branch.
+fn record_wait(started: std::time::Instant) {
+    if let Some(stats) = linkrs_metrics::global::stats() {
+        stats.record_lock_wait(started.elapsed().as_micros() as u64);
     }
 }

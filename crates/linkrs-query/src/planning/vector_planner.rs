@@ -454,20 +454,21 @@ impl VectorSearchPlanner {
         op: &BinaryOperator,
         value_str: &str,
     ) -> Option<RangeCondition> {
+        let bound = parse_range_bound(value_str)?;
         let mut range = RangeCondition::new();
 
         match op {
             BinaryOperator::LessThan => {
-                range.lt = Some(value_str.parse().ok()?);
+                range.lt = Some(bound);
             }
             BinaryOperator::LessThanOrEqual => {
-                range.lte = Some(value_str.parse().ok()?);
+                range.lte = Some(bound);
             }
             BinaryOperator::GreaterThan => {
-                range.gt = Some(value_str.parse().ok()?);
+                range.gt = Some(bound);
             }
             BinaryOperator::GreaterThanOrEqual => {
-                range.gte = Some(value_str.parse().ok()?);
+                range.gte = Some(bound);
             }
             _ => return None,
         }
@@ -826,4 +827,22 @@ mod pattern_label_tests {
         assert_eq!(pattern_label("(n)"), "");
         assert_eq!(pattern_label(""), "");
     }
+}
+
+/// Parse a range endpoint into the engine's bound type.
+///
+/// The order matters. A number is tried first because that is what the
+/// string form of every numeric literal looks like; a uuid and a timestamp
+/// are only attempted once the numeric parse fails, since `"2024"` is a
+/// valid year but an ambiguous timestamp. A value that parses as none of the
+/// three is not a range endpoint at all and the filter is dropped, which is
+/// what the previous numeric-only version did for anything non-numeric.
+fn parse_range_bound(value_str: &str) -> Option<simvec::RangeBound> {
+    if let Ok(number) = value_str.parse::<f64>() {
+        return Some(simvec::RangeBound::from(number));
+    }
+    if let Ok(bound) = simvec::RangeBound::datetime(value_str) {
+        return Some(bound);
+    }
+    simvec::RangeBound::uuid(value_str).ok()
 }

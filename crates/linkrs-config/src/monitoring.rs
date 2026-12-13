@@ -20,20 +20,63 @@ pub struct MonitoringConfig {
     /// runtime reports processed-row watermarks to attached progress observers.
     #[serde(default)]
     pub progress_report_rows_interval: u64,
-    /// Portrait cache size is `memory_cache_size`; this keeps the name for
-    /// handler-facing snapshot limits.
-    #[serde(default = "default_histogram_max_samples")]
-    pub histogram_max_samples: usize,
+    /// Latency histogram resolution in buckets per decade. Higher values give
+    /// sharper percentiles; each bucket is one atomic counter.
+    #[serde(default = "default_histogram_buckets_per_decade")]
+    pub histogram_buckets_per_decade: usize,
     /// Timeseries ring retention in seconds.
     #[serde(default = "default_timeseries_retention_secs")]
     pub timeseries_retention_secs: usize,
     /// Resource sampling interval in seconds.
     #[serde(default = "default_resource_sample_interval_secs")]
     pub resource_sample_interval_secs: u64,
+    /// Who may scrape `/v1/metrics`.
+    #[serde(default)]
+    pub metrics_access: MetricsAccess,
+    /// Bearer token required when `metrics_access = "token"`.
+    #[serde(default)]
+    pub metrics_token: String,
+    /// How often cumulative statistics are written to disk. `0` disables
+    /// persistence, so counters restart at zero with the process.
+    #[serde(default = "default_stats_persistence_interval_secs")]
+    pub stats_persistence_interval_secs: u64,
+    /// Maximum number of spaces tracked with per-space counters. Scopes past
+    /// the limit are refused and counted in `linkrs_cardinality_dropped_total`.
+    #[serde(default = "default_space_metric_limit")]
+    pub space_metric_limit: usize,
+    /// Maximum number of index keys tracked with per-index counters.
+    #[serde(default = "default_index_metric_limit")]
+    pub index_metric_limit: usize,
 }
 
-fn default_histogram_max_samples() -> usize {
-    10000
+/// Access policy for the Prometheus endpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum MetricsAccess {
+    /// Anyone who can reach the port may scrape.
+    #[default]
+    Public,
+    /// Only an admin session; useful when the port is exposed to a shared
+    /// network and space names must not leak.
+    Admin,
+    /// A static bearer token, which is what most scrapers can send.
+    Token,
+}
+
+fn default_stats_persistence_interval_secs() -> u64 {
+    30
+}
+
+fn default_space_metric_limit() -> usize {
+    512
+}
+
+fn default_index_metric_limit() -> usize {
+    4096
+}
+
+fn default_histogram_buckets_per_decade() -> usize {
+    16
 }
 
 fn default_timeseries_retention_secs() -> usize {
@@ -52,9 +95,14 @@ impl Default for MonitoringConfig {
             slow_query_threshold_ms: 1000,
             slow_query_log: SlowQueryLogConfig::default(),
             progress_report_rows_interval: 0,
-            histogram_max_samples: default_histogram_max_samples(),
+            histogram_buckets_per_decade: default_histogram_buckets_per_decade(),
             timeseries_retention_secs: default_timeseries_retention_secs(),
             resource_sample_interval_secs: default_resource_sample_interval_secs(),
+            metrics_access: MetricsAccess::default(),
+            metrics_token: String::new(),
+            stats_persistence_interval_secs: default_stats_persistence_interval_secs(),
+            space_metric_limit: default_space_metric_limit(),
+            index_metric_limit: default_index_metric_limit(),
         }
     }
 }
@@ -68,8 +116,21 @@ impl MonitoringConfig {
         if self.slow_query_threshold_ms == 0 {
             return Err("Slow query threshold must be greater than 0".to_string());
         }
-        if self.histogram_max_samples < 100 || self.histogram_max_samples > 100_000 {
-            return Err("Histogram max samples must be within 100..=100000".to_string());
+        if !(4..=32).contains(&self.histogram_buckets_per_decade) {
+            return Err("Histogram buckets per decade must be within 4..=32".to_string());
+        }
+        if self.metrics_access == MetricsAccess::Token && self.metrics_token.trim().is_empty() {
+            return Err(
+                "metrics_token must be set when metrics_access = \"token\"".to_string(),
+            );
+        }
+        if self.stats_persistence_interval_secs > 3600 {
+            return Err(
+                "Statistics persistence interval must be within 0..=3600 seconds".to_string(),
+            );
+        }
+        if self.space_metric_limit == 0 || self.index_metric_limit == 0 {
+            return Err("Space and index metric limits must be greater than 0".to_string());
         }
         if self.timeseries_retention_secs < 60 || self.timeseries_retention_secs > 86400 {
             return Err("Timeseries retention must be within 60..=86400 seconds".to_string());
@@ -99,7 +160,9 @@ pub struct SlowQueryLogConfig {
     pub max_files: u32,
     /// Whether to use verbose format
     pub verbose_format: bool,
-    /// Async write buffer size
+    /// Bounded async write queue depth. Records beyond it are dropped and
+    /// counted in `linkrs_slow_query_log_dropped_total` instead of growing
+    /// memory.
     pub buffer_size: usize,
     /// Whether to use JSON format
     pub json_format: bool,
@@ -114,7 +177,7 @@ impl Default for SlowQueryLogConfig {
             max_file_size_mb: 100,
             max_files: 5,
             verbose_format: false,
-            buffer_size: 100,
+            buffer_size: 1024,
             json_format: false,
         }
     }
@@ -138,8 +201,8 @@ impl SlowQueryLogConfig {
             return Err("Slow query threshold must be greater than 0".to_string());
         }
 
-        if self.buffer_size == 0 {
-            return Err("Buffer size must be greater than 0".to_string());
+        if !(1..=65_536).contains(&self.buffer_size) {
+            return Err("Buffer size must be within 1..=65536".to_string());
         }
 
         Ok(())
@@ -200,7 +263,7 @@ mod tests {
         assert!(zero_threshold.validate().is_err());
 
         let invalid_histogram = MonitoringConfig {
-            histogram_max_samples: 10,
+            histogram_buckets_per_decade: 2,
             ..Default::default()
         };
         assert!(invalid_histogram.validate().is_err());

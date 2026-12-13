@@ -18,6 +18,13 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
+/// Fsync latencies at or above this many microseconds count as stalls.
+///
+/// 50ms is above what a healthy NVMe write should cost and below the point
+/// where a spinning disk is obviously failing, so it separates "this device
+/// is slow" from "this device is in trouble".
+const SLOW_FSYNC_THRESHOLD_US: u64 = 50_000;
+
 /// Unified WAL manager that wraps LocalWalWriter
 ///
 /// This manager ensures LSN consistency by delegating all LSN operations
@@ -145,6 +152,8 @@ impl WalManager {
     }
 
     pub fn sync(&self) -> StorageResult<()> {
+        let started = std::time::Instant::now();
+        let mut outcome = Ok(());
         if let Some(ref writer) = self.local_writer {
             let result = writer
                 .lock()
@@ -156,11 +165,20 @@ impl WalManager {
                 }
                 Err(error) => {
                     self.sync_failures.fetch_add(1, Ordering::Relaxed);
-                    return Err(error);
+                    outcome = Err(error);
                 }
             }
         }
-        Ok(())
+        // Reported for failures too: a device that answers fsync with EIO has
+        // a latency distribution worth seeing, and dropping it would hide the
+        // slow half of an outage.
+        if let Some(stats) = linkrs_metrics::global::stats() {
+            stats.record_wal_fsync(
+                started.elapsed().as_micros() as u64,
+                SLOW_FSYNC_THRESHOLD_US,
+            );
+        }
+        outcome
     }
 
     pub fn append_redo<T: Serialize>(
@@ -179,6 +197,9 @@ impl WalManager {
             StorageError::serialize_error(format!("Failed to serialize WAL redo: {}", e))
         })?;
 
+        if let Some(stats) = linkrs_metrics::global::stats() {
+            stats.record_wal_append(payload.len() as u64);
+        }
         writer
             .lock()
             .append_entry(op_type, timestamp, &payload)
@@ -198,6 +219,9 @@ impl WalManager {
                 "WAL writer is not initialized".to_string(),
             ));
         };
+        if let Some(stats) = linkrs_metrics::global::stats() {
+            stats.record_wal_append(payload.len() as u64);
+        }
         writer
             .lock()
             .append_entry(op_type, timestamp, payload)
@@ -245,21 +269,32 @@ impl WalManager {
         }
 
         if matches!(durability, linkrs_core::types::DurabilityLevel::Sync) {
-            if let Some(ref coordinator) = coordinator {
+            // This wait is the commit's durability cost: group commit may
+            // share one fsync between several transactions, so measuring at
+            // the leader's return is the closest honest per-commit number.
+            let sync_started = std::time::Instant::now();
+            let waited = if let Some(ref coordinator) = coordinator {
                 coordinator.append_and_wait(lsn.get()).map_err(|error| {
                     StorageError::wal_error(format!(
                         "Failed to await durable WAL transaction: {}",
                         error
                     ))
-                })?;
+                })
             } else {
                 writer.lock().wait_for_durable(lsn.get()).map_err(|error| {
                     StorageError::wal_error(format!(
                         "Failed to sync committed WAL transaction: {}",
                         error
                     ))
-                })?;
+                })
+            };
+            if let Some(stats) = linkrs_metrics::global::stats() {
+                stats.record_wal_fsync(
+                    sync_started.elapsed().as_micros() as u64,
+                    SLOW_FSYNC_THRESHOLD_US,
+                );
             }
+            waited?;
         }
 
         Ok(lsn)

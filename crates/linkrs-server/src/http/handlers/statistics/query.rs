@@ -222,6 +222,11 @@ pub async fn queries<
         }),
         from: params.from,
         to: params.to,
+        // Counters, errors and percentiles are process-lifetime values; only
+        // `slow_queries` honours the requested window. Say so in the payload so
+        // a dashboard cannot read the p99 as "last hour".
+        cumulative: true,
+        latency_scope: Some("since_start".to_string()),
     }))
 }
 

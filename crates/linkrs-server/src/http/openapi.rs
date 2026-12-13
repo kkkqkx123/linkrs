@@ -94,6 +94,7 @@ use utoipa::OpenApi;
         crate::http::handlers::statistics::freeze::freeze_stats,
         crate::http::handlers::statistics::freeze::trigger_freeze,
         crate::http::handlers::statistics::migration::migration,
+        crate::http::handlers::statistics::reset::reset,
         crate::http::handlers::config::get,
         crate::http::handlers::config::update,
         crate::http::handlers::config::get_key,

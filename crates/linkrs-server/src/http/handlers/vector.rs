@@ -91,11 +91,14 @@ impl VectorStorageInfo {
             },
         };
         Self {
-            vectors_on_disk: config.vectors_on_disk,
-            on_disk_payload: config.on_disk_payload,
-            shard_number: config.shard_number,
-            replication_factor: config.replication_factor,
-            write_consistency_factor: config.write_consistency_factor,
+            // The response shape is kept for clients that already parse it,
+            // but a single-node engine has no cluster layout to report and no
+            // per-vector placement switch, so these are always empty.
+            vectors_on_disk: None,
+            on_disk_payload: None,
+            shard_number: None,
+            replication_factor: None,
+            write_consistency_factor: None,
             max_points: config.max_points,
             quantization,
         }

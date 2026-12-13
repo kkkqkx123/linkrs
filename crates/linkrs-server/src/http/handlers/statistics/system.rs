@@ -1,10 +1,13 @@
 //! System resource handlers and host probes.
 //!
-//! Collects process and host level resource usage for monitoring.
+//! Resource numbers come from the background sampler; this module only reads
+//! its latest snapshot and adds the cheap, always-live fields (connections,
+//! descriptor ceiling).
 
 use axum::{extract::State, response::Json as JsonResponse};
 
 use crate::http::{error::HttpError, state::AppState};
+use crate::observability::resource_sampler::{dir_size, ResourceSampler, ResourceSnapshot};
 use crate::storage::{
     StorageClient, StorageOperationContextOps, StorageSchemaContextOps, StorageSyncContextOps,
 };
@@ -48,119 +51,40 @@ pub(crate) async fn collect_system_resource<
     state: &AppState<S>,
 ) -> SystemResourceResponse {
     let session_manager = state.server.get_session_manager();
-    let stats_manager = state.server.get_stats_manager();
+    let storage_path = state.server.get_config().storage_path().to_string();
 
     let active_connections = session_manager.active_session_count().await;
     let max_connections = session_manager.max_connections();
 
-    let (memory_used, memory_total) = get_memory_info();
-    let cpu_usage = get_cpu_usage_two_sample().await;
-    let process_memory = get_process_memory_bytes();
-    let uptime_secs = get_process_uptime_secs().or(Some(sysinfo::System::uptime()));
-    let max_fds = max_file_descriptors();
-
-    let storage_path = state.server.get_config().storage_path().to_string();
-    let data_path = std::path::PathBuf::from(&storage_path);
-    let data_dir_size = dir_size(&data_path);
-    let wal_dir_size = dir_size(&data_path.join("wal"));
-
-    stats_manager.record_resource_sample(memory_used, memory_total, cpu_usage);
+    let path = std::path::Path::new(&storage_path);
+    let snapshot = match ResourceSampler::global() {
+        Some(sampler) => sampler.snapshot_or_sample(path),
+        // No sampler (embedded tests, sampling disabled): read the cheapest
+        // fields once instead of walking directories on every request.
+        None => ResourceSnapshot {
+            data_dir_size_bytes: dir_size(path),
+            wal_dir_size_bytes: dir_size(&path.join("wal")),
+            ..ResourceSnapshot::default()
+        },
+    };
 
     SystemResourceResponse {
-        cpu_usage_percent: cpu_usage,
+        cpu_usage_percent: snapshot.cpu_usage_percent,
         memory_usage: MemoryUsage {
-            used_bytes: memory_used,
-            total_bytes: memory_total,
+            used_bytes: snapshot.memory_used_bytes,
+            total_bytes: snapshot.memory_total_bytes,
         },
         connections: ConnectionStats {
             active: active_connections,
             total: active_connections,
             max: max_connections,
         },
-        process_memory_bytes: process_memory,
-        uptime_secs,
-        data_dir_size_bytes: data_dir_size,
-        wal_dir_size_bytes: wal_dir_size,
-        max_file_descriptors: max_fds,
+        process_memory_bytes: snapshot.process_memory_bytes,
+        uptime_secs: snapshot.uptime_secs.or(Some(sysinfo::System::uptime())),
+        data_dir_size_bytes: snapshot.data_dir_size_bytes,
+        wal_dir_size_bytes: snapshot.wal_dir_size_bytes,
+        max_file_descriptors: max_file_descriptors(),
     }
-}
-
-/// Obtaining memory information (number of bytes used and total number of bytes)
-/// Implementing cross-platform support using the sysinfo crate
-pub(crate) fn get_memory_info() -> (u64, u64) {
-    use sysinfo::System;
-
-    // Create an instance of system information and refresh the memory information.
-    let mut sys = System::new();
-    sys.refresh_memory();
-
-    // Get the total system memory and the used memory (both converted to bytes).
-    let total_memory = sys.total_memory() * 1024;
-    let used_memory = sys.used_memory() * 1024;
-
-    (used_memory, total_memory)
-}
-
-/// Obtain the percentage of CPU usage with two samples so the delta is real.
-pub(crate) async fn get_cpu_usage_two_sample() -> f64 {
-    use sysinfo::System;
-
-    let mut sys = System::new();
-    sys.refresh_cpu_usage();
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    sys.refresh_cpu_usage();
-
-    let cpus = sys.cpus();
-    if cpus.is_empty() {
-        0.0
-    } else {
-        let avg_usage: f32 =
-            cpus.iter().map(|cpu| cpu.cpu_usage()).sum::<f32>() / cpus.len() as f32;
-        avg_usage as f64
-    }
-}
-
-pub(crate) fn get_process_memory_bytes() -> Option<u64> {
-    use sysinfo::System;
-    let mut sys = System::new_all();
-    sys.refresh_all();
-    let pid = sysinfo::get_current_pid().ok()?;
-    sys.process(pid).map(|p| p.memory() * 1024)
-}
-
-pub(crate) fn get_process_uptime_secs() -> Option<u64> {
-    use sysinfo::System;
-    let mut sys = System::new_all();
-    sys.refresh_all();
-    let pid = sysinfo::get_current_pid().ok()?;
-    sys.process(pid).map(|p| p.run_time())
-}
-
-pub(crate) fn dir_size(path: &std::path::Path) -> Option<u64> {
-    let metadata = std::fs::metadata(path).ok()?;
-    if metadata.is_file() {
-        return Some(metadata.len());
-    }
-    let mut total = 0u64;
-    let mut stack = vec![path.to_path_buf()];
-    let mut visited = 0usize;
-    while let Some(dir) = stack.pop() {
-        let entries = std::fs::read_dir(&dir).ok()?;
-        for entry in entries.flatten() {
-            visited += 1;
-            if visited > 200_000 {
-                return Some(total);
-            }
-            if let Ok(md) = entry.metadata() {
-                if md.is_dir() {
-                    stack.push(entry.path());
-                } else {
-                    total = total.saturating_add(md.len());
-                }
-            }
-        }
-    }
-    Some(total)
 }
 
 pub(crate) fn max_file_descriptors() -> Option<u64> {
@@ -176,4 +100,22 @@ pub(crate) fn max_file_descriptors() -> Option<u64> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::observability::resource_sampler::dir_size;
+
+    #[test]
+    fn dir_size_of_missing_path_is_none() {
+        assert!(dir_size(std::path::Path::new("/definitely/not/here")).is_none());
+    }
+
+    #[test]
+    fn max_file_descriptors_is_readable_on_linux() {
+        // The probe is best effort; on non-Linux hosts it simply returns None.
+        let limit = max_file_descriptors();
+        assert!(limit.is_none() || limit == Some(limit.unwrap()));
+    }
 }

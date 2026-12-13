@@ -2668,6 +2668,12 @@
           "200": {
             "description": "Prometheus metrics in the text exposition format"
           },
+          "401": {
+            "description": "Metrics token or session missing"
+          },
+          "403": {
+            "description": "Metrics token invalid or session not admin"
+          },
           "500": {
             "description": "Internal error"
           }
@@ -4469,6 +4475,33 @@
           },
           "404": {
             "description": "Not found"
+          },
+          "500": {
+            "description": "Internal error"
+          }
+        }
+      }
+    },
+    "/v1/statistics/reset": {
+      "post": {
+        "tags": [
+          "Statistics"
+        ],
+        "summary": "Clear cumulative statistics, portraits, patterns and error counters.",
+        "operationId": "post_v1_statistics_reset",
+        "responses": {
+          "200": {
+            "description": "Statistics cleared",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResetStatisticsResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not an admin session"
           },
           "500": {
             "description": "Internal error"
@@ -9082,6 +9115,13 @@
             "description": "HNSW: filtered-graph connection cap.",
             "minimum": 0
           },
+          "kind": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Payload layout: `dense` (default) or `sparse`."
+          },
           "max_points": {
             "type": [
               "integer",
@@ -11646,6 +11686,10 @@
             "type": "integer",
             "minimum": 0
           },
+          "ordered_existence_batch_limit": {
+            "type": "integer",
+            "minimum": 0
+          },
           "space_cost_profiles": {
             "type": "object",
             "additionalProperties": {
@@ -11907,6 +11951,13 @@
         "type": "object",
         "description": "Query data",
         "properties": {
+          "column_types": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Per-column type names aligned with `columns`. Empty when unknown;\ndisplay layers fall back to plain column names in that case."
+          },
           "columns": {
             "type": "array",
             "items": {
@@ -12300,6 +12351,10 @@
           "query_types"
         ],
         "properties": {
+          "cumulative": {
+            "type": "boolean",
+            "description": "`from`/`to` apply only to `slow_queries`; the counters, error totals and\npercentiles in this response are cumulative (since process start)."
+          },
           "error_total": {
             "type": "integer",
             "format": "int64",
@@ -12348,6 +12403,13 @@
                 "$ref": "#/components/schemas/LatencyPercentilesUs"
               }
             ]
+          },
+          "latency_scope": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Window the latency percentiles were computed over, e.g. `since_start`."
           },
           "query_types": {
             "$ref": "#/components/schemas/QueryTypeStatistics"
@@ -12727,6 +12789,29 @@
         "properties": {
           "password": {
             "type": "string"
+          }
+        }
+      },
+      "ResetStatisticsResponse": {
+        "type": "object",
+        "description": "Result of `POST /v1/statistics/reset`.",
+        "required": [
+          "reset_at_secs",
+          "scopes"
+        ],
+        "properties": {
+          "reset_at_secs": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unix seconds when the reset happened.",
+            "minimum": 0
+          },
+          "scopes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "What was cleared, for logs and UIs."
           }
         }
       },
@@ -13704,6 +13789,31 @@
           }
         }
       },
+      "SparseVectorData": {
+        "type": "object",
+        "description": "Sparse vector payload in wire form.",
+        "required": [
+          "indices",
+          "values"
+        ],
+        "properties": {
+          "indices": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          },
+          "values": {
+            "type": "array",
+            "items": {
+              "type": "number",
+              "format": "float"
+            }
+          }
+        }
+      },
       "StreamQueryRequest": {
         "type": "object",
         "description": "Streaming query request (SSE `/stream` endpoint).\n\nSingle-statement mode uses `query`. Batch-streaming mode uses\n`statements` (with shared `parameters` / `session_variables`, mirroring\n[`BatchQueryRequest`]) and emits one `statement_begin` /\n`statement_end` event pair per statement. The two modes are mutually\nexclusive: a non-empty `query` together with non-empty `statements` is\nrejected by the server.",
@@ -13782,11 +13892,6 @@
             "items": {
               "$ref": "#/components/schemas/TargetSyncDiagnostics"
             }
-          },
-          "vector_disabled_skips": {
-            "type": "integer",
-            "format": "int64",
-            "minimum": 0
           }
         }
       },
@@ -14713,7 +14818,7 @@
       },
       "VectorFilter": {
         "type": "object",
-        "description": "Top-level payload filter with Qdrant-style clause groups.",
+        "description": "Top-level payload filter with must/should/must_not clause groups.",
         "properties": {
           "min_should": {
             "oneOf": [
@@ -14900,6 +15005,16 @@
           "id"
         ],
         "properties": {
+          "data": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SparseVectorData"
+              }
+            ]
+          },
           "id": {
             "type": "string"
           },
@@ -15020,8 +15135,7 @@
         "required": [
           "space_id",
           "tag_name",
-          "field_name",
-          "query_vector"
+          "field_name"
         ],
         "properties": {
           "consistency": {
@@ -15065,6 +15179,16 @@
             "format": "int64",
             "description": "Minimum LSN to wait for (when RYW)",
             "minimum": 0
+          },
+          "query_data": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SparseVectorData"
+              }
+            ]
           },
           "query_vector": {
             "type": "array",
@@ -15118,6 +15242,16 @@
           "score"
         ],
         "properties": {
+          "data": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SparseVectorData"
+              }
+            ]
+          },
           "doc_id": {
             "type": "string"
           },
@@ -15160,8 +15294,7 @@
           "total_upserts",
           "upsert_errors",
           "total_deletes",
-          "delete_errors",
-          "disabled_skips"
+          "delete_errors"
         ],
         "properties": {
           "avg_latency_ms": {
@@ -15169,11 +15302,6 @@
             "format": "double"
           },
           "delete_errors": {
-            "type": "integer",
-            "format": "int64",
-            "minimum": 0
-          },
-          "disabled_skips": {
             "type": "integer",
             "format": "int64",
             "minimum": 0

@@ -599,22 +599,29 @@ fn matches_condition(condition: &FilterCondition, point: &VectorPoint) -> bool {
         ConditionType::Range(range) => {
             if let Some(field_value) = payload.get(&condition.field) {
                 if let Some(num) = field_value.as_f64() {
-                    if let Some(gt) = range.gt {
+                    // The engine models a bound as a number, a datetime or a
+                    // uuid; this mock only stores numbers, so a non-numeric
+                    // bound is treated as absent rather than coerced.
+                    let bound = |value: Option<&RangeBound>| match value {
+                        Some(RangeBound::Num(number)) => Some(*number),
+                        _ => None,
+                    };
+                    if let Some(gt) = bound(range.gt.as_ref()) {
                         if num <= gt {
                             return false;
                         }
                     }
-                    if let Some(gte) = range.gte {
+                    if let Some(gte) = bound(range.gte.as_ref()) {
                         if num < gte {
                             return false;
                         }
                     }
-                    if let Some(lt) = range.lt {
+                    if let Some(lt) = bound(range.lt.as_ref()) {
                         if num >= lt {
                             return false;
                         }
                     }
-                    if let Some(lte) = range.lte {
+                    if let Some(lte) = bound(range.lte.as_ref()) {
                         if num > lte {
                             return false;
                         }

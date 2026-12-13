@@ -24,7 +24,7 @@ parking_lot.workspace = true
 chrono.workspace = true
 uuid.workspace = true
 regex.workspace = true
-rand.workspace = true
+rand = "0.8.5"
 rayon.workspace = true
 csv.workspace = true
 glob.workspace = true
@@ -34,7 +34,7 @@ bitvec.workspace = true
 futures.workspace = true
 tokio.workspace = true
 moka.workspace = true
-simvec = { version = "0.1.0", path = "../simvec", optional = true }
+simvec = { workspace = true, optional = true }
 
 [features]
 # Optional to keep the minimal embedded closure free of the migration crate

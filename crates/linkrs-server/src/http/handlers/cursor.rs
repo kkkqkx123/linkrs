@@ -15,6 +15,11 @@ use crate::storage::{
 };
 use crate::value::to_json as value_to_json;
 
+/// Synthetic statement name for cursor page fetches: they execute storage work
+/// but have no query text, and one stable name keeps them readable in the slow
+/// query log and pattern table.
+const CURSOR_FETCH_QUERY: &str = "(cursor fetch)";
+
 /// Map cursor failures to HTTP status: client mistakes (bad session,
 /// unknown cursor, unsupported statement) are 400, engine failures 500.
 fn cursor_error(message: String) -> HttpError {
@@ -102,21 +107,17 @@ pub async fn fetch_cursor<
         .await
         .map_err(|message| {
             let elapsed_us = start.elapsed().as_micros() as u64;
-            let mut profile =
-                linkrs_metrics::QueryProfile::new(request.session_id, "(cursor fetch)".to_string());
-            profile.trace_id = trace_id.clone();
-            profile.total_duration_us = elapsed_us;
-            profile.stages.execute_us = elapsed_us;
-            let mut metrics = linkrs_metrics::QueryMetrics::new();
-            metrics.execute_time_us = elapsed_us;
-            metrics.total_time_us = elapsed_us;
-            stats_manager.record_query_metrics(&metrics);
-            let error_info = linkrs_metrics::ErrorInfo::new(
-                linkrs_metrics::ErrorType::ExecutionError,
-                linkrs_metrics::QueryPhase::Execute,
-                message.clone(),
+            crate::observability::query_record::record_query_outcome(
+                &stats_manager,
+                crate::observability::query_record::QueryOutcome {
+                    session_id: request.session_id,
+                    query_text: CURSOR_FETCH_QUERY,
+                    trace_id: &trace_id,
+                    elapsed_us,
+                    rows: 0,
+                    error: Some(message.as_str()),
+                },
             );
-            stats_manager.record_failed_query(profile, error_info);
             cursor_error(message)
         })?;
     let rows = page
@@ -132,18 +133,17 @@ pub async fn fetch_cursor<
         .collect::<Vec<_>>();
     let returned = rows.len();
     let elapsed_us = start.elapsed().as_micros() as u64;
-    let mut profile =
-        linkrs_metrics::QueryProfile::new(request.session_id, "(cursor fetch)".to_string());
-    profile.trace_id = trace_id.clone();
-    profile.total_duration_us = elapsed_us;
-    profile.stages.execute_us = elapsed_us;
-    profile.result_count = returned;
-    let mut metrics = linkrs_metrics::QueryMetrics::new();
-    metrics.execute_time_us = elapsed_us;
-    metrics.total_time_us = elapsed_us;
-    metrics.result_row_count = returned;
-    stats_manager.record_query_metrics(&metrics);
-    stats_manager.record_query_profile(profile);
+    crate::observability::query_record::record_query_outcome(
+        &stats_manager,
+        crate::observability::query_record::QueryOutcome {
+            session_id: request.session_id,
+            query_text: CURSOR_FETCH_QUERY,
+            trace_id: &trace_id,
+            elapsed_us,
+            rows: returned,
+            error: None,
+        },
+    );
     Ok(JsonResponse(FetchCursorResponse {
         columns: page.columns,
         rows,

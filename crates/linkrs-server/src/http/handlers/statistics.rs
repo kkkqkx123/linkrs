@@ -10,12 +10,14 @@
 //! - [`overview`]: aggregated monitoring overview.
 //! - [`freeze`]: background freeze statistics and triggers.
 //! - [`migration`]: migration counters.
+//! - [`reset`]: admin reset of cumulative statistics.
 
 pub mod database;
 pub mod freeze;
 pub mod migration;
 pub mod overview;
 pub mod query;
+pub mod reset;
 pub mod stream;
 pub mod system;
 
@@ -24,5 +26,6 @@ pub use freeze::{freeze_stats, trigger_freeze};
 pub use migration::migration;
 pub use overview::overview;
 pub use query::{queries, query_profile_detail, search, session, QueryStatsParams};
+pub use reset::reset;
 pub use stream::{statistics_stream, StatisticsStreamQuery};
 pub use system::system;

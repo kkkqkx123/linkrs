@@ -24,7 +24,7 @@ log.workspace = true
 tokio.workspace = true
 parking_lot.workspace = true
 vector-client = { version = "0.1.0", path = "../vector-client", optional = true }
-simvec = { version = "0.1.0", path = "../simvec", optional = true }
+simvec = { workspace = true, optional = true }
 
 [features]
 vector = [

@@ -14,6 +14,13 @@ const QUERY_PHASE_COUNT: usize = 5;
 /// Maximum number of recent errors to keep
 const MAX_RECENT_ERRORS: usize = 100;
 
+/// Log lines a single one-second window may emit before the limiter trips.
+///
+/// A failing backend produces one error per query; at a few thousand queries
+/// per second that is a log flood that hides the first, most informative
+/// lines. Ten lines per second keeps the signal and drops the replication.
+const LOG_LINES_PER_SECOND: u64 = 10;
+
 /// Convert ErrorType to an array index.
 pub fn error_type_to_index(error_type: ErrorType) -> usize {
     match error_type {
@@ -196,6 +203,13 @@ pub struct ErrorStatsManager {
     error_counts: [AtomicU64; ERROR_TYPE_COUNT],
     error_by_phase: [AtomicU64; QUERY_PHASE_COUNT],
     recent_errors: Mutex<VecDeque<RecentError>>,
+    /// Start of the current one-second log window (unix seconds).
+    log_window: AtomicU64,
+    /// Lines already emitted in that window.
+    log_emitted: AtomicU64,
+    /// Lines dropped by the limiter since start; surfaced as a metric so a
+    /// silent log is never mistaken for a healthy one.
+    log_suppressed: AtomicU64,
 }
 
 impl ErrorStatsManager {
@@ -204,7 +218,39 @@ impl ErrorStatsManager {
             error_counts: std::array::from_fn(|_| AtomicU64::new(0)),
             error_by_phase: std::array::from_fn(|_| AtomicU64::new(0)),
             recent_errors: Mutex::new(VecDeque::with_capacity(MAX_RECENT_ERRORS)),
+            log_window: AtomicU64::new(0),
+            log_emitted: AtomicU64::new(0),
+            log_suppressed: AtomicU64::new(0),
         }
+    }
+
+    /// Whether this error may be logged verbatim.
+    ///
+    /// Counting always happens; only the log line is rate limited. The first
+    /// line of each second always passes, so the shape of a failure is still
+    /// visible in the log stream.
+    fn allow_log_line(&self) -> bool {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let window = self.log_window.load(Ordering::Relaxed);
+        if window != now {
+            // Reset on window change; a racing reset can only lose a line.
+            self.log_window.store(now, Ordering::Relaxed);
+            self.log_emitted.store(0, Ordering::Relaxed);
+        }
+        if self.log_emitted.fetch_add(1, Ordering::Relaxed) < LOG_LINES_PER_SECOND {
+            true
+        } else {
+            self.log_suppressed.fetch_add(1, Ordering::Relaxed);
+            false
+        }
+    }
+
+    /// Log lines dropped by the limiter.
+    pub fn suppressed_log_lines(&self) -> u64 {
+        self.log_suppressed.load(Ordering::Relaxed)
     }
 
     pub fn record_error(&self, error_type: ErrorType, phase: QueryPhase) {
@@ -214,7 +260,9 @@ impl ErrorStatsManager {
         let phase_index = query_phase_to_index(phase);
         self.error_by_phase[phase_index].fetch_add(1, Ordering::Relaxed);
 
-        log::warn!("Query error: type={}, phase={}", error_type, phase);
+        if self.allow_log_line() {
+            log::warn!("Query error: type={}, phase={}", error_type, phase);
+        }
     }
 
     pub fn record_error_with_context(&self, error_info: &ErrorInfo, query_text: Option<String>) {
@@ -228,6 +276,18 @@ impl ErrorStatsManager {
         while recent.len() > MAX_RECENT_ERRORS {
             recent.pop_front();
         }
+    }
+
+    /// Restore one counter from a persisted snapshot.
+    pub fn set_error_count(&self, error_type: ErrorType, value: u64) {
+        let index = error_type_to_index(error_type);
+        self.error_counts[index].store(value, Ordering::Relaxed);
+    }
+
+    /// Restore one per-phase counter from a persisted snapshot.
+    pub fn set_error_count_by_phase(&self, phase: QueryPhase, value: u64) {
+        let index = query_phase_to_index(phase);
+        self.error_by_phase[index].store(value, Ordering::Relaxed);
     }
 
     pub fn get_error_count(&self, error_type: ErrorType) -> u64 {

@@ -17,6 +17,41 @@ use parking_lot::RwLock;
 use std::sync::Arc;
 use std::time::Instant;
 
+
+/// Keeps the active-query gauges (global and per space) in step with execution.
+///
+/// Owns the counter for the whole statement, so cancellation, early return and
+/// panics all release it exactly once. Nothing outside this guard may decrement
+/// the same counter.
+struct ActiveQueryGuard {
+    stats_manager: Arc<StatsManager>,
+    space_key: Option<String>,
+}
+
+impl ActiveQueryGuard {
+    fn new(stats_manager: Arc<StatsManager>, space_name: Option<&str>) -> Self {
+        let space_key = space_name.map(StatsManager::space_key_for_name);
+        stats_manager.add_value(MetricType::NumActiveQueries);
+        if let Some(key) = space_key.as_deref() {
+            stats_manager.add_space_metric(key, MetricType::NumActiveQueries);
+        }
+        Self {
+            stats_manager,
+            space_key,
+        }
+    }
+}
+
+impl Drop for ActiveQueryGuard {
+    fn drop(&mut self) {
+        self.stats_manager.dec_value(MetricType::NumActiveQueries);
+        if let Some(key) = self.space_key.as_deref() {
+            self.stats_manager
+                .dec_space_metric(key, MetricType::NumActiveQueries);
+        }
+    }
+}
+
 impl<S: QueryStorage + 'static> QueryPipelineManager<S> {
     pub fn execute_query(&mut self, query_text: &str) -> DBResult<ExecutionResult> {
         self.execute_query_with_space(query_text, None)
@@ -103,19 +138,10 @@ impl<S: QueryStorage + 'static> QueryPipelineManager<S> {
         space_info: Option<SpaceInfo>,
         transaction_id: Option<TransactionId>,
     ) -> DBResult<(ExecutionResult, QueryProfile)> {
-        self.stats_manager.add_value(MetricType::NumActiveQueries);
-
-        struct ActiveQueryGuard {
-            stats_manager: Arc<StatsManager>,
-        }
-        impl Drop for ActiveQueryGuard {
-            fn drop(&mut self) {
-                self.stats_manager.dec_value(MetricType::NumActiveQueries);
-            }
-        }
-        let _guard = ActiveQueryGuard {
-            stats_manager: self.stats_manager.clone(),
-        };
+        let _guard = ActiveQueryGuard::new(
+            self.stats_manager.clone(),
+            rctx.space_name.as_deref(),
+        );
 
         let total_start = Instant::now();
         let mut metrics = QueryMetrics::new();
@@ -205,21 +231,10 @@ impl<S: QueryStorage + 'static> QueryPipelineManager<S> {
         session_id: i64,
         space_info: Option<SpaceInfo>,
     ) -> DBResult<(ExecutionResult, QueryMetrics, QueryProfile)> {
-        // Active-query guard only. The completed-query count is recorded
-        // once in record_query_metrics so hot probes do not double count.
-        self.stats_manager.add_value(MetricType::NumActiveQueries);
-
-        struct ActiveQueryGuard {
-            stats_manager: Arc<StatsManager>,
-        }
-        impl Drop for ActiveQueryGuard {
-            fn drop(&mut self) {
-                self.stats_manager.dec_value(MetricType::NumActiveQueries);
-            }
-        }
-        let _guard = ActiveQueryGuard {
-            stats_manager: self.stats_manager.clone(),
-        };
+        // Active-query guard only. The completed-query count is recorded once
+        // in record_query_metrics so hot probes do not double count. The
+        // auto-commit entry has no request context, hence no space dimension.
+        let _guard = ActiveQueryGuard::new(self.stats_manager.clone(), None);
 
         let total_start = Instant::now();
         let mut metrics = QueryMetrics::new();

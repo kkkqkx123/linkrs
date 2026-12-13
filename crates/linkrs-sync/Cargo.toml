@@ -39,9 +39,9 @@ dashmap.workspace = true
 parking_lot.workspace = true
 chrono.workspace = true
 uuid.workspace = true
-rand.workspace = true
+rand = "0.8.5"
 vector-client = { version = "0.1.0", path = "../vector-client", features = ["qdrant-grpc", "qdrant-http"], optional = true }
-simvec = { version = "0.1.0", path = "../simvec", optional = true }
+simvec = { workspace = true, optional = true }
 tokio.workspace = true
 futures.workspace = true
 async-trait.workspace = true

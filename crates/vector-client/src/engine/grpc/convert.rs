@@ -201,8 +201,12 @@ pub fn collection_config_to_create(
             ef_construct: Some(hnsw.ef_construct as u64),
             full_scan_threshold: hnsw.full_scan_threshold.map(|v| v as u64),
             max_indexing_threads: hnsw.max_indexing_threads.map(|v| v as u64),
-            on_disk: hnsw.on_disk,
-            payload_m: hnsw.payload_m.map(|v| v as u64),
+            // The engine config has no per-index placement switch any more
+            // (the storage layer owns placement), so there is nothing to send.
+            // Leaving the diff unset keeps the server default instead of
+            // asserting a value the caller never chose.
+            on_disk: None,
+            payload_m: None,
         }),
         _ => None,
     };
@@ -211,22 +215,16 @@ pub fn collection_config_to_create(
         .quantization_config
         .as_ref()
         .map(|qc| match &qc.quant_type {
-            QuantizationType::Scalar {
-                quantile,
-                always_ram,
-            } => proto::QuantizationConfig {
+            QuantizationType::Scalar { quantile, .. } => proto::QuantizationConfig {
                 quantization: Some(proto::quantization_config::Quantization::Scalar(
                     proto::ScalarQuantization {
                         r#type: proto::QuantizationType::Int8 as i32,
                         quantile: *quantile,
-                        always_ram: *always_ram,
+                        always_ram: qc.memory_placement().and_then(memory_to_always_ram),
                     },
                 )),
             },
-            QuantizationType::Product {
-                compression,
-                always_ram,
-            } => {
+            QuantizationType::Product { compression, .. } => {
                 let ratio = match compression {
                     CompressionRatio::X4 => proto::CompressionRatio::X4,
                     CompressionRatio::X8 => proto::CompressionRatio::X8,
@@ -238,15 +236,15 @@ pub fn collection_config_to_create(
                     quantization: Some(proto::quantization_config::Quantization::Product(
                         proto::ProductQuantization {
                             compression: ratio as i32,
-                            always_ram: *always_ram,
+                            always_ram: qc.memory_placement().and_then(memory_to_always_ram),
                         },
                     )),
                 }
             }
-            QuantizationType::Binary { always_ram } => proto::QuantizationConfig {
+            QuantizationType::Binary { .. } => proto::QuantizationConfig {
                 quantization: Some(proto::quantization_config::Quantization::Binary(
                     proto::BinaryQuantization {
-                        always_ram: *always_ram,
+                        always_ram: qc.memory_placement().and_then(memory_to_always_ram),
                     },
                 )),
             },
@@ -269,7 +267,7 @@ pub fn collection_config_to_create(
                 // Nested per-vector params mirror the collection-level values.
                 hnsw_config: hnsw_config.clone(),
                 quantization_config: quantization_config.clone(),
-                on_disk: cfg.vectors_on_disk,
+                on_disk: None,
                 datatype: None,
                 multivector_config: None,
             })),
@@ -285,54 +283,25 @@ pub fn collection_config_to_create(
         )]),
     });
 
-    // Storage-engine hints travel as their own diff messages; an absent
-    // sub-block leaves the server default untouched.
-    let (wal_config, optimizers_config, strict_mode_config) = match cfg.storage_hints.as_ref() {
-        None => (None, None, None),
-        Some(hints) => (
-            hints.wal.as_ref().map(|wal| proto::WalConfigDiff {
-                wal_capacity_mb: wal.wal_capacity_mb,
-                wal_segments_ahead: wal.wal_segments_ahead,
-            }),
-            hints
-                .optimizers
-                .as_ref()
-                .map(|optimizers| proto::OptimizersConfigDiff {
-                    deleted_threshold: optimizers.deleted_threshold,
-                    vacuum_min_vector_number: optimizers.vacuum_min_vector_number,
-                    default_segment_number: optimizers.default_segment_number,
-                    max_segment_size: optimizers.max_segment_size,
-                    memmap_threshold: optimizers.memmap_threshold,
-                    indexing_threshold: optimizers.indexing_threshold,
-                    flush_interval_sec: optimizers.flush_interval_sec,
-                    max_optimization_threads: optimizers.max_optimization_threads,
-                }),
-            hints
-                .strict_mode_enabled
-                .map(|enabled| proto::StrictModeConfig {
-                    enabled: Some(enabled),
-                    max_query_limit: None,
-                    max_timeout: None,
-                    unindexed_filtering_retrieve: None,
-                    unindexed_filtering_update: None,
-                    search_max_hnsw_ef: None,
-                    search_allow_exact: None,
-                    search_max_oversampling: None,
-                }),
-        ),
-    };
+    // Storage-engine hints (WAL sizing, optimizer thresholds, strict mode) are
+    // Qdrant server tuning. The shared config model no longer carries them, so
+    // every diff stays unset and the server keeps its own defaults rather than
+    // receiving values nobody configured.
+    let (wal_config, optimizers_config, strict_mode_config) = (None, None, None);
 
     Ok(proto::CreateCollection {
         collection_name: name.to_string(),
         hnsw_config,
         wal_config,
         optimizers_config,
-        shard_number: cfg.shard_number.map(|v| v as u32),
-        on_disk_payload: cfg.on_disk_payload,
+        // Cluster shape is decided by the remote service; the shared config
+        // model has no field for it, so no value is asserted here.
+        shard_number: None,
+        on_disk_payload: None,
         timeout: None,
         vectors_config: Some(vectors_config),
-        replication_factor: cfg.replication_factor.map(|v| v as u32),
-        write_consistency_factor: cfg.write_consistency_factor.map(|v| v as u32),
+        replication_factor: None,
+        write_consistency_factor: None,
         init_from_collection: None,
         quantization_config,
         sharding_method: None,
@@ -556,8 +525,6 @@ fn hnsw_config_from_proto(diff: Option<&proto::HnswConfigDiff>) -> Option<HnswCo
         ef_construct: hnsw.ef_construct.unwrap_or_default() as usize,
         full_scan_threshold: hnsw.full_scan_threshold.map(|v| v as usize),
         max_indexing_threads: hnsw.max_indexing_threads.map(|v| v as usize),
-        on_disk: hnsw.on_disk,
-        payload_m: hnsw.payload_m.map(|v| v as usize),
         ..HnswConfig::default()
     })
 }
@@ -569,7 +536,7 @@ fn quantization_config_from_proto(
     let quant_type = match quantization {
         proto::quantization_config::Quantization::Scalar(scalar) => QuantizationType::Scalar {
             quantile: scalar.quantile,
-            always_ram: scalar.always_ram,
+            memory: always_ram_to_memory(scalar.always_ram),
         },
         proto::quantization_config::Quantization::Product(product) => {
             let compression = match product.compression() {
@@ -581,11 +548,11 @@ fn quantization_config_from_proto(
             };
             QuantizationType::Product {
                 compression,
-                always_ram: product.always_ram,
+                memory: always_ram_to_memory(product.always_ram),
             }
         }
         proto::quantization_config::Quantization::Binary(binary) => QuantizationType::Binary {
-            always_ram: binary.always_ram,
+            memory: always_ram_to_memory(binary.always_ram),
         },
     };
     Some(QuantizationConfig { quant_type })
@@ -613,47 +580,11 @@ pub fn collection_info_from_proto(
         .unwrap_or((1536, DistanceMetric::Cosine));
 
     let proto_config = info.config.as_ref();
-    let params = proto_config.and_then(|c| c.params.as_ref());
     // Qdrant indexes with HNSW; reflect that instead of reporting "unknown".
     let index = match hnsw_config_from_proto(proto_config.and_then(|c| c.hnsw_config.as_ref())) {
         Some(hnsw) => IndexConfig::Hnsw(hnsw),
         None => IndexConfig::Hnsw(HnswConfig::default()),
     };
-    // Vector-level `on_disk` lives inside the vectors config, not the
-    // collection params block.
-    let vectors_on_disk = params
-        .and_then(|p| p.vectors_config.as_ref())
-        .and_then(|vectors| match vectors.config.as_ref() {
-            Some(proto::vectors_config::Config::Params(vector_params)) => vector_params.on_disk,
-            _ => None,
-        });
-    let optimizers = proto_config
-        .and_then(|c| c.optimizer_config.as_ref())
-        .map(|o| OptimizersHints {
-            deleted_threshold: o.deleted_threshold,
-            vacuum_min_vector_number: o.vacuum_min_vector_number,
-            default_segment_number: o.default_segment_number,
-            max_segment_size: o.max_segment_size,
-            memmap_threshold: o.memmap_threshold,
-            indexing_threshold: o.indexing_threshold,
-            flush_interval_sec: o.flush_interval_sec,
-            max_optimization_threads: o.max_optimization_threads,
-        });
-    let wal = proto_config
-        .and_then(|c| c.wal_config.as_ref())
-        .map(|w| WalHints {
-            wal_capacity_mb: w.wal_capacity_mb,
-            wal_segments_ahead: w.wal_segments_ahead,
-        });
-    let strict_mode_enabled = proto_config
-        .and_then(|c| c.strict_mode_config.as_ref())
-        .and_then(|s| s.enabled);
-    let storage_hints = (optimizers.is_some() || wal.is_some() || strict_mode_enabled.is_some())
-        .then(|| StorageHints {
-            optimizers,
-            wal,
-            strict_mode_enabled,
-        });
     let config = CollectionConfig {
         vector_size,
         distance,
@@ -667,18 +598,11 @@ pub fn collection_info_from_proto(
         quantization_config: quantization_config_from_proto(
             proto_config.and_then(|c| c.quantization_config.as_ref()),
         ),
-        replication_factor: params.and_then(|p| p.replication_factor.map(|v| v as usize)),
-        write_consistency_factor: params
-            .and_then(|p| p.write_consistency_factor.map(|v| v as usize)),
-        on_disk_payload: params.map(|p| p.on_disk_payload),
-        shard_number: params.map(|p| p.shard_number as usize),
         // Qdrant has no live-point admission cap concept; None = no cap.
         // Qdrant reports no byte quotas either.
         max_points: None,
         soft_bytes: None,
         max_bytes: None,
-        vectors_on_disk,
-        storage_hints,
     };
 
     Ok(CollectionInfo {
@@ -707,6 +631,7 @@ pub fn payload_schema_type_to_field_type(schema: PayloadSchemaType) -> proto::Fi
         PayloadSchemaType::Bool => proto::FieldType::Bool,
         PayloadSchemaType::Geo => proto::FieldType::Geo,
         PayloadSchemaType::Datetime => proto::FieldType::Datetime,
+        PayloadSchemaType::Uuid => proto::FieldType::Uuid,
     }
 }
 
@@ -721,6 +646,31 @@ pub fn payload_schema_type_from_proto(data_type: i32) -> PayloadSchemaType {
         proto::PayloadSchemaType::Bool => PayloadSchemaType::Bool,
         proto::PayloadSchemaType::Geo => PayloadSchemaType::Geo,
         proto::PayloadSchemaType::Datetime => PayloadSchemaType::Datetime,
+        proto::PayloadSchemaType::Uuid => PayloadSchemaType::Uuid,
         _ => PayloadSchemaType::Keyword,
     }
+}
+
+/// Qdrant's `always_ram` flag next to the engine's three-state placement.
+///
+/// The two agree on the two states a boolean can express; `Cold` (never
+/// resident) has no Qdrant equivalent, so it is sent as "unset" and the server
+/// applies its own default rather than being told something wrong.
+fn memory_to_always_ram(memory: simvec::Memory) -> Option<bool> {
+    match memory {
+        simvec::Memory::Pinned => Some(true),
+        simvec::Memory::Cached => Some(false),
+        simvec::Memory::Cold => None,
+    }
+}
+
+/// Inverse of [`memory_to_always_ram`].
+fn always_ram_to_memory(always_ram: Option<bool>) -> Option<simvec::Memory> {
+    always_ram.map(|always_ram| {
+        if always_ram {
+            simvec::Memory::Pinned
+        } else {
+            simvec::Memory::Cached
+        }
+    })
 }

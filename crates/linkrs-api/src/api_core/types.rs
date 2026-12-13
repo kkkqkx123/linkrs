@@ -282,6 +282,12 @@ pub struct ExecutionMetadata {
     pub plan_cache_hit: bool,
     pub compiled_plan_memo_hit: bool,
     pub dml_plan_memo_hit: bool,
+    /// Trace id of the recorded portrait.
+    ///
+    /// Transport layers echo this back so the id in a response always resolves
+    /// through `/v1/statistics/queries/{trace_id}`; it is the same id the
+    /// metrics ring stored, never a second identifier minted per transport.
+    pub trace_id: Option<String>,
 }
 
 /// Transaction handler

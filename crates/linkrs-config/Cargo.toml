@@ -15,7 +15,7 @@ toml.workspace = true
 thiserror.workspace = true
 log.workspace = true
 dirs.workspace = true
-rand.workspace = true
+rand = "0.8.5"
 llm-embedding = { version = "0.1.0", package = "llm-suite-embedding", path = "../llm-suite/crates/llm-suite-embedding", optional = true }
 llm-rerank = { version = "0.1.0", package = "llm-suite-rerank", path = "../llm-suite/crates/llm-suite-rerank", optional = true }
 flexi_logger.workspace = true

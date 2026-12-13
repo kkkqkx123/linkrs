@@ -1,111 +1,301 @@
-//! Latency histogram with percentile calculations
+//! Latency histogram with fixed log-linear buckets.
 //!
-//! Provides P50, P95, P99 percentile calculations for query latency analysis.
+//! Recording is a single relaxed increment per sample: no sampling ring, no
+//! sorting, no write lock. Percentiles are interpolated from the bucket
+//! counters on read, which keeps the hot path flat and lets the Prometheus
+//! export expose real `le` buckets (aggregatable with `histogram_quantile`).
+//!
+//! Buckets are geometric: bucket `i` spans `[10^(i/k), 10^((i+1)/k))`
+//! microseconds, where `k` is the configured buckets-per-decade. The covered
+//! range is 1µs .. 1s; anything slower lands in the `+Inf` bucket.
 
-use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
-/// Latency histogram for calculating percentiles
-///
-/// Stores latency samples in microseconds and provides percentile calculations.
-/// Used for analyzing query latency distribution including tail latencies.
-#[derive(Debug, Clone)]
+/// Covered decades: 1µs to 1s.
+const DECADES: usize = 6;
+/// Highest supported buckets-per-decade.
+const MAX_BUCKETS_PER_DECADE: usize = 32;
+/// Default buckets-per-decade (~7% worst-case percentile error with linear
+/// interpolation inside a bucket).
+const DEFAULT_BUCKETS_PER_DECADE: usize = 16;
+/// Smallest representable latency in microseconds.
+const MIN_US: u64 = 1;
+/// Upper bound of the bucketed range in microseconds.
+const MAX_US: u64 = 1_000_000;
+/// Number of counter slots: every bucket plus the `+Inf` overflow bucket.
+const SLOTS: usize = DECADES * MAX_BUCKETS_PER_DECADE + 1;
+
+/// Latency histogram for percentile estimation.
+#[derive(Debug)]
 pub struct LatencyHistogram {
-    latencies: VecDeque<u64>, // in microseconds
-    max_samples: usize,
+    counts: Box<[AtomicU64]>,
+    sum_us: AtomicU64,
+    samples: AtomicU64,
+    min_us: AtomicU64,
+    max_us: AtomicU64,
+    buckets_per_decade: AtomicUsize,
+}
+
+impl Clone for LatencyHistogram {
+    fn clone(&self) -> Self {
+        let histogram = Self::with_buckets_per_decade(self.buckets_per_decade());
+        for index in 0..self.active_slots() {
+            histogram.counts[index].store(self.counts[index].load(Ordering::Relaxed), Ordering::Relaxed);
+        }
+        histogram
+            .sum_us
+            .store(self.sum_us.load(Ordering::Relaxed), Ordering::Relaxed);
+        histogram
+            .samples
+            .store(self.samples.load(Ordering::Relaxed), Ordering::Relaxed);
+        histogram
+            .min_us
+            .store(self.min_us.load(Ordering::Relaxed), Ordering::Relaxed);
+        histogram
+            .max_us
+            .store(self.max_us.load(Ordering::Relaxed), Ordering::Relaxed);
+        histogram
+    }
 }
 
 impl LatencyHistogram {
-    /// Create a new latency histogram with specified max samples
-    pub fn new(max_samples: usize) -> Self {
+    /// Create a histogram with the default resolution.
+    pub fn new() -> Self {
+        Self::with_buckets_per_decade(DEFAULT_BUCKETS_PER_DECADE)
+    }
+
+    /// Create a histogram with an explicit buckets-per-decade resolution.
+    pub fn with_buckets_per_decade(buckets_per_decade: usize) -> Self {
+        let counts: Vec<AtomicU64> = (0..SLOTS).map(|_| AtomicU64::new(0)).collect();
         Self {
-            latencies: VecDeque::with_capacity(max_samples),
-            max_samples,
+            counts: counts.into_boxed_slice(),
+            sum_us: AtomicU64::new(0),
+            samples: AtomicU64::new(0),
+            min_us: AtomicU64::new(u64::MAX),
+            max_us: AtomicU64::new(0),
+            buckets_per_decade: AtomicUsize::new(Self::clamp_buckets(buckets_per_decade)),
         }
     }
 
-    /// Record a latency sample from Duration
-    pub fn record(&mut self, duration: Duration) {
-        let micros = duration.as_micros() as u64;
-        self.record_micros(micros);
+    fn clamp_buckets(buckets_per_decade: usize) -> usize {
+        buckets_per_decade.clamp(4, MAX_BUCKETS_PER_DECADE)
     }
 
-    /// Record a latency sample in microseconds
-    pub fn record_micros(&mut self, micros: u64) {
-        if self.latencies.len() >= self.max_samples {
-            self.latencies.pop_front();
+    /// Buckets per decade currently in use.
+    pub fn buckets_per_decade(&self) -> usize {
+        self.buckets_per_decade.load(Ordering::Relaxed)
+    }
+
+    /// Change the resolution. Existing samples are discarded because bucket
+    /// boundaries move; the counter slots stay allocated.
+    pub fn set_buckets_per_decade(&self, buckets_per_decade: usize) {
+        let buckets = Self::clamp_buckets(buckets_per_decade);
+        if buckets == self.buckets_per_decade() {
+            return;
         }
-        self.latencies.push_back(micros);
+        self.buckets_per_decade.store(buckets, Ordering::Relaxed);
+        self.clear();
     }
 
-    /// Calculate P50 (median) in microseconds
+    /// Number of bucket slots in use at the current resolution.
+    fn active_slots(&self) -> usize {
+        self.buckets_per_decade() * DECADES + 1
+    }
+
+    /// Record a latency sample from a `Duration`.
+    pub fn record(&self, duration: Duration) {
+        self.record_micros(duration.as_micros() as u64);
+    }
+
+    /// Record a latency sample in microseconds.
+    pub fn record_micros(&self, micros: u64) {
+        let index = self.bucket_index(micros);
+        self.counts[index].fetch_add(1, Ordering::Relaxed);
+        self.sum_us.fetch_add(micros, Ordering::Relaxed);
+        self.samples.fetch_add(1, Ordering::Relaxed);
+        self.min_us.fetch_min(micros, Ordering::Relaxed);
+        self.max_us.fetch_max(micros, Ordering::Relaxed);
+    }
+
+    fn bucket_index(&self, micros: u64) -> usize {
+        if micros < MIN_US {
+            return 0;
+        }
+        if micros >= MAX_US {
+            return self.active_slots() - 1;
+        }
+        let per_decade = self.buckets_per_decade() as f64;
+        let position = per_decade * (micros as f64).log10();
+        let index = position as usize;
+        index.min(self.active_slots() - 2)
+    }
+
+    /// Upper bound (`le`) of bucket `index`, in microseconds.
+    fn bucket_upper_us(&self, index: usize) -> f64 {
+        let per_decade = self.buckets_per_decade() as f64;
+        10f64.powf((index + 1) as f64 / per_decade)
+    }
+
+    fn bucket_lower_us(&self, index: usize) -> f64 {
+        if index == 0 {
+            return 0.0;
+        }
+        let per_decade = self.buckets_per_decade() as f64;
+        10f64.powf(index as f64 / per_decade)
+    }
+
+    /// Calculate arbitrary percentile (0.0 - 100.0) in microseconds.
+    pub fn percentile(&self, percentile: f64) -> u64 {
+        let total = self.samples.load(Ordering::Relaxed);
+        if total == 0 {
+            return 0;
+        }
+        let clamped = percentile.clamp(0.0, 100.0);
+        let target = (clamped / 100.0 * total as f64).ceil().max(1.0) as u64;
+        let overflow = self.active_slots() - 1;
+        let mut cumulative = 0u64;
+        for index in 0..self.active_slots() {
+            let bucket = self.counts[index].load(Ordering::Relaxed);
+            if bucket == 0 {
+                continue;
+            }
+            if cumulative + bucket >= target {
+                if index == overflow {
+                    return self.max_us.load(Ordering::Relaxed);
+                }
+                let lower = self.bucket_lower_us(index);
+                let upper = self.bucket_upper_us(index);
+                let before = cumulative as f64;
+                let fraction = (target as f64 - before) / bucket as f64;
+                let value = lower + (upper - lower) * fraction;
+                return value.max(0.0) as u64;
+            }
+            cumulative += bucket;
+        }
+        self.max_us.load(Ordering::Relaxed)
+    }
+
+    /// Calculate P50 (median) in microseconds.
     pub fn p50(&self) -> u64 {
         self.percentile(50.0)
     }
 
-    /// Calculate P95 in microseconds
+    /// Calculate P95 in microseconds.
     pub fn p95(&self) -> u64 {
         self.percentile(95.0)
     }
 
-    /// Calculate P99 in microseconds
+    /// Calculate P99 in microseconds.
     pub fn p99(&self) -> u64 {
         self.percentile(99.0)
     }
 
-    /// Calculate arbitrary percentile
-    ///
-    /// # Arguments
-    /// * `p` - Percentile value (0.0 - 100.0)
-    pub fn percentile(&self, p: f64) -> u64 {
-        if self.latencies.is_empty() {
-            return 0;
-        }
-
-        let mut sorted: Vec<u64> = self.latencies.iter().copied().collect();
-        sorted.sort_unstable();
-
-        let index = ((p / 100.0) * (sorted.len() - 1) as f64).round() as usize;
-        sorted[index.min(sorted.len() - 1)]
-    }
-
-    /// Calculate average latency in microseconds
+    /// Average latency in microseconds.
     pub fn avg(&self) -> u64 {
-        if self.latencies.is_empty() {
-            return 0;
+        let samples = self.samples.load(Ordering::Relaxed);
+        if samples == 0 {
+            0
+        } else {
+            self.sum_us.load(Ordering::Relaxed) / samples
         }
-        self.latencies.iter().sum::<u64>() / self.latencies.len() as u64
     }
 
-    /// Get minimum latency in microseconds
+    /// Total recorded latency in microseconds.
+    pub fn sum_us(&self) -> u64 {
+        self.sum_us.load(Ordering::Relaxed)
+    }
+
+    /// Minimum observed latency in microseconds.
     pub fn min(&self) -> u64 {
-        self.latencies.iter().copied().min().unwrap_or(0)
-    }
-
-    /// Get maximum latency in microseconds
-    pub fn max(&self) -> u64 {
-        self.latencies.iter().copied().max().unwrap_or(0)
-    }
-
-    /// Get total sample count
-    pub fn count(&self) -> usize {
-        self.latencies.len()
-    }
-
-    pub fn set_max_samples(&mut self, max_samples: usize) {
-        let max_samples = max_samples.max(1);
-        self.max_samples = max_samples;
-        while self.latencies.len() > max_samples {
-            self.latencies.pop_front();
+        let min = self.min_us.load(Ordering::Relaxed);
+        if min == u64::MAX {
+            0
+        } else {
+            min
         }
     }
 
-    /// Clear all samples
-    pub fn clear(&mut self) {
-        self.latencies.clear();
+    /// Maximum observed latency in microseconds.
+    pub fn max(&self) -> u64 {
+        self.max_us.load(Ordering::Relaxed)
     }
 
-    /// Get latency statistics as a formatted string
+    /// Number of recorded samples.
+    pub fn count(&self) -> usize {
+        self.samples.load(Ordering::Relaxed) as usize
+    }
+
+    /// Cumulative bucket edges as `(le_seconds, cumulative_count)`, `+Inf` last.
+    pub fn buckets(&self) -> Vec<(f64, u64)> {
+        let mut out = Vec::with_capacity(self.active_slots());
+        let overflow = self.active_slots() - 1;
+        let mut cumulative = 0u64;
+        for index in 0..self.active_slots() {
+            cumulative += self.counts[index].load(Ordering::Relaxed);
+            if index == overflow {
+                out.push((f64::INFINITY, cumulative));
+            } else {
+                out.push((self.bucket_upper_us(index) / 1_000_000.0, cumulative));
+            }
+        }
+        out
+    }
+
+    /// Clear all samples.
+    pub fn clear(&self) {
+        for slot in self.counts.iter() {
+            slot.store(0, Ordering::Relaxed);
+        }
+        self.sum_us.store(0, Ordering::Relaxed);
+        self.samples.store(0, Ordering::Relaxed);
+        self.min_us.store(u64::MAX, Ordering::Relaxed);
+        self.max_us.store(0, Ordering::Relaxed);
+    }
+
+    /// Raw per-bucket counts for a snapshot.
+    ///
+    /// Only the slots in use at the current resolution are returned, so a
+    /// restored histogram keeps meaning the same bounds.
+    pub fn export_counts(&self) -> Vec<u64> {
+        (0..self.active_slots())
+            .map(|index| self.counts[index].load(Ordering::Relaxed))
+            .collect()
+    }
+
+    /// Restore raw per-bucket counts.
+    ///
+    /// Returns `false` when the snapshot was taken at a different resolution:
+    /// the bucket bounds would not line up, so the caller keeps the empty
+    /// histogram instead of recording samples under wrong bounds.
+    pub fn import_counts(&self, counts: &[u64], sum_us: u64) -> bool {
+        if counts.len() != self.active_slots() {
+            return false;
+        }
+        for (index, value) in counts.iter().enumerate() {
+            self.counts[index].store(*value, Ordering::Relaxed);
+        }
+        let samples: u64 = counts.iter().sum();
+        self.samples.store(samples, Ordering::Relaxed);
+        self.sum_us.store(sum_us, Ordering::Relaxed);
+        // `max_us` is not recoverable from bucket counts either; the last
+        // finite bucket bound is the tightest upper bound the snapshot holds.
+        let bound = self.bucket_upper_us(self.active_slots() - 2) as u64;
+        self.max_us.store(
+            if samples == 0 {
+                0
+            } else {
+                bound.min(sum_us)
+            },
+            Ordering::Relaxed,
+        );
+        // `min_us` is not recoverable from bucket counts; reporting the
+        // first finite bucket bound beats reporting an out-of-range sentinel.
+        self.min_us.store(0, Ordering::Relaxed);
+        true
+    }
+
+    /// Human-readable summary for logs.
     pub fn report(&self) -> String {
         format!(
             "Latency Stats ({} samples): avg={}us, min={}us, max={}us, P50={}us, P95={}us, P99={}us",
@@ -122,7 +312,7 @@ impl LatencyHistogram {
 
 impl Default for LatencyHistogram {
     fn default() -> Self {
-        Self::new(10000) // Default 10k samples
+        Self::new()
     }
 }
 
@@ -131,118 +321,77 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_latency_histogram_basic() {
-        let mut histogram = LatencyHistogram::new(100);
+    fn empty_histogram_reports_zero() {
+        let histogram = LatencyHistogram::new();
+        assert_eq!(histogram.count(), 0);
+        assert_eq!(histogram.avg(), 0);
+        assert_eq!(histogram.min(), 0);
+        assert_eq!(histogram.max(), 0);
+        assert_eq!(histogram.p50(), 0);
+    }
 
-        // Record some latencies
-        histogram.record_micros(100);
-        histogram.record_micros(200);
-        histogram.record_micros(300);
+    #[test]
+    fn percentiles_track_reference_values() {
+        let histogram = LatencyHistogram::new();
+        for micros in 1..=10_000u64 {
+            histogram.record_micros(micros);
+        }
+        let p50 = histogram.p50() as f64;
+        let p95 = histogram.p95() as f64;
+        let p99 = histogram.p99() as f64;
+        assert!((p50 - 5_000.0).abs() < 600.0, "p50={p50}");
+        assert!((p95 - 9_500.0).abs() < 900.0, "p95={p95}");
+        assert!((p99 - 9_900.0).abs() < 900.0, "p99={p99}");
+        assert!(p50 <= p95 && p95 <= p99);
+    }
 
-        assert_eq!(histogram.count(), 3);
+    #[test]
+    fn buckets_are_monotonic_and_end_at_infinity() {
+        let histogram = LatencyHistogram::new();
+        histogram.record_micros(10);
+        histogram.record_micros(100_000);
+        histogram.record_micros(5_000_000);
+        let buckets = histogram.buckets();
+        assert_eq!(buckets.last().map(|(le, _)| *le), Some(f64::INFINITY));
+        assert_eq!(buckets.last().map(|(_, count)| *count), Some(3));
+        let mut previous = 0.0;
+        let mut previous_count = 0;
+        for (le, count) in buckets {
+            assert!(le > previous || le.is_infinite());
+            assert!(count >= previous_count);
+            previous = le;
+            previous_count = count;
+        }
+    }
+
+    #[test]
+    fn sum_and_count_feed_average() {
+        let histogram = LatencyHistogram::new();
+        histogram.record(Duration::from_micros(100));
+        histogram.record(Duration::from_micros(300));
+        assert_eq!(histogram.count(), 2);
+        assert_eq!(histogram.sum_us(), 400);
         assert_eq!(histogram.avg(), 200);
         assert_eq!(histogram.min(), 100);
         assert_eq!(histogram.max(), 300);
     }
 
     #[test]
-    fn test_latency_histogram_percentiles() {
-        let mut histogram = LatencyHistogram::new(100);
-
-        // Record 100 samples from 1 to 100
-        for i in 1..=100 {
-            histogram.record_micros(i);
-        }
-
-        // P50 should be around 50
-        let p50 = histogram.p50();
-        assert!(
-            (49..=51).contains(&p50),
-            "P50 should be around 50, got {}",
-            p50
-        );
-
-        // P95 should be around 95
-        let p95 = histogram.p95();
-        assert!(
-            (94..=96).contains(&p95),
-            "P95 should be around 95, got {}",
-            p95
-        );
-
-        // P99 should be around 99
-        let p99 = histogram.p99();
-        assert!(
-            (98..=100).contains(&p99),
-            "P99 should be around 99, got {}",
-            p99
-        );
-    }
-
-    #[test]
-    fn test_latency_histogram_with_duration() {
-        let mut histogram = LatencyHistogram::new(100);
-
-        histogram.record(Duration::from_micros(100));
-        histogram.record(Duration::from_millis(1)); // 1000 microseconds
-
-        assert_eq!(histogram.count(), 2);
-        assert_eq!(histogram.min(), 100);
-        assert_eq!(histogram.max(), 1000);
-    }
-
-    #[test]
-    fn test_latency_histogram_max_samples() {
-        let mut histogram = LatencyHistogram::new(5);
-
-        // Record more than max samples
-        for i in 1..=10 {
-            histogram.record_micros(i);
-        }
-
-        // Should only keep last 5 samples
-        assert_eq!(histogram.count(), 5);
-        assert_eq!(histogram.min(), 6);
-        assert_eq!(histogram.max(), 10);
-    }
-
-    #[test]
-    fn test_latency_histogram_empty() {
-        let histogram: LatencyHistogram = LatencyHistogram::new(100);
-
-        assert_eq!(histogram.count(), 0);
-        assert_eq!(histogram.avg(), 0);
-        assert_eq!(histogram.p50(), 0);
-        assert_eq!(histogram.p95(), 0);
-        assert_eq!(histogram.p99(), 0);
-    }
-
-    #[test]
-    fn test_latency_histogram_clear() {
-        let mut histogram = LatencyHistogram::new(100);
-
-        histogram.record_micros(100);
-        histogram.record_micros(200);
-
-        assert_eq!(histogram.count(), 2);
-
+    fn clear_resets_every_series() {
+        let histogram = LatencyHistogram::new();
+        histogram.record_micros(500);
         histogram.clear();
-
         assert_eq!(histogram.count(), 0);
-        assert_eq!(histogram.avg(), 0);
+        assert_eq!(histogram.sum_us(), 0);
+        assert!(histogram.buckets().iter().all(|(_, count)| *count == 0));
     }
 
     #[test]
-    fn test_latency_histogram_report() {
-        let mut histogram = LatencyHistogram::new(100);
-
-        histogram.record_micros(100);
-        histogram.record_micros(200);
-        histogram.record_micros(300);
-
-        let report = histogram.report();
-        assert!(report.contains("3 samples"));
-        assert!(report.contains("avg=200us"));
-        assert!(report.contains("P50="));
+    fn resolution_change_resets_samples() {
+        let histogram = LatencyHistogram::with_buckets_per_decade(8);
+        histogram.record_micros(1_000);
+        histogram.set_buckets_per_decade(16);
+        assert_eq!(histogram.buckets_per_decade(), 16);
+        assert_eq!(histogram.count(), 0);
     }
 }

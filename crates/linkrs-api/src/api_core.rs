@@ -39,6 +39,6 @@ pub use vector_api::{VectorApi, VectorSearchResult};
 
 // Re-export the statistical types from the metrics layer.
 pub use linkrs_metrics::{
-    ErrorInfo, ErrorSummary, ErrorType, MetricType, MetricValue, QueryMetrics, QueryPhase,
-    QueryProfile, QueryStatus, StatsManager,
+    ErrorInfo, ErrorSummary, ErrorType, MetricKind, MetricType, MetricUnit, QueryMetrics,
+    QueryPhase, QueryProfile, QueryStatus, StatsManager,
 };

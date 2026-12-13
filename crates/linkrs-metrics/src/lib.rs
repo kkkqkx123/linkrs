@@ -8,9 +8,11 @@
 pub mod aggregated_stats;
 pub mod error_stats;
 pub mod executor_stats;
+pub mod global;
 pub mod latency_histogram;
 pub mod manager;
 pub mod metrics;
+pub mod persistence;
 pub mod profile;
 pub mod slow_query_logger;
 pub mod utils;
@@ -22,13 +24,15 @@ pub use error_stats::{
 };
 pub use latency_histogram::LatencyHistogram;
 pub use manager::{
-    CheckpointSnapshot, CheckpointTriggerReason, ErrorSnapshot, ExecutorSummary, MetricType,
-    MetricValue, OutboxState, QueryLatencySnapshot, QueryPatternSnapshot, RecentErrorView,
-    ResourceSample, SearchIndexBreakdown, StatsManager, StorageSnapshot, TimeseriesBucket,
-    TransactionSnapshot, TxnResourceMetrics,
+    CheckpointSnapshot, CheckpointTriggerReason, ErrorSnapshot, ExecutorSummary, MetricKind,
+    MetricType, MetricUnit, OutboxState, QueryLatencySnapshot, QueryPatternSnapshot,
+    RecentErrorView, ResourceSample, SearchIndexBreakdown, StatsManager, StorageSnapshot,
+    TimeseriesBucket, TransactionSnapshot, TxnResourceMetrics, DEFAULT_INDEX_LIMIT,
+    DEFAULT_SPACE_LIMIT,
 };
 pub use metrics::QueryMetrics;
 pub use profile::{ExecutorStat, QueryProfile, QueryStatus, StageMetrics};
+pub use persistence::{save_on_shutdown, spawn_snapshot_writer, snapshot_path, StatsSnapshot};
 pub use slow_query_logger::{SlowQueryConfig, SlowQueryLogger};
 pub use utils::{
     calculate_average, calculate_cache_hit_rate, duration_to_micros, format_duration,

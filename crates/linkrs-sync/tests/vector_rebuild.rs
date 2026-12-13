@@ -535,7 +535,7 @@ async fn rebuild_failure_before_publish_leaves_live_untouched() {
         .await
         .expect("get")
         .expect("live point must survive");
-    assert_eq!(kept.vector, live_vector);
+    assert_eq!(kept.vector(), live_vector.as_slice());
     let temps = coordinator
         .backend()
         .list_temp_collections()
@@ -617,7 +617,7 @@ async fn field_publish_swaps_collection_and_restore_reverses_it() {
         .await
         .expect("scroll");
     assert_eq!(live_points.len(), 1);
-    assert_eq!(live_points[0].vector, new_vector);
+    assert_eq!(live_points[0].vector(), new_vector.as_slice());
     let backups: Vec<String> = coordinator
         .backend()
         .list_collections()
@@ -660,7 +660,7 @@ async fn field_publish_swaps_collection_and_restore_reverses_it() {
         .await
         .expect("scroll");
     assert_eq!(live_points.len(), 1);
-    assert_eq!(live_points[0].vector, old_vector);
+    assert_eq!(live_points[0].vector(), old_vector.as_slice());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -345,10 +345,6 @@ impl VectorEngineHandle for LocalEngineHandle {
         Ok(HealthStatus::healthy("simvec", env!("CARGO_PKG_VERSION")))
     }
 
-    /// Explicitly reject remote-only layout fields instead of silently
-    /// ignoring them: a local deployment that sets `shard_number` or a
-    /// qdrant storage hint has misunderstood the engine, and a warning at
-    /// creation time is the cheapest place to say so.
     fn default_collection_config(
         &self,
         vector_size: usize,
@@ -360,18 +356,10 @@ impl VectorEngineHandle for LocalEngineHandle {
     }
 
     fn effective_collection_config(&self, config: &CollectionConfig) -> CollectionConfig {
-        if config.shard_number.is_some()
-            || config.replication_factor.is_some()
-            || config.write_consistency_factor.is_some()
-            || config.vectors_on_disk.is_some()
-            || config.storage_hints.is_some()
-        {
-            log::warn!(
-                "local vector engine ignores remote-only collection layout fields \
-                 (shard_number/replication_factor/write_consistency_factor/vectors_on_disk/\
-                 storage_hints); storage layout is governed by [vector.local.storage]"
-            );
-        }
+        // The engine's `CollectionConfig` carries no remote-only layout fields,
+        // so there is nothing to warn about here: a client that sends
+        // `shard_number` or a storage hint is rejected earlier, when the
+        // request is converted, because those fields do not exist to set.
         let engine = &self.engine;
         let mut effective = config.clone();
         match &mut effective.index {

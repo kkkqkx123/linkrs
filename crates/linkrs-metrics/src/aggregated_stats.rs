@@ -215,10 +215,6 @@ pub struct AggregatedQueryStats {
     pub max_duration_us: u64,
     /// Average duration in microseconds
     pub avg_duration_us: f64,
-    /// 95th percentile duration in microseconds (estimated via t-digest)
-    pub p95_duration_us: u64,
-    /// 99th percentile duration in microseconds (estimated via t-digest)
-    pub p99_duration_us: u64,
     /// Total memory used in bytes
     pub total_memory_bytes: u64,
     /// Total rows processed
@@ -254,8 +250,6 @@ impl AggregatedQueryStats {
             min_duration_us: duration_us,
             max_duration_us: duration_us,
             avg_duration_us: duration_us as f64,
-            p95_duration_us: duration_us,
-            p99_duration_us: duration_us,
             total_memory_bytes: memory_bytes,
             total_rows: rows,
             error_count: if is_error { 1 } else { 0 },
@@ -279,12 +273,20 @@ impl AggregatedQueryStats {
         }
         self.last_seen_secs = current_timestamp_secs();
 
-        // Update t-digest
+        // Percentiles are computed on read: keeping the digest update on the
+        // write path and the percentile scan on the read path keeps per-query
+        // cost to one centroid insert.
         self.digest.add(duration_us as f64, 1.0);
+    }
 
-        // Update percentiles from t-digest
-        self.p95_duration_us = self.digest.percentile(95.0) as u64;
-        self.p99_duration_us = self.digest.percentile(99.0) as u64;
+    /// Estimated 95th percentile duration in microseconds.
+    pub fn p95_duration_us(&self) -> u64 {
+        self.digest.percentile(95.0) as u64
+    }
+
+    /// Estimated 99th percentile duration in microseconds.
+    pub fn p99_duration_us(&self) -> u64 {
+        self.digest.percentile(99.0) as u64
     }
 
     /// Get average duration in milliseconds
@@ -294,12 +296,12 @@ impl AggregatedQueryStats {
 
     /// Get p95 duration in milliseconds
     pub fn p95_duration_ms(&self) -> f64 {
-        self.p95_duration_us as f64 / 1000.0
+        self.p95_duration_us() as f64 / 1000.0
     }
 
     /// Get p99 duration in milliseconds
     pub fn p99_duration_ms(&self) -> f64 {
-        self.p99_duration_us as f64 / 1000.0
+        self.p99_duration_us() as f64 / 1000.0
     }
 
     /// Get error rate
@@ -359,11 +361,22 @@ pub struct AggregatedStatsManager {
     /// Total number of slow queries
     total_slow_queries: AtomicU64,
 
-    /// Queries in last second (for adaptive sampling)
+    /// Queries seen in the current wall-clock second, used only to pick the
+    /// adaptive sampling rate. Never exported as a gauge.
     recent_qps: AtomicU64,
 
     /// Last QPS reset timestamp
     last_qps_reset_secs: AtomicU64,
+
+    /// Patterns dropped by cache pressure.
+    evicted_patterns: AtomicU64,
+
+    /// Memoized text to normalized pattern.
+    ///
+    /// Normalization runs three regular expressions plus label extraction; a
+    /// client that repeats a statement would otherwise pay that on every
+    /// execution. The cache is bounded by twice the pattern budget.
+    pattern_cache: DashMap<String, QueryPattern>,
 }
 
 impl AggregatedStatsManager {
@@ -381,6 +394,8 @@ impl AggregatedStatsManager {
             total_slow_queries: AtomicU64::new(0),
             recent_qps: AtomicU64::new(0),
             last_qps_reset_secs: AtomicU64::new(current_timestamp_secs()),
+            evicted_patterns: AtomicU64::new(0),
+            pattern_cache: DashMap::new(),
         }
     }
 
@@ -394,8 +409,8 @@ impl AggregatedStatsManager {
             return;
         }
 
-        // Normalize query to get pattern
-        let pattern = normalize_query(&profile.query_text);
+        // Normalize query to get pattern (memoized per distinct statement text).
+        let pattern = self.pattern_for(&profile.query_text);
 
         // Calculate total memory and rows
         let total_memory: u64 = profile
@@ -406,26 +421,25 @@ impl AggregatedStatsManager {
         let total_rows = profile.result_count as u64;
         let is_error = profile.status == super::profile::QueryStatus::Failed;
 
-        // Use DashMap's entry API for lock-free update
-        self.stats
-            .entry(pattern)
-            .and_modify(|stats| {
-                stats.update(
-                    profile.total_duration_us,
-                    total_memory,
-                    total_rows,
-                    is_error,
-                );
-            })
-            .or_insert_with(|| {
-                AggregatedQueryStats::new(
-                    normalize_query(&profile.query_text),
-                    profile.total_duration_us,
-                    total_memory,
-                    total_rows,
-                    is_error,
-                )
-            });
+        // Look up by reference so the common case (an existing pattern) costs
+        // one shard write lock and no key clone; only a new pattern allocates.
+        if let Some(mut stats) = self.stats.get_mut(&pattern) {
+            stats.update(
+                profile.total_duration_us,
+                total_memory,
+                total_rows,
+                is_error,
+            );
+        } else {
+            let entry = AggregatedQueryStats::new(
+                pattern.clone(),
+                profile.total_duration_us,
+                total_memory,
+                total_rows,
+                is_error,
+            );
+            self.stats.insert(pattern, entry);
+        }
 
         // Update counters
         self.total_queries.fetch_add(1, Ordering::Relaxed);
@@ -437,6 +451,20 @@ impl AggregatedStatsManager {
         if self.stats.len() > self.config.max_patterns {
             self.evict_oldest_patterns();
         }
+    }
+
+    /// Normalized pattern for a statement text, memoized.
+    fn pattern_for(&self, text: &str) -> QueryPattern {
+        if let Some(hit) = self.pattern_cache.get(text) {
+            return hit.clone();
+        }
+        let pattern = normalize_query(text);
+        let budget = self.config.max_patterns.max(1024).saturating_mul(2);
+        if self.pattern_cache.len() < budget {
+            self.pattern_cache
+                .insert(text.to_string(), pattern.clone());
+        }
+        pattern
     }
 
     /// Update QPS counter
@@ -487,6 +515,8 @@ impl AggregatedStatsManager {
         for (pattern, _) in entries.iter().take(to_remove) {
             self.stats.remove(pattern);
         }
+        self.evicted_patterns
+            .fetch_add(to_remove as u64, Ordering::Relaxed);
     }
 
     /// Get top N slow query patterns by average duration
@@ -564,14 +594,15 @@ impl AggregatedStatsManager {
         self.total_slow_queries.load(Ordering::Relaxed)
     }
 
-    /// Get current QPS
-    pub fn get_current_qps(&self) -> u64 {
-        self.recent_qps.load(Ordering::Relaxed)
+    /// Patterns dropped by cache pressure since start.
+    pub fn evicted_patterns(&self) -> u64 {
+        self.evicted_patterns.load(Ordering::Relaxed)
     }
 
     /// Clear all statistics
     pub fn clear(&self) {
         self.stats.clear();
+        self.pattern_cache.clear();
         self.total_queries.store(0, Ordering::Relaxed);
         self.total_slow_queries.store(0, Ordering::Relaxed);
         self.recent_qps.store(0, Ordering::Relaxed);

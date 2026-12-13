@@ -1507,6 +1507,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/statistics/reset": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Clear cumulative statistics, portraits, patterns and error counters. */
+        post: operations["post_v1_statistics_reset"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/statistics/search": {
         parameters: {
             query?: never;
@@ -3044,8 +3061,28 @@ export interface components {
             distance?: components["schemas"]["DistanceMetric"];
             field_name: string;
             hnsw_ef_construct?: number | null;
+            /**
+             * @description HNSW: live-point threshold above which an exact scan collection is
+             *     promoted to a published graph.
+             */
+            hnsw_full_scan_threshold?: number | null;
             /** @description HNSW overrides */
             hnsw_m?: number | null;
+            /** @description HNSW: build parallelism (`0` = engine default). */
+            hnsw_max_indexing_threads?: number | null;
+            /** @description HNSW: keep the graph on disk (remote backends only). */
+            hnsw_on_disk?: boolean | null;
+            /** @description HNSW: filtered-graph connection cap. */
+            hnsw_payload_m?: number | null;
+            /** @description Payload layout: `dense` (default) or `sparse`. */
+            kind?: string | null;
+            /**
+             * Format: int64
+             * @description Admission cap on live points; `0`/absent means unlimited.
+             */
+            max_points?: number | null;
+            /** @description Storage layout: keep payloads on disk instead of in RAM. */
+            on_disk_payload?: boolean | null;
             /**
              * Format: float
              * @description Scalar only: quantile in (0,1]
@@ -3053,6 +3090,10 @@ export interface components {
             quantile?: number | null;
             /** @description Quantization: scalar/binary/product/none (case-insensitive). None = disabled. */
             quantization?: string | null;
+            /** @description Storage layout: replica count (remote backends only). */
+            replication_factor?: number | null;
+            /** @description Storage layout: shard count (remote backends only). */
+            shard_number?: number | null;
             /** Format: int64 */
             space_id: number;
             /**
@@ -3061,6 +3102,10 @@ export interface components {
              */
             tag_name: string;
             vector_size: number;
+            /** @description Storage layout: keep dense vectors on disk (remote backends only). */
+            vectors_on_disk?: boolean | null;
+            /** @description Storage layout: acknowledgements required per write (remote only). */
+            write_consistency_factor?: number | null;
         };
         /** @description Database section of the configuration snapshot. */
         DatabaseConfigSnapshot: {
@@ -3836,6 +3881,7 @@ export interface components {
             max_exploration_rounds: number;
             max_iteration_rounds: number;
             min_iteration_rounds: number;
+            ordered_existence_batch_limit?: number;
             space_cost_profiles?: {
                 [key: string]: string;
             };
@@ -3916,6 +3962,11 @@ export interface components {
         };
         /** @description Query data */
         QueryData: {
+            /**
+             * @description Per-column type names aligned with `columns`. Empty when unknown;
+             *     display layers fall back to plain column names in that case.
+             */
+            column_types?: string[];
             columns?: string[];
             row_count?: number;
             rows?: {
@@ -4034,6 +4085,11 @@ export interface components {
         };
         /** @description Query statistics response with time-window filtering and error breakdowns. */
         QueryStatsResponse: {
+            /**
+             * @description `from`/`to` apply only to `slow_queries`; the counters, error totals and
+             *     percentiles in this response are cumulative (since process start).
+             */
+            cumulative?: boolean;
             /** Format: int64 */
             error_total?: number;
             errors_by_phase?: {
@@ -4045,6 +4101,8 @@ export interface components {
             executor_summary?: components["schemas"]["ExecutorSummaryEntry"][];
             from?: string | null;
             latency_percentiles_us?: null | components["schemas"]["LatencyPercentilesUs"];
+            /** @description Window the latency percentiles were computed over, e.g. `since_start`. */
+            latency_scope?: string | null;
             query_types: components["schemas"]["QueryTypeStatistics"];
             slow_queries: components["schemas"]["SlowQueryInfo"][];
             to?: string | null;
@@ -4193,6 +4251,16 @@ export interface components {
         /** @description Reset password request for the admin channel. */
         ResetPasswordRequest: {
             password: string;
+        };
+        /** @description Result of `POST /v1/statistics/reset`. */
+        ResetStatisticsResponse: {
+            /**
+             * Format: int64
+             * @description Unix seconds when the reset happened.
+             */
+            reset_at_secs: number;
+            /** @description What was cleared, for logs and UIs. */
+            scopes: string[];
         };
         RetentionRunRequest: {
             /** Format: int64 */
@@ -4493,6 +4561,11 @@ export interface components {
             id: number;
             name: string;
             vid_type?: string | null;
+        };
+        /** @description Sparse vector payload in wire form. */
+        SparseVectorData: {
+            indices: number[];
+            values: number[];
         };
         /**
          * @description Streaming query request (SSE `/stream` endpoint).
@@ -4844,7 +4917,7 @@ export interface components {
             count: number;
             success: boolean;
         };
-        /** @description Top-level payload filter with Qdrant-style clause groups. */
+        /** @description Top-level payload filter with must/should/must_not clause groups. */
         VectorFilter: {
             min_should?: null | components["schemas"]["MinShouldCondition"];
             must?: components["schemas"]["FilterCondition"][] | null;
@@ -4866,6 +4939,7 @@ export interface components {
             /** Format: int64 */
             points_count: number;
             status: string;
+            storage: components["schemas"]["VectorStorageInfo"];
             vector_size: number;
             /** Format: int64 */
             vectors_count: number;
@@ -4885,11 +4959,13 @@ export interface components {
             /** Format: int64 */
             space_id: number;
             status: string;
+            storage?: null | components["schemas"]["VectorStorageInfo"];
             tag_name: string;
             vector_size: number;
         };
         /** @description One vector point. */
         VectorPoint: {
+            data?: null | components["schemas"]["SparseVectorData"];
             id: string;
             payload?: {
                 [key: string]: components["schemas"]["CellValue"];
@@ -4953,7 +5029,8 @@ export interface components {
              * @description Minimum LSN to wait for (when RYW)
              */
             minimum_lsn?: number | null;
-            query_vector: number[];
+            query_data?: null | components["schemas"]["SparseVectorData"];
+            query_vector?: number[];
             /** Format: int64 */
             space_id: number;
             tag_name: string;
@@ -4967,6 +5044,7 @@ export interface components {
         };
         /** @description Single vector search result */
         VectorSearchResult: {
+            data?: null | components["schemas"]["SparseVectorData"];
             doc_id: string;
             payload?: {
                 [key: string]: components["schemas"]["CellValue"];
@@ -4993,6 +5071,26 @@ export interface components {
             total_upserts: number;
             /** Format: int64 */
             upsert_errors: number;
+        };
+        /**
+         * @description Storage layout of the physical collection backing a logical index.
+         *
+         *     Mirrors what the engine reports for the collection rather than what the
+         *     request asked for, so a caller can tell whether a later request drifted.
+         */
+        VectorStorageInfo: {
+            /** Format: int64 */
+            max_points?: number | null;
+            on_disk_payload?: boolean | null;
+            /**
+             * @description Quantization spelling (`scalar` / `binary` / `product`), `none` when
+             *     exact `f32` storage is in force.
+             */
+            quantization: string;
+            replication_factor?: number | null;
+            shard_number?: number | null;
+            vectors_on_disk?: boolean | null;
+            write_consistency_factor?: number | null;
         };
         /** @description Version history payload. */
         VersionHistoryResponse: {
@@ -7345,6 +7443,20 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Metrics token or session missing */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Metrics token invalid or session not admin */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Internal error */
             500: {
                 headers: {
@@ -8866,6 +8978,40 @@ export interface operations {
             };
             /** @description Not found */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Internal error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    post_v1_statistics_reset: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Statistics cleared */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ResetStatisticsResponse"];
+                };
+            };
+            /** @description Not an admin session */
+            403: {
                 headers: {
                     [name: string]: unknown;
                 };

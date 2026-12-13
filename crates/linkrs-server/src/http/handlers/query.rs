@@ -4,12 +4,10 @@ use axum::{
     extract::{Json, Path, State},
     response::Json as JsonResponse,
 };
-use linkrs_metrics::{ErrorInfo, ErrorType, QueryMetrics, QueryPhase, QueryProfile, StatsManager};
 use linkrs_wire::query::{
     BatchQueryRequest, BatchQueryResponse, ExplainRequest, QueryData, QueryMetadata, QueryRequest,
     QueryResponse, QueryStageTimings, ValidateRequest, ValidateResponse,
 };
-use std::sync::Arc;
 use std::time::Instant;
 
 use crate::http::{error::HttpError, state::AppState};
@@ -73,7 +71,6 @@ pub async fn execute<
 
     // Executing Queries with GraphService
     let row_limit = result_size_limit(&state);
-    let stats = state.server.get_stats_manager().clone();
     let trace_id = new_trace_id();
     let start = Instant::now();
     let result = match graph_service
@@ -99,28 +96,20 @@ pub async fn execute<
             ) {
                 Ok(resolved) => {
                     let elapsed_us = start.elapsed().as_micros() as u64;
+                    // The engine records one portrait per execution; echo its
+                    // trace id so the response resolves to that portrait
+                    // instead of minting a second, unrecorded identifier.
+                    let trace_id = resolved
+                        .metadata
+                        .trace_id
+                        .clone()
+                        .unwrap_or_else(new_trace_id);
                     let response =
                         query_result_to_response(resolved, row_limit, &trace_id, elapsed_us);
-                    record_success_profile(
-                        &stats,
-                        request.session_id,
-                        &request.query,
-                        trace_id.clone(),
-                        elapsed_us,
-                        response.metadata.rows_returned,
-                    );
                     Ok::<_, HttpError>(response)
                 }
                 Err(e) => {
                     let elapsed_us = start.elapsed().as_micros() as u64;
-                    record_failure_profile(
-                        &stats,
-                        request.session_id,
-                        &request.query,
-                        trace_id.clone(),
-                        elapsed_us,
-                        &e,
-                    );
                     Ok::<_, HttpError>(error_with_trace(
                         "CONFIG_ERROR".to_string(),
                         GraphServiceError::new(e),
@@ -132,14 +121,8 @@ pub async fn execute<
         }
         Err(e) => {
             let elapsed_us = start.elapsed().as_micros() as u64;
-            record_failure_profile(
-                &stats,
-                request.session_id,
-                &request.query,
-                trace_id.clone(),
-                elapsed_us,
-                e.message(),
-            );
+            // Failures are recorded by the engine as well, so the transport
+            // only maps the error and stamps the trace id.
             Ok::<_, HttpError>(error_with_trace(
                 "QUERY_ERROR".to_string(),
                 e,
@@ -193,15 +176,12 @@ pub async fn execute_batch<
     let store = state.server.config_store();
     let config_path = state.server.get_config_path();
     let row_limit = result_size_limit(&state);
-    let stats = state.server.get_stats_manager().clone();
     let batch_start = Instant::now();
     let results = outcomes
         .into_iter()
-        .enumerate()
-        .map(|(index, outcome)| {
+        .map(|outcome| {
             let trace_id = new_trace_id();
             let elapsed_us = batch_start.elapsed().as_micros() as u64;
-            let query_text = request.statements.get(index).cloned().unwrap_or_default();
             match outcome {
                 Ok(exec_result) => {
                     match crate::http::handlers::config::resolve_query_config_intent(
@@ -210,48 +190,22 @@ pub async fn execute_batch<
                         config_path.as_deref(),
                     ) {
                         Ok(resolved) => {
-                            let response = query_result_to_response(
-                                resolved, row_limit, &trace_id, elapsed_us,
-                            );
-                            record_success_profile(
-                                &stats,
-                                request.session_id,
-                                &query_text,
-                                trace_id,
-                                elapsed_us,
-                                response.metadata.rows_returned,
-                            );
-                            response
+                            let trace_id = resolved
+                                .metadata
+                                .trace_id
+                                .clone()
+                                .unwrap_or(trace_id);
+                            query_result_to_response(resolved, row_limit, &trace_id, elapsed_us)
                         }
-                        Err(e) => {
-                            record_failure_profile(
-                                &stats,
-                                request.session_id,
-                                &query_text,
-                                trace_id.clone(),
-                                elapsed_us,
-                                &e,
-                            );
-                            error_with_trace(
-                                "CONFIG_ERROR".into(),
-                                GraphServiceError::new(e),
-                                trace_id,
-                                elapsed_us,
-                            )
-                        }
+                        Err(e) => error_with_trace(
+                            "CONFIG_ERROR".into(),
+                            GraphServiceError::new(e),
+                            trace_id,
+                            elapsed_us,
+                        ),
                     }
                 }
-                Err(e) => {
-                    record_failure_profile(
-                        &stats,
-                        request.session_id,
-                        &query_text,
-                        trace_id.clone(),
-                        elapsed_us,
-                        e.message(),
-                    );
-                    error_with_trace("QUERY_ERROR".into(), e, trace_id, elapsed_us)
-                }
+                Err(e) => error_with_trace("QUERY_ERROR".into(), e, trace_id, elapsed_us),
             }
         })
         .collect();
@@ -353,6 +307,14 @@ pub async fn explain<
     {
         Ok(exec_result) => {
             let elapsed_us = start.elapsed().as_micros() as u64;
+            // EXPLAIN runs through the same execution path, so the engine has
+            // already recorded a portrait for it; echo that id instead of the
+            // transport one to keep the response resolvable.
+            let trace_id = exec_result
+                .metadata
+                .trace_id
+                .clone()
+                .unwrap_or(trace_id);
             Ok(JsonResponse(query_result_to_response(
                 exec_result,
                 row_limit,
@@ -362,14 +324,6 @@ pub async fn explain<
         }
         Err(e) => {
             let elapsed_us = start.elapsed().as_micros() as u64;
-            record_failure_profile(
-                &state.server.get_stats_manager().clone(),
-                request.session_id,
-                &request.query,
-                trace_id.clone(),
-                elapsed_us,
-                e.message(),
-            );
             Ok(JsonResponse(error_with_trace(
                 "QUERY_ERROR".to_string(),
                 e,
@@ -456,51 +410,6 @@ fn error_with_trace(
     response.metadata.stages = Some(stages_for_elapsed_us(elapsed_us));
     response.metadata.execution_time_ms = elapsed_us / 1000;
     response
-}
-
-fn record_success_profile(
-    stats: &Arc<StatsManager>,
-    session_id: i64,
-    query_text: &str,
-    trace_id: String,
-    elapsed_us: u64,
-    rows_returned: usize,
-) {
-    let mut profile = QueryProfile::new(session_id, query_text.to_string());
-    profile.trace_id = trace_id;
-    profile.total_duration_us = elapsed_us;
-    profile.stages.execute_us = elapsed_us;
-    profile.result_count = rows_returned;
-    let mut metrics = QueryMetrics::new();
-    metrics.execute_time_us = elapsed_us;
-    metrics.total_time_us = elapsed_us;
-    metrics.result_row_count = rows_returned;
-    stats.record_query_metrics(&metrics);
-    stats.record_query_profile(profile);
-}
-
-fn record_failure_profile(
-    stats: &Arc<StatsManager>,
-    session_id: i64,
-    query_text: &str,
-    trace_id: String,
-    elapsed_us: u64,
-    message: &str,
-) {
-    let mut profile = QueryProfile::new(session_id, query_text.to_string());
-    profile.trace_id = trace_id;
-    profile.total_duration_us = elapsed_us;
-    profile.stages.execute_us = elapsed_us;
-    let mut metrics = QueryMetrics::new();
-    metrics.execute_time_us = elapsed_us;
-    metrics.total_time_us = elapsed_us;
-    stats.record_query_metrics(&metrics);
-    let error_info = ErrorInfo::new(
-        ErrorType::ExecutionError,
-        QueryPhase::Execute,
-        message.to_string(),
-    );
-    stats.record_failed_query(profile, error_info);
 }
 
 /// Infer one display type name per column from the first meaningful value.

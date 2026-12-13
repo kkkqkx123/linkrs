@@ -467,9 +467,14 @@ Linkrs 使用 TOML 格式的配置文件，默认配置文件为 `config.toml`�
 | memory_cache_size | usize | 1000 | 内存缓存大小（保留最近N条查询，>0） |
 | slow_query_threshold_ms | u64 | 1000 | 内存执行画像慢查询阈值（毫秒）：控制内存查询画像保留与聚合统计的过滤口径，不控制文件落盘 |
 | progress_report_rows_interval | u64 | 0 | 查询进度通知的行间隔（0 禁用进度上报） |
-| histogram_max_samples | usize | 10000 | 精确直方图最大样本数（校验区间 100..=100000） |
+| histogram_buckets_per_decade | usize | 16 | 延迟直方图精度：每个十进制区间内的桶数（校验区间 4..=32，每桶一个原子计数） |
 | timeseries_retention_secs | usize | 3600 | 时序环形缓冲保留时长（秒，校验区间 60..=86400） |
 | resource_sample_interval_secs | u64 | 60 | 资源采样间隔（秒，校验区间 1..=3600） |
+| metrics_access | String | `"public"` | `/v1/metrics` 访问策略：`public` / `token` / `admin`；`space` 标签值即空间名，端口暴露在共享网络时应改用 `token` 或 `admin` |
+| metrics_token | String | `""` | `metrics_access = "token"` 时的 Bearer token；可用 `Authorization: Bearer <token>` 或 `X-Metrics-Token` 传入，设为 token 模式但留空会在校验阶段报错 |
+| stats_persistence_interval_secs | u64 | 30 | 累计统计快照写入间隔（秒，校验区间 0..=3600）；写 `<storage>/statistics.json`，0 表示不持久化（重启归零） |
+| space_metric_limit | usize | 512 | 按空间维度跟踪的计数器上限（>0）；超限不再新建 scope，计入 `linkrs_cardinality_dropped_total` |
+| index_metric_limit | usize | 4096 | 按索引维度跟踪的计数器上限（>0）；同上 |
 
 ### 12.2 慢查询日志 [monitoring.slow_query_log]
 
@@ -481,7 +486,7 @@ Linkrs 使用 TOML 格式的配置文件，默认配置文件为 `config.toml`�
 | max_file_size_mb | u64 | 100 | 单文件轮转大小（MB） |
 | max_files | u32 | 5 | 保留的日志文件数 |
 | verbose_format | bool | false | 是否使用详细格式 |
-| buffer_size | usize | 100 | 异步写缓冲大小（>0） |
+| buffer_size | usize | 1024 | 有界异步写队列长度（校验区间 1..=65536）；队列满时丢弃并累加 `linkrs_slow_query_log_dropped_total`，查询线程永不阻塞 |
 | json_format | bool | false | 是否使用 JSON 格式 |
 
 > **注意：** 旧版文档中的 `slow_query_log_dir`、`slow_query_log_retention_days` 已被 `[monitoring.slow_query_log]` 子节取代。
@@ -490,8 +495,13 @@ Linkrs 使用 TOML 格式的配置文件，默认配置文件为 `config.toml`�
 > `[monitoring.slow_query_log].threshold_ms` 用于文件落盘过滤；`QueryManager` 会话事件阈值用于
 > `SlowQueryDetected` 事件触发。三者独立配置，暂不合并。
 >
-> **分位引擎适用范围：** 精确直方图面向近期延迟分布（近万样本内 `avg/p50/p95/p99`）；
-> 分位摘要面向按模式聚合的常内存估计（`AggregatedQueryStats p95/p99` 与 TopN 慢模式）。两者暂不合并。
+> **分位引擎适用范围：** 全局延迟分布使用定长 log-linear 桶（1µs–1s，每十进制 `histogram_buckets_per_decade` 个桶），
+> `avg/p50/p95/p99` 由桶计数内插得到，Prometheus 侧导出 `_bucket{le}`/`_sum`/`_count`；
+> 按模式聚合的分位（`AggregatedQueryStats p95/p99`）由 t-digest 在读取时估算，写入路径不再计算分位。
+>
+> **开关语义：** `[monitoring.slow_query_log].enabled = false` 时不创建目录、不建文件、不起写线程；
+> `threshold_ms` 与顶层 `slow_query_threshold_ms` 同时生效（两者取更严者才落盘）。
+> 资源采样由后台任务按 `resource_sample_interval_secs` 驱动，与是否有监控页面打开无关。
 >
 > **数字字符串已知限制：** 范围谓词与快照包络对数字字符串按字典序比较，可能与数值顺序不一致；
 > 为控制剪枝风险暂不改变该语义。

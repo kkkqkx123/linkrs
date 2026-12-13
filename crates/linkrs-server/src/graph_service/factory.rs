@@ -161,16 +161,23 @@ impl<
         } else {
             let slow_query_config = config.to_slow_query_config();
             let m = &config.monitoring;
-            Arc::new(
-                StatsManager::with_slow_query_logger(
-                    m.enabled,
-                    m.memory_cache_size,
-                    m.slow_query_threshold_ms * 1000,
-                    slow_query_config,
-                )
-                .expect("Failed to create StatsManager with slow query logger"),
-            )
+            // A disabled or unopenable slow query log degrades to in-memory
+            // statistics; the manager logs the reason instead of failing here.
+            Arc::new(StatsManager::with_slow_query_logger(
+                m.enabled,
+                m.memory_cache_size,
+                m.slow_query_threshold_ms * 1000,
+                slow_query_config,
+            ))
         };
+
+        // Embedded shells build their own manager; installing it here keeps
+        // the storage/transaction/query instrumentation live without a server.
+        let _ = linkrs_metrics::global::install(stats_manager.clone());
+        stats_manager.set_scope_limits(
+            config.monitoring.space_metric_limit,
+            config.monitoring.index_metric_limit,
+        );
 
         let runtime = crate::config::RuntimeConfig::file(config.storage_path());
         let cost_profile = config

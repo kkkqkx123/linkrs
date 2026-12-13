@@ -1,12 +1,10 @@
 //! Lightweight numeric query metrics and latency histograms.
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
 
 use crate::metrics::QueryMetrics;
 
 use super::core::StatsManager;
 use super::metric_type::MetricType;
-use super::metric_value::MetricValue;
 
 /// Graph query latency snapshot derived from the shared histogram.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -20,25 +18,13 @@ pub struct QueryLatencySnapshot {
 
 impl StatsManager {
     pub fn record_query_metrics(&self, metrics: &QueryMetrics) {
-        // Per-instance history instead of single-slot overwrite: concurrent
-        // queries append under the lock so no instance is lost.
-        {
-            let mut last_metrics = self.last_query_metrics.write();
-            *last_metrics = Some(metrics.clone());
+        if !self.monitoring_enabled {
+            return;
         }
-        {
-            let mut history = self.query_metrics_history.write();
-            if history.len() >= 1000 {
-                history.pop_front();
-            }
-            history.push_back(metrics.clone());
-        }
-
-        // Record latency histogram
-        {
-            let mut histogram = self.query_latency_histogram.write();
-            histogram.record_micros(metrics.total_time_us);
-        }
+        // A single lock-free histogram update per query. The stage sums below
+        // are plain atomic adds on the pre-registered slots.
+        self.query_latency_histogram
+            .record_micros(metrics.total_time_us);
 
         // Cumulative sums plus a query count so means are computable;
         // never overwrite with a single query's values.
@@ -64,18 +50,16 @@ impl StatsManager {
         ];
 
         for (metric_type, value) in updates {
-            let metric = self
-                .metrics
-                .entry(metric_type)
-                .or_insert_with(|| Arc::new(MetricValue::new(0)));
-            metric.add(value);
+            if value > 0 {
+                self.add_value_with_amount(metric_type, value);
+            }
         }
         self.add_value(MetricType::NumQueries);
     }
 
     /// Get latency percentiles (avg, p50, p95, p99) in microseconds
     pub fn get_latency_percentiles(&self) -> (u64, u64, u64, u64) {
-        let histogram = self.query_latency_histogram.read();
+        let histogram = &self.query_latency_histogram;
         (
             histogram.avg(),
             histogram.p50(),
@@ -85,7 +69,7 @@ impl StatsManager {
     }
 
     pub fn query_latency_snapshot(&self) -> QueryLatencySnapshot {
-        let histogram = self.query_latency_histogram.read();
+        let histogram = &self.query_latency_histogram;
         QueryLatencySnapshot {
             count: histogram.count(),
             avg_us: histogram.avg(),
@@ -95,9 +79,19 @@ impl StatsManager {
         }
     }
 
+    /// Cumulative query latency buckets as `(le_seconds, cumulative_count)`.
+    pub fn query_latency_buckets(&self) -> Vec<(f64, u64)> {
+        self.query_latency_histogram.buckets()
+    }
+
+    /// Cumulative query latency sum in microseconds.
+    pub fn query_latency_sum_us(&self) -> u64 {
+        self.query_latency_histogram.sum_us()
+    }
+
     /// Get search latency percentiles (avg, p50, p95, p99) in microseconds
     pub fn get_search_latency_percentiles(&self) -> (u64, u64, u64, u64) {
-        let histogram = self.search_latency_histogram.read();
+        let histogram = &self.search_latency_histogram;
         (
             histogram.avg(),
             histogram.p50(),
@@ -108,27 +102,26 @@ impl StatsManager {
 
     /// Get latency histogram report
     pub fn get_latency_report(&self) -> String {
-        let histogram = self.query_latency_histogram.read();
-        histogram.report()
+        self.query_latency_histogram.report()
     }
 
     /// Clear latency histogram
     pub fn clear_latency_histogram(&self) {
-        let mut histogram = self.query_latency_histogram.write();
-        histogram.clear();
+        self.query_latency_histogram.clear();
     }
 
-    pub fn get_last_query_metrics(&self) -> Option<QueryMetrics> {
-        let last_metrics = self.last_query_metrics.read();
-        last_metrics.clone()
-    }
-
-    /// Recent per-instance query metrics (up to 1000), newest last.
-    pub fn get_query_metrics_history(&self) -> Vec<QueryMetrics> {
-        self.query_metrics_history.read().iter().cloned().collect()
-    }
-
-    pub fn get_query_metrics(&self) -> Option<QueryMetrics> {
-        self.get_last_query_metrics()
+    /// Record per-statement resource attribution.
+    ///
+    /// Only spill traffic has a real measurement point in the executor today
+    /// (`DiskQuota::try_reserve`), so only spill traffic is recorded here.
+    /// Rows examined and peak memory would need per-operator accounting; a
+    /// derived guess would look precise and be wrong.
+    pub fn record_query_attribution(&self, spill_bytes: u64) {
+        if !self.monitoring_enabled {
+            return;
+        }
+        if spill_bytes > 0 {
+            self.add_value_with_amount(MetricType::QuerySpillBytes, spill_bytes);
+        }
     }
 }

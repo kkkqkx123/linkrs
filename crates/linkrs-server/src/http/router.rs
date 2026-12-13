@@ -36,7 +36,7 @@ use super::{
             list_variables, set_variable,
         },
         statistics::{
-            database, freeze_stats, overview, queries, query_profile_detail,
+            database, freeze_stats, overview, queries, query_profile_detail, reset as reset_stats,
             search as search_stats, session, statistics_stream, system, trigger_freeze,
         },
         stream::execute_stream,
@@ -50,7 +50,7 @@ use super::{
 ///
 /// Routing structure:
 /// /v1/health – Health check (public)
-/// – /v1/metrics – Prometheus scrape endpoint (public)
+/// – /v1/metrics – Prometheus scrape endpoint (public by default, configurable)
 /// – /v1/auth/* – Related to authentication (public information)
 /// – /v1/sessions/* – Session management (authentication required)
 /// /v1/query – Execution of a query (authentication required)
@@ -173,6 +173,7 @@ pub fn create_router<
         .route("/statistics/queries", get(queries))
         .route("/statistics/queries/{trace_id}", get(query_profile_detail))
         .route("/statistics/overview", get(overview))
+        .route("/statistics/reset", post(reset_stats))
         .route("/statistics/stream", get(statistics_stream))
         .route("/statistics/database", get(database))
         .route("/statistics/system", get(system))
@@ -285,6 +286,11 @@ pub fn create_router<
 
     let router = Router::new()
         .nest("/v1", public_routes.merge(protected_routes))
+        // The transport view (route/method/status, latency, in-flight) sits
+        // outside the error layer so failed requests are counted too.
+        .layer(middleware::from_fn(
+            crate::observability::http_metrics::track,
+        ))
         .layer(middleware::from_fn(logging::logging_middleware))
         .layer(middleware::from_fn(error::error_handling_middleware))
         .layer(TraceLayer::new_for_http())

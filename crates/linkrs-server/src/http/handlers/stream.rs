@@ -570,34 +570,17 @@ fn record_stream_profile(
     rows: usize,
     error: Option<String>,
 ) {
-    if let Some(message) = error {
-        let mut profile = linkrs_metrics::QueryProfile::new(session_id, query_text.to_string());
-        profile.trace_id = trace_id.to_string();
-        profile.total_duration_us = elapsed_us;
-        profile.stages.execute_us = elapsed_us;
-        profile.result_count = rows;
-        let mut metrics = linkrs_metrics::QueryMetrics::new();
-        metrics.execute_time_us = elapsed_us;
-        metrics.total_time_us = elapsed_us;
-        metrics.result_row_count = rows;
-        stats_manager.record_query_metrics(&metrics);
-        let error_info = linkrs_metrics::ErrorInfo::new(
-            linkrs_metrics::ErrorType::ExecutionError,
-            linkrs_metrics::QueryPhase::Execute,
-            message,
-        );
-        stats_manager.record_failed_query(profile, error_info);
-    } else {
-        let mut profile = linkrs_metrics::QueryProfile::new(session_id, query_text.to_string());
-        profile.trace_id = trace_id.to_string();
-        profile.total_duration_us = elapsed_us;
-        profile.stages.execute_us = elapsed_us;
-        profile.result_count = rows;
-        let mut metrics = linkrs_metrics::QueryMetrics::new();
-        metrics.execute_time_us = elapsed_us;
-        metrics.total_time_us = elapsed_us;
-        metrics.result_row_count = rows;
-        stats_manager.record_query_metrics(&metrics);
-        stats_manager.record_query_profile(profile);
-    }
+    // One record per stream, shared with the gRPC streaming path so both
+    // protocols report the same shape.
+    crate::observability::query_record::record_query_outcome(
+        stats_manager,
+        crate::observability::query_record::QueryOutcome {
+            session_id,
+            query_text,
+            trace_id,
+            elapsed_us,
+            rows,
+            error: error.as_deref(),
+        },
+    );
 }

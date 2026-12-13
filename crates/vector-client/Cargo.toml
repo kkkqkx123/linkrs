@@ -30,7 +30,7 @@ url.workspace = true
 chrono.workspace = true
 dashmap.workspace = true
 futures.workspace = true
-simvec = { version = "0.1.0", path = "../simvec" }
+simvec.workspace = true
 llm-embedding = { version = "0.1.0", package = "llm-suite-embedding", path = "../llm-suite/crates/llm-suite-embedding" }
 tonic = { workspace = true, optional = true }
 prost = { workspace = true, optional = true }

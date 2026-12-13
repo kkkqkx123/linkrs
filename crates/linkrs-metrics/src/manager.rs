@@ -3,21 +3,22 @@
 //! Provides unified management of query metrics, query portraits and error statistics.
 //!
 //! The implementation is split by responsibility under `manager/`:
-//! `metric_type` declares the registry, `metric_value` the atomic primitive,
+//! `metric_type` declares the registry plus Prometheus type/unit metadata,
 //! `core` owns state and construction, `counters` the primitive store,
 //! `profiles` and `query_metrics` the query observability, `errors` and
 //! `aggregated` the delegation to dedicated managers, and `search`,
 //! `storage`, `transaction`, `sync`, `checkpoint`, `migration` the
-//! per-subsystem recorders. This file only declares submodules and
+//! per-subsystem recorders, and `durability` the WAL/commit/lock-wait
+//! histograms fed from below the server crate. This file only declares submodules and
 //! re-exports the public surface so existing `manager::` paths keep working.
 
 mod aggregated;
 mod checkpoint;
 mod core;
 mod counters;
+mod durability;
 mod errors;
 mod metric_type;
-mod metric_value;
 mod migration;
 mod profiles;
 mod query_metrics;
@@ -28,10 +29,9 @@ mod transaction;
 
 pub use aggregated::QueryPatternSnapshot;
 pub use checkpoint::{CheckpointSnapshot, CheckpointTriggerReason};
-pub use core::{ResourceSample, StatsManager, TimeseriesBucket};
+pub use core::{ResourceSample, StatsManager, TimeseriesBucket, DEFAULT_INDEX_LIMIT, DEFAULT_SPACE_LIMIT};
 pub use errors::{ErrorSnapshot, RecentErrorView};
-pub use metric_type::MetricType;
-pub use metric_value::MetricValue;
+pub use metric_type::{MetricKind, MetricType, MetricUnit};
 pub use profiles::{ExecutorSummary, SlowQueryStats};
 pub use query_metrics::QueryLatencySnapshot;
 pub use search::SearchIndexBreakdown;
@@ -47,7 +47,9 @@ mod tests {
     #[test]
     fn test_stats_manager_creation() {
         let stats = StatsManager::new();
-        assert_eq!(stats.get_value(MetricType::NumQueries), None);
+        // Every metric is pre-registered, so an idle instance reports zeros
+        // instead of missing series.
+        assert_eq!(stats.get_value(MetricType::NumQueries), Some(0));
 
         stats.add_value(MetricType::NumQueries);
         assert_eq!(stats.get_value(MetricType::NumQueries), Some(1));
@@ -58,7 +60,7 @@ mod tests {
         let stats = StatsManager::new();
         stats.record_vector_embedding(7, 9, 12, true);
         assert_eq!(stats.get_value(MetricType::VectorEmbeddingOps), Some(1));
-        assert_eq!(stats.get_value(MetricType::VectorEmbeddingErrors), None);
+        assert_eq!(stats.get_value(MetricType::VectorEmbeddingErrors), Some(0));
         assert_eq!(
             stats.get_value(MetricType::VectorEmbeddingLatencyMs),
             Some(12)
@@ -94,7 +96,7 @@ mod tests {
         let stats = StatsManager::new();
         stats.record_vector_rerank(15, true);
         assert_eq!(stats.get_value(MetricType::VectorRerankOps), Some(1));
-        assert_eq!(stats.get_value(MetricType::VectorRerankErrors), None);
+        assert_eq!(stats.get_value(MetricType::VectorRerankErrors), Some(0));
         assert_eq!(stats.get_value(MetricType::VectorRerankLatencyMs), Some(15));
 
         stats.record_vector_rerank(5, false);
@@ -285,7 +287,6 @@ mod tests {
         // Verify stats
         assert_eq!(stats.get_total_aggregated_queries(), 2);
         assert_eq!(stats.get_pattern_count(), 1); // Same pattern
-        assert_eq!(stats.get_current_qps(), 2);
     }
 
     #[test]

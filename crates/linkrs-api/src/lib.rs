@@ -141,7 +141,9 @@ mod vector_config_tests {
         };
         let qc = local_quantization_config(&local).unwrap();
         assert_eq!(qc.quantile_or_default(), 0.95);
-        assert!(!qc.always_ram());
+        // `always_ram = false` means "follow the collection placement", which
+        // the engine spells `Cached`.
+        assert_eq!(qc.memory_placement(), Some(simvec::Memory::Cached));
 
         let local = LocalVectorConfig {
             quantization: Some(linkrs_config::QuantizationSettings {

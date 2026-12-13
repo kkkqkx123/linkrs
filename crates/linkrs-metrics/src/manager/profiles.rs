@@ -1,11 +1,13 @@
 //! Query portrait ring and slow-query logging.
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use crate::profile::QueryProfile;
 use crate::utils::micros_to_millis;
 
 use super::core::StatsManager;
+use super::metric_type::MetricType;
 
 /// Slow query statistics
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -41,11 +43,28 @@ impl StatsManager {
         }
         self.record_timeseries_query(profile.total_duration_us, is_failed);
 
+        let profile = Arc::new(profile);
+        let trace_id = profile.trace_id.clone();
+        {
+            let mut index = self.profile_index.write();
+            index.insert(trace_id.clone(), profile.clone());
+        }
         let mut profiles = self.query_profiles.write();
-        if profiles.len() >= self.profile_cache_size {
-            profiles.pop_front();
+        let mut evicted = 0u64;
+        while profiles.len() >= self.profile_cache_size.max(1) {
+            if let Some(old) = profiles.pop_front() {
+                evicted += 1;
+                self.profile_index.write().remove(&old.trace_id);
+            }
         }
         profiles.push_back(profile);
+        drop(profiles);
+
+        // A portrait ring that is smaller than the query rate silently loses
+        // history; expose that instead of hiding it.
+        if evicted > 0 {
+            self.add_value_with_amount(MetricType::ProfilesDropped, evicted);
+        }
     }
 
     pub(crate) fn write_slow_query_log(&self, profile: &QueryProfile) {
@@ -115,17 +134,22 @@ Executor details: {}{}",
 
     pub fn get_recent_queries(&self, limit: usize) -> Vec<QueryProfile> {
         let profiles = self.query_profiles.read();
-        profiles.iter().rev().take(limit).cloned().collect()
+        profiles
+            .iter()
+            .rev()
+            .take(limit)
+            .map(|profile| (**profile).clone())
+            .collect()
     }
 
     pub fn get_slow_queries(&self, limit: usize) -> Vec<QueryProfile> {
         let profiles = self.query_profiles.read();
         profiles
             .iter()
-            .filter(|p| p.total_duration_us >= self.slow_query_threshold_us)
+            .filter(|profile| profile.total_duration_us >= self.slow_query_threshold_us)
             .rev()
             .take(limit)
-            .cloned()
+            .map(|profile| (**profile).clone())
             .collect()
     }
 
@@ -133,22 +157,24 @@ Executor details: {}{}",
         let profiles = self.query_profiles.read();
         let slow_queries: Vec<_> = profiles
             .iter()
-            .filter(|p| p.total_duration_us >= self.slow_query_threshold_us)
+            .filter(|profile| profile.total_duration_us >= self.slow_query_threshold_us)
             .take(limit)
-            .cloned()
             .collect();
 
         let total = slow_queries.len() as u64;
         let durations: Vec<f64> = slow_queries
             .iter()
-            .map(|p| p.total_duration_us as f64 / 1_000_000.0)
+            .map(|profile| profile.total_duration_us as f64 / 1_000_000.0)
             .collect();
 
         let (min, max, avg) = if durations.is_empty() {
             (0.0, 0.0, 0.0)
         } else {
             let min = durations.iter().cloned().fold(f64::INFINITY, f64::min);
-            let max = durations.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+            let max = durations
+                .iter()
+                .cloned()
+                .fold(f64::NEG_INFINITY, f64::max);
             let avg = durations.iter().sum::<f64>() / durations.len() as f64;
             (min, max, avg)
         };
@@ -161,19 +187,22 @@ Executor details: {}{}",
         }
     }
 
+    /// Portrait for one trace id, resolved through the `trace_id` index.
     pub fn get_query_profile(&self, trace_id: &str) -> Option<QueryProfile> {
-        let profiles = self.query_profiles.read();
-        profiles.iter().find(|p| p.trace_id == trace_id).cloned()
+        self.profile_index
+            .read()
+            .get(trace_id)
+            .map(|profile| (**profile).clone())
     }
 
     pub fn get_session_queries(&self, session_id: i64, limit: usize) -> Vec<QueryProfile> {
         let profiles = self.query_profiles.read();
         profiles
             .iter()
-            .filter(|p| p.session_id == session_id)
+            .filter(|profile| profile.session_id == session_id)
             .rev()
             .take(limit)
-            .cloned()
+            .map(|profile| (**profile).clone())
             .collect()
     }
 
@@ -214,7 +243,7 @@ Executor details: {}{}",
                 }
             })
             .collect();
-        out.sort_by_key(|p| std::cmp::Reverse(p.total_time_ms));
+        out.sort_by_key(|summary| std::cmp::Reverse(summary.total_time_ms));
         out
     }
 
@@ -228,31 +257,30 @@ Executor details: {}{}",
         profiles
             .iter()
             .rev()
-            .filter(|p| {
+            .filter(|profile| {
                 if let Some(from) = from_secs {
-                    if p.started_at_secs < from {
+                    if profile.started_at_secs < from {
                         return false;
                     }
                 }
                 if let Some(to) = to_secs {
-                    if p.started_at_secs > to {
+                    if profile.started_at_secs > to {
                         return false;
                     }
                 }
                 true
             })
             .take(limit)
-            .cloned()
+            .map(|profile| (**profile).clone())
             .collect()
     }
 
     pub fn clear_query_cache(&self) {
-        let mut profiles = self.query_profiles.write();
-        profiles.clear();
+        self.query_profiles.write().clear();
+        self.profile_index.write().clear();
     }
 
     pub fn query_cache_size(&self) -> usize {
-        let profiles = self.query_profiles.read();
-        profiles.len()
+        self.query_profiles.read().len()
     }
 }

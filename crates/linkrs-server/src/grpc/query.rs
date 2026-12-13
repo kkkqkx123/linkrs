@@ -13,6 +13,70 @@ use super::error::parse_session_id;
 use super::proto::*;
 use super::service::{ExecuteQueryStreamStream, LinkrsService};
 
+/// Records one streamed gRPC query when it ends.
+///
+/// The engine cannot profile a streamed execution: the caller materializes
+/// nothing, so the transport owns the wall clock and the delivered row count.
+/// A guard keeps the "exactly one record" invariant on every early return,
+/// including client disconnects and mid-stream errors.
+struct StreamQueryRecord {
+    stats: std::sync::Arc<linkrs_metrics::StatsManager>,
+    session_id: i64,
+    query: String,
+    trace_id: String,
+    started: std::time::Instant,
+    rows: std::sync::atomic::AtomicUsize,
+    error: parking_lot::Mutex<Option<String>>,
+}
+
+impl StreamQueryRecord {
+    fn new(
+        stats: std::sync::Arc<linkrs_metrics::StatsManager>,
+        session_id: i64,
+        query: String,
+    ) -> Self {
+        Self {
+            stats,
+            session_id,
+            query,
+            trace_id: uuid::Uuid::new_v4().to_string(),
+            started: std::time::Instant::now(),
+            rows: std::sync::atomic::AtomicUsize::new(0),
+            error: parking_lot::Mutex::new(None),
+        }
+    }
+
+    fn add_rows(&self, rows: usize) {
+        self.rows
+            .fetch_add(rows, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn set_error(&self, message: impl Into<String>) {
+        *self.error.lock() = Some(message.into());
+    }
+}
+
+impl Drop for StreamQueryRecord {
+    fn drop(&mut self) {
+        let error = self.error.lock().clone();
+        crate::observability::query_record::record_query_outcome(
+            &self.stats,
+            crate::observability::query_record::QueryOutcome {
+                session_id: self.session_id,
+                query_text: &self.query,
+                trace_id: &self.trace_id,
+                elapsed_us: self
+                    .started
+                    .elapsed()
+                    .as_micros()
+                    .min(u64::MAX as u128) as u64,
+                rows: self.rows.load(std::sync::atomic::Ordering::Relaxed),
+                error: error.as_deref(),
+            },
+        );
+    }
+}
+
 impl<
         S: StorageClient
             + StorageSchemaContextOps
@@ -183,11 +247,19 @@ impl<
         let query = inner.query;
 
         let graph_service = self.app_state.server.get_graph_service();
+        let stream_record = std::sync::Arc::new(StreamQueryRecord::new(
+            self.app_state.server.get_stats_manager().clone(),
+            session_id,
+            query.clone(),
+        ));
 
-        let stream_result = graph_service
-            .execute_stream(session_id, &query)
-            .await
-            .map_err(|e| Status::internal(e.to_string()))?;
+        let stream_result = match graph_service.execute_stream(session_id, &query).await {
+            Ok(stream) => stream,
+            Err(error) => {
+                stream_record.set_error(error.to_string());
+                return Err(Status::internal(error.to_string()));
+            }
+        };
 
         let (tx, rx) = tokio::sync::mpsc::channel::<Result<StreamResponse, Status>>(16);
 
@@ -201,6 +273,7 @@ impl<
                 )),
             };
             if tx.blocking_send(Ok(msg)).is_err() {
+                stream_record.set_error("client disconnected");
                 return Ok(Response::new(
                     Box::pin(tokio_stream::wrappers::ReceiverStream::new(rx))
                         as ExecuteQueryStreamStream,
@@ -225,6 +298,7 @@ impl<
                                 )),
                             };
                             if tx_pull.blocking_send(Ok(schema_msg)).is_err() {
+                                stream_record.set_error("client disconnected");
                                 stream_result.cancel();
                                 return;
                             }
@@ -233,6 +307,7 @@ impl<
 
                         let column_names = chunk.col_names();
 
+                        let proto_chunk_rows = chunk.rows.len();
                         let proto_rows: Vec<super::proto::Row> = chunk
                             .rows
                             .into_iter()
@@ -253,7 +328,9 @@ impl<
                             )),
                         };
 
+                        stream_record.add_rows(proto_chunk_rows);
                         if tx_pull.blocking_send(Ok(proto_chunk)).is_err() {
+                            stream_record.set_error("client disconnected");
                             stream_result.cancel();
                             return;
                         }
@@ -271,6 +348,7 @@ impl<
                         return;
                     }
                     Err(e) => {
+                        stream_record.set_error(e.to_string());
                         let _ = tx_pull.blocking_send(Err(Status::internal(e.to_string())));
                         return;
                     }

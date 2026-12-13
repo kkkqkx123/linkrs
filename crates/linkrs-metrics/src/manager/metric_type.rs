@@ -1,9 +1,58 @@
 //! Metric type registry.
 //!
-//! Central enumeration of every counter and gauge key. Recording and
-//! lookup logic lives in sibling modules; this file only declares names.
+//! Central enumeration of every counter and gauge key. Recording and lookup
+//! logic lives in sibling modules; this file only declares names, Prometheus
+//! types and storage units.
+//!
+//! Every variant is registered in [`MetricType::ALL`], so the counter store can
+//! pre-register all slots and a new variant without a name, a type or a unit is
+//! a compile error.
+
+/// Prometheus metric type of one registry entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MetricKind {
+    /// Monotonic cumulative sum (`add_value`).
+    Counter,
+    /// Point-in-time value (`set_value`).
+    Gauge,
+}
+
+/// Unit a metric is stored in. Export converts to Prometheus base units
+/// (seconds, bytes, ratio) so dashboards never have to rescale.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MetricUnit {
+    /// Dimensionless count.
+    Count,
+    /// Bytes.
+    Bytes,
+    /// Microseconds in storage, seconds on the wire.
+    Micros,
+    /// Milliseconds in storage, seconds on the wire.
+    Millis,
+    /// Seconds.
+    Seconds,
+    /// Permille in storage (0..=1000), ratio on the wire.
+    Permille,
+}
+
+impl MetricUnit {
+    /// Divisor that converts a stored value to the exported base unit.
+    pub fn scale(self) -> f64 {
+        match self {
+            MetricUnit::Micros => 1_000_000.0,
+            MetricUnit::Millis | MetricUnit::Permille => 1_000.0,
+            MetricUnit::Count | MetricUnit::Bytes | MetricUnit::Seconds => 1.0,
+        }
+    }
+
+    /// Convert a stored value to the exported base unit.
+    pub fn to_base(self, value: u64) -> f64 {
+        value as f64 / self.scale()
+    }
+}
 
 /// Type of indicator
+#[repr(usize)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MetricType {
     NumAuthFailedSessions,
@@ -18,7 +67,6 @@ pub enum MetricType {
     QueryTotalTimeUs,
     QueryPlanNodeCount,
     QueryResultRowCount,
-    // Query Type Statistics
     NumMatchQueries,
     NumCreateQueries,
     NumUpdateQueries,
@@ -28,7 +76,6 @@ pub enum MetricType {
     NumFetchQueries,
     NumLookupQueries,
     NumShowQueries,
-    // Search metrics
     NumSearchQueries,
     NumSearchErrors,
     SearchLatencyMs,
@@ -41,19 +88,16 @@ pub enum MetricType {
     SearchResultCount,
     SearchCacheHitCount,
     SearchCacheMissCount,
-    // Classified search errors
     SearchErrorIndexNotFound,
     SearchErrorEngineError,
     SearchErrorIoError,
     SearchErrorSerialization,
     SearchErrorInternal,
-    // Storage metrics
     StorageReadOps,
     StorageWriteOps,
     StorageReadLatencyUs,
     StorageWriteLatencyUs,
     StorageErrors,
-    // Transaction metrics
     TxnBeginCount,
     TxnCommitCount,
     TxnRollbackCount,
@@ -70,7 +114,6 @@ pub enum MetricType {
     TxnStagedWalBytes,
     TxnUndoBytes,
     TxnCheckpointDrainTimeMs,
-    // Checkpoint metrics
     CheckpointTriggerCount,
     CheckpointSuccessCount,
     CheckpointFailureCount,
@@ -83,7 +126,6 @@ pub enum MetricType {
     CheckpointTriggeredExplicit,
     CheckpointRequestsDeduplicated,
     CheckpointRequestsBlocked,
-    // Sync metrics
     SyncOperations,
     SyncLatencyMs,
     SyncErrors,
@@ -113,13 +155,11 @@ pub enum MetricType {
     MaterializerLatencyMs,
     MaterializerOps,
     SnapshotLag,
-    // Index metrics
     IndexScanCount,
     IndexLookupLatencyUs,
     IndexMemoryUsage,
     IndexWriteOps,
     IndexWriteLatencyUs,
-    // Vector metrics
     VectorSearchOps,
     VectorSearchErrors,
     VectorSearchLatencyMs,
@@ -129,100 +169,758 @@ pub enum MetricType {
     VectorDeleteOps,
     VectorDeleteErrors,
     VectorDeleteLatencyMs,
-    /// Local vector engine: adjacency/list write-lock acquisitions (only
-    /// populated when the `lock-metrics` feature is enabled).
     VectorLockOps,
-    /// Local vector engine: cumulative wait time of those acquisitions, in
-    /// microseconds (requires the `lock-metrics` feature).
     VectorLockLatencyUs,
-    /// Local vector engine: HNSW adjacency reads where the version
-    /// double-read detected a concurrent mutation and reloaded.
     VectorVersionReloads,
     VectorBufferFlushOps,
     VectorBufferFlushLatencyMs,
     VectorEmbeddingOps,
     VectorEmbeddingErrors,
     VectorEmbeddingLatencyMs,
-    /// Cumulative prompt tokens reported by embedding calls.
     VectorEmbeddingPromptTokens,
-    /// Cumulative total tokens reported by embedding calls.
     VectorEmbeddingTotalTokens,
-    /// Post-recall rerank calls issued.
     VectorRerankOps,
-    /// Failed post-recall rerank calls (recall order kept).
     VectorRerankErrors,
-    /// Cumulative rerank call latency in milliseconds.
     VectorRerankLatencyMs,
-    // MVCC Tombstone metrics
     TombstoneCount,
     TombstoneMemoryBytes,
     TombstoneOldestTsMin,
     TombstoneNewestTsMax,
     TombstoneActiveSnapshots,
-    // Storage fragmentation metrics (single wasted-share caliber)
     FragmentationRatioPermille,
     TopologyWastedBytes,
-    // Migration metrics
     MigrationTotalCount,
     MigrationRowsMigrated,
     MigrationDurationMs,
     MigrationErrorsTotal,
     MigrationActiveCount,
-    // Dirty page / incremental checkpoint metrics
     DirtyPagesTotal,
     DirtyPagesCount,
-    DirtyPageRatioPermille,
     CheckpointStrategyIncremental,
     CheckpointStrategyHybrid,
     CheckpointStrategyFull,
     CheckpointIncrementalDurationUs,
     CheckpointIncrementalBytesFlushed,
-    // Factorization metrics
     FactorizationFlattenTotal,
     FactorizationFallbackTotal,
     FactorizationPhysicalMappingFallbackTotal,
-    // Bloom filter metrics (range-scan skip)
     BloomQueries,
     BloomHits,
-    BloomHitRatePermille,
-    // Edge orphan audit observability
     EdgeOrphanRows,
     EdgeOrphanMappings,
     EdgeLiveAuthorityOrphans,
     EdgeRelocatedOrphans,
-    // Import discard observability
     ImportDroppedRows,
     ImportAcceptedRows,
-    // Snapshot cache fallback observability
     SnapshotFallbackCount,
-    // Edge secondary index lag observability
     EdgeIndexLag,
     EdgeIndexStaleSecs,
-    // TTL background purge observability
     TtlPurgeCycles,
     TtlPurgeRows,
+    SlowQueryLogDropped,
+    ProfilesDropped,
+    TimeseriesEvicted,
+    PatternEvicted,
+    WalFsyncLatencyUs,
+    WalAppendedBytes,
+    WalSlowFsyncs,
+    TxnCommitLatencyUs,
+    TxnLockWaitLatencyUs,
+    TxnLockWaitTotal,
+    QuerySpillBytes,
+    CardinalityDropped,
+    ErrorLogsSuppressed,
 }
 
 impl MetricType {
+    /// Number of registered metrics.
+    pub const COUNT: usize = 175;
+
+    /// Every registered metric, in declaration order.
+    ///
+    /// Used to pre-register counter slots; the length must match [`Self::COUNT`].
+    pub const ALL: [MetricType; Self::COUNT] = [
+        MetricType::NumAuthFailedSessions,
+        MetricType::NumQueries,
+        MetricType::NumActiveQueries,
+        MetricType::QueryParseTimeUs,
+        MetricType::QueryValidateTimeUs,
+        MetricType::QueryPlanTimeUs,
+        MetricType::QueryOptimizeTimeUs,
+        MetricType::QueryExecuteTimeUs,
+        MetricType::QueryStatisticsTimeUs,
+        MetricType::QueryTotalTimeUs,
+        MetricType::QueryPlanNodeCount,
+        MetricType::QueryResultRowCount,
+        MetricType::NumMatchQueries,
+        MetricType::NumCreateQueries,
+        MetricType::NumUpdateQueries,
+        MetricType::NumDeleteQueries,
+        MetricType::NumInsertQueries,
+        MetricType::NumGoQueries,
+        MetricType::NumFetchQueries,
+        MetricType::NumLookupQueries,
+        MetricType::NumShowQueries,
+        MetricType::NumSearchQueries,
+        MetricType::NumSearchErrors,
+        MetricType::SearchLatencyMs,
+        MetricType::NumIndexOperations,
+        MetricType::NumIndexErrors,
+        MetricType::IndexLatencyMs,
+        MetricType::NumDeleteOperations,
+        MetricType::NumDeleteErrors,
+        MetricType::DeleteLatencyMs,
+        MetricType::SearchResultCount,
+        MetricType::SearchCacheHitCount,
+        MetricType::SearchCacheMissCount,
+        MetricType::SearchErrorIndexNotFound,
+        MetricType::SearchErrorEngineError,
+        MetricType::SearchErrorIoError,
+        MetricType::SearchErrorSerialization,
+        MetricType::SearchErrorInternal,
+        MetricType::StorageReadOps,
+        MetricType::StorageWriteOps,
+        MetricType::StorageReadLatencyUs,
+        MetricType::StorageWriteLatencyUs,
+        MetricType::StorageErrors,
+        MetricType::TxnBeginCount,
+        MetricType::TxnCommitCount,
+        MetricType::TxnRollbackCount,
+        MetricType::TxnActiveCount,
+        MetricType::TxnConflictCount,
+        MetricType::TxnTimeoutCount,
+        MetricType::TxnDisconnectCount,
+        MetricType::TxnRecoveryAbortCount,
+        MetricType::TxnCleanupFailureCount,
+        MetricType::TxnActiveStatements,
+        MetricType::TxnActiveSnapshots,
+        MetricType::TxnPendingWrites,
+        MetricType::TxnFrontierLag,
+        MetricType::TxnStagedWalBytes,
+        MetricType::TxnUndoBytes,
+        MetricType::TxnCheckpointDrainTimeMs,
+        MetricType::CheckpointTriggerCount,
+        MetricType::CheckpointSuccessCount,
+        MetricType::CheckpointFailureCount,
+        MetricType::CheckpointDurationUs,
+        MetricType::CheckpointDataFlushedBytes,
+        MetricType::CheckpointWalFilesTruncated,
+        MetricType::CheckpointTriggerAgeSecs,
+        MetricType::CheckpointTriggeredByWalSize,
+        MetricType::CheckpointTriggeredByInterval,
+        MetricType::CheckpointTriggeredExplicit,
+        MetricType::CheckpointRequestsDeduplicated,
+        MetricType::CheckpointRequestsBlocked,
+        MetricType::SyncOperations,
+        MetricType::SyncLatencyMs,
+        MetricType::SyncErrors,
+        MetricType::SyncQueueDepth,
+        MetricType::OutboxPending,
+        MetricType::OutboxRetryCount,
+        MetricType::OutboxDeadLetterCount,
+        MetricType::OutboxLeasedCount,
+        MetricType::OutboxOldestEventAgeMs,
+        MetricType::OutboxFrontierLag,
+        MetricType::OutboxDegraded,
+        MetricType::TargetFrontierLag,
+        MetricType::GenerationBuildCount,
+        MetricType::GenerationPublishCount,
+        MetricType::GenerationRebuildFailures,
+        MetricType::InconsistentIndexCount,
+        MetricType::RebuildPhaseLatencyMs,
+        MetricType::RebuildPhaseOps,
+        MetricType::SplitCount,
+        MetricType::SplitFailures,
+        MetricType::ReclaimedIndexFiles,
+        MetricType::ManifestActiveReaders,
+        MetricType::ManifestRetiredGenerations,
+        MetricType::FenceFailures,
+        MetricType::TransportLatencyMs,
+        MetricType::TransportOps,
+        MetricType::MaterializerLatencyMs,
+        MetricType::MaterializerOps,
+        MetricType::SnapshotLag,
+        MetricType::IndexScanCount,
+        MetricType::IndexLookupLatencyUs,
+        MetricType::IndexMemoryUsage,
+        MetricType::IndexWriteOps,
+        MetricType::IndexWriteLatencyUs,
+        MetricType::VectorSearchOps,
+        MetricType::VectorSearchErrors,
+        MetricType::VectorSearchLatencyMs,
+        MetricType::VectorUpsertOps,
+        MetricType::VectorUpsertErrors,
+        MetricType::VectorUpsertLatencyMs,
+        MetricType::VectorDeleteOps,
+        MetricType::VectorDeleteErrors,
+        MetricType::VectorDeleteLatencyMs,
+        MetricType::VectorLockOps,
+        MetricType::VectorLockLatencyUs,
+        MetricType::VectorVersionReloads,
+        MetricType::VectorBufferFlushOps,
+        MetricType::VectorBufferFlushLatencyMs,
+        MetricType::VectorEmbeddingOps,
+        MetricType::VectorEmbeddingErrors,
+        MetricType::VectorEmbeddingLatencyMs,
+        MetricType::VectorEmbeddingPromptTokens,
+        MetricType::VectorEmbeddingTotalTokens,
+        MetricType::VectorRerankOps,
+        MetricType::VectorRerankErrors,
+        MetricType::VectorRerankLatencyMs,
+        MetricType::TombstoneCount,
+        MetricType::TombstoneMemoryBytes,
+        MetricType::TombstoneOldestTsMin,
+        MetricType::TombstoneNewestTsMax,
+        MetricType::TombstoneActiveSnapshots,
+        MetricType::FragmentationRatioPermille,
+        MetricType::TopologyWastedBytes,
+        MetricType::MigrationTotalCount,
+        MetricType::MigrationRowsMigrated,
+        MetricType::MigrationDurationMs,
+        MetricType::MigrationErrorsTotal,
+        MetricType::MigrationActiveCount,
+        MetricType::DirtyPagesTotal,
+        MetricType::DirtyPagesCount,
+        MetricType::CheckpointStrategyIncremental,
+        MetricType::CheckpointStrategyHybrid,
+        MetricType::CheckpointStrategyFull,
+        MetricType::CheckpointIncrementalDurationUs,
+        MetricType::CheckpointIncrementalBytesFlushed,
+        MetricType::FactorizationFlattenTotal,
+        MetricType::FactorizationFallbackTotal,
+        MetricType::FactorizationPhysicalMappingFallbackTotal,
+        MetricType::BloomQueries,
+        MetricType::BloomHits,
+        MetricType::EdgeOrphanRows,
+        MetricType::EdgeOrphanMappings,
+        MetricType::EdgeLiveAuthorityOrphans,
+        MetricType::EdgeRelocatedOrphans,
+        MetricType::ImportDroppedRows,
+        MetricType::ImportAcceptedRows,
+        MetricType::SnapshotFallbackCount,
+        MetricType::EdgeIndexLag,
+        MetricType::EdgeIndexStaleSecs,
+        MetricType::TtlPurgeCycles,
+        MetricType::TtlPurgeRows,
+        MetricType::SlowQueryLogDropped,
+        MetricType::ProfilesDropped,
+        MetricType::TimeseriesEvicted,
+        MetricType::PatternEvicted,
+        MetricType::WalFsyncLatencyUs,
+        MetricType::WalAppendedBytes,
+        MetricType::WalSlowFsyncs,
+        MetricType::TxnCommitLatencyUs,
+        MetricType::TxnLockWaitLatencyUs,
+        MetricType::TxnLockWaitTotal,
+        MetricType::QuerySpillBytes,
+        MetricType::CardinalityDropped,
+        MetricType::ErrorLogsSuppressed,
+    ];
+
+    /// Reverse lookup used when restoring a persisted snapshot.
+    ///
+    /// Linear over the registry, but only called while loading a snapshot at
+    /// startup, so a hash map would be memory spent on nothing.
+    pub fn from_prometheus_name(name: &str) -> Option<MetricType> {
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|metric_type| metric_type.prometheus_name() == name)
+    }
+
+    /// Prometheus type of this metric.
+    pub fn kind(&self) -> MetricKind {
+        match self {
+            Self::NumAuthFailedSessions => MetricKind::Counter,
+            Self::NumQueries => MetricKind::Counter,
+            Self::NumActiveQueries => MetricKind::Gauge,
+            Self::QueryParseTimeUs => MetricKind::Counter,
+            Self::QueryValidateTimeUs => MetricKind::Counter,
+            Self::QueryPlanTimeUs => MetricKind::Counter,
+            Self::QueryOptimizeTimeUs => MetricKind::Counter,
+            Self::QueryExecuteTimeUs => MetricKind::Counter,
+            Self::QueryStatisticsTimeUs => MetricKind::Counter,
+            Self::QueryTotalTimeUs => MetricKind::Counter,
+            Self::QueryPlanNodeCount => MetricKind::Counter,
+            Self::QueryResultRowCount => MetricKind::Counter,
+            Self::NumMatchQueries => MetricKind::Counter,
+            Self::NumCreateQueries => MetricKind::Counter,
+            Self::NumUpdateQueries => MetricKind::Counter,
+            Self::NumDeleteQueries => MetricKind::Counter,
+            Self::NumInsertQueries => MetricKind::Counter,
+            Self::NumGoQueries => MetricKind::Counter,
+            Self::NumFetchQueries => MetricKind::Counter,
+            Self::NumLookupQueries => MetricKind::Counter,
+            Self::NumShowQueries => MetricKind::Counter,
+            Self::NumSearchQueries => MetricKind::Counter,
+            Self::NumSearchErrors => MetricKind::Counter,
+            Self::SearchLatencyMs => MetricKind::Counter,
+            Self::NumIndexOperations => MetricKind::Counter,
+            Self::NumIndexErrors => MetricKind::Counter,
+            Self::IndexLatencyMs => MetricKind::Counter,
+            Self::NumDeleteOperations => MetricKind::Counter,
+            Self::NumDeleteErrors => MetricKind::Counter,
+            Self::DeleteLatencyMs => MetricKind::Counter,
+            Self::SearchResultCount => MetricKind::Counter,
+            Self::SearchCacheHitCount => MetricKind::Counter,
+            Self::SearchCacheMissCount => MetricKind::Counter,
+            Self::SearchErrorIndexNotFound => MetricKind::Counter,
+            Self::SearchErrorEngineError => MetricKind::Counter,
+            Self::SearchErrorIoError => MetricKind::Counter,
+            Self::SearchErrorSerialization => MetricKind::Counter,
+            Self::SearchErrorInternal => MetricKind::Counter,
+            Self::StorageReadOps => MetricKind::Counter,
+            Self::StorageWriteOps => MetricKind::Counter,
+            Self::StorageReadLatencyUs => MetricKind::Counter,
+            Self::StorageWriteLatencyUs => MetricKind::Counter,
+            Self::StorageErrors => MetricKind::Counter,
+            Self::TxnBeginCount => MetricKind::Counter,
+            Self::TxnCommitCount => MetricKind::Counter,
+            Self::TxnRollbackCount => MetricKind::Counter,
+            Self::TxnActiveCount => MetricKind::Gauge,
+            Self::TxnConflictCount => MetricKind::Counter,
+            Self::TxnTimeoutCount => MetricKind::Counter,
+            Self::TxnDisconnectCount => MetricKind::Counter,
+            Self::TxnRecoveryAbortCount => MetricKind::Counter,
+            Self::TxnCleanupFailureCount => MetricKind::Counter,
+            Self::TxnActiveStatements => MetricKind::Gauge,
+            Self::TxnActiveSnapshots => MetricKind::Gauge,
+            Self::TxnPendingWrites => MetricKind::Gauge,
+            Self::TxnFrontierLag => MetricKind::Gauge,
+            Self::TxnStagedWalBytes => MetricKind::Gauge,
+            Self::TxnUndoBytes => MetricKind::Gauge,
+            Self::TxnCheckpointDrainTimeMs => MetricKind::Gauge,
+            Self::CheckpointTriggerCount => MetricKind::Counter,
+            Self::CheckpointSuccessCount => MetricKind::Counter,
+            Self::CheckpointFailureCount => MetricKind::Counter,
+            Self::CheckpointDurationUs => MetricKind::Counter,
+            Self::CheckpointDataFlushedBytes => MetricKind::Counter,
+            Self::CheckpointWalFilesTruncated => MetricKind::Counter,
+            Self::CheckpointTriggerAgeSecs => MetricKind::Counter,
+            Self::CheckpointTriggeredByWalSize => MetricKind::Counter,
+            Self::CheckpointTriggeredByInterval => MetricKind::Counter,
+            Self::CheckpointTriggeredExplicit => MetricKind::Counter,
+            Self::CheckpointRequestsDeduplicated => MetricKind::Counter,
+            Self::CheckpointRequestsBlocked => MetricKind::Counter,
+            Self::SyncOperations => MetricKind::Counter,
+            Self::SyncLatencyMs => MetricKind::Counter,
+            Self::SyncErrors => MetricKind::Counter,
+            Self::SyncQueueDepth => MetricKind::Gauge,
+            Self::OutboxPending => MetricKind::Gauge,
+            Self::OutboxRetryCount => MetricKind::Gauge,
+            Self::OutboxDeadLetterCount => MetricKind::Gauge,
+            Self::OutboxLeasedCount => MetricKind::Gauge,
+            Self::OutboxOldestEventAgeMs => MetricKind::Gauge,
+            Self::OutboxFrontierLag => MetricKind::Gauge,
+            Self::OutboxDegraded => MetricKind::Gauge,
+            Self::TargetFrontierLag => MetricKind::Gauge,
+            Self::GenerationBuildCount => MetricKind::Counter,
+            Self::GenerationPublishCount => MetricKind::Counter,
+            Self::GenerationRebuildFailures => MetricKind::Counter,
+            Self::InconsistentIndexCount => MetricKind::Gauge,
+            Self::RebuildPhaseLatencyMs => MetricKind::Counter,
+            Self::RebuildPhaseOps => MetricKind::Counter,
+            Self::SplitCount => MetricKind::Counter,
+            Self::SplitFailures => MetricKind::Counter,
+            Self::ReclaimedIndexFiles => MetricKind::Counter,
+            Self::ManifestActiveReaders => MetricKind::Gauge,
+            Self::ManifestRetiredGenerations => MetricKind::Gauge,
+            Self::FenceFailures => MetricKind::Counter,
+            Self::TransportLatencyMs => MetricKind::Counter,
+            Self::TransportOps => MetricKind::Counter,
+            Self::MaterializerLatencyMs => MetricKind::Counter,
+            Self::MaterializerOps => MetricKind::Counter,
+            Self::SnapshotLag => MetricKind::Gauge,
+            Self::IndexScanCount => MetricKind::Counter,
+            Self::IndexLookupLatencyUs => MetricKind::Counter,
+            Self::IndexMemoryUsage => MetricKind::Gauge,
+            Self::IndexWriteOps => MetricKind::Counter,
+            Self::IndexWriteLatencyUs => MetricKind::Counter,
+            Self::VectorSearchOps => MetricKind::Counter,
+            Self::VectorSearchErrors => MetricKind::Counter,
+            Self::VectorSearchLatencyMs => MetricKind::Counter,
+            Self::VectorUpsertOps => MetricKind::Counter,
+            Self::VectorUpsertErrors => MetricKind::Counter,
+            Self::VectorUpsertLatencyMs => MetricKind::Counter,
+            Self::VectorDeleteOps => MetricKind::Counter,
+            Self::VectorDeleteErrors => MetricKind::Counter,
+            Self::VectorDeleteLatencyMs => MetricKind::Counter,
+            Self::VectorLockOps => MetricKind::Counter,
+            Self::VectorLockLatencyUs => MetricKind::Counter,
+            Self::VectorVersionReloads => MetricKind::Counter,
+            Self::VectorBufferFlushOps => MetricKind::Counter,
+            Self::VectorBufferFlushLatencyMs => MetricKind::Counter,
+            Self::VectorEmbeddingOps => MetricKind::Counter,
+            Self::VectorEmbeddingErrors => MetricKind::Counter,
+            Self::VectorEmbeddingLatencyMs => MetricKind::Counter,
+            Self::VectorEmbeddingPromptTokens => MetricKind::Counter,
+            Self::VectorEmbeddingTotalTokens => MetricKind::Counter,
+            Self::VectorRerankOps => MetricKind::Counter,
+            Self::VectorRerankErrors => MetricKind::Counter,
+            Self::VectorRerankLatencyMs => MetricKind::Counter,
+            Self::TombstoneCount => MetricKind::Gauge,
+            Self::TombstoneMemoryBytes => MetricKind::Gauge,
+            Self::TombstoneOldestTsMin => MetricKind::Gauge,
+            Self::TombstoneNewestTsMax => MetricKind::Gauge,
+            Self::TombstoneActiveSnapshots => MetricKind::Gauge,
+            Self::FragmentationRatioPermille => MetricKind::Gauge,
+            Self::TopologyWastedBytes => MetricKind::Gauge,
+            Self::MigrationTotalCount => MetricKind::Counter,
+            Self::MigrationRowsMigrated => MetricKind::Counter,
+            Self::MigrationDurationMs => MetricKind::Counter,
+            Self::MigrationErrorsTotal => MetricKind::Counter,
+            Self::MigrationActiveCount => MetricKind::Gauge,
+            Self::DirtyPagesTotal => MetricKind::Gauge,
+            Self::DirtyPagesCount => MetricKind::Gauge,
+            Self::CheckpointStrategyIncremental => MetricKind::Counter,
+            Self::CheckpointStrategyHybrid => MetricKind::Counter,
+            Self::CheckpointStrategyFull => MetricKind::Counter,
+            Self::CheckpointIncrementalDurationUs => MetricKind::Counter,
+            Self::CheckpointIncrementalBytesFlushed => MetricKind::Counter,
+            Self::FactorizationFlattenTotal => MetricKind::Counter,
+            Self::FactorizationFallbackTotal => MetricKind::Counter,
+            Self::FactorizationPhysicalMappingFallbackTotal => MetricKind::Counter,
+            Self::BloomQueries => MetricKind::Counter,
+            Self::BloomHits => MetricKind::Counter,
+            Self::EdgeOrphanRows => MetricKind::Counter,
+            Self::EdgeOrphanMappings => MetricKind::Counter,
+            Self::EdgeLiveAuthorityOrphans => MetricKind::Counter,
+            Self::EdgeRelocatedOrphans => MetricKind::Counter,
+            Self::ImportDroppedRows => MetricKind::Counter,
+            Self::ImportAcceptedRows => MetricKind::Counter,
+            Self::SnapshotFallbackCount => MetricKind::Counter,
+            Self::EdgeIndexLag => MetricKind::Gauge,
+            Self::EdgeIndexStaleSecs => MetricKind::Gauge,
+            Self::TtlPurgeCycles => MetricKind::Counter,
+            Self::TtlPurgeRows => MetricKind::Counter,
+            Self::SlowQueryLogDropped => MetricKind::Counter,
+            Self::ProfilesDropped => MetricKind::Counter,
+            Self::TimeseriesEvicted => MetricKind::Counter,
+            Self::PatternEvicted => MetricKind::Counter,
+            Self::WalFsyncLatencyUs => MetricKind::Counter,
+            Self::WalAppendedBytes => MetricKind::Counter,
+            Self::WalSlowFsyncs => MetricKind::Counter,
+            Self::TxnCommitLatencyUs => MetricKind::Counter,
+            Self::TxnLockWaitLatencyUs => MetricKind::Counter,
+            Self::TxnLockWaitTotal => MetricKind::Counter,
+            Self::QuerySpillBytes => MetricKind::Counter,
+            Self::CardinalityDropped => MetricKind::Counter,
+            Self::ErrorLogsSuppressed => MetricKind::Counter,
+
+        }
+    }
+
+    /// Storage unit of this metric.
+    pub fn unit(&self) -> MetricUnit {
+        match self {
+            Self::NumAuthFailedSessions => MetricUnit::Count,
+            Self::NumQueries => MetricUnit::Count,
+            Self::NumActiveQueries => MetricUnit::Count,
+            Self::QueryParseTimeUs => MetricUnit::Micros,
+            Self::QueryValidateTimeUs => MetricUnit::Micros,
+            Self::QueryPlanTimeUs => MetricUnit::Micros,
+            Self::QueryOptimizeTimeUs => MetricUnit::Micros,
+            Self::QueryExecuteTimeUs => MetricUnit::Micros,
+            Self::QueryStatisticsTimeUs => MetricUnit::Micros,
+            Self::QueryTotalTimeUs => MetricUnit::Micros,
+            Self::QueryPlanNodeCount => MetricUnit::Count,
+            Self::QueryResultRowCount => MetricUnit::Count,
+            Self::NumMatchQueries => MetricUnit::Count,
+            Self::NumCreateQueries => MetricUnit::Count,
+            Self::NumUpdateQueries => MetricUnit::Count,
+            Self::NumDeleteQueries => MetricUnit::Count,
+            Self::NumInsertQueries => MetricUnit::Count,
+            Self::NumGoQueries => MetricUnit::Count,
+            Self::NumFetchQueries => MetricUnit::Count,
+            Self::NumLookupQueries => MetricUnit::Count,
+            Self::NumShowQueries => MetricUnit::Count,
+            Self::NumSearchQueries => MetricUnit::Count,
+            Self::NumSearchErrors => MetricUnit::Count,
+            Self::SearchLatencyMs => MetricUnit::Millis,
+            Self::NumIndexOperations => MetricUnit::Count,
+            Self::NumIndexErrors => MetricUnit::Count,
+            Self::IndexLatencyMs => MetricUnit::Millis,
+            Self::NumDeleteOperations => MetricUnit::Count,
+            Self::NumDeleteErrors => MetricUnit::Count,
+            Self::DeleteLatencyMs => MetricUnit::Millis,
+            Self::SearchResultCount => MetricUnit::Count,
+            Self::SearchCacheHitCount => MetricUnit::Count,
+            Self::SearchCacheMissCount => MetricUnit::Count,
+            Self::SearchErrorIndexNotFound => MetricUnit::Count,
+            Self::SearchErrorEngineError => MetricUnit::Count,
+            Self::SearchErrorIoError => MetricUnit::Count,
+            Self::SearchErrorSerialization => MetricUnit::Count,
+            Self::SearchErrorInternal => MetricUnit::Count,
+            Self::StorageReadOps => MetricUnit::Count,
+            Self::StorageWriteOps => MetricUnit::Count,
+            Self::StorageReadLatencyUs => MetricUnit::Micros,
+            Self::StorageWriteLatencyUs => MetricUnit::Micros,
+            Self::StorageErrors => MetricUnit::Count,
+            Self::TxnBeginCount => MetricUnit::Count,
+            Self::TxnCommitCount => MetricUnit::Count,
+            Self::TxnRollbackCount => MetricUnit::Count,
+            Self::TxnActiveCount => MetricUnit::Count,
+            Self::TxnConflictCount => MetricUnit::Count,
+            Self::TxnTimeoutCount => MetricUnit::Count,
+            Self::TxnDisconnectCount => MetricUnit::Count,
+            Self::TxnRecoveryAbortCount => MetricUnit::Count,
+            Self::TxnCleanupFailureCount => MetricUnit::Count,
+            Self::TxnActiveStatements => MetricUnit::Count,
+            Self::TxnActiveSnapshots => MetricUnit::Count,
+            Self::TxnPendingWrites => MetricUnit::Count,
+            Self::TxnFrontierLag => MetricUnit::Count,
+            Self::TxnStagedWalBytes => MetricUnit::Bytes,
+            Self::TxnUndoBytes => MetricUnit::Bytes,
+            Self::TxnCheckpointDrainTimeMs => MetricUnit::Millis,
+            Self::CheckpointTriggerCount => MetricUnit::Count,
+            Self::CheckpointSuccessCount => MetricUnit::Count,
+            Self::CheckpointFailureCount => MetricUnit::Count,
+            Self::CheckpointDurationUs => MetricUnit::Micros,
+            Self::CheckpointDataFlushedBytes => MetricUnit::Bytes,
+            Self::CheckpointWalFilesTruncated => MetricUnit::Count,
+            Self::CheckpointTriggerAgeSecs => MetricUnit::Seconds,
+            Self::CheckpointTriggeredByWalSize => MetricUnit::Count,
+            Self::CheckpointTriggeredByInterval => MetricUnit::Count,
+            Self::CheckpointTriggeredExplicit => MetricUnit::Count,
+            Self::CheckpointRequestsDeduplicated => MetricUnit::Count,
+            Self::CheckpointRequestsBlocked => MetricUnit::Count,
+            Self::SyncOperations => MetricUnit::Count,
+            Self::SyncLatencyMs => MetricUnit::Millis,
+            Self::SyncErrors => MetricUnit::Count,
+            Self::SyncQueueDepth => MetricUnit::Count,
+            Self::OutboxPending => MetricUnit::Count,
+            Self::OutboxRetryCount => MetricUnit::Count,
+            Self::OutboxDeadLetterCount => MetricUnit::Count,
+            Self::OutboxLeasedCount => MetricUnit::Count,
+            Self::OutboxOldestEventAgeMs => MetricUnit::Millis,
+            Self::OutboxFrontierLag => MetricUnit::Count,
+            Self::OutboxDegraded => MetricUnit::Count,
+            Self::TargetFrontierLag => MetricUnit::Count,
+            Self::GenerationBuildCount => MetricUnit::Count,
+            Self::GenerationPublishCount => MetricUnit::Count,
+            Self::GenerationRebuildFailures => MetricUnit::Count,
+            Self::InconsistentIndexCount => MetricUnit::Count,
+            Self::RebuildPhaseLatencyMs => MetricUnit::Millis,
+            Self::RebuildPhaseOps => MetricUnit::Count,
+            Self::SplitCount => MetricUnit::Count,
+            Self::SplitFailures => MetricUnit::Count,
+            Self::ReclaimedIndexFiles => MetricUnit::Count,
+            Self::ManifestActiveReaders => MetricUnit::Count,
+            Self::ManifestRetiredGenerations => MetricUnit::Count,
+            Self::FenceFailures => MetricUnit::Count,
+            Self::TransportLatencyMs => MetricUnit::Millis,
+            Self::TransportOps => MetricUnit::Count,
+            Self::MaterializerLatencyMs => MetricUnit::Millis,
+            Self::MaterializerOps => MetricUnit::Count,
+            Self::SnapshotLag => MetricUnit::Count,
+            Self::IndexScanCount => MetricUnit::Count,
+            Self::IndexLookupLatencyUs => MetricUnit::Micros,
+            Self::IndexMemoryUsage => MetricUnit::Bytes,
+            Self::IndexWriteOps => MetricUnit::Count,
+            Self::IndexWriteLatencyUs => MetricUnit::Micros,
+            Self::VectorSearchOps => MetricUnit::Count,
+            Self::VectorSearchErrors => MetricUnit::Count,
+            Self::VectorSearchLatencyMs => MetricUnit::Millis,
+            Self::VectorUpsertOps => MetricUnit::Count,
+            Self::VectorUpsertErrors => MetricUnit::Count,
+            Self::VectorUpsertLatencyMs => MetricUnit::Millis,
+            Self::VectorDeleteOps => MetricUnit::Count,
+            Self::VectorDeleteErrors => MetricUnit::Count,
+            Self::VectorDeleteLatencyMs => MetricUnit::Millis,
+            Self::VectorLockOps => MetricUnit::Count,
+            Self::VectorLockLatencyUs => MetricUnit::Micros,
+            Self::VectorVersionReloads => MetricUnit::Count,
+            Self::VectorBufferFlushOps => MetricUnit::Count,
+            Self::VectorBufferFlushLatencyMs => MetricUnit::Millis,
+            Self::VectorEmbeddingOps => MetricUnit::Count,
+            Self::VectorEmbeddingErrors => MetricUnit::Count,
+            Self::VectorEmbeddingLatencyMs => MetricUnit::Millis,
+            Self::VectorEmbeddingPromptTokens => MetricUnit::Count,
+            Self::VectorEmbeddingTotalTokens => MetricUnit::Count,
+            Self::VectorRerankOps => MetricUnit::Count,
+            Self::VectorRerankErrors => MetricUnit::Count,
+            Self::VectorRerankLatencyMs => MetricUnit::Millis,
+            Self::TombstoneCount => MetricUnit::Count,
+            Self::TombstoneMemoryBytes => MetricUnit::Bytes,
+            Self::TombstoneOldestTsMin => MetricUnit::Count,
+            Self::TombstoneNewestTsMax => MetricUnit::Count,
+            Self::TombstoneActiveSnapshots => MetricUnit::Count,
+            Self::FragmentationRatioPermille => MetricUnit::Permille,
+            Self::TopologyWastedBytes => MetricUnit::Bytes,
+            Self::MigrationTotalCount => MetricUnit::Count,
+            Self::MigrationRowsMigrated => MetricUnit::Count,
+            Self::MigrationDurationMs => MetricUnit::Millis,
+            Self::MigrationErrorsTotal => MetricUnit::Count,
+            Self::MigrationActiveCount => MetricUnit::Count,
+            Self::DirtyPagesTotal => MetricUnit::Count,
+            Self::DirtyPagesCount => MetricUnit::Count,
+            Self::CheckpointStrategyIncremental => MetricUnit::Count,
+            Self::CheckpointStrategyHybrid => MetricUnit::Count,
+            Self::CheckpointStrategyFull => MetricUnit::Count,
+            Self::CheckpointIncrementalDurationUs => MetricUnit::Micros,
+            Self::CheckpointIncrementalBytesFlushed => MetricUnit::Bytes,
+            Self::FactorizationFlattenTotal => MetricUnit::Count,
+            Self::FactorizationFallbackTotal => MetricUnit::Count,
+            Self::FactorizationPhysicalMappingFallbackTotal => MetricUnit::Count,
+            Self::BloomQueries => MetricUnit::Count,
+            Self::BloomHits => MetricUnit::Count,
+            Self::EdgeOrphanRows => MetricUnit::Count,
+            Self::EdgeOrphanMappings => MetricUnit::Count,
+            Self::EdgeLiveAuthorityOrphans => MetricUnit::Count,
+            Self::EdgeRelocatedOrphans => MetricUnit::Count,
+            Self::ImportDroppedRows => MetricUnit::Count,
+            Self::ImportAcceptedRows => MetricUnit::Count,
+            Self::SnapshotFallbackCount => MetricUnit::Count,
+            Self::EdgeIndexLag => MetricUnit::Count,
+            Self::EdgeIndexStaleSecs => MetricUnit::Seconds,
+            Self::TtlPurgeCycles => MetricUnit::Count,
+            Self::TtlPurgeRows => MetricUnit::Count,
+            Self::SlowQueryLogDropped => MetricUnit::Count,
+            Self::ProfilesDropped => MetricUnit::Count,
+            Self::TimeseriesEvicted => MetricUnit::Count,
+            Self::PatternEvicted => MetricUnit::Count,
+            Self::WalFsyncLatencyUs => MetricUnit::Micros,
+            Self::WalAppendedBytes => MetricUnit::Bytes,
+            Self::WalSlowFsyncs => MetricUnit::Count,
+            Self::TxnCommitLatencyUs => MetricUnit::Micros,
+            Self::TxnLockWaitLatencyUs => MetricUnit::Micros,
+            Self::TxnLockWaitTotal => MetricUnit::Count,
+            Self::QuerySpillBytes => MetricUnit::Bytes,
+            Self::CardinalityDropped => MetricUnit::Count,
+            Self::ErrorLogsSuppressed => MetricUnit::Count,
+
+        }
+    }
+
+    /// Value in Prometheus base units.
+    pub fn export_value(&self, stored: u64) -> f64 {
+        self.unit().to_base(stored)
+    }
+
+    /// One-line `# HELP` text for this metric family.
+    pub fn help(&self) -> &'static str {
+        let name = self.prometheus_name();
+        {
+            // Specific prefixes must precede the broad families they belong to.
+            if name.starts_with("linkrs_query_spill_") {
+                return "Bytes a query wrote to disk instead of holding them in memory.";
+            }
+            if name.starts_with("linkrs_txn_lock_wait") {
+                return "Transaction lock and snapshot wait latency.";
+            }
+            if name.starts_with("linkrs_wal_") {
+                return "WAL durability: fsync latency, synced bytes and slow-fsync count.";
+            }
+            if name.starts_with("linkrs_cardinality_") {
+                return "Label cardinality protection: scopes refused past the tracked limit.";
+            }
+            if name.starts_with("linkrs_error_logs_") {
+                return "Error log lines suppressed by the storm limiter.";
+            }
+            if name.starts_with("linkrs_queries_") {
+                return "Query counts, stage durations, plan size and result rows.";
+            }
+            if name.starts_with("linkrs_query_") {
+                return "Query counts, stage durations, plan size and result rows.";
+            }
+            if name.starts_with("linkrs_active_queries") {
+                return "Query counts, stage durations, plan size and result rows.";
+            }
+            if name.starts_with("linkrs_auth_") {
+                return "Session authentication outcomes.";
+            }
+            if name.starts_with("linkrs_search_") {
+                return "Full-text search operations, results and cache metrics.";
+            }
+            if name.starts_with("linkrs_index_") {
+                return "Secondary index scan, write and memory metrics.";
+            }
+            if name.starts_with("linkrs_delete_") {
+                return "Document and index delete operations.";
+            }
+            if name.starts_with("linkrs_storage_") {
+                return "Storage engine I/O and error metrics.";
+            }
+            if name.starts_with("linkrs_txn_") {
+                return "Transaction lifecycle and resource metrics.";
+            }
+            if name.starts_with("linkrs_checkpoint_") {
+                return "Checkpoint scheduling, strategy and flush metrics.";
+            }
+            if name.starts_with("linkrs_dirty_pages") {
+                return "Checkpoint scheduling, strategy and flush metrics.";
+            }
+            if name.starts_with("linkrs_sync_") {
+                return "Replication outbox, generation and transport metrics.";
+            }
+            if name.starts_with("linkrs_vector_") {
+                return "Vector engine search, upsert and embedding metrics.";
+            }
+            if name.starts_with("linkrs_tombstone_") {
+                return "MVCC tombstone state metrics.";
+            }
+            if name.starts_with("linkrs_topology_") {
+                return "Storage engine I/O and error metrics.";
+            }
+            if name.starts_with("linkrs_fragmentation_") {
+                return "Storage engine I/O and error metrics.";
+            }
+            if name.starts_with("linkrs_migration_") {
+                return "Schema and data migration metrics.";
+            }
+            if name.starts_with("linkrs_factorization_") {
+                return "Query factorization fallback metrics.";
+            }
+            if name.starts_with("linkrs_bloom_") {
+                return "Storage engine I/O and error metrics.";
+            }
+            if name.starts_with("linkrs_edge_") {
+                return "Edge index lag and orphan audit metrics.";
+            }
+            if name.starts_with("linkrs_import_") {
+                return "Bulk import row accounting.";
+            }
+            if name.starts_with("linkrs_snapshot_") {
+                return "Snapshot cache fallback metrics.";
+            }
+            if name.starts_with("linkrs_ttl_") {
+                return "TTL background purge metrics.";
+            }
+            if name.starts_with("linkrs_slow_query_log_") {
+                return "Slow query log records dropped because the writer queue was full.";
+            }
+            if name.starts_with("linkrs_profiles_") {
+                return "Query portraits dropped because the portrait ring was full.";
+            }
+            if name.starts_with("linkrs_timeseries_") {
+                return "Timeseries buckets dropped by the retention ring.";
+            }
+            if name.starts_with("linkrs_pattern_") {
+                return "Query patterns dropped by the aggregation cache.";
+            }
+        }
+        "Linkrs internal metric."
+    }
+
     /// Stable Prometheus series name for this metric.
     ///
-    /// Every variant maps to one `linkrs_` prefixed snake_case name; adding a
-    /// variant without a name is a compile error, so the export surface can
-    /// never silently drop a counter.
+    /// Names carry the base unit (`_seconds`, `_bytes`, `_ratio`) and counters
+    /// end with `_total`. Adding a variant without a name is a compile error, so
+    /// the export surface can never silently drop a metric.
     pub fn prometheus_name(&self) -> &'static str {
         match self {
-            Self::NumAuthFailedSessions => "linkrs_auth_failed_sessions",
+            Self::NumAuthFailedSessions => "linkrs_auth_failed_sessions_total",
             Self::NumQueries => "linkrs_queries_total",
             Self::NumActiveQueries => "linkrs_active_queries",
-            Self::QueryParseTimeUs => "linkrs_query_parse_time_us_total",
-            Self::QueryValidateTimeUs => "linkrs_query_validate_time_us_total",
-            Self::QueryPlanTimeUs => "linkrs_query_plan_time_us_total",
-            Self::QueryOptimizeTimeUs => "linkrs_query_optimize_time_us_total",
-            Self::QueryExecuteTimeUs => "linkrs_query_execute_time_us_total",
-            Self::QueryStatisticsTimeUs => "linkrs_query_statistics_time_us_total",
-            Self::QueryTotalTimeUs => "linkrs_query_total_time_us_total",
-            Self::QueryPlanNodeCount => "linkrs_query_plan_node_count",
-            Self::QueryResultRowCount => "linkrs_query_result_rows",
+            Self::QueryParseTimeUs => "linkrs_query_parse_time_seconds_total",
+            Self::QueryValidateTimeUs => "linkrs_query_validate_time_seconds_total",
+            Self::QueryPlanTimeUs => "linkrs_query_plan_time_seconds_total",
+            Self::QueryOptimizeTimeUs => "linkrs_query_optimize_time_seconds_total",
+            Self::QueryExecuteTimeUs => "linkrs_query_execute_time_seconds_total",
+            Self::QueryStatisticsTimeUs => "linkrs_query_statistics_time_seconds_total",
+            Self::QueryTotalTimeUs => "linkrs_query_total_time_seconds_total",
+            Self::QueryPlanNodeCount => "linkrs_query_plan_nodes_total",
+            Self::QueryResultRowCount => "linkrs_query_result_rows_total",
             Self::NumMatchQueries => "linkrs_queries_by_type_match_total",
             Self::NumCreateQueries => "linkrs_queries_by_type_create_total",
             Self::NumUpdateQueries => "linkrs_queries_by_type_update_total",
@@ -234,14 +932,14 @@ impl MetricType {
             Self::NumShowQueries => "linkrs_queries_by_type_show_total",
             Self::NumSearchQueries => "linkrs_search_ops_total",
             Self::NumSearchErrors => "linkrs_search_errors_total",
-            Self::SearchLatencyMs => "linkrs_search_latency_ms_total",
+            Self::SearchLatencyMs => "linkrs_search_latency_seconds_total",
             Self::NumIndexOperations => "linkrs_index_operations_total",
             Self::NumIndexErrors => "linkrs_index_errors_total",
-            Self::IndexLatencyMs => "linkrs_index_latency_ms_total",
+            Self::IndexLatencyMs => "linkrs_index_latency_seconds_total",
             Self::NumDeleteOperations => "linkrs_delete_operations_total",
             Self::NumDeleteErrors => "linkrs_delete_errors_total",
-            Self::DeleteLatencyMs => "linkrs_delete_latency_ms_total",
-            Self::SearchResultCount => "linkrs_search_result_count",
+            Self::DeleteLatencyMs => "linkrs_delete_latency_seconds_total",
+            Self::SearchResultCount => "linkrs_search_result_count_total",
             Self::SearchCacheHitCount => "linkrs_search_cache_hits_total",
             Self::SearchCacheMissCount => "linkrs_search_cache_misses_total",
             Self::SearchErrorIndexNotFound => "linkrs_search_errors_index_not_found_total",
@@ -251,8 +949,8 @@ impl MetricType {
             Self::SearchErrorInternal => "linkrs_search_errors_internal_total",
             Self::StorageReadOps => "linkrs_storage_read_ops_total",
             Self::StorageWriteOps => "linkrs_storage_write_ops_total",
-            Self::StorageReadLatencyUs => "linkrs_storage_read_latency_us_total",
-            Self::StorageWriteLatencyUs => "linkrs_storage_write_latency_us_total",
+            Self::StorageReadLatencyUs => "linkrs_storage_read_latency_seconds_total",
+            Self::StorageWriteLatencyUs => "linkrs_storage_write_latency_seconds_total",
             Self::StorageErrors => "linkrs_storage_errors_total",
             Self::TxnBeginCount => "linkrs_txn_begin_total",
             Self::TxnCommitCount => "linkrs_txn_commit_total",
@@ -269,28 +967,28 @@ impl MetricType {
             Self::TxnFrontierLag => "linkrs_txn_frontier_lag",
             Self::TxnStagedWalBytes => "linkrs_txn_staged_wal_bytes",
             Self::TxnUndoBytes => "linkrs_txn_undo_bytes",
-            Self::TxnCheckpointDrainTimeMs => "linkrs_txn_checkpoint_drain_time_ms_total",
+            Self::TxnCheckpointDrainTimeMs => "linkrs_txn_checkpoint_drain_seconds",
             Self::CheckpointTriggerCount => "linkrs_checkpoint_triggered_total",
             Self::CheckpointSuccessCount => "linkrs_checkpoint_success_total",
             Self::CheckpointFailureCount => "linkrs_checkpoint_failure_total",
-            Self::CheckpointDurationUs => "linkrs_checkpoint_duration_us_total",
+            Self::CheckpointDurationUs => "linkrs_checkpoint_duration_seconds_total",
             Self::CheckpointDataFlushedBytes => "linkrs_checkpoint_flushed_bytes_total",
             Self::CheckpointWalFilesTruncated => "linkrs_checkpoint_wal_files_truncated_total",
-            Self::CheckpointTriggerAgeSecs => "linkrs_checkpoint_trigger_age_secs",
+            Self::CheckpointTriggerAgeSecs => "linkrs_checkpoint_trigger_age_seconds_total",
             Self::CheckpointTriggeredByWalSize => "linkrs_checkpoint_triggered_by_wal_size_total",
             Self::CheckpointTriggeredByInterval => "linkrs_checkpoint_triggered_by_interval_total",
             Self::CheckpointTriggeredExplicit => "linkrs_checkpoint_triggered_explicit_total",
             Self::CheckpointRequestsDeduplicated => "linkrs_checkpoint_deduplicated_total",
             Self::CheckpointRequestsBlocked => "linkrs_checkpoint_blocked_total",
             Self::SyncOperations => "linkrs_sync_operations_total",
-            Self::SyncLatencyMs => "linkrs_sync_latency_ms_total",
+            Self::SyncLatencyMs => "linkrs_sync_latency_seconds_total",
             Self::SyncErrors => "linkrs_sync_errors_total",
             Self::SyncQueueDepth => "linkrs_sync_queue_depth",
             Self::OutboxPending => "linkrs_sync_outbox_pending",
-            Self::OutboxRetryCount => "linkrs_sync_outbox_retries_total",
+            Self::OutboxRetryCount => "linkrs_sync_outbox_pending_retries",
             Self::OutboxDeadLetterCount => "linkrs_sync_outbox_dead_letters",
             Self::OutboxLeasedCount => "linkrs_sync_outbox_leased",
-            Self::OutboxOldestEventAgeMs => "linkrs_sync_outbox_oldest_event_age_ms",
+            Self::OutboxOldestEventAgeMs => "linkrs_sync_outbox_oldest_event_age_seconds",
             Self::OutboxFrontierLag => "linkrs_sync_outbox_frontier_lag",
             Self::OutboxDegraded => "linkrs_sync_outbox_degraded",
             Self::TargetFrontierLag => "linkrs_sync_target_frontier_lag",
@@ -298,7 +996,7 @@ impl MetricType {
             Self::GenerationPublishCount => "linkrs_sync_generation_publishes_total",
             Self::GenerationRebuildFailures => "linkrs_sync_generation_rebuild_failures_total",
             Self::InconsistentIndexCount => "linkrs_sync_inconsistent_indexes",
-            Self::RebuildPhaseLatencyMs => "linkrs_sync_rebuild_phase_latency_ms_total",
+            Self::RebuildPhaseLatencyMs => "linkrs_sync_rebuild_phase_latency_seconds_total",
             Self::RebuildPhaseOps => "linkrs_sync_rebuild_phase_ops_total",
             Self::SplitCount => "linkrs_sync_splits_total",
             Self::SplitFailures => "linkrs_sync_split_failures_total",
@@ -306,79 +1004,87 @@ impl MetricType {
             Self::ManifestActiveReaders => "linkrs_sync_manifest_active_readers",
             Self::ManifestRetiredGenerations => "linkrs_sync_manifest_retired_generations",
             Self::FenceFailures => "linkrs_sync_fence_failures_total",
-            Self::TransportLatencyMs => "linkrs_sync_transport_latency_ms_total",
+            Self::TransportLatencyMs => "linkrs_sync_transport_latency_seconds_total",
             Self::TransportOps => "linkrs_sync_transport_ops_total",
-            Self::MaterializerLatencyMs => "linkrs_sync_materializer_latency_ms_total",
+            Self::MaterializerLatencyMs => "linkrs_sync_materializer_latency_seconds_total",
             Self::MaterializerOps => "linkrs_sync_materializer_ops_total",
             Self::SnapshotLag => "linkrs_sync_snapshot_lag",
             Self::IndexScanCount => "linkrs_index_scan_total",
-            Self::IndexLookupLatencyUs => "linkrs_index_lookup_latency_us_total",
+            Self::IndexLookupLatencyUs => "linkrs_index_lookup_latency_seconds_total",
             Self::IndexMemoryUsage => "linkrs_index_memory_usage_bytes",
             Self::IndexWriteOps => "linkrs_index_write_ops_total",
-            Self::IndexWriteLatencyUs => "linkrs_index_write_latency_us_total",
+            Self::IndexWriteLatencyUs => "linkrs_index_write_latency_seconds_total",
             Self::VectorSearchOps => "linkrs_vector_search_ops_total",
             Self::VectorSearchErrors => "linkrs_vector_search_errors_total",
-            Self::VectorSearchLatencyMs => "linkrs_vector_search_latency_ms_total",
+            Self::VectorSearchLatencyMs => "linkrs_vector_search_latency_seconds_total",
             Self::VectorUpsertOps => "linkrs_vector_upsert_ops_total",
             Self::VectorUpsertErrors => "linkrs_vector_upsert_errors_total",
-            Self::VectorUpsertLatencyMs => "linkrs_vector_upsert_latency_ms_total",
+            Self::VectorUpsertLatencyMs => "linkrs_vector_upsert_latency_seconds_total",
             Self::VectorDeleteOps => "linkrs_vector_delete_ops_total",
             Self::VectorDeleteErrors => "linkrs_vector_delete_errors_total",
-            Self::VectorDeleteLatencyMs => "linkrs_vector_delete_latency_ms_total",
+            Self::VectorDeleteLatencyMs => "linkrs_vector_delete_latency_seconds_total",
             Self::VectorLockOps => "linkrs_vector_lock_ops_total",
-            Self::VectorLockLatencyUs => "linkrs_vector_lock_latency_us_total",
+            Self::VectorLockLatencyUs => "linkrs_vector_lock_latency_seconds_total",
             Self::VectorVersionReloads => "linkrs_vector_version_reloads_total",
             Self::VectorBufferFlushOps => "linkrs_vector_buffer_flush_ops_total",
-            Self::VectorBufferFlushLatencyMs => "linkrs_vector_buffer_flush_latency_ms_total",
+            Self::VectorBufferFlushLatencyMs => "linkrs_vector_buffer_flush_latency_seconds_total",
             Self::VectorEmbeddingOps => "linkrs_vector_embedding_ops_total",
             Self::VectorEmbeddingErrors => "linkrs_vector_embedding_errors_total",
-            Self::VectorEmbeddingLatencyMs => "linkrs_vector_embedding_latency_ms_total",
+            Self::VectorEmbeddingLatencyMs => "linkrs_vector_embedding_latency_seconds_total",
             Self::VectorEmbeddingPromptTokens => "linkrs_vector_embedding_prompt_tokens_total",
             Self::VectorEmbeddingTotalTokens => "linkrs_vector_embedding_total_tokens_total",
             Self::VectorRerankOps => "linkrs_vector_rerank_ops_total",
             Self::VectorRerankErrors => "linkrs_vector_rerank_errors_total",
-            Self::VectorRerankLatencyMs => "linkrs_vector_rerank_latency_ms_total",
+            Self::VectorRerankLatencyMs => "linkrs_vector_rerank_latency_seconds_total",
             Self::TombstoneCount => "linkrs_tombstone_count",
             Self::TombstoneMemoryBytes => "linkrs_tombstone_memory_bytes",
             Self::TombstoneOldestTsMin => "linkrs_tombstone_oldest_ts_min",
             Self::TombstoneNewestTsMax => "linkrs_tombstone_newest_ts_max",
             Self::TombstoneActiveSnapshots => "linkrs_tombstone_active_snapshots",
-            Self::FragmentationRatioPermille => "linkrs_fragmentation_ratio_permille",
+            Self::FragmentationRatioPermille => "linkrs_topology_fragmentation_ratio",
             Self::TopologyWastedBytes => "linkrs_topology_wasted_bytes",
             Self::MigrationTotalCount => "linkrs_migration_total",
             Self::MigrationRowsMigrated => "linkrs_migration_rows_total",
-            Self::MigrationDurationMs => "linkrs_migration_duration_ms_total",
+            Self::MigrationDurationMs => "linkrs_migration_duration_seconds_total",
             Self::MigrationErrorsTotal => "linkrs_migration_errors_total",
             Self::MigrationActiveCount => "linkrs_migration_active",
-            Self::DirtyPagesTotal => "linkrs_dirty_pages_total",
+            Self::DirtyPagesTotal => "linkrs_dirty_pages_tracked",
             Self::DirtyPagesCount => "linkrs_dirty_pages",
-            Self::DirtyPageRatioPermille => "linkrs_dirty_page_ratio_permille",
             Self::CheckpointStrategyIncremental => "linkrs_checkpoint_strategy_incremental_total",
             Self::CheckpointStrategyHybrid => "linkrs_checkpoint_strategy_hybrid_total",
             Self::CheckpointStrategyFull => "linkrs_checkpoint_strategy_full_total",
-            Self::CheckpointIncrementalDurationUs => {
-                "linkrs_checkpoint_incremental_duration_us_total"
-            }
+            Self::CheckpointIncrementalDurationUs => "linkrs_checkpoint_incremental_duration_seconds_total",
             Self::CheckpointIncrementalBytesFlushed => "linkrs_checkpoint_incremental_bytes_total",
             Self::FactorizationFlattenTotal => "linkrs_factorization_flatten_total",
             Self::FactorizationFallbackTotal => "linkrs_factorization_fallback_total",
-            Self::FactorizationPhysicalMappingFallbackTotal => {
-                "linkrs_factorization_physical_mapping_fallback_total"
-            }
+            Self::FactorizationPhysicalMappingFallbackTotal => "linkrs_factorization_physical_mapping_fallback_total",
             Self::BloomQueries => "linkrs_bloom_queries_total",
             Self::BloomHits => "linkrs_bloom_hits_total",
-            Self::BloomHitRatePermille => "linkrs_bloom_hit_rate_permille",
-            Self::EdgeOrphanRows => "linkrs_edge_orphan_rows",
-            Self::EdgeOrphanMappings => "linkrs_edge_orphan_mappings",
-            Self::EdgeLiveAuthorityOrphans => "linkrs_edge_live_authority_orphans",
-            Self::EdgeRelocatedOrphans => "linkrs_edge_relocated_orphans",
+            Self::EdgeOrphanRows => "linkrs_edge_orphan_rows_total",
+            Self::EdgeOrphanMappings => "linkrs_edge_orphan_mappings_total",
+            Self::EdgeLiveAuthorityOrphans => "linkrs_edge_live_authority_orphans_total",
+            Self::EdgeRelocatedOrphans => "linkrs_edge_relocated_orphans_total",
             Self::ImportDroppedRows => "linkrs_import_dropped_rows_total",
             Self::ImportAcceptedRows => "linkrs_import_accepted_rows_total",
             Self::SnapshotFallbackCount => "linkrs_snapshot_fallback_total",
             Self::EdgeIndexLag => "linkrs_edge_index_lag",
-            Self::EdgeIndexStaleSecs => "linkrs_edge_index_stale_secs",
+            Self::EdgeIndexStaleSecs => "linkrs_edge_index_stale_seconds",
             Self::TtlPurgeCycles => "linkrs_ttl_purge_cycles_total",
             Self::TtlPurgeRows => "linkrs_ttl_purge_rows_total",
+            Self::SlowQueryLogDropped => "linkrs_slow_query_log_dropped_total",
+            Self::ProfilesDropped => "linkrs_profiles_dropped_total",
+            Self::TimeseriesEvicted => "linkrs_timeseries_evicted_total",
+            Self::PatternEvicted => "linkrs_pattern_evicted_total",
+            Self::WalFsyncLatencyUs => "linkrs_wal_fsync_seconds_total",
+            Self::WalAppendedBytes => "linkrs_wal_appended_bytes_total",
+            Self::WalSlowFsyncs => "linkrs_wal_slow_fsyncs_total",
+            Self::TxnCommitLatencyUs => "linkrs_txn_commit_seconds_total",
+            Self::TxnLockWaitLatencyUs => "linkrs_txn_lock_wait_seconds_total",
+            Self::TxnLockWaitTotal => "linkrs_txn_lock_waits_total",
+            Self::QuerySpillBytes => "linkrs_query_spill_bytes_total",
+            Self::CardinalityDropped => "linkrs_cardinality_dropped_total",
+            Self::ErrorLogsSuppressed => "linkrs_error_logs_suppressed_total",
+
         }
     }
 }

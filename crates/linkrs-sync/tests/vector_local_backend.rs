@@ -105,7 +105,7 @@ async fn test_batch_delivery_applies_upserts_and_deletes() {
         .get("space_vec_1", &PointId::from("v1_user_embedding"))
         .unwrap()
         .unwrap();
-    assert_eq!(got.vector, vec![1.0, 0.0, 0.0, 0.0]);
+    assert_eq!(got.vector(), vec![1.0, 0.0, 0.0, 0.0].as_slice());
 
     // Search scoped by group_id returns the nearest point first.
     let results = coordinator
@@ -193,7 +193,7 @@ async fn test_batch_delivery_injects_group_id_payload() {
         .get("space_vec_2", &PointId::from("10_item_vec"))
         .unwrap()
         .unwrap();
-    assert_eq!(got.vector, vec![1.0, 0.0, 0.0]);
+    assert_eq!(got.vector(), vec![1.0, 0.0, 0.0].as_slice());
     assert_eq!(
         got.payload
             .as_ref()
@@ -257,7 +257,7 @@ async fn test_crash_recovery_replays_delivered_changes() {
         .get("space_vec_6", &PointId::from("v2_item_vec"))
         .unwrap()
         .expect("recovered point");
-    assert_eq!(got.vector, vec![0.0, 1.0, 0.0, 0.0]);
+    assert_eq!(got.vector(), vec![0.0, 1.0, 0.0, 0.0].as_slice());
     let results = recovered
         .search(
             "space_vec_6",

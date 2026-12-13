@@ -38,10 +38,8 @@ impl StatsManager {
         self.add_space_metric_with_amount(&space_key, MetricType::SearchLatencyMs, latency_ms);
         self.add_index_metric_with_amount(&index_key, MetricType::SearchLatencyMs, latency_ms);
 
-        {
-            let mut histogram = self.search_latency_histogram.write();
-            histogram.record_micros(latency_ms * 1000);
-        }
+        self.search_latency_histogram
+            .record_micros(latency_ms.saturating_mul(1000));
     }
 
     /// Record a search query operation without a known space.
@@ -58,10 +56,8 @@ impl StatsManager {
         }
         self.add_value_with_amount(MetricType::SearchLatencyMs, latency_ms);
         self.add_index_metric_with_amount(&index_key, MetricType::SearchLatencyMs, latency_ms);
-        {
-            let mut histogram = self.search_latency_histogram.write();
-            histogram.record_micros(latency_ms * 1000);
-        }
+        self.search_latency_histogram
+            .record_micros(latency_ms.saturating_mul(1000));
     }
 
     /// Record an index operation
@@ -207,7 +203,11 @@ impl StatsManager {
         for entry in self.index_metrics.iter() {
             let name = entry.key().clone();
             let map = entry.value();
-            let get = |m: MetricType| map.get(&m).map(|v| v.get()).unwrap_or(0);
+            let get = |m: MetricType| {
+                map.get(&m)
+                    .map(|counter| counter.load(std::sync::atomic::Ordering::Relaxed))
+                    .unwrap_or(0)
+            };
             let search_queries = get(MetricType::NumSearchQueries);
             let index_operations = get(MetricType::NumIndexOperations);
             if search_queries == 0 && index_operations == 0 {

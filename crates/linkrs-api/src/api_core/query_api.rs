@@ -461,6 +461,7 @@ impl<S: StorageClient + Clone + 'static> QueryApi<S> {
                     plan_cache_hit: profile.stages.plan_cache_hit,
                     compiled_plan_memo_hit: profile.stages.compiled_plan_memo_hit,
                     dml_plan_memo_hit: profile.stages.dml_plan_memo_hit,
+                    trace_id: Some(profile.trace_id.clone()),
                 },
             )),
         }

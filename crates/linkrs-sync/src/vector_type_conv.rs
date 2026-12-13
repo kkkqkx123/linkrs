@@ -72,19 +72,36 @@ pub fn geo_bounding_box_to_tx(v: ix::GeoBoundingBox) -> tx::GeoBoundingBox {
 
 pub fn range_to_ix(v: tx::RangeCondition) -> ix::RangeCondition {
     ix::RangeCondition {
-        gt: v.gt,
-        gte: v.gte,
-        lt: v.lt,
-        lte: v.lte,
+        gt: v.gt.map(ix::RangeBound::from),
+        gte: v.gte.map(ix::RangeBound::from),
+        lt: v.lt.map(ix::RangeBound::from),
+        lte: v.lte.map(ix::RangeBound::from),
     }
 }
 
 pub fn range_to_tx(v: ix::RangeCondition) -> tx::RangeCondition {
     tx::RangeCondition {
-        gt: v.gt,
-        gte: v.gte,
-        lt: v.lt,
-        lte: v.lte,
+        gt: range_bound_to_number(v.gt),
+        gte: range_bound_to_number(v.gte),
+        lt: range_bound_to_number(v.lt),
+        lte: range_bound_to_number(v.lte),
+    }
+}
+
+/// Narrow an engine-side range bound to the numeric bound the linkrs filter
+/// surface can carry.
+///
+/// The engine accepts numeric, datetime and uuid bounds because it indexes
+/// all three; `linkrs_core::vector::RangeCondition` is built only from
+/// numbers, so a datetime or uuid bound can never be produced by a query
+/// written here. It can still arrive from an index inspected on the engine
+/// side, and dropping it is the only honest translation: turning a timestamp
+/// into a float would silently widen or narrow the range.
+fn range_bound_to_number(bound: Option<ix::RangeBound>) -> Option<f64> {
+    match bound {
+        Some(ix::RangeBound::Num(value)) => Some(value),
+        Some(ix::RangeBound::Datetime(_)) | Some(ix::RangeBound::Uuid(_)) => None,
+        None => None,
     }
 }
 
@@ -247,6 +264,7 @@ pub fn payload_schema_type_to_ix(v: tx::PayloadSchemaType) -> ix::PayloadSchemaT
         tx::PayloadSchemaType::Bool => ix::PayloadSchemaType::Bool,
         tx::PayloadSchemaType::Geo => ix::PayloadSchemaType::Geo,
         tx::PayloadSchemaType::Datetime => ix::PayloadSchemaType::Datetime,
+        tx::PayloadSchemaType::Uuid => ix::PayloadSchemaType::Uuid,
     }
 }
 
@@ -259,6 +277,7 @@ pub fn payload_schema_type_to_tx(v: ix::PayloadSchemaType) -> tx::PayloadSchemaT
         ix::PayloadSchemaType::Bool => tx::PayloadSchemaType::Bool,
         ix::PayloadSchemaType::Geo => tx::PayloadSchemaType::Geo,
         ix::PayloadSchemaType::Datetime => tx::PayloadSchemaType::Datetime,
+        ix::PayloadSchemaType::Uuid => tx::PayloadSchemaType::Uuid,
     }
 }
 

@@ -86,6 +86,9 @@ pub enum PayloadSchemaType {
     Bool,
     Geo,
     Datetime,
+    /// Canonical UUID string. The engine indexes it as a comparable value, so
+    /// range and order filters work on it the same way they do on datetimes.
+    Uuid,
 }
 
 impl PayloadSchemaType {
@@ -98,6 +101,7 @@ impl PayloadSchemaType {
             Self::Bool => "bool",
             Self::Geo => "geo",
             Self::Datetime => "datetime",
+            Self::Uuid => "uuid",
         }
     }
 }

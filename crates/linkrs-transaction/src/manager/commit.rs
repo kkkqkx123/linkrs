@@ -39,6 +39,10 @@ impl TransactionManager {
     /// review) and the final review closes the window opened by the unlocked
     /// I/O between them.
     pub fn commit_transaction(&self, txn_id: TransactionId) -> Result<(), TransactionError> {
+        // A guard rather than a trailing measurement: this function returns
+        // from a dozen places, and every one of them is a commit attempt the
+        // latency histogram should see.
+        let _latency = CommitLatencyGuard::start();
         let context = {
             let entry = self
                 .active_transactions
@@ -606,5 +610,22 @@ impl TransactionManager {
     ) -> Result<(), TransactionError> {
         self.check_transaction_owner(txn_id, owner)?;
         self.abort_transaction(txn_id)
+    }
+}
+
+/// Times one commit attempt and reports it to the process statistics.
+struct CommitLatencyGuard(std::time::Instant);
+
+impl CommitLatencyGuard {
+    fn start() -> Self {
+        Self(std::time::Instant::now())
+    }
+}
+
+impl Drop for CommitLatencyGuard {
+    fn drop(&mut self) {
+        if let Some(stats) = linkrs_metrics::global::stats() {
+            stats.record_txn_commit_latency(self.0.elapsed().as_micros() as u64);
+        }
     }
 }

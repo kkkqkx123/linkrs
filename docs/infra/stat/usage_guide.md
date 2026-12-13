@@ -1,560 +1,188 @@
 # Linkrs 指标使用指南
 
-## 快速开始
+本文描述 Linkrs 真实的指标管线：`linkrs-metrics` 负责采集与聚合，HTTP 层把它导出为
+Prometheus 文本与 JSON 统计接口。文中所有路径、序列名与配置项都能在当前代码里找到对应实现
+（`crates/linkrs-metrics`、`crates/linkrs-server/src/http/handlers/metrics.rs`）。
 
-本指南介绍如何在 Linkrs 中使用指标系统，包括记录指标、查询指标和集成监控系统。
+## 一、采集入口（Rust 侧）
 
----
-
-## 一、记录指标
-
-### 1.1 基本用法
-
-#### 计数器（Counter）
+`StatsManager` 是唯一的采集门面，所有子系统通过它记录：
 
 ```rust
-use metrics::counter;
+use linkrs_metrics::{MetricType, StatsManager};
 
-// 记录简单计数
-counter!("linkrs_query_total").increment(1);
+// 计数器：一次无锁 fetch_add
+stats.add_value(MetricType::NumQueries);
+stats.add_value_with_amount(MetricType::QueryExecuteTimeUs, elapsed_us);
 
-// 记录带标签的计数
-counter!("linkrs_error_by_type_total", "type" => "timeout").increment(1);
+// 仪表：直接 store 当前值
+stats.set_value(MetricType::TxnActiveCount, active);
 
-// 增加任意值
-counter!("linkrs_rows_processed_total").increment(100);
+// 带维度：space / index 维度是稀疏的 DashMap，写入频率低
+stats.add_space_metric(&StatsManager::space_key(space_id), MetricType::NumQueries);
+stats.add_index_metric(
+    &StatsManager::index_key(space_id, "person_name"),
+    MetricType::NumIndexOperations,
+);
 ```
 
-#### 仪表（Gauge）
+约定：
 
-```rust
-use metrics::gauge;
+* 全局指标是**编译期定长数组**（`MetricType::ALL`），构造时全部预注册，因此任何指标在进程
+  启动后立即存在，`get_value` 恒返回 `Some`；
+* `MetricType` 同时声明 Prometheus 类型（`MetricKind`）与存储单位（`MetricUnit`），
+  新增变体不写名字/类型/单位会编译失败；
+* 存储单位是内部口径（查询/存储用微秒，搜索/同步用毫秒），**导出时统一换算为秒/字节/比率**，
+  JSON 接口保持原始微秒/毫秒字段不变。
 
-// 增加
-gauge!("linkrs_active_connections").increment(1.0);
+## 二、命名规范
 
-// 减少
-gauge!("linkrs_active_connections").decrement(1.0);
+**格式**：`linkrs_<模块>_<操作>_<单位或类型>`
 
-// 设置值
-gauge!("linkrs_memory_used_bytes").set(1024.0 * 1024.0);
-```
+| 后缀 | 含义 | 示例 |
+|------|------|------|
+| `_total` | 单调计数器 | `linkrs_queries_total` |
+| `_seconds` / `_seconds_total` | 时间（秒） | `linkrs_query_execute_time_seconds_total` |
+| `_bytes` | 字节 | `linkrs_checkpoint_flushed_bytes_total` |
+| `_ratio` | 0..=1 比率 | `linkrs_topology_fragmentation_ratio` |
+| 无后缀 | 仪表（可增减） | `linkrs_active_queries` |
 
-#### 直方图（Histogram）
+禁止：
 
-```rust
-use metrics::histogram;
-use std::time::Duration;
+* 用毫秒/微秒作为导出单位（`*_ms_total`、`*_us`）；
+* 给仪表加 `_total`；
+* 在进程内预计算 QPS、命中率、比率再当仪表暴露（这些交给 PromQL）。
 
-let duration = Duration::from_millis(50);
+## 三、延迟分布
 
-// 记录时间（秒为单位）
-histogram!("linkrs_query_duration_seconds").record(duration.as_secs_f64());
+全局查询延迟用定长 log-linear 桶（默认每十进制 16 个桶，覆盖 1µs–1s，另有 `+Inf` 桶）：
 
-// 记录大小（字节为单位）
-histogram!("linkrs_response_size_bytes").record(1024.0);
-```
+* 记录 = 一次桶计数自增 + `_sum`/`_count` 自增，无锁、无采样、无排序；
+* `p50/p95/p99` 由桶边界内插得到，供 `/v1/statistics/*` 的 `latency_percentiles_us` 使用；
+* Prometheus 导出 `linkrs_query_duration_seconds_bucket{le}`、`_sum`、`_count`。
 
-### 1.2 命名规范
+同样形状的直方图还有三个，覆盖查询之外的等待与落盘：
 
-**格式**：`linkrs_<模块>_<操作>_<类型>`
+| 族 | 含义 | 记录点 |
+|---|---|---|
+| `linkrs_wal_fsync_duration_seconds` | 一次 WAL fsync 的耗时 | `WalManager::sync` 与同步提交的 group-commit 等待 |
+| `linkrs_txn_commit_duration_seconds` | 一次事务提交（含 fsync）的墙钟 | `Certifier::commit_transaction` 全路径（RAII 守卫，失败也记） |
+| `linkrs_lock_wait_duration_seconds` | 语句等待快照槽位/并发许可的时间 | MVCC 读时间戳获取的 condvar 等待 |
 
-**示例**：
-```rust
-// ✅ 正确的命名
-counter!("linkrs_query_total")
-counter!("linkrs_storage_scan_duration_seconds")
-counter!("linkrs_executor_rows_processed_total")
+`linkrs_wal_slow_fsyncs_total` 统计**超过 50ms** 的 fsync 次数：平均值会把一次 2s 的
+抖动摊平，计数不会。
 
-// ❌ 错误的命名
-counter!("queryCount")           // 缺少前缀
-counter!("linkrs_Query_Total")  // 应该使用小写
-counter!("linkrs/query/total")  // 应该使用下划线
-```
+按模式聚合的分位（`top_patterns` / 慢模式 TopN）使用 t-digest，在**读取时**估算，
+写入路径只做一次 centroid 插入。
 
-**类型后缀**：
-- `_total`: 计数器（单调递增）
-- `_seconds`: 时间（秒）
-- `_bytes`: 大小（字节）
-- 无前缀：仪表（可增减）
-
-### 1.3 使用标签
-
-```rust
-// 单个标签
-counter!("linkrs_error_total", "type" => "timeout").increment(1);
-
-// 多个标签
-counter!("linkrs_request_total", 
-         "method" => "GET",
-         "status" => "success").increment(1);
-
-// 动态标签
-let query_type = "MATCH";
-counter!("linkrs_query_total", "type" => query_type).increment(1);
-```
-
-**标签使用建议**：
-- ✅ 使用有限的标签值（避免基数爆炸）
-- ✅ 使用有意义的标签名
-- ❌ 避免使用高基数的标签（如用户 ID）
-
----
-
-## 二、查询指标
-
-### 2.1 通过 HTTP 端点查询
-
-**启动 Telemetry 服务器**：
-
-```rust
-use linkrs::api::telemetry;
-
-// 启动 Telemetry 服务器（默认端口：9090）
-telemetry::start_server("127.0.0.1:9090").await?;
-```
-
-**查询指标**：
-
-```bash
-# 获取所有指标（Plain Text 格式）
-curl http://localhost:9090/metrics
-
-# 获取所有指标（JSON 格式）
-curl http://localhost:9090/metrics?format=json
-
-# 过滤特定前缀的指标
-curl http://localhost:9090/metrics?prefix=linkrs_query
-```
-
-### 2.2 Plain Text 格式示例
+## 四、Prometheus 导出
 
 ```
-# TYPE linkrs_query_total counter
-linkrs_query_total 1000
-
-# TYPE linkrs_query_duration_seconds histogram
-linkrs_query_duration_seconds_count 1000
-linkrs_query_duration_seconds_sum 50.5
-linkrs_query_duration_seconds_min 0.001
-linkrs_query_duration_seconds_max 2.5
-linkrs_query_duration_seconds_p50 0.045
-linkrs_query_duration_seconds_p95 0.15
-linkrs_query_duration_seconds_p99 0.5
-
-# TYPE linkrs_active_connections gauge
-linkrs_active_connections 50
+GET /v1/metrics          # text/plain; version=0.0.4，与业务端口同端口
 ```
 
-### 2.3 JSON 格式示例
+访问控制由 `[monitoring] metrics_access` 决定：
 
-```json
-{
-  "counters": [
-    ["linkrs_query_total", 1000],
-    ["linkrs_error_total", 5]
-  ],
-  "gauges": [
-    ["linkrs_active_connections", 50.0],
-    ["linkrs_memory_used_bytes", 104857600.0]
-  ],
-  "histograms": [
-    [
-      "linkrs_query_duration_seconds",
-      {
-        "count": 1000,
-        "sum": 50.5,
-        "min": 0.001,
-        "max": 2.5,
-        "p50": 0.045,
-        "p95": 0.15,
-        "p99": 0.5
-      }
-    ]
-  ],
-  "timestamp": 1681555200
-}
-```
+| 取值 | 行为 |
+|---|---|
+| `public`（默认） | 任何能连到端口的人都能抓 |
+| `token` | 需要 `Authorization: Bearer <metrics_token>` 或 `X-Metrics-Token: <metrics_token>` |
+| `admin` | 需要管理员会话（`X-Session-ID`），用于端口暴露在共享网络时 |
 
----
+因为 `space` 标签值就是空间名，把端口暴露给不可信网络时至少切换到 `token`。
 
-## 三、内置指标
+* 每个族只出现一次 `# HELP` / `# TYPE`，样本按名字排序；
+* `space` 与 `index` 两个维度分别用同名族的不同标签导出；
+* **不导出派生值**：QPS 用 `rate(linkrs_queries_total[1m])`，命中率用
+  `rate(hits)/rate(queries)`，脏页比率用 `dirty/tracked`；
+* 传输层另有一组 RED 指标（`linkrs_http_requests_total{route,method,status}`、
+  `linkrs_http_request_duration_seconds`、`linkrs_http_inflight_requests`），
+  由中间件记录，因此鉴权失败、404、超时这些**没有进入引擎**的请求也在内；
+* `space` / `index` 维度有基数上限（`space_metric_limit` / `index_metric_limit`），
+  超限的 scope 不再新建，计入 `linkrs_cardinality_dropped_total`。
 
-### 3.1 查询指标
+常用查询：
 
-| 指标名称 | 类型 | 描述 |
-|----------|------|------|
-| `linkrs_query_total` | Counter | 总查询数 |
-| `linkrs_query_duration_seconds` | Histogram | 查询延迟 |
-| `linkrs_query_active` | Gauge | 活跃查询数 |
-| `linkrs_query_match_total` | Counter | MATCH 查询数 |
-| `linkrs_query_create_total` | Counter | CREATE 查询数 |
-| `linkrs_query_update_total` | Counter | UPDATE 查询数 |
-| `linkrs_query_delete_total` | Counter | DELETE 查询数 |
-
-### 3.2 存储指标
-
-| 指标名称 | 类型 | 描述 |
-|----------|------|------|
-| `linkrs_storage_scan_total` | Counter | 存储扫描次数 |
-| `linkrs_storage_scan_duration_seconds` | Histogram | 扫描延迟 |
-| `linkrs_storage_cache_hits_total` | Counter | 缓存命中数 |
-| `linkrs_storage_cache_misses_total` | Counter | 缓存未命中数 |
-
-### 3.3 执行器指标
-
-| 指标名称 | 类型 | 描述 |
-|----------|------|------|
-| `linkrs_executor_rows_processed_total` | Counter | 处理的行数 |
-| `linkrs_executor_memory_used_bytes` | Gauge | 内存使用量 |
-
-### 3.4 错误指标
-
-| 指标名称 | 类型 | 描述 |
-|----------|------|------|
-| `linkrs_error_total` | Counter | 错误总数 |
-| `linkrs_error_by_type_total{type}` | Counter | 按类型分类的错误数 |
-
-### 3.5 同步系统指标
-
-| 指标名称 | 类型 | 描述 |
-|----------|------|------|
-| `linkrs_sync_transactions_committed_total` | Counter | 提交的事务数 |
-| `linkrs_sync_transactions_rolled_back_total` | Counter | 回滚的事务数 |
-| `linkrs_sync_index_operations_total` | Counter | 索引操作总数 |
-| `linkrs_sync_index_operations_insert_total` | Counter | 索引插入数 |
-| `linkrs_sync_index_operations_update_total` | Counter | 索引更新数 |
-| `linkrs_sync_index_operations_delete_total` | Counter | 索引删除数 |
-| `linkrs_sync_retry_attempts_total` | Counter | 重试尝试数 |
-| `linkrs_sync_retry_successes_total` | Counter | 重试成功数 |
-| `linkrs_sync_retry_failures_total` | Counter | 重试失败数 |
-| `linkrs_sync_dead_letter_queue_size` | Gauge | 死信队列大小 |
-| `linkrs_sync_active_transactions` | Gauge | 活跃事务数 |
-| `linkrs_sync_compensation_attempts_total` | Counter | 补偿操作数 |
-
-### 3.6 全文搜索指标
-
-| 指标名称 | 类型 | 描述 |
-|----------|------|------|
-| `linkrs_fulltext_index_ops_total` | Counter | 索引操作数 |
-| `linkrs_fulltext_indexed_docs_total` | Counter | 索引文档数 |
-| `linkrs_fulltext_search_ops_total` | Counter | 搜索操作数 |
-| `linkrs_fulltext_search_duration_seconds` | Histogram | 搜索延迟 |
-| `linkrs_fulltext_queue_size` | Gauge | 队列大小 |
-| `linkrs_fulltext_cache_hits_total` | Counter | 缓存命中数 |
-| `linkrs_fulltext_cache_misses_total` | Counter | 缓存未命中数 |
-
----
-
-## 四、集成监控系统
-
-### 4.1 集成 Prometheus
-
-**步骤 1：配置 Prometheus**
-
-```yaml
-# prometheus.yml
-scrape_configs:
-  - job_name: 'linkrs'
-    static_configs:
-      - targets: ['localhost:9090']
-    metrics_path: '/metrics'
-    scrape_interval: 15s
-```
-
-**步骤 2：启动 Prometheus**
-
-```bash
-prometheus --config.file=prometheus.yml
-```
-
-**步骤 3：访问 Prometheus UI**
-
-打开浏览器访问：http://localhost:9090/graph
-
-**查询示例**：
 ```promql
-# 查询速率
-rate(linkrs_query_total[1m])
+# 每秒查询数
+sum(rate(linkrs_queries_total[1m]))
 
-# 查询延迟百分位
-histogram_quantile(0.95, rate(linkrs_query_duration_seconds_bucket[1m]))
+# 查询 p99（跨实例可聚合）
+histogram_quantile(0.99,
+  sum by (le) (rate(linkrs_query_duration_seconds_bucket[5m])))
 
-# 查询错误率
-rate(linkrs_error_total[1m]) / rate(linkrs_query_total[1m])
+# Bloom 命中率
+sum(rate(linkrs_bloom_hits_total[5m])) / sum(rate(linkrs_bloom_queries_total[5m]))
+
+# 慢查询日志丢弃速率（队列打满说明落盘跟不上）
+rate(linkrs_slow_query_log_dropped_total[5m])
+
+# 按索引的搜索 QPS
+sum by (index) (rate(linkrs_search_ops_total[5m]))
+
+# 提交 p99（分组提交让 fsync 变快时会先体现在这里）
+histogram_quantile(0.99,
+  sum by (le) (rate(linkrs_txn_commit_duration_seconds_bucket[5m])))
+
+# WAL 是否在拖慢写入：慢 fsync 速率
+rate(linkrs_wal_slow_fsyncs_total[5m])
+
+# HTTP 5xx 比例（传输层 RED，路由标签是模板而非 URL）
+sum by (route) (rate(linkrs_http_requests_total{status=~"5.."}[5m]))
+
+# 语句等待锁/快照的 p99
+histogram_quantile(0.99,
+  sum by (le) (rate(linkrs_lock_wait_duration_seconds_bucket[5m])))
+
+# 查询溢出到磁盘的速率（spill 说明内存预算不够）
+rate(linkrs_query_spill_bytes_total[5m])
+
+# 标签基数保护是否触发（持续增长说明 space/index 名不可控）
+rate(linkrs_cardinality_dropped_total[5m])
 ```
 
-### 4.2 集成 Grafana
+## 五、JSON 统计接口
 
-**步骤 1：添加 Prometheus 数据源**
+| 接口 | 说明 |
+|------|------|
+| `GET /v1/statistics/overview` | 系统 + 库 + 查询分位 + 错误 + 存储 + 事务 + 同步 + 近 300s 时序 |
+| `GET /v1/statistics/queries` | 总数、按类型、错误分布、Top10 慢查询、Top10 模式、executor 汇总、分位 |
+| `GET /v1/statistics/queries/{trace_id}` | 单条查询画像（阶段耗时 + executor 明细） |
+| `GET /v1/statistics/search` | 全文/索引/删除/缓存/向量/嵌入/rerank 分段与按索引拆分 |
+| `GET /v1/statistics/sessions/{id}` / `/database` / `/system` / `/freeze` | 会话、库、主机资源、冻结状态 |
+| `GET /v1/statistics/stream` | SSE，按 0.5–30s（默认 2s）推送 overview 快照 |
+| `POST /v1/statistics/reset` | 管理员清空累计统计（计数、画像、模式、错误、直方图） |
 
-1. 打开 Grafana
-2. 进入 Configuration → Data Sources
-3. 点击 "Add data source"
-4. 选择 "Prometheus"
-5. 配置 URL: http://localhost:9090
-6. 点击 "Save & Test"
+口径说明：`/v1/statistics/queries` 的 `from`/`to` **只过滤 `slow_queries`**，计数、错误与分位是
+进程启动至今的累计值；响应里 `cumulative: true`、`latency_scope: "since_start"` 显式标注这一点。
+需要窗口统计时用 `/statistics/overview` 的时序或 PromQL。
 
-**步骤 2：创建仪表板**
+`/v1/statistics/system` 的资源数字来自后台采样任务（`resource_sample_interval_secs`），
+与是否有监控页面打开无关；目录体积每 60s 重算一次。
 
-1. 进入 Dashboard → Create → New Dashboard
-2. 点击 "Add new panel"
-3. 编写 PromQL 查询
-4. 配置可视化选项
-5. 点击 "Save"
+累计计数默认每 `stats_persistence_interval_secs`（默认 30s）写入
+`<storage>/statistics.json`，启动时恢复；设为 0 则关闭，重启后计数从零开始。
+快照只含计数、错误计数与直方图桶，不含画像环/模式表/时序环——那些是分钟级就会失真的窗口数据。
 
-**示例仪表板**：
-- 查询速率和延迟
-- 存储性能指标
-- 错误率和类型分布
-- 系统资源使用
+## 六、慢查询日志
 
-### 4.3 集成 OpenTelemetry（未来）
+配置见 `[monitoring.slow_query_log]`：
 
-```rust
-// TODO: OpenTelemetry 集成示例
-use opentelemetry::global;
+* `enabled = false` 时不创建目录、不建文件、不起写线程；
+* `threshold_ms` 是文件落盘阈值，落盘还需满足顶层 `slow_query_threshold_ms`；
+* `buffer_size` 是有界队列长度，队列满时丢弃并累加 `linkrs_slow_query_log_dropped_total`；
+* 写线程在文件打开/轮转失败时降级为停写并记录错误，不会 panic，也不会阻塞查询线程。
 
-// 配置 OpenTelemetry
-let tracer = global::tracer("linkrs");
+## 七、一次查询记录在哪里
 
-// 创建 span
-let span = tracer.span_builder("query_execution").start(&tracer);
+* 物化执行（HTTP 一元、批量、gRPC 一元）在 `QueryApi` 内记录一次：阶段耗时、画像、直方图；
+* 流式执行（HTTP `/v1/query/stream`、gRPC `ExecuteQueryStream`）与游标翻页由传输层通过
+  `observability::query_record::record_query_outcome` 记录一次，共享同一份拼装逻辑；
+* 传输层不再重复记录，响应里的 `trace_id` 直接取自画像，因此
+  `/v1/statistics/queries/{trace_id}` 一定能查到对应画像。
 
-// 记录指标
-// ...
-```
+## 八、性能预算
 
----
-
-## 五、最佳实践
-
-### 5.1 指标设计
-
-**DO（推荐）**：
-- ✅ 使用有意义的指标名称
-- ✅ 使用统一的命名规范
-- ✅ 使用标签进行维度划分
-- ✅ 记录关键业务指标
-- ✅ 设置合理的告警阈值
-
-**DON'T（避免）**：
-- ❌ 使用无意义的名称
-- ❌ 混用不同的命名风格
-- ❌ 滥用标签（导致基数爆炸）
-- ❌ 记录过多细节指标
-- ❌ 忽略告警配置
-
-### 5.2 性能优化
-
-**批量记录**：
-```rust
-// ✅ 批量记录
-for i in 0..100 {
-    // 处理数据
-}
-counter!("linkrs_rows_processed_total").increment(100);
-
-// ❌ 逐条记录
-for i in 0..100 {
-    // 处理数据
-    counter!("linkrs_rows_processed_total").increment(1);
-}
-```
-
-**减少标签**：
-```rust
-// ✅ 使用有限的标签
-counter!("linkrs_request_total", "method" => "GET").increment(1);
-
-// ❌ 使用高基数标签
-counter!("linkrs_request_total", "user_id" => user_id).increment(1);
-```
-
-### 5.3 告警配置
-
-**示例告警规则**：
-
-```yaml
-# alerting_rules.yml
-groups:
-  - name: linkrs
-    rules:
-      - alert: HighErrorRate
-        expr: rate(linkrs_error_total[1m]) / rate(linkrs_query_total[1m]) > 0.05
-        for: 5m
-        labels:
-          severity: critical
-        annotations:
-          summary: "Linkrs 错误率过高"
-          description: "错误率超过 5%，当前值：{{ $value }}"
-
-      - alert: HighQueryLatency
-        expr: histogram_quantile(0.95, rate(linkrs_query_duration_seconds_bucket[1m])) > 1.0
-        for: 5m
-        labels:
-          severity: warning
-        annotations:
-          summary: "Linkrs 查询延迟过高"
-          description: "P95 延迟超过 1 秒，当前值：{{ $value }}秒"
-
-      - alert: HighActiveConnections
-        expr: linkrs_active_connections > 100
-        for: 2m
-        labels:
-          severity: warning
-        annotations:
-          summary: "Linkrs 活跃连接数过高"
-          description: "活跃连接数超过 100，当前值：{{ $value }}"
-```
-
----
-
-## 六、故障排查
-
-### 6.1 指标未记录
-
-**检查清单**：
-1. 确认 `TelemetryRecorder` 已设置为全局 recorder
-2. 确认指标名称正确
-3. 确认调用了 `increment()` 或 `record()` 方法
-4. 检查是否有编译错误
-
-**调试方法**：
-```rust
-// 手动检查 recorder
-use metrics::recorder;
-
-let recorder = metrics::recorder();
-println!("Recorder: {:?}", recorder);
-```
-
-### 6.2 内存占用过高
-
-**可能原因**：
-- 直方图数据过多
-- 标签组合过多（基数爆炸）
-
-**解决方案**：
-```rust
-// 启用直方图清理
-telemetry::cleanup_histograms(1000);  // 保留最多 1000 个条目
-
-// 减少标签使用
-// ❌ 避免
-counter!("linkrs_request_total", "user_id" => user_id, "request_id" => request_id);
-
-// ✅ 推荐
-counter!("linkrs_request_total", "method" => "GET");
-```
-
-### 6.3 性能下降
-
-**可能原因**：
-- 指标记录过于频繁
-- DashMap 冲突过多
-
-**解决方案**：
-```rust
-// 批量记录
-let mut batch_size = 0;
-for item in items {
-    // 处理数据
-    batch_size += 1;
-    
-    if batch_size >= 100 {
-        counter!("linkrs_items_processed_total").increment(batch_size as u64);
-        batch_size = 0;
-    }
-}
-
-// 处理剩余
-if batch_size > 0 {
-    counter!("linkrs_items_processed_total").increment(batch_size as u64);
-}
-```
-
----
-
-## 七、示例代码
-
-### 7.1 完整示例
-
-```rust
-use linkrs::api::telemetry;
-use metrics::{counter, gauge, histogram};
-use std::time::Duration;
-
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // 启动 Telemetry 服务器
-    telemetry::start_server("127.0.0.1:9090").await?;
-    
-    // 模拟查询处理
-    process_query().await;
-    
-    // 保持服务器运行
-    tokio::time::sleep(Duration::from_secs(60)).await;
-    
-    Ok(())
-}
-
-async fn process_query() {
-    let start = std::time::Instant::now();
-    
-    // 记录查询开始
-    counter!("linkrs_query_total").increment(1);
-    gauge!("linkrs_query_active").increment(1.0);
-    
-    // 模拟查询执行
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    
-    // 记录查询完成
-    let duration = start.elapsed();
-    histogram!("linkrs_query_duration_seconds").record(duration.as_secs_f64());
-    gauge!("linkrs_query_active").decrement(1.0);
-    
-    // 记录处理结果
-    counter!("linkrs_rows_processed_total").increment(100);
-}
-```
-
-### 7.2 自定义指标
-
-```rust
-use metrics::{counter, histogram};
-
-/// 记录自定义业务指标
-pub fn record_custom_metric(event_type: &str, value: f64) {
-    // 记录事件数
-    counter!("linkrs_custom_event_total", "type" => event_type).increment(1);
-    
-    // 记录事件值
-    histogram!("linkrs_custom_value", "type" => event_type).record(value);
-}
-
-// 使用示例
-record_custom_metric("user_login", 1.0);
-record_custom_metric("data_import", 1024.0);
-```
-
----
-
-## 八、参考资源
-
-### 8.1 相关文档
-
-- [架构文档](architecture.md) - 详细的架构说明
-- [迁移总结](migration_summary.md) - 迁移过程和经验
-
-### 8.2 外部资源
-
-- [metrics crate 文档](https://docs.rs/metrics/)
-- [Prometheus 文档](https://prometheus.io/docs/)
-- [Grafana 文档](https://grafana.com/docs/)
-
----
-
-**文档版本**：1.0  
-**最后更新**：2026-04-15  
-**维护者**：Linkrs Team
+`cargo bench -p linkrs-metrics --bench metrics_overhead` 给出单查询记录开销
+（`record_query_metrics_and_profile`）与关闭监控的对照值，目标为单查询 < 200ns、
+开启监控吞吐下降 < 2%。

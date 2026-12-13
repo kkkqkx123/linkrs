@@ -1,6 +1,6 @@
 use super::common::VectorTestContext;
 use vector_client::types::{
-    CollectionConfig, CompressionRatio, DistanceMetric, HnswConfig, IndexConfig,
+    CollectionConfig, CompressionRatio, DistanceMetric, HnswConfig, IndexConfig, Memory,
     QuantizationConfig, QuantizationType,
 };
 
@@ -11,12 +11,10 @@ async fn test_create_collection_with_hnsw_config() {
 
     let hnsw = HnswConfig::new(16, 200)
         .with_full_scan_threshold(10000)
-        .with_max_indexing_threads(2)
-        .with_on_disk(false);
+        .with_max_indexing_threads(2);
 
     let mut config = CollectionConfig::new(128, DistanceMetric::Cosine);
     config.index = IndexConfig::Hnsw(hnsw);
-    config.on_disk_payload = Some(false);
 
     ctx.manager
         .create_index("hnsw_test", config.clone())
@@ -38,8 +36,6 @@ async fn test_create_collection_with_hnsw_config() {
     assert_eq!(h.ef_construct, 200);
     assert_eq!(h.full_scan_threshold, Some(10000));
     assert_eq!(h.max_indexing_threads, Some(2));
-    assert_eq!(h.on_disk, Some(false));
-    assert_eq!(stored.on_disk_payload, Some(false));
 }
 
 /// Create collection with Scalar quantization
@@ -49,7 +45,7 @@ async fn test_create_collection_with_scalar_quantization() {
 
     let qt = QuantizationType::Scalar {
         quantile: Some(0.99),
-        always_ram: Some(true),
+        memory: Some(Memory::Pinned),
     };
     let qc = QuantizationConfig { quant_type: qt };
 
@@ -69,12 +65,9 @@ async fn test_create_collection_with_scalar_quantization() {
     let sq = stored.quantization_config.as_ref().expect("quant config");
     let qt = &sq.quant_type;
     match qt {
-        QuantizationType::Scalar {
-            quantile,
-            always_ram,
-        } => {
+        QuantizationType::Scalar { quantile, memory } => {
             assert!((quantile.unwrap_or(0.0) - 0.99).abs() < 0.001);
-            assert_eq!(*always_ram, Some(true));
+            assert_eq!(*memory, Some(Memory::Pinned));
         }
         _ => panic!("expected Scalar quantization"),
     }
@@ -87,7 +80,7 @@ async fn test_create_collection_with_product_quantization() {
 
     let qt = QuantizationType::Product {
         compression: CompressionRatio::X8,
-        always_ram: Some(false),
+        memory: Some(Memory::Cached),
     };
     let qc = QuantizationConfig { quant_type: qt };
 
@@ -109,10 +102,10 @@ async fn test_create_collection_with_product_quantization() {
     match qt {
         QuantizationType::Product {
             compression,
-            always_ram,
+            memory,
         } => {
             assert_eq!(*compression, CompressionRatio::X8);
-            assert_eq!(*always_ram, Some(false));
+            assert_eq!(*memory, Some(Memory::Cached));
         }
         _ => panic!("expected Product quantization"),
     }
@@ -123,7 +116,7 @@ async fn test_create_collection_with_product_quantization() {
 async fn test_create_collection_with_binary_quantization() {
     let ctx = VectorTestContext::with_dimension(128);
 
-    let qt = QuantizationType::Binary { always_ram: None };
+    let qt = QuantizationType::Binary { memory: None };
     let qc = QuantizationConfig { quant_type: qt };
 
     let mut config = CollectionConfig::new(128, DistanceMetric::Cosine);
@@ -142,8 +135,8 @@ async fn test_create_collection_with_binary_quantization() {
     let sq = stored.quantization_config.as_ref().expect("quant config");
     let qt = &sq.quant_type;
     match qt {
-        QuantizationType::Binary { always_ram } => {
-            assert_eq!(*always_ram, None);
+        QuantizationType::Binary { memory } => {
+            assert_eq!(*memory, None);
         }
         _ => panic!("expected Binary quantization"),
     }
@@ -154,22 +147,17 @@ async fn test_create_collection_with_binary_quantization() {
 async fn test_create_collection_full_config() {
     let ctx = VectorTestContext::with_dimension(256);
 
-    let hnsw = HnswConfig::new(32, 128)
-        .with_full_scan_threshold(5000)
-        .with_on_disk(true);
+    let hnsw = HnswConfig::new(32, 128).with_full_scan_threshold(5000);
     let qt = QuantizationType::Scalar {
         quantile: None,
-        always_ram: Some(true),
+        memory: Some(Memory::Pinned),
     };
     let qc = QuantizationConfig { quant_type: qt };
 
     let mut config = CollectionConfig::new(256, DistanceMetric::Euclid);
     config.index = IndexConfig::Hnsw(hnsw);
     config.quantization_config = Some(qc);
-    config.on_disk_payload = Some(true);
-    config.shard_number = Some(2);
-    config.replication_factor = Some(1);
-    config.write_consistency_factor = Some(1);
+    config.max_points = Some(1_000_000);
 
     ctx.manager
         .create_index("full_config_test", config.clone())
@@ -185,10 +173,6 @@ async fn test_create_collection_full_config() {
     assert_eq!(stored.distance, DistanceMetric::Euclid);
     assert!(matches!(stored.index, IndexConfig::Hnsw(_)));
     assert!(stored.quantization_config.is_some());
-    assert_eq!(stored.on_disk_payload, Some(true));
-    assert_eq!(stored.shard_number, Some(2));
-    assert_eq!(stored.replication_factor, Some(1));
-    assert_eq!(stored.write_consistency_factor, Some(1));
 }
 
 /// Manhattan distance collection
@@ -196,8 +180,7 @@ async fn test_create_collection_full_config() {
 async fn test_create_collection_manhattan() {
     let ctx = VectorTestContext::with_dimension(64);
 
-    let mut config = CollectionConfig::new(64, DistanceMetric::Manhattan);
-    config.on_disk_payload = Some(false);
+    let config = CollectionConfig::new(64, DistanceMetric::Manhattan);
 
     ctx.manager
         .create_index("manhattan_test", config)

@@ -35,6 +35,7 @@ impl DiskQuota {
         if self.max_bytes == 0 {
             // unlimited
             let _ = self.used.fetch_add(bytes, Ordering::Relaxed);
+            record_spill_bytes(bytes);
             return Ok(());
         }
         let mut prev = self.used.load(Ordering::Relaxed);
@@ -55,7 +56,10 @@ impl DiskQuota {
                 .used
                 .compare_exchange_weak(prev, total, Ordering::Relaxed, Ordering::Relaxed)
             {
-                Ok(_) => return Ok(()),
+                Ok(_) => {
+                    record_spill_bytes(bytes);
+                    return Ok(());
+                }
                 Err(current) => prev = current,
             }
         }
@@ -74,5 +78,15 @@ impl DiskQuota {
     /// Maximum allowed disk space.
     pub fn max(&self) -> u64 {
         self.max_bytes
+    }
+}
+
+/// Report reserved spill bytes to the process statistics, when there are any.
+///
+/// This is the one place every spill run passes through, so a single call
+/// covers all operators that spill instead of instrumenting each of them.
+fn record_spill_bytes(bytes: u64) {
+    if let Some(stats) = linkrs_metrics::global::stats() {
+        stats.record_query_attribution(bytes);
     }
 }

@@ -16,7 +16,12 @@ members = [
     "crates/linkrs-server",
     "crates/linkrs-migration",
     "crates/vector-client",
+    # The vector engine used to be a nested workspace root. A path dependency
+    # inside the workspace directory is an implicit member, and cargo refuses
+    # both that and two nested roots, so the engine and its shell are members
+    # here and keep their own literal version numbers.
     "crates/simvec",
+    "crates/simvec/cli",
     "crates/linkrs-cli",
     "crates/linkrs-client",
     "crates/linkrs-shell",
@@ -91,7 +96,12 @@ uuid = { version = "1.27.0", features = ["v4", "v7", "serde"] }
 regex = "1.11.1"
 
 # random
-rand = "0.8.5"
+# Serves the vendored llm-suite crates, which call `rand::rng()`. linkrs crates
+# pin `0.8.5` explicitly rather than inheriting this line.
+rand = "0.10"
+
+# vector engine (vendored submodule; see its manifest for the version note)
+simvec = { version = "0.2.0", path = "crates/simvec" }
 
 # compression & encoding
 crc32fast = "1.5"
@@ -174,13 +184,58 @@ tempfile = "3.23.0"
 serial_test = "3.0"
 
 # Vendored llm-suite sub-crates: the submodule checkout under
-# crates/llm-suite is the source of truth, never a remote. Cargo resolves the
-# `{ workspace = true }` inheritance of nested path dependencies against this
-# workspace root, so the nested crates' internal sibling references must be
-# declared here. Only the crates reachable from linkrs consumers are wired.
-llm-suite-common = { version = "0.1.0", path = "crates/llm-suite/crates/llm-suite-common" }
-llm-suite-proxy = { version = "0.1.0", path = "crates/llm-suite/crates/llm-suite-proxy" }
-llm-suite-types = { version = "0.1.0", path = "crates/llm-suite/crates/llm-suite-types" }
+# crates/llm-suite is the source of truth, never a remote.
+#
+# `crates/llm-suite` carries its own `[workspace]` table, but Cargo still makes
+# every package there a member of *this* workspace, because they are path
+# dependencies of `linkrs-config`/`linkrs-sync`/`linkrs-server` and a path
+# dependency inside the workspace directory is an implicit member. Membership
+# wins over the nested root, so each `{ workspace = true }` line inside those
+# crates resolves against this manifest. Anything they inherit has to exist
+# here, or the whole workspace fails to load with
+# "error inheriting `X` from workspace root manifest's `workspace.dependencies.X`".
+#
+# Two consequences worth knowing:
+#   * `version` is deliberately absent below. The nested crates write
+#     `version.workspace = true`, which now inherits `0.1.0` from
+#     `[workspace.package]` rather than the sub-workspace's `0.2.0`, so a
+#     version pin here would contradict the manifests it applies to. They are
+#     path-only dependencies and never published, so this is metadata only.
+#   * `rand` is `0.10` here because the nested crates call `rand::rng()`;
+#     linkrs crates pin `0.8.5` directly instead of inheriting, since their
+#     call sites use the 0.8 API (`thread_rng`, `distributions`).
+llm-suite-auth = { path = "crates/llm-suite/crates/llm-suite-auth" }
+llm-suite-client = { path = "crates/llm-suite/crates/llm-suite-client" }
+llm-suite-codec = { path = "crates/llm-suite/crates/llm-suite-codec" }
+llm-suite-common = { path = "crates/llm-suite/crates/llm-suite-common" }
+llm-suite-config = { path = "crates/llm-suite/crates/llm-suite-config" }
+llm-suite-discovery = { path = "crates/llm-suite/crates/llm-suite-discovery" }
+llm-suite-embedding = { path = "crates/llm-suite/crates/llm-suite-embedding" }
+llm-suite-gateway = { path = "crates/llm-suite/crates/llm-suite-gateway" }
+llm-suite-images = { path = "crates/llm-suite/crates/llm-suite-images" }
+llm-suite-message = { path = "crates/llm-suite/crates/llm-suite-message" }
+llm-suite-proxy = { path = "crates/llm-suite/crates/llm-suite-proxy" }
+llm-suite-realtime = { path = "crates/llm-suite/crates/llm-suite-realtime" }
+llm-suite-rerank = { path = "crates/llm-suite/crates/llm-suite-rerank" }
+llm-suite-socket = { path = "crates/llm-suite/crates/llm-suite-socket" }
+llm-suite-speech = { path = "crates/llm-suite/crates/llm-suite-speech" }
+llm-suite-token = { path = "crates/llm-suite/crates/llm-suite-token" }
+llm-suite-tool-call = { path = "crates/llm-suite/crates/llm-suite-tool-call" }
+llm-suite-transcription = { path = "crates/llm-suite/crates/llm-suite-transcription" }
+llm-suite-types = { path = "crates/llm-suite/crates/llm-suite-types" }
+# Alias kept for the gateway's existing `llm_token::` call sites.
+llm-token = { package = "llm-suite-token", path = "crates/llm-suite/crates/llm-suite-token" }
+
+# Transitive-only dependencies of the nested crates. linkrs itself does not use
+# any of them; they are listed so the inherited lines resolve.
+base64 = "0.23"
+bytes = "1"
+eventsource-stream = "0.2"
+tokio-socks = "0.5"
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
+# No provider feature on purpose: the HTTP client already selects one, and
+# enabling a second would abort the process at TLS init.
+rustls = { version = "0.23", default-features = false }
 
 [package]
 name = "linkrs"
@@ -226,7 +281,7 @@ flexi_logger.workspace = true
 tokio.workspace = true
 parking_lot.workspace = true
 tempfile.workspace = true
-rand.workspace = true
+rand = "0.8.5"
 vector-client = { version = "0.1.0", path = "crates/vector-client", optional = true }
 
 [target.'cfg(unix)'.dependencies]

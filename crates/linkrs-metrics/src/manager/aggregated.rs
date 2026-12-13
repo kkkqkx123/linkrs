@@ -99,11 +99,6 @@ impl StatsManager {
         self.aggregated_stats.get_total_slow_queries()
     }
 
-    /// Get current queries per second
-    pub fn get_current_qps(&self) -> u64 {
-        self.aggregated_stats.get_current_qps()
-    }
-
     /// Get number of query patterns
     pub fn get_pattern_count(&self) -> usize {
         self.aggregated_stats.get_pattern_count()

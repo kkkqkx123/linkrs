@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use log::{error, info};
+use log::{error, info, warn};
 
 use crate::config::Config;
 use crate::storage::{
@@ -87,19 +87,48 @@ pub async fn start_service_with_config_path(
     // Create shared StatsManager for all components before wiring storage decorators.
     let slow_query_config = config.to_slow_query_config();
     let m = &config.monitoring;
-    let stats_manager = Arc::new(
-        linkrs_metrics::StatsManager::with_slow_query_logger(
-            m.enabled,
-            m.memory_cache_size,
-            m.slow_query_threshold_ms * 1000,
-            slow_query_config,
-        )
-        .expect("Failed to create StatsManager with slow query logger"),
-    );
+    // A disabled or unopenable slow query log degrades to in-memory statistics;
+    // the manager logs the reason instead of failing startup.
+    let stats_manager = Arc::new(linkrs_metrics::StatsManager::with_slow_query_logger(
+        m.enabled,
+        m.memory_cache_size,
+        m.slow_query_threshold_ms * 1000,
+        slow_query_config,
+    ));
     stats_manager.set_timeseries_capacity(m.timeseries_retention_secs);
-    stats_manager.set_histogram_max_samples(m.histogram_max_samples);
+    stats_manager.set_histogram_buckets_per_decade(m.histogram_buckets_per_decade);
 
     let storage_path = PathBuf::from(config.storage_path());
+
+    // Layers below the server (storage, transaction, query) report through
+    // this handle, so it is installed before any of them can run a statement.
+    linkrs_metrics::global::install(stats_manager.clone());
+    stats_manager.set_scope_limits(m.space_metric_limit, m.index_metric_limit);
+
+    // Cumulative counters survive a restart when a snapshot exists; a stale or
+    // unreadable file only costs the history, never the startup.
+    let snapshot_path = linkrs_metrics::persistence::snapshot_path(&storage_path);
+    match stats_manager.load_snapshot(&snapshot_path) {
+        Ok(0) => info!("No statistics snapshot to restore"),
+        Ok(restored) => info!("Restored {} statistics counters from snapshot", restored),
+        Err(error) => warn!("Ignoring unreadable statistics snapshot: {}", error),
+    }
+    if m.stats_persistence_interval_secs > 0 {
+        linkrs_metrics::persistence::spawn_snapshot_writer(
+            stats_manager.clone(),
+            snapshot_path.clone(),
+            std::time::Duration::from_secs(m.stats_persistence_interval_secs),
+        );
+    }
+
+    // Host/process sampling runs on its own cadence; dashboards only read the
+    // latest snapshot, so the sample rate no longer depends on open pages.
+    crate::observability::resource_sampler::ResourceSampler::start(
+        stats_manager.clone(),
+        storage_path.clone(),
+        m.resource_sample_interval_secs,
+    );
+
     // Hold an exclusive advisory lock on <work_dir>/LOCK for the whole
     // service lifetime so embedded shells (and other servers) cannot open
     // the same work dir concurrently. Released automatically on exit.
@@ -587,6 +616,12 @@ pub async fn start_service_with_config_path(
         );
         std::process::exit(1);
     });
+    // Final statistics write: the periodic writer runs every N seconds, and
+    // the interval between the last tick and this point is exactly the window a
+    // dashboard would otherwise lose.
+    if config.monitoring.stats_persistence_interval_secs > 0 {
+        linkrs_metrics::persistence::save_on_shutdown(&stats_manager, &snapshot_path);
+    }
     graph_service.shutdown();
     close_storage.close();
     let _ = std::fs::remove_file(&pid_file_path);

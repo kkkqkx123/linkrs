@@ -1,15 +1,20 @@
 //! Slow Query Logger
 //!
 //! Independent slow query log file with async writing and log rotation.
+//!
+//! The writer queue is bounded: a slow-query storm increments the drop counter
+//! instead of growing memory without limit, and the query thread never blocks
+//! on file I/O.
 
 use chrono::Local;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc;
+use std::sync::mpsc::{self, TrySendError};
+use std::sync::Arc;
 use std::thread;
 
 use super::profile::{QueryProfile, QueryStatus};
@@ -30,7 +35,7 @@ pub struct SlowQueryConfig {
     pub max_files: u32,
     /// Whether to use verbose format
     pub verbose_format: bool,
-    /// Async write buffer size
+    /// Bounded async write queue depth
     pub buffer_size: usize,
     /// Whether to use JSON format
     pub json_format: bool,
@@ -45,7 +50,7 @@ impl Default for SlowQueryConfig {
             max_file_size_mb: 100,
             max_files: 5,
             verbose_format: false,
-            buffer_size: 100,
+            buffer_size: 1024,
             json_format: false,
         }
     }
@@ -55,7 +60,8 @@ impl Default for SlowQueryConfig {
 #[derive(Debug)]
 pub struct SlowQueryLogger {
     config: SlowQueryConfig,
-    tx: Option<mpsc::Sender<String>>,
+    tx: Option<mpsc::SyncSender<String>>,
+    dropped: Arc<AtomicU64>,
     writer_handle: Mutex<Option<thread::JoinHandle<()>>>,
 }
 
@@ -74,53 +80,80 @@ impl Drop for SlowQueryLogger {
 }
 
 impl SlowQueryLogger {
-    /// Create a new slow query logger
-    pub fn new(config: SlowQueryConfig) -> Result<Self, std::io::Error> {
-        // Create log directory
+    /// Create a new slow query logger.
+    ///
+    /// Returns `Ok(None)` when logging is disabled by configuration: no
+    /// directory is created and no writer thread is spawned. Returns `Err` only
+    /// when the log file cannot be opened, so callers can degrade to in-memory
+    /// statistics instead of panicking at startup.
+    pub fn new(config: SlowQueryConfig) -> Result<Option<Self>, std::io::Error> {
+        if !config.enabled {
+            return Ok(None);
+        }
+
         if let Some(parent) = Path::new(&config.log_file_path).parent() {
             fs::create_dir_all(parent)?;
         }
 
-        // Create channel
-        let (tx, rx) = mpsc::channel::<String>();
-
-        // Initialize log file
         let initial_path = PathBuf::from(&config.log_file_path);
-        let file_size = if initial_path.exists() {
-            fs::metadata(&initial_path)?.len()
-        } else {
-            0
-        };
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&initial_path)?;
+        let file_size = file.metadata().map(|meta| meta.len()).unwrap_or(0);
 
-        // Spawn writer thread
+        let (tx, rx) = mpsc::sync_channel::<String>(config.buffer_size.clamp(1, 65_536));
+        let dropped = Arc::new(AtomicU64::new(0));
+
         let writer_handle = Self::spawn_writer_thread(
             rx,
             config.clone(),
             AtomicU64::new(file_size),
-            Mutex::new(initial_path.clone()),
+            BufWriter::new(file),
         );
 
-        Ok(Self {
+        Ok(Some(Self {
             config,
             tx: Some(tx),
+            dropped,
             writer_handle: Mutex::new(Some(writer_handle)),
-        })
+        }))
     }
 
-    /// Log a slow query
-    pub fn log(&self, profile: &QueryProfile) {
-        // Write to log file asynchronously
-        if let Some(ref tx) = self.tx {
-            let log_entry = if self.config.json_format {
-                self.format_json_log(profile)
-            } else if self.config.verbose_format {
-                self.format_verbose_log(profile)
-            } else {
-                self.format_standard_log(profile)
-            };
+    /// Entries dropped because the writer queue was full or closed.
+    pub fn dropped(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
+    }
 
-            // Async send (non-blocking)
-            let _ = tx.send(log_entry);
+    /// Log a slow query.
+    ///
+    /// Filtering happens here as well as at the recording site because the two
+    /// thresholds are configured separately: the file only receives statements
+    /// slower than `threshold_ms`.
+    pub fn log(&self, profile: &QueryProfile) {
+        if !self.config.enabled {
+            return;
+        }
+        if profile.total_duration_us < self.config.threshold_ms.saturating_mul(1000) {
+            return;
+        }
+        let Some(ref tx) = self.tx else {
+            return;
+        };
+
+        let log_entry = if self.config.json_format {
+            self.format_json_log(profile)
+        } else if self.config.verbose_format {
+            self.format_verbose_log(profile)
+        } else {
+            self.format_standard_log(profile)
+        };
+
+        match tx.try_send(log_entry) {
+            Ok(()) => {}
+            Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
 
@@ -289,23 +322,17 @@ impl SlowQueryLogger {
         serde_json::to_string(&log_entry).unwrap_or_default() + "\n"
     }
 
-    /// Spawn writer thread
+    /// Spawn the writer thread. The file handle is opened by the caller so a
+    /// failure surfaces before the thread starts.
     fn spawn_writer_thread(
         rx: mpsc::Receiver<String>,
         config: SlowQueryConfig,
         file_size: AtomicU64,
-        _file_path: Mutex<PathBuf>,
+        initial_writer: BufWriter<File>,
     ) -> thread::JoinHandle<()> {
         thread::spawn(move || {
-            let mut writer = BufWriter::new(
-                OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(&config.log_file_path)
-                    .expect("Failed to open slow query log file"),
-            );
-
-            let mut lines_written = 0;
+            let mut writer = Some(initial_writer);
+            let mut lines_written = 0u64;
 
             while let Ok(log_entry) = rx.recv() {
                 let bytes = log_entry.as_bytes();
@@ -313,40 +340,56 @@ impl SlowQueryLogger {
 
                 // Check if rotation is needed
                 if current_size + bytes.len() as u64 > config.max_file_size_mb * 1024 * 1024 {
-                    // Perform log rotation
                     if let Err(e) = Self::rotate_logs(&config) {
                         log::error!("Failed to rotate slow query log: {}", e);
                     }
 
-                    // Reopen new file
-                    writer = BufWriter::new(
-                        OpenOptions::new()
-                            .create(true)
-                            .write(true)
-                            .truncate(true)
-                            .open(&config.log_file_path)
-                            .expect("Failed to open new slow query log file"),
-                    );
-                    file_size.store(0, Ordering::Relaxed);
+                    match OpenOptions::new()
+                        .create(true)
+                        .write(true)
+                        .truncate(true)
+                        .open(&config.log_file_path)
+                    {
+                        Ok(file) => {
+                            writer = Some(BufWriter::new(file));
+                            file_size.store(0, Ordering::Relaxed);
+                        }
+                        Err(e) => {
+                            log::error!(
+                                "Failed to reopen slow query log after rotation: {}",
+                                e
+                            );
+                            writer = None;
+                        }
+                    }
                 }
 
-                // Write log entry
-                if let Err(e) = writer.write_all(bytes) {
-                    log::error!("Failed to write slow query log: {}", e);
+                match writer.as_mut() {
+                    Some(buffer) => {
+                        if let Err(e) = buffer.write_all(bytes) {
+                            log::error!("Failed to write slow query log: {}", e);
+                            writer = None;
+                        }
+                    }
+                    None => continue,
                 }
 
                 lines_written += 1;
 
                 // Periodic flush
                 if lines_written % 10 == 0 {
-                    let _ = writer.flush();
+                    if let Some(buffer) = writer.as_mut() {
+                        let _ = buffer.flush();
+                    }
                 }
 
                 file_size.fetch_add(bytes.len() as u64, Ordering::Relaxed);
             }
 
             // Ensure all data is written
-            let _ = writer.flush();
+            if let Some(buffer) = writer.as_mut() {
+                let _ = buffer.flush();
+            }
         })
     }
 
@@ -382,57 +425,103 @@ impl SlowQueryLogger {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Read;
 
-    #[test]
-    fn test_slow_query_logger_creation() {
-        let config = SlowQueryConfig::default();
-        let logger = SlowQueryLogger::new(config);
-        assert!(logger.is_ok());
-    }
-
-    #[test]
-    fn test_log_standard_format() {
-        let config = SlowQueryConfig {
-            verbose_format: false,
-            json_format: false,
+    fn temp_config(name: &str) -> SlowQueryConfig {
+        let path = std::env::temp_dir().join(format!(
+            "linkrs-slow-log-{}-{}.log",
+            name,
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&path);
+        SlowQueryConfig {
+            log_file_path: path.to_string_lossy().to_string(),
             ..Default::default()
-        };
+        }
+    }
 
-        let logger = SlowQueryLogger::new(config).unwrap();
+    fn slow_profile() -> QueryProfile {
         let mut profile = QueryProfile::new(123, "MATCH (n) RETURN n".to_string());
-        profile.total_duration_us = 2000000; // 2000ms
-
-        logger.log(&profile);
-        // Log should be written asynchronously
+        profile.total_duration_us = 2_000_000;
+        profile
     }
 
     #[test]
-    fn test_log_verbose_format() {
+    fn disabled_logger_creates_no_file() {
         let config = SlowQueryConfig {
-            verbose_format: true,
-            json_format: false,
-            ..Default::default()
+            enabled: false,
+            ..temp_config("disabled")
         };
-
-        let logger = SlowQueryLogger::new(config).unwrap();
-        let mut profile = QueryProfile::new(123, "MATCH (n) RETURN n".to_string());
-        profile.total_duration_us = 2000000;
-
-        logger.log(&profile);
+        let logger = SlowQueryLogger::new(config.clone()).expect("logger");
+        assert!(logger.is_none());
+        assert!(!Path::new(&config.log_file_path).exists());
     }
 
     #[test]
-    fn test_log_json_format() {
+    fn entries_below_threshold_are_not_written() {
         let config = SlowQueryConfig {
-            verbose_format: false,
+            threshold_ms: 5_000,
+            ..temp_config("threshold")
+        };
+        let path = config.log_file_path.clone();
+        let logger = SlowQueryLogger::new(config).expect("logger").expect("enabled");
+        logger.log(&slow_profile());
+        drop(logger);
+        let written = fs::read_to_string(&path).unwrap_or_default();
+        assert!(written.is_empty(), "unexpected log content: {written}");
+    }
+
+    #[test]
+    fn standard_entry_records_trace_and_duration() {
+        let config = temp_config("standard");
+        let path = config.log_file_path.clone();
+        let logger = SlowQueryLogger::new(config).expect("logger").expect("enabled");
+        logger.log(&slow_profile());
+        drop(logger);
+
+        let mut written = String::new();
+        File::open(&path)
+            .expect("log file")
+            .read_to_string(&mut written)
+            .expect("read log");
+        assert!(written.contains("SLOW_QUERY"), "{written}");
+        assert!(written.contains("trace_id="), "{written}");
+        assert!(written.contains("duration=2000ms"), "{written}");
+    }
+
+    #[test]
+    fn json_format_is_one_object_per_line() {
+        let config = SlowQueryConfig {
             json_format: true,
-            ..Default::default()
+            ..temp_config("json")
         };
+        let path = config.log_file_path.clone();
+        let logger = SlowQueryLogger::new(config).expect("logger").expect("enabled");
+        logger.log(&slow_profile());
+        drop(logger);
 
-        let logger = SlowQueryLogger::new(config).unwrap();
-        let mut profile = QueryProfile::new(123, "MATCH (n) RETURN n".to_string());
-        profile.total_duration_us = 2000000;
+        let written = fs::read_to_string(&path).expect("log file");
+        for line in written.lines().filter(|line| !line.trim().is_empty()) {
+            let parsed: serde_json::Value = serde_json::from_str(line).expect("json line");
+            assert!(parsed.get("trace_id").is_some());
+        }
+    }
 
-        logger.log(&profile);
+    #[test]
+    fn full_queue_counts_drops_instead_of_blocking() {
+        let config = SlowQueryConfig {
+            buffer_size: 1,
+            ..temp_config("bounded")
+        };
+        let logger = SlowQueryLogger::new(config).expect("logger").expect("enabled");
+        for _ in 0..10_000 {
+            logger.log(&slow_profile());
+        }
+        // The writer thread drains concurrently, so drops are not guaranteed to
+        // happen; the contract under test is that logging never blocks and the
+        // counter only grows.
+        let dropped = logger.dropped();
+        drop(logger);
+        assert!(dropped < 10_000);
     }
 }

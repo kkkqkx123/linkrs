@@ -54,8 +54,6 @@ pub fn local_hnsw_config(local: &LocalVectorConfig) -> Option<simvec::HnswConfig
         },
         full_scan_threshold: (s.full_scan_threshold > 0).then_some(s.full_scan_threshold),
         max_indexing_threads: (s.max_indexing_threads > 0).then_some(s.max_indexing_threads),
-        on_disk: s.on_disk,
-        payload_m: (s.payload_m > 0).then_some(s.payload_m),
         ef_search: if s.ef_search > 0 {
             s.ef_search
         } else {
@@ -77,19 +75,25 @@ pub fn quantization_config(settings: &QuantizationSettings) -> Option<simvec::Qu
         return None;
     }
     let kind = settings.quantization_type.as_deref()?.to_lowercase();
-    let always_ram = settings.always_ram;
+    // `always_ram` is the boolean form of the engine's three-state placement:
+    // true means "keep the quantized codes resident", false means "follow the
+    // collection placement" (cached). `Cold` has no boolean equivalent and is
+    // only reachable through the engine's own API.
+    let memory = settings
+        .always_ram
+        .map(|always_ram| if always_ram { simvec::Memory::Pinned } else { simvec::Memory::Cached });
     match kind.as_str() {
         "scalar" => {
             let mut cfg = simvec::QuantizationConfig::scalar(settings.quantile.unwrap_or(0.99));
-            if let Some(always_ram) = always_ram {
-                cfg = cfg.with_always_ram(always_ram);
+            if let Some(memory) = memory {
+                cfg = cfg.with_memory(memory);
             }
             Some(cfg)
         }
         "binary" => {
             let mut cfg = simvec::QuantizationConfig::binary();
-            if let Some(always_ram) = always_ram {
-                cfg = cfg.with_always_ram(always_ram);
+            if let Some(memory) = memory {
+                cfg = cfg.with_memory(memory);
             }
             Some(cfg)
         }
@@ -108,8 +112,8 @@ pub fn quantization_config(settings: &QuantizationSettings) -> Option<simvec::Qu
                 _ => simvec::CompressionRatio::X4,
             };
             let mut cfg = simvec::QuantizationConfig::product(ratio);
-            if let Some(always_ram) = always_ram {
-                cfg = cfg.with_always_ram(always_ram);
+            if let Some(memory) = memory {
+                cfg = cfg.with_memory(memory);
             }
             Some(cfg)
         }
@@ -185,17 +189,17 @@ pub fn assemble_local_engine(
 /// `default_*` setters, the remote backend through
 /// [`QdrantEngineHandle::default_collection_config`]. A field left `None`
 /// means "do not override the engine or server default".
+/// Remote-only layout knobs (shard number, replication factor, storage hints)
+/// are intentionally absent: the local engine is single-node and takes its
+/// placement from `[vector.local.storage]`. `[vector.qdrant.collection]` still
+/// parses them so an existing configuration keeps loading, but nothing here
+/// can apply them, and a field that silently does nothing is worse than a
+/// field that does not exist.
 #[derive(Debug, Clone, Default)]
 pub struct CollectionDefaults {
     pub hnsw: Option<simvec::HnswConfig>,
     pub quantization: Option<simvec::QuantizationConfig>,
-    pub shard_number: Option<usize>,
-    pub replication_factor: Option<usize>,
-    pub write_consistency_factor: Option<usize>,
-    pub on_disk_payload: Option<bool>,
-    pub vectors_on_disk: Option<bool>,
     pub max_points: Option<u64>,
-    pub storage_hints: Option<simvec::StorageHints>,
 }
 
 impl CollectionDefaults {
@@ -207,32 +211,7 @@ impl CollectionDefaults {
                 simvec::HnswConfig::new(raw.m.unwrap_or(16), raw.ef_construct.unwrap_or(100));
             hnsw.full_scan_threshold = raw.full_scan_threshold.filter(|value| *value > 0);
             hnsw.max_indexing_threads = raw.max_indexing_threads.filter(|value| *value > 0);
-            hnsw.on_disk = raw.on_disk;
-            hnsw.payload_m = raw.payload_m.filter(|value| *value > 0);
             hnsw
-        });
-        let has_hints = collection.optimizers.is_some()
-            || collection.wal.is_some()
-            || collection.strict_mode_enabled.is_some();
-        let storage_hints = has_hints.then(|| simvec::StorageHints {
-            optimizers: collection
-                .optimizers
-                .as_ref()
-                .map(|optimizers| simvec::OptimizersHints {
-                    deleted_threshold: optimizers.deleted_threshold,
-                    vacuum_min_vector_number: optimizers.vacuum_min_vector_number,
-                    default_segment_number: optimizers.default_segment_number,
-                    max_segment_size: optimizers.max_segment_size,
-                    memmap_threshold: optimizers.memmap_threshold,
-                    indexing_threshold: optimizers.indexing_threshold,
-                    flush_interval_sec: optimizers.flush_interval_sec,
-                    max_optimization_threads: optimizers.max_optimization_threads,
-                }),
-            wal: collection.wal.as_ref().map(|wal| simvec::WalHints {
-                wal_capacity_mb: wal.wal_capacity_mb,
-                wal_segments_ahead: wal.wal_segments_ahead,
-            }),
-            strict_mode_enabled: collection.strict_mode_enabled,
         });
 
         Self {
@@ -241,17 +220,9 @@ impl CollectionDefaults {
                 .quantization
                 .as_ref()
                 .and_then(quantization_config),
-            shard_number: collection.shard_number.map(|value| value as usize),
-            replication_factor: collection.replication_factor.map(|value| value as usize),
-            write_consistency_factor: collection
-                .write_consistency_factor
-                .map(|value| value as usize),
-            on_disk_payload: collection.on_disk_payload,
-            vectors_on_disk: collection.vectors_on_disk,
             max_points: collection
                 .max_points
                 .or_else(|| (default_max_points > 0).then_some(default_max_points)),
-            storage_hints,
         }
     }
 
@@ -266,16 +237,6 @@ impl CollectionDefaults {
                 config.quantization_config = Some(quantization.clone());
             }
         }
-        config.shard_number = config.shard_number.or(self.shard_number);
-        config.replication_factor = config.replication_factor.or(self.replication_factor);
-        config.write_consistency_factor = config
-            .write_consistency_factor
-            .or(self.write_consistency_factor);
-        config.on_disk_payload = config.on_disk_payload.or(self.on_disk_payload);
-        config.vectors_on_disk = config.vectors_on_disk.or(self.vectors_on_disk);
         config.max_points = config.max_points.or(self.max_points);
-        if config.storage_hints.is_none() {
-            config.storage_hints = self.storage_hints.clone();
-        }
     }
 }

@@ -82,8 +82,10 @@ pub(crate) fn collect_database_overview(
             / 1000.0
     };
 
-    // QPS from the per-second aggregation, not from recent-profile spans.
-    let qps = stats_manager.get_current_qps() as f64;
+    // QPS is averaged over the last complete seconds of the per-second ring;
+    // recent profile spans only cover the queries that reached the portrait
+    // ring, which undercounts high-rate traffic.
+    let qps = stats_manager.queries_per_second();
 
     // Obtain search metrics
     let num_search_queries = stats_manager

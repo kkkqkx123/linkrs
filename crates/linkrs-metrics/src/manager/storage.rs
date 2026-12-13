@@ -30,6 +30,14 @@ pub struct StorageSnapshot {
     pub checkpoint_incremental_bytes_flushed: u64,
 }
 
+fn ratio_permille(part: u64, total: u64) -> u64 {
+    if total == 0 {
+        0
+    } else {
+        part.saturating_mul(1000) / total
+    }
+}
+
 fn avg(total: u64, count: u64) -> f64 {
     if count == 0 {
         0.0
@@ -56,41 +64,26 @@ impl StatsManager {
     }
 
     /// Record a bloom pre-check query and whether it was positive.
-    /// Hit rate derives from `BloomHits / BloomQueries`; permille is exported
-    /// for dashboards via `BloomHitRatePermille`. The triple update holds
-    /// `bloom_lock` so queries/hits/permille stay atomic under concurrency.
+    ///
+    /// Two relaxed increments; the hit rate is derived by whoever reads the
+    /// pair (PromQL `rate(hits)/rate(queries)` or [`StorageSnapshot`]). No lock
+    /// is taken, so concurrent scans never serialize on this path.
     pub fn record_bloom_query(&self, hit: bool) {
-        let _guard = self.bloom_lock.lock();
         self.add_value(MetricType::BloomQueries);
         if hit {
             self.add_value(MetricType::BloomHits);
         }
-        if let (Some(queries), Some(hits)) = (
-            self.get_value(MetricType::BloomQueries),
-            self.get_value(MetricType::BloomHits),
-        ) {
-            if queries > 0 {
-                let permille = hits.saturating_mul(1000) / queries.max(1);
-                self.set_value(MetricType::BloomHitRatePermille, permille);
-            }
-        }
     }
 
     /// Snapshot-export bloom counters from a shard runtime.
-    /// Holds `bloom_lock` for the same atomicity as `record_bloom_query`.
-    /// Callers must pass deltas since the last export, not cumulative
-    /// totals, to avoid double counting.
+    /// Callers must pass deltas since the last export, not cumulative totals,
+    /// to avoid double counting.
     pub fn record_bloom_snapshot(&self, queries: u64, hits: u64) {
-        let _guard = self.bloom_lock.lock();
-        self.add_value_with_amount(MetricType::BloomQueries, queries);
-        self.add_value_with_amount(MetricType::BloomHits, hits);
-        let total_queries = self.get_value(MetricType::BloomQueries).unwrap_or(0);
-        let total_hits = self.get_value(MetricType::BloomHits).unwrap_or(0);
-        if total_queries > 0 {
-            self.set_value(
-                MetricType::BloomHitRatePermille,
-                total_hits.saturating_mul(1000) / total_queries.max(1),
-            );
+        if queries > 0 {
+            self.add_value_with_amount(MetricType::BloomQueries, queries);
+        }
+        if hits > 0 {
+            self.add_value_with_amount(MetricType::BloomHits, hits);
         }
     }
 
@@ -124,7 +117,10 @@ impl StatsManager {
             },
             dirty_pages: v(MetricType::DirtyPagesCount),
             dirty_pages_total: v(MetricType::DirtyPagesTotal),
-            dirty_page_ratio_permille: v(MetricType::DirtyPageRatioPermille),
+            dirty_page_ratio_permille: ratio_permille(
+                v(MetricType::DirtyPagesCount),
+                v(MetricType::DirtyPagesTotal),
+            ),
             checkpoint_strategy_incremental: v(MetricType::CheckpointStrategyIncremental),
             checkpoint_strategy_hybrid: v(MetricType::CheckpointStrategyHybrid),
             checkpoint_strategy_full: v(MetricType::CheckpointStrategyFull),
@@ -155,6 +151,8 @@ impl StatsManager {
     }
 
     /// Record storage fragmentation on the single wasted-share caliber.
+    ///
+    /// Stored as permille; the Prometheus export converts it to a 0..=1 ratio.
     pub fn record_fragmentation_stats(&self, ratio: f32, wasted_bytes: u64) {
         let clamped = ratio.clamp(0.0, 1.0);
         self.set_value(

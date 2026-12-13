@@ -8,19 +8,24 @@
 use dashmap::DashMap;
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use crate::aggregated_stats::AggregatedStatsManager;
 use crate::error_stats::ErrorStatsManager;
 use crate::latency_histogram::LatencyHistogram;
-use crate::metrics::QueryMetrics;
 use crate::profile::QueryProfile;
 use crate::slow_query_logger::{SlowQueryConfig, SlowQueryLogger};
 
+use super::counters::{CounterStore, SpaceMetrics};
 use super::metric_type::MetricType;
-use super::metric_value::SpaceMetrics;
+
+/// Default number of distinct spaces tracked with per-space counters.
+pub const DEFAULT_SPACE_LIMIT: usize = 512;
+
+/// Default number of distinct index keys tracked with per-index counters.
+pub const DEFAULT_INDEX_LIMIT: usize = 4096;
 
 /// Per-second query bucket for the fixed-length ring.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -62,15 +67,26 @@ fn unix_secs_now() -> u64 {
 /// Unified management of query metrics, query profiling and error statistics.
 #[derive(Debug)]
 pub struct StatsManager {
-    pub(crate) metrics: Arc<DashMap<MetricType, Arc<super::metric_value::MetricValue>>>,
+    pub(crate) counters: CounterStore,
     pub(crate) space_metrics: Arc<DashMap<String, SpaceMetrics>>,
     pub(crate) index_metrics: Arc<DashMap<String, SpaceMetrics>>,
-    pub(crate) last_query_metrics: Arc<RwLock<Option<QueryMetrics>>>,
-    pub(crate) query_metrics_history: Arc<RwLock<VecDeque<QueryMetrics>>>,
-    pub(crate) bloom_lock: Arc<parking_lot::Mutex<()>>,
-    pub(crate) query_profiles: Arc<RwLock<VecDeque<QueryProfile>>>,
-    pub(crate) query_latency_histogram: Arc<RwLock<LatencyHistogram>>,
-    pub(crate) search_latency_histogram: Arc<RwLock<LatencyHistogram>>,
+    /// Portrait ring, newest last.
+    pub(crate) query_profiles: Arc<RwLock<VecDeque<Arc<QueryProfile>>>>,
+    /// `trace_id` to portrait index so detail lookups never scan the ring.
+    pub(crate) profile_index: Arc<RwLock<HashMap<String, Arc<QueryProfile>>>>,
+    pub(crate) query_latency_histogram: Arc<LatencyHistogram>,
+    pub(crate) search_latency_histogram: Arc<LatencyHistogram>,
+    /// WAL fsync latency, recorded by the storage layer before the commit
+    /// returns so stalls show up as a distribution, not only as a counter.
+    pub(crate) wal_fsync_histogram: Arc<LatencyHistogram>,
+    /// Transaction commit latency, from the first statement to durable commit.
+    pub(crate) txn_commit_histogram: Arc<LatencyHistogram>,
+    /// Time spent waiting for a lock or a snapshot before the statement runs.
+    pub(crate) lock_wait_histogram: Arc<LatencyHistogram>,
+    /// Upper bounds for the sparse space/index dimensions. Reaching a bound
+    /// drops new scopes and counts them instead of growing without limit.
+    pub(crate) space_limit: Arc<AtomicUsize>,
+    pub(crate) index_limit: Arc<AtomicUsize>,
     pub(crate) monitoring_enabled: bool,
     pub(crate) profile_cache_size: usize,
     pub(crate) slow_query_threshold_us: u64,
@@ -115,15 +131,18 @@ impl StatsManager {
 
     pub fn new() -> Self {
         Self {
-            metrics: Arc::new(DashMap::new()),
+            counters: CounterStore::new(),
             space_metrics: Arc::new(DashMap::new()),
             index_metrics: Arc::new(DashMap::new()),
-            last_query_metrics: Arc::new(RwLock::new(None)),
-            query_metrics_history: Arc::new(RwLock::new(VecDeque::with_capacity(1000))),
-            bloom_lock: Arc::new(parking_lot::Mutex::new(())),
             query_profiles: Arc::new(RwLock::new(VecDeque::with_capacity(1000))),
-            query_latency_histogram: Arc::new(RwLock::new(LatencyHistogram::new(10000))),
-            search_latency_histogram: Arc::new(RwLock::new(LatencyHistogram::new(10000))),
+            profile_index: Arc::new(RwLock::new(HashMap::with_capacity(1000))),
+            query_latency_histogram: Arc::new(LatencyHistogram::default()),
+            search_latency_histogram: Arc::new(LatencyHistogram::default()),
+            wal_fsync_histogram: Arc::new(LatencyHistogram::default()),
+            txn_commit_histogram: Arc::new(LatencyHistogram::default()),
+            lock_wait_histogram: Arc::new(LatencyHistogram::default()),
+            space_limit: Arc::new(AtomicUsize::new(DEFAULT_SPACE_LIMIT)),
+            index_limit: Arc::new(AtomicUsize::new(DEFAULT_INDEX_LIMIT)),
             monitoring_enabled: true,
             profile_cache_size: 1000,
             slow_query_threshold_us: 1_000_000,
@@ -141,57 +160,42 @@ impl StatsManager {
         profile_cache_size: usize,
         slow_query_threshold_us: u64,
     ) -> Self {
-        Self {
-            metrics: Arc::new(DashMap::new()),
-            space_metrics: Arc::new(DashMap::new()),
-            index_metrics: Arc::new(DashMap::new()),
-            last_query_metrics: Arc::new(RwLock::new(None)),
-            query_metrics_history: Arc::new(RwLock::new(VecDeque::with_capacity(1000))),
-            bloom_lock: Arc::new(parking_lot::Mutex::new(())),
-            query_profiles: Arc::new(RwLock::new(VecDeque::with_capacity(profile_cache_size))),
-            query_latency_histogram: Arc::new(RwLock::new(LatencyHistogram::new(10000))),
-            search_latency_histogram: Arc::new(RwLock::new(LatencyHistogram::new(10000))),
-            monitoring_enabled,
-            profile_cache_size,
-            slow_query_threshold_us,
-            error_stats: ErrorStatsManager::new(),
-            slow_query_logger: None,
-            aggregated_stats: AggregatedStatsManager::new(),
-            timeseries: Arc::new(RwLock::new(VecDeque::with_capacity(3600))),
-            resource_series: Arc::new(RwLock::new(VecDeque::with_capacity(3600))),
-            timeseries_capacity: Arc::new(AtomicUsize::new(3600)),
-        }
+        let mut manager = Self::new();
+        manager.monitoring_enabled = monitoring_enabled;
+        manager.profile_cache_size = profile_cache_size;
+        manager.slow_query_threshold_us = slow_query_threshold_us;
+        manager
     }
 
-    /// Create StatsManager with slow query logger
+    /// Create a `StatsManager` that also writes a slow query log file.
+    ///
+    /// A disabled or unopenable log degrades to "no file logger": the manager
+    /// keeps recording in memory and the caller sees a single error instead of
+    /// a panic at startup.
     pub fn with_slow_query_logger(
         monitoring_enabled: bool,
         profile_cache_size: usize,
         slow_query_threshold_us: u64,
         slow_query_config: SlowQueryConfig,
-    ) -> Result<Self, std::io::Error> {
-        let logger = Arc::new(SlowQueryLogger::new(slow_query_config)?);
-
-        Ok(Self {
-            metrics: Arc::new(DashMap::new()),
-            space_metrics: Arc::new(DashMap::new()),
-            index_metrics: Arc::new(DashMap::new()),
-            last_query_metrics: Arc::new(RwLock::new(None)),
-            query_metrics_history: Arc::new(RwLock::new(VecDeque::with_capacity(1000))),
-            bloom_lock: Arc::new(parking_lot::Mutex::new(())),
-            query_profiles: Arc::new(RwLock::new(VecDeque::with_capacity(profile_cache_size))),
-            query_latency_histogram: Arc::new(RwLock::new(LatencyHistogram::new(10000))),
-            search_latency_histogram: Arc::new(RwLock::new(LatencyHistogram::new(10000))),
+    ) -> Self {
+        let mut manager = Self::with_config(
             monitoring_enabled,
             profile_cache_size,
             slow_query_threshold_us,
-            error_stats: ErrorStatsManager::new(),
-            slow_query_logger: Some(logger),
-            aggregated_stats: AggregatedStatsManager::new(),
-            timeseries: Arc::new(RwLock::new(VecDeque::with_capacity(3600))),
-            resource_series: Arc::new(RwLock::new(VecDeque::with_capacity(3600))),
-            timeseries_capacity: Arc::new(AtomicUsize::new(3600)),
-        })
+        );
+        match SlowQueryLogger::new(slow_query_config) {
+            Ok(Some(logger)) => manager.slow_query_logger = Some(Arc::new(logger)),
+            Ok(None) => {
+                log::info!("Slow query log disabled by configuration");
+            }
+            Err(error) => {
+                log::error!(
+                    "Slow query log file unavailable, continuing without it: {}",
+                    error
+                );
+            }
+        }
+        manager
     }
 
     pub fn slow_query_threshold_us(&self) -> u64 {
@@ -206,23 +210,29 @@ impl StatsManager {
         let capacity = capacity.clamp(60, 86400);
         self.timeseries_capacity.store(capacity, Ordering::Relaxed);
         let mut series = self.timeseries.write();
+        let evicted = series.len().saturating_sub(capacity);
         while series.len() > capacity {
             series.pop_front();
         }
+        drop(series);
         let mut resources = self.resource_series.write();
         while resources.len() > capacity {
             resources.pop_front();
         }
+        if evicted > 0 {
+            self.add_value_with_amount(MetricType::TimeseriesEvicted, evicted as u64);
+        }
     }
 
-    pub fn set_histogram_max_samples(&self, max_samples: usize) {
-        let max_samples = max_samples.clamp(100, 100_000);
+    /// Set how many buckets per decade the latency histograms keep.
+    ///
+    /// Higher values give sharper percentiles at a fixed, tiny memory cost
+    /// (each bucket is one atomic counter).
+    pub fn set_histogram_buckets_per_decade(&self, buckets_per_decade: usize) {
         self.query_latency_histogram
-            .write()
-            .set_max_samples(max_samples);
+            .set_buckets_per_decade(buckets_per_decade);
         self.search_latency_histogram
-            .write()
-            .set_max_samples(max_samples);
+            .set_buckets_per_decade(buckets_per_decade);
     }
 
     pub(crate) fn record_timeseries_query(&self, latency_us: u64, is_error: bool) {
@@ -245,8 +255,14 @@ impl StatsManager {
             total_latency_us: latency_us,
             errors: if is_error { 1 } else { 0 },
         });
+        let mut evicted = 0u64;
         while series.len() > capacity {
             series.pop_front();
+            evicted += 1;
+        }
+        drop(series);
+        if evicted > 0 {
+            self.add_value_with_amount(MetricType::TimeseriesEvicted, evicted);
         }
     }
 
@@ -283,7 +299,7 @@ impl StatsManager {
         self.timeseries
             .read()
             .iter()
-            .filter(|b| b.second >= cutoff)
+            .filter(|bucket| bucket.second >= cutoff)
             .cloned()
             .collect()
     }
@@ -293,9 +309,49 @@ impl StatsManager {
         self.resource_series
             .read()
             .iter()
-            .filter(|s| s.second >= cutoff)
+            .filter(|sample| sample.second >= cutoff)
             .cloned()
             .collect()
+    }
+
+    /// Copy counters that live in subsystems into the global registry.
+    ///
+    /// Cheap (a handful of atomic loads) and idempotent, so the export path and
+    /// JSON snapshots can call it right before reading.
+    pub fn refresh_derived_metrics(&self) {
+        let dropped = self
+            .slow_query_logger
+            .as_ref()
+            .map(|logger| logger.dropped())
+            .unwrap_or(0);
+        self.set_value(MetricType::SlowQueryLogDropped, dropped);
+        self.set_value(
+            MetricType::PatternEvicted,
+            self.aggregated_stats.evicted_patterns(),
+        );
+        self.set_value(
+            MetricType::ErrorLogsSuppressed,
+            self.error_stats.suppressed_log_lines(),
+        );
+    }
+
+    /// Queries per second over the last five complete seconds.
+    ///
+    /// Derived on read from the per-second ring. A per-second counter that is
+    /// zeroed by the first query of each second looks like 0 to any scraper
+    /// whose interval is longer than a second, so QPS is never exported as a
+    /// gauge.
+    pub fn queries_per_second(&self) -> f64 {
+        const WINDOW_SECS: u64 = 5;
+        let now = unix_secs_now();
+        let series = self.timeseries.read();
+        let mut queries = 0u64;
+        for bucket in series.iter().rev() {
+            if bucket.second >= now.saturating_sub(WINDOW_SECS) && bucket.second < now {
+                queries += bucket.queries;
+            }
+        }
+        queries as f64 / WINDOW_SECS as f64
     }
 }
 

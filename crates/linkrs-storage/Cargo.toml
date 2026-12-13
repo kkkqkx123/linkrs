@@ -34,7 +34,7 @@ postcard.workspace = true
 bitvec.workspace = true
 dec.workspace = true
 rayon.workspace = true
-rand.workspace = true
+rand = "0.8.5"
 arc-swap.workspace = true
 
 [dev-dependencies]

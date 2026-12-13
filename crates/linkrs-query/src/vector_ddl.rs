@@ -137,11 +137,15 @@ pub fn build_collection_config(
         if let Some(threads) = options.hnsw_max_indexing_threads {
             hnsw.max_indexing_threads = Some(threads);
         }
-        if let Some(on_disk) = options.hnsw_on_disk {
-            hnsw.on_disk = Some(on_disk);
-        }
-        if let Some(payload_m) = options.hnsw_payload_m {
-            hnsw.payload_m = Some(payload_m);
+        // `on_disk` and `payload_m` are Qdrant-era knobs. The engine now
+        // takes placement from the storage layer and builds one graph per
+        // collection, so there is nothing to set; the DDL keywords survive so
+        // existing statements keep parsing, and the warning below says so out
+        // loud instead of letting the value disappear.
+        if options.hnsw_on_disk.is_some() || options.hnsw_payload_m.is_some() {
+            log::warn!(
+                "hnsw on_disk/payload_m are not supported by the local vector engine and are ignored"
+            );
         }
         hnsw.validate()
             .map_err(|e| format!("invalid HNSW parameters: {}", e))?;
@@ -158,15 +162,15 @@ pub fn build_collection_config(
         let cfg = match kind {
             QuantizationKind::Scalar => {
                 let mut cfg = simvec::QuantizationConfig::scalar(options.quantile.unwrap_or(0.99));
-                if let Some(always_ram) = options.always_ram {
-                    cfg = cfg.with_always_ram(always_ram);
+                if let Some(memory) = quantization_memory(options.always_ram) {
+                    cfg = cfg.with_memory(memory);
                 }
                 cfg
             }
             QuantizationKind::Binary => {
                 let mut cfg = simvec::QuantizationConfig::binary();
-                if let Some(always_ram) = options.always_ram {
-                    cfg = cfg.with_always_ram(always_ram);
+                if let Some(memory) = quantization_memory(options.always_ram) {
+                    cfg = cfg.with_memory(memory);
                 }
                 cfg
             }
@@ -180,8 +184,8 @@ pub fn build_collection_config(
                     None => simvec::CompressionRatio::X4,
                 };
                 let mut cfg = simvec::QuantizationConfig::product(ratio);
-                if let Some(always_ram) = options.always_ram {
-                    cfg = cfg.with_always_ram(always_ram);
+                if let Some(memory) = quantization_memory(options.always_ram) {
+                    cfg = cfg.with_memory(memory);
                 }
                 cfg
             }
@@ -215,11 +219,21 @@ pub fn build_collection_config(
         return Err("max_points must be >= 1 when set".to_string());
     }
 
-    config.shard_number = options.shard_number;
-    config.replication_factor = options.replication_factor;
-    config.write_consistency_factor = options.write_consistency_factor;
-    config.on_disk_payload = options.on_disk_payload;
-    config.vectors_on_disk = options.vectors_on_disk;
+    // The validations above stay so a bad statement fails identically on every
+    // transport, but the values themselves have no field to land in: these are
+    // cluster/shape knobs from the remote engine, and a single-node engine
+    // derives placement from `[vector.local.storage]`.
+    if options.shard_number.is_some()
+        || options.replication_factor.is_some()
+        || options.write_consistency_factor.is_some()
+        || options.on_disk_payload.is_some()
+        || options.vectors_on_disk.is_some()
+    {
+        log::warn!(
+            "shard_number/replication_factor/write_consistency_factor/on_disk_payload/\
+             vectors_on_disk are remote-only and are ignored by the local vector engine"
+        );
+    }
     config.max_points = options.max_points;
     Ok(config)
 }
@@ -239,7 +253,7 @@ mod tests {
             )
             .expect("config");
             assert_eq!(config.vector_size, 128);
-            assert_eq!(config.shard_number, None);
+            assert_eq!(config.max_points, None);
         }
     }
 
@@ -262,7 +276,7 @@ mod tests {
     }
 
     #[test]
-    fn storage_options_land_on_the_config() {
+    fn ann_options_land_on_the_config() {
         #[cfg(feature = "vector")]
         {
             let config = build_collection_config(
@@ -282,17 +296,14 @@ mod tests {
                 },
             )
             .expect("config");
-            assert_eq!(config.shard_number, Some(4));
-            assert_eq!(config.replication_factor, Some(2));
-            assert_eq!(config.write_consistency_factor, Some(1));
-            assert_eq!(config.on_disk_payload, Some(true));
-            assert_eq!(config.vectors_on_disk, Some(true));
+            // The remote-layout keywords are accepted and validated, then
+            // dropped: the engine config has no field for them, so the only
+            // thing to assert is that they do not disturb the rest.
             assert_eq!(config.max_points, Some(1_000_000));
             match config.index {
                 simvec::IndexConfig::Hnsw(hnsw) => {
                     assert_eq!(hnsw.m, 24);
                     assert_eq!(hnsw.ef_construct, 128);
-                    assert_eq!(hnsw.on_disk, Some(true));
                 }
                 other => panic!("expected HNSW, got {other:?}"),
             }
@@ -329,4 +340,19 @@ mod tests {
         assert_eq!(compression_from_str("32"), Some(CompressionRatioKind::X32));
         assert_eq!(compression_from_str("x3"), None);
     }
+}
+
+/// Map the boolean `always_ram` flag onto the engine's three-state placement.
+///
+/// `true` pins the quantized codes in memory, `false` follows the collection
+/// placement. `Cold` has no boolean spelling and stays reachable only through
+/// the engine API.
+fn quantization_memory(always_ram: Option<bool>) -> Option<simvec::Memory> {
+    always_ram.map(|always_ram| {
+        if always_ram {
+            simvec::Memory::Pinned
+        } else {
+            simvec::Memory::Cached
+        }
+    })
 }

@@ -193,12 +193,27 @@ memory_cache_size = 1000
 slow_query_threshold_ms = 1000
 # Query-progress notification interval in rows, 0 disables (default 0)
 progress_report_rows_interval = 0
-# Latency histogram sample limit, 100..=100000 (default 10000)
-histogram_max_samples = 10000
+# Latency histogram resolution in buckets per decade, 4..=32 (default 16);
+# each bucket is one atomic counter, higher values sharpen percentiles
+histogram_buckets_per_decade = 16
 # Timeseries ring retention in seconds, 60..=86400 (default 3600)
 timeseries_retention_secs = 3600
 # Resource sampling interval in seconds, 1..=3600 (default 60)
 resource_sample_interval_secs = 60
+# Who may scrape /v1/metrics: public | admin | token (default public).
+# Space names appear as label values, so use admin or token on a shared network.
+metrics_access = "public"
+# Bearer token for metrics_access = "token"; scrapers may send it as
+# "Authorization: Bearer <token>" or "X-Metrics-Token: <token>"
+metrics_token = ""
+# How often cumulative statistics are written to <storage>/statistics.json,
+# 0 disables persistence (default 30); counters then restart at zero
+stats_persistence_interval_secs = 30
+# Spaces tracked with per-space counters (default 512); scopes past the limit
+# are refused and counted in linkrs_cardinality_dropped_total
+space_metric_limit = 512
+# Index keys tracked with per-index counters (default 4096)
+index_metric_limit = 4096
 
 [monitoring.slow_query_log]
 # Enable the dedicated slow-query stream (default true)
@@ -211,8 +226,9 @@ max_file_size_mb = 100
 max_files = 5
 # Verbose multi-line format (default false)
 verbose_format = false
-# Async write buffer entries (default 100)
-buffer_size = 100
+# Bounded async write queue depth, 1..=65536 (default 1024); overflow is
+# counted as linkrs_slow_query_log_dropped_total instead of buffering forever
+buffer_size = 1024
 # JSON lines format (default false)
 json_format = false
 

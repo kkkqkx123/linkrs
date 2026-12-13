@@ -186,12 +186,8 @@ impl<
     }
 
     pub async fn signout(&self, session_id: i64) {
-        if let Some(session) = self.session_manager.find_session(session_id) {
-            if let Some(space_name) = session.space_name() {
-                self.stats_manager
-                    .dec_space_metric(&space_name, MetricType::NumActiveQueries);
-            }
-        }
+        // Signing out ends no query: in-flight statements keep their own
+        // active-query accounting, so nothing is decremented here.
         self.session_manager.remove_session(session_id).await;
     }
 
@@ -287,11 +283,11 @@ impl<
             .find_session(session_id)
             .ok_or(SessionError::session_not_found(session_id))?;
 
+        // The running query owns its active-query counter through an RAII guard
+        // in the execution pipeline, which fires when the cancelled future is
+        // dropped; decrementing here as well would count the query out twice.
         match session.kill_query(query_id) {
-            Ok(()) => {
-                self.stats_manager.dec_value(MetricType::NumActiveQueries);
-                Ok(())
-            }
+            Ok(()) => Ok(()),
             Err(e) => Err(SessionError::manager_error(e.to_string())),
         }
     }

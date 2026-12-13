@@ -37,6 +37,7 @@ pub mod graph_service;
 #[cfg(feature = "grpc")]
 pub mod grpc;
 pub mod http;
+pub mod observability;
 pub mod permission;
 pub mod session;
 pub mod web;

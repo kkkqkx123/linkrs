@@ -131,14 +131,20 @@ impl ConditionHandler for ProtoConditionHandler {
     }
 
     fn handle_range(&self, field: &str, range: &RangeCondition) -> proto::Condition {
+        // The filter surface is numeric: `linkrs_core::vector::RangeCondition`
+        // holds `f64` endpoints and every filter built from a statement lands
+        // here as `RangeBound::Num`. A datetime or uuid bound is reachable only
+        // through the engine's own API, and the numeric `Range` message has no
+        // way to carry it, so such a bound is not sent rather than being
+        // coerced into a number it is not.
         field_condition(
             field.to_string(),
             None,
             Some(proto::Range {
-                lt: range.lt,
-                gt: range.gt,
-                gte: range.gte,
-                lte: range.lte,
+                lt: numeric_bound(range.lt.as_ref()),
+                gt: numeric_bound(range.gt.as_ref()),
+                gte: numeric_bound(range.gte.as_ref()),
+                lte: numeric_bound(range.lte.as_ref()),
             }),
             None,
             None,
@@ -286,5 +292,14 @@ impl ConditionHandler for ProtoConditionHandler {
             must_not,
             min_should,
         })
+    }
+}
+
+/// Narrow an engine range bound to the number the proto `Range` carries.
+fn numeric_bound(bound: Option<&simvec::RangeBound>) -> Option<f64> {
+    match bound {
+        Some(simvec::RangeBound::Num(value)) => Some(*value),
+        Some(simvec::RangeBound::Datetime(_)) | Some(simvec::RangeBound::Uuid(_)) => None,
+        None => None,
     }
 }

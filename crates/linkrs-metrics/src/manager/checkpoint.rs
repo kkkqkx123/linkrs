@@ -133,12 +133,6 @@ impl StatsManager {
     pub fn record_dirty_pages(&self, dirty: u64, total: u64) {
         self.set_value(MetricType::DirtyPagesCount, dirty);
         self.set_value(MetricType::DirtyPagesTotal, total);
-        let ratio_permille = if total == 0 {
-            0
-        } else {
-            (dirty as f64 / total as f64 * 1000.0) as u64
-        };
-        self.set_value(MetricType::DirtyPageRatioPermille, ratio_permille);
     }
 
     pub fn record_checkpoint_strategy_by_name(&self, strategy: &str) {
@@ -163,7 +157,6 @@ impl StatsManager {
         for mt in [
             MetricType::DirtyPagesTotal,
             MetricType::DirtyPagesCount,
-            MetricType::DirtyPageRatioPermille,
         ] {
             if let Some(v) = self.get_value(mt) {
                 out.insert(mt, v);

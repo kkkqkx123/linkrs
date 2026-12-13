@@ -25,7 +25,7 @@ linkrs-api = { version = "0.1.0", path = "../linkrs-api", features = ["migration
 serde.workspace = true
 serde_json.workspace = true
 csv.workspace = true
-rand.workspace = true
+rand = "0.8.5"
 thiserror.workspace = true
 log.workspace = true
 tokio.workspace = true
@@ -50,7 +50,7 @@ async-trait.workspace = true
 tonic = { workspace = true, optional = true }
 prost = { workspace = true, optional = true }
 vector-client = { version = "0.1.0", path = "../vector-client", optional = true }
-simvec = { version = "0.1.0", path = "../simvec", optional = true }
+simvec = { workspace = true, optional = true }
 llm-embedding = { version = "0.1.0", package = "llm-suite-embedding", path = "../llm-suite/crates/llm-suite-embedding", optional = true }
 llm-rerank = { version = "0.1.0", package = "llm-suite-rerank", path = "../llm-suite/crates/llm-suite-rerank", optional = true }
 reqwest = { workspace = true, optional = true }

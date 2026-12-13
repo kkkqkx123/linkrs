@@ -321,14 +321,15 @@ impl From<simvec::VectorSearchError> for VectorCoordinatorError {
 }
 
 #[cfg(feature = "vector")]
+/// The engine reports three origins: local, internal and unsupported. A
+/// remote failure never reaches this conversion - it arrives from the vector
+/// client as [`VectorError::QdrantError`] instead - so there is no remote arm
+/// to map.
 impl From<simvec::VectorEngineError> for VectorCoordinatorError {
     fn from(err: simvec::VectorEngineError) -> Self {
         match err {
             simvec::VectorEngineError::Local(msg) => {
                 VectorCoordinatorError::Vector(VectorError::Internal(msg))
-            }
-            simvec::VectorEngineError::Remote(msg) => {
-                VectorCoordinatorError::Vector(VectorError::QdrantError(msg))
             }
             simvec::VectorEngineError::Internal(msg) => {
                 VectorCoordinatorError::Vector(VectorError::Internal(msg))

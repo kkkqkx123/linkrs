@@ -606,6 +606,22 @@ pub struct QueryStatsResponse {
     pub from: Option<String>,
     #[serde(default)]
     pub to: Option<String>,
+    /// `from`/`to` apply only to `slow_queries`; the counters, error totals and
+    /// percentiles in this response are cumulative (since process start).
+    #[serde(default)]
+    pub cumulative: bool,
+    /// Window the latency percentiles were computed over, e.g. `since_start`.
+    #[serde(default)]
+    pub latency_scope: Option<String>,
+}
+
+/// Result of `POST /v1/statistics/reset`.
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct ResetStatisticsResponse {
+    /// Unix seconds when the reset happened.
+    pub reset_at_secs: u64,
+    /// What was cleared, for logs and UIs.
+    pub scopes: Vec<String>,
 }
 
 /// Per-index search breakdown entry.
