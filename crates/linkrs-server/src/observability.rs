@@ -9,5 +9,6 @@
 //! samples the host on its own thread, so nothing here runs inside a query.
 
 pub mod http_metrics;
+pub mod process_metrics;
 pub mod query_record;
 pub mod resource_sampler;

@@ -120,9 +120,7 @@ impl MonitoringConfig {
             return Err("Histogram buckets per decade must be within 4..=32".to_string());
         }
         if self.metrics_access == MetricsAccess::Token && self.metrics_token.trim().is_empty() {
-            return Err(
-                "metrics_token must be set when metrics_access = \"token\"".to_string(),
-            );
+            return Err("metrics_token must be set when metrics_access = \"token\"".to_string());
         }
         if self.stats_persistence_interval_secs > 3600 {
             return Err(
@@ -164,8 +162,18 @@ pub struct SlowQueryLogConfig {
     /// counted in `linkrs_slow_query_log_dropped_total` instead of growing
     /// memory.
     pub buffer_size: usize,
-    /// Whether to use JSON format
+    /// Whether to use JSON format.
     pub json_format: bool,
+    /// Write one in every `sample_rate` slow queries. `1` keeps every record.
+    /// A larger value bounds the file size during a slowdown without dropping
+    /// records that were already accepted (unlike a full queue, which is
+    /// counted in `linkrs_slow_query_log_dropped_total`).
+    #[serde(default = "default_slow_query_sample_rate")]
+    pub sample_rate: u32,
+}
+
+fn default_slow_query_sample_rate() -> u32 {
+    1
 }
 
 impl Default for SlowQueryLogConfig {
@@ -179,6 +187,7 @@ impl Default for SlowQueryLogConfig {
             verbose_format: false,
             buffer_size: 1024,
             json_format: false,
+            sample_rate: default_slow_query_sample_rate(),
         }
     }
 }
@@ -205,6 +214,10 @@ impl SlowQueryLogConfig {
             return Err("Buffer size must be within 1..=65536".to_string());
         }
 
+        if self.sample_rate == 0 {
+            return Err("Sample rate must be greater than 0".to_string());
+        }
+
         Ok(())
     }
 
@@ -219,6 +232,7 @@ impl SlowQueryLogConfig {
             verbose_format: self.verbose_format,
             buffer_size: self.buffer_size,
             json_format: self.json_format,
+            sample_rate: self.sample_rate,
         }
     }
 }

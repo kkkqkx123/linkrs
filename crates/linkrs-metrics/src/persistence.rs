@@ -30,12 +30,6 @@ pub const SNAPSHOT_VERSION: u32 = 1;
 /// File name inside the storage directory.
 pub const SNAPSHOT_FILE: &str = "statistics.json";
 
-const QUERY_LATENCY: &str = "query_latency";
-const SEARCH_LATENCY: &str = "search_latency";
-const WAL_FSYNC: &str = "wal_fsync";
-const TXN_COMMIT: &str = "txn_commit";
-const LOCK_WAIT: &str = "lock_wait";
-
 /// Raw bucket counts of one histogram.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct HistogramSnapshot {
@@ -69,57 +63,33 @@ impl StatsManager {
             .map(|(metric_type, value)| (metric_type.prometheus_name().to_string(), value))
             .collect();
 
-        let errors_by_type = self
-            .get_all_error_counts()
-            .into_iter()
-            .fold(vec![0u64; 11], |mut acc, (error_type, value)| {
+        let errors_by_type = self.get_all_error_counts().into_iter().fold(
+            vec![0u64; 11],
+            |mut acc, (error_type, value)| {
                 acc[crate::error_stats::error_type_to_index(error_type)] = value;
                 acc
-            });
-        let errors_by_phase = self
-            .get_all_error_counts_by_phase()
-            .into_iter()
-            .fold(vec![0u64; 5], |mut acc, (phase, value)| {
+            },
+        );
+        let errors_by_phase = self.get_all_error_counts_by_phase().into_iter().fold(
+            vec![0u64; 5],
+            |mut acc, (phase, value)| {
                 acc[crate::error_stats::query_phase_to_index(phase)] = value;
                 acc
-            });
+            },
+        );
 
+        // One loop over the registry: a histogram added to the manager is
+        // persisted without a second list to maintain here.
         let mut histograms = BTreeMap::new();
-        histograms.insert(
-            QUERY_LATENCY.to_string(),
-            HistogramSnapshot {
-                counts: self.query_latency_histogram.export_counts(),
-                sum_us: self.query_latency_histogram.sum_us(),
-            },
-        );
-        histograms.insert(
-            SEARCH_LATENCY.to_string(),
-            HistogramSnapshot {
-                counts: self.search_latency_histogram.export_counts(),
-                sum_us: self.search_latency_histogram.sum_us(),
-            },
-        );
-        histograms.insert(
-            WAL_FSYNC.to_string(),
-            HistogramSnapshot {
-                counts: self.wal_fsync_histogram.export_counts(),
-                sum_us: self.wal_fsync_histogram.sum_us(),
-            },
-        );
-        histograms.insert(
-            TXN_COMMIT.to_string(),
-            HistogramSnapshot {
-                counts: self.txn_commit_histogram.export_counts(),
-                sum_us: self.txn_commit_histogram.sum_us(),
-            },
-        );
-        histograms.insert(
-            LOCK_WAIT.to_string(),
-            HistogramSnapshot {
-                counts: self.lock_wait_histogram.export_counts(),
-                sum_us: self.lock_wait_histogram.sum_us(),
-            },
-        );
+        for (key, histogram) in self.histograms() {
+            histograms.insert(
+                key.to_string(),
+                HistogramSnapshot {
+                    counts: histogram.export_counts(),
+                    sum_us: histogram.sum_us(),
+                },
+            );
+        }
 
         StatsSnapshot {
             version: SNAPSHOT_VERSION,
@@ -166,22 +136,20 @@ impl StatsManager {
             }
         }
 
-        let restore = |name: &str, histogram: &crate::latency_histogram::LatencyHistogram| {
-            let Some(saved) = snapshot.histograms.get(name) else {
-                return;
+        // Histograms added after a file was written simply have no entry, and
+        // histograms removed from the registry are ignored: a stale file never
+        // blocks startup.
+        for (key, histogram) in self.histograms() {
+            let Some(saved) = snapshot.histograms.get(key) else {
+                continue;
             };
             if !histogram.import_counts(&saved.counts, saved.sum_us) {
                 log::warn!(
                     "Histogram '{}' was saved at a different resolution; keeping an empty one",
-                    name
+                    key
                 );
             }
-        };
-        restore(QUERY_LATENCY, &self.query_latency_histogram);
-        restore(SEARCH_LATENCY, &self.search_latency_histogram);
-        restore(WAL_FSYNC, &self.wal_fsync_histogram);
-        restore(TXN_COMMIT, &self.txn_commit_histogram);
-        restore(LOCK_WAIT, &self.lock_wait_histogram);
+        }
 
         restored
     }
@@ -299,10 +267,7 @@ mod tests {
         assert!(restored >= 2, "expected counters to be restored");
         // 42 recorded by hand plus the one that `record_query_metrics` adds.
         assert_eq!(target.get_value(MetricType::NumQueries), Some(43));
-        assert_eq!(
-            target.get_value(MetricType::QueryTotalTimeUs),
-            Some(9_000)
-        );
+        assert_eq!(target.get_value(MetricType::QueryTotalTimeUs), Some(9_000));
         assert_eq!(target.error_snapshot().total_errors, 1);
         assert_eq!(target.wal_fsync_count(), 1);
         assert_eq!(target.wal_fsync_sum_us(), 1_500);
@@ -340,7 +305,9 @@ mod tests {
     fn version_mismatch_is_ignored() {
         let mut snapshot = empty_snapshot();
         snapshot.version = SNAPSHOT_VERSION + 1;
-        snapshot.counters.insert("linkrs_queries_total".to_string(), 5);
+        snapshot
+            .counters
+            .insert("linkrs_queries_total".to_string(), 5);
         let target = StatsManager::new();
         assert_eq!(target.import_snapshot(&snapshot), 0);
         assert_eq!(target.get_value(MetricType::NumQueries), Some(0));

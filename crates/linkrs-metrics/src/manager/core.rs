@@ -55,11 +55,162 @@ pub struct ResourceSample {
     pub cpu_usage_percent: f64,
 }
 
+/// Statement classes a query profile can be attributed to.
+///
+/// The labels are the ones `crate::aggregated_stats::statement_type_of`
+/// extracts, so a per-statement latency series and a per-type query counter
+/// always agree on the taxonomy.
+#[repr(usize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StatementType {
+    Match,
+    Create,
+    Merge,
+    Delete,
+    Update,
+    Insert,
+    Go,
+    Fetch,
+    Lookup,
+    Show,
+    Find,
+    Other,
+}
+
+impl StatementType {
+    /// Number of statement classes, and therefore the number of per-statement
+    /// latency histograms the manager keeps.
+    pub const COUNT: usize = 12;
+
+    /// Every class, in registry order.
+    pub const ALL: [StatementType; Self::COUNT] = [
+        StatementType::Match,
+        StatementType::Create,
+        StatementType::Merge,
+        StatementType::Delete,
+        StatementType::Update,
+        StatementType::Insert,
+        StatementType::Go,
+        StatementType::Fetch,
+        StatementType::Lookup,
+        StatementType::Show,
+        StatementType::Find,
+        StatementType::Other,
+    ];
+
+    /// Label used in `statement_type` and in persistence keys.
+    pub fn as_label(self) -> &'static str {
+        match self {
+            StatementType::Match => "match",
+            StatementType::Create => "create",
+            StatementType::Merge => "merge",
+            StatementType::Delete => "delete",
+            StatementType::Update => "update",
+            StatementType::Insert => "insert",
+            StatementType::Go => "go",
+            StatementType::Fetch => "fetch",
+            StatementType::Lookup => "lookup",
+            StatementType::Show => "show",
+            StatementType::Find => "find",
+            StatementType::Other => "other",
+        }
+    }
+
+    /// Classify a normalized type label. Unknown labels fall back to `Other`
+    /// instead of dropping the sample.
+    pub fn from_label(label: &str) -> Self {
+        match label {
+            "MATCH" | "match" => StatementType::Match,
+            "CREATE" | "create" => StatementType::Create,
+            "MERGE" | "merge" => StatementType::Merge,
+            "DELETE" | "delete" => StatementType::Delete,
+            "UPDATE" | "update" => StatementType::Update,
+            "INSERT" | "insert" => StatementType::Insert,
+            "GO" | "go" => StatementType::Go,
+            "FETCH" | "fetch" => StatementType::Fetch,
+            "LOOKUP" | "lookup" => StatementType::Lookup,
+            "SHOW" | "show" => StatementType::Show,
+            "FIND" | "find" => StatementType::Find,
+            _ => StatementType::Other,
+        }
+    }
+
+    /// Slot index of this class.
+    pub fn index(self) -> usize {
+        self as usize
+    }
+}
+
 fn unix_secs_now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
+}
+
+/// Ring of recent query portraits plus its `trace_id` index.
+#[derive(Debug)]
+pub struct PortraitRing {
+    profiles: VecDeque<Arc<QueryProfile>>,
+    index: HashMap<String, Arc<QueryProfile>>,
+}
+
+impl Default for PortraitRing {
+    fn default() -> Self {
+        Self {
+            profiles: VecDeque::with_capacity(1024),
+            index: HashMap::with_capacity(1024),
+        }
+    }
+}
+
+impl PortraitRing {
+    /// Append one portrait, evicting from the front when the ring is full.
+    ///
+    /// Returns the number of portraits dropped, so the caller can bump the
+    /// drop counter after releasing the lock instead of inside it.
+    pub fn push(&mut self, profile: Arc<QueryProfile>, capacity: usize) -> u64 {
+        let capacity = capacity.max(1);
+        let mut evicted = 0u64;
+        while self.profiles.len() >= capacity {
+            match self.profiles.pop_front() {
+                Some(old) => {
+                    self.index.remove(&old.trace_id);
+                    evicted += 1;
+                }
+                None => break,
+            }
+        }
+        self.index.insert(profile.trace_id.clone(), profile.clone());
+        self.profiles.push_back(profile);
+        evicted
+    }
+
+    /// One portrait by `trace_id`, resolved through the index.
+    pub fn get(&self, trace_id: &str) -> Option<Arc<QueryProfile>> {
+        self.index.get(trace_id).cloned()
+    }
+
+    /// Portraits oldest first.
+    pub fn iter(&self) -> std::collections::vec_deque::Iter<'_, Arc<QueryProfile>> {
+        self.profiles.iter()
+    }
+
+    /// Number of retained portraits.
+    pub fn len(&self) -> usize {
+        self.profiles.len()
+    }
+
+    /// Whether the ring holds no portrait.
+    pub fn is_empty(&self) -> bool {
+        self.profiles.is_empty()
+    }
+
+    /// Drop every portrait and index entry.
+    pub fn clear(&mut self) {
+        self.profiles.clear();
+        self.index.clear();
+    }
 }
 
 /// Statistics Manager
@@ -70,10 +221,13 @@ pub struct StatsManager {
     pub(crate) counters: CounterStore,
     pub(crate) space_metrics: Arc<DashMap<String, SpaceMetrics>>,
     pub(crate) index_metrics: Arc<DashMap<String, SpaceMetrics>>,
-    /// Portrait ring, newest last.
-    pub(crate) query_profiles: Arc<RwLock<VecDeque<Arc<QueryProfile>>>>,
-    /// `trace_id` to portrait index so detail lookups never scan the ring.
-    pub(crate) profile_index: Arc<RwLock<HashMap<String, Arc<QueryProfile>>>>,
+    /// Recent portraits plus the `trace_id` index, behind one lock.
+    ///
+    /// Keeping both containers in one guard removes a second write lock from
+    /// the per-query path and makes the index impossible to desynchronize from
+    /// the ring: eviction is the only place that removes an entry, and it
+    /// removes both halves together.
+    pub(crate) portraits: Arc<RwLock<PortraitRing>>,
     pub(crate) query_latency_histogram: Arc<LatencyHistogram>,
     pub(crate) search_latency_histogram: Arc<LatencyHistogram>,
     /// WAL fsync latency, recorded by the storage layer before the commit
@@ -83,6 +237,19 @@ pub struct StatsManager {
     pub(crate) txn_commit_histogram: Arc<LatencyHistogram>,
     /// Time spent waiting for a lock or a snapshot before the statement runs.
     pub(crate) lock_wait_histogram: Arc<LatencyHistogram>,
+    /// Storage read latency, so the mean is not the only shape available.
+    pub(crate) storage_read_histogram: Arc<LatencyHistogram>,
+    /// Storage write latency.
+    pub(crate) storage_write_histogram: Arc<LatencyHistogram>,
+    /// Checkpoint wall clock, from the trigger to the last flushed page.
+    pub(crate) checkpoint_histogram: Arc<LatencyHistogram>,
+    /// Query latency split by statement class, indexed by
+    /// [`StatementType::index`]. A single global curve cannot answer whether
+    /// writes or traversals got slower.
+    pub(crate) query_latency_by_statement: Arc<[LatencyHistogram; StatementType::COUNT]>,
+    /// Unix seconds when this manager was created, exported as
+    /// `process_start_time_seconds` so scrapers can see restart boundaries.
+    pub(crate) started_at_secs: u64,
     /// Upper bounds for the sparse space/index dimensions. Reaching a bound
     /// drops new scopes and counts them instead of growing without limit.
     pub(crate) space_limit: Arc<AtomicUsize>,
@@ -134,13 +301,19 @@ impl StatsManager {
             counters: CounterStore::new(),
             space_metrics: Arc::new(DashMap::new()),
             index_metrics: Arc::new(DashMap::new()),
-            query_profiles: Arc::new(RwLock::new(VecDeque::with_capacity(1000))),
-            profile_index: Arc::new(RwLock::new(HashMap::with_capacity(1000))),
+            portraits: Arc::new(RwLock::new(PortraitRing::default())),
             query_latency_histogram: Arc::new(LatencyHistogram::default()),
             search_latency_histogram: Arc::new(LatencyHistogram::default()),
             wal_fsync_histogram: Arc::new(LatencyHistogram::default()),
             txn_commit_histogram: Arc::new(LatencyHistogram::default()),
             lock_wait_histogram: Arc::new(LatencyHistogram::default()),
+            storage_read_histogram: Arc::new(LatencyHistogram::default()),
+            storage_write_histogram: Arc::new(LatencyHistogram::default()),
+            checkpoint_histogram: Arc::new(LatencyHistogram::default()),
+            query_latency_by_statement: Arc::new(std::array::from_fn(|_| {
+                LatencyHistogram::default()
+            })),
+            started_at_secs: unix_secs_now(),
             space_limit: Arc::new(AtomicUsize::new(DEFAULT_SPACE_LIMIT)),
             index_limit: Arc::new(AtomicUsize::new(DEFAULT_INDEX_LIMIT)),
             monitoring_enabled: true,
@@ -227,12 +400,69 @@ impl StatsManager {
     /// Set how many buckets per decade the latency histograms keep.
     ///
     /// Higher values give sharper percentiles at a fixed, tiny memory cost
-    /// (each bucket is one atomic counter).
+    /// (each bucket is one atomic counter). Every histogram the manager owns is
+    /// updated, so a configured resolution never applies to a subset.
     pub fn set_histogram_buckets_per_decade(&self, buckets_per_decade: usize) {
-        self.query_latency_histogram
-            .set_buckets_per_decade(buckets_per_decade);
-        self.search_latency_histogram
-            .set_buckets_per_decade(buckets_per_decade);
+        for (_, histogram) in self.histograms() {
+            histogram.set_buckets_per_decade(buckets_per_decade);
+        }
+    }
+
+    /// Every latency histogram with its persistence key.
+    ///
+    /// Per-statement histograms use the `statement:<label>` prefix. Keeping one
+    /// list means resolution changes, snapshot writes and export all see new
+    /// histograms without a second registration point.
+    pub fn histograms(&self) -> Vec<(&'static str, &LatencyHistogram)> {
+        let mut out = vec![
+            ("query_latency", self.query_latency_histogram.as_ref()),
+            ("search_latency", self.search_latency_histogram.as_ref()),
+            ("wal_fsync", self.wal_fsync_histogram.as_ref()),
+            ("txn_commit", self.txn_commit_histogram.as_ref()),
+            ("lock_wait", self.lock_wait_histogram.as_ref()),
+            ("storage_read", self.storage_read_histogram.as_ref()),
+            ("storage_write", self.storage_write_histogram.as_ref()),
+            ("checkpoint", self.checkpoint_histogram.as_ref()),
+        ];
+        out.extend(self.statement_histograms());
+        out
+    }
+
+    /// Per-statement latency histograms, in [`StatementType`] order.
+    pub fn statement_histograms(&self) -> Vec<(&'static str, &LatencyHistogram)> {
+        StatementType::ALL
+            .iter()
+            .map(|statement| {
+                let key = match statement {
+                    StatementType::Match => "statement:match",
+                    StatementType::Create => "statement:create",
+                    StatementType::Merge => "statement:merge",
+                    StatementType::Delete => "statement:delete",
+                    StatementType::Update => "statement:update",
+                    StatementType::Insert => "statement:insert",
+                    StatementType::Go => "statement:go",
+                    StatementType::Fetch => "statement:fetch",
+                    StatementType::Lookup => "statement:lookup",
+                    StatementType::Show => "statement:show",
+                    StatementType::Find => "statement:find",
+                    StatementType::Other => "statement:other",
+                };
+                (key, &self.query_latency_by_statement[statement.index()])
+            })
+            .collect()
+    }
+
+    /// One latency histogram by persistence key.
+    pub fn histogram(&self, key: &str) -> Option<&LatencyHistogram> {
+        self.histograms()
+            .into_iter()
+            .find(|(name, _)| *name == key)
+            .map(|(_, histogram)| histogram)
+    }
+
+    /// Unix seconds when this manager was created.
+    pub fn started_at_secs(&self) -> u64 {
+        self.started_at_secs
     }
 
     pub(crate) fn record_timeseries_query(&self, latency_us: u64, is_error: bool) {

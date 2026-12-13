@@ -39,6 +39,15 @@ pub struct SlowQueryConfig {
     pub buffer_size: usize,
     /// Whether to use JSON format
     pub json_format: bool,
+    /// Write one in every `sample_rate` slow queries. `1` keeps every record;
+    /// `N` keeps one in N, which bounds the file size during a slow-query storm
+    /// without dropping records that were actually accepted.
+    #[serde(default = "default_sample_rate")]
+    pub sample_rate: u32,
+}
+
+fn default_sample_rate() -> u32 {
+    1
 }
 
 impl Default for SlowQueryConfig {
@@ -52,6 +61,7 @@ impl Default for SlowQueryConfig {
             verbose_format: false,
             buffer_size: 1024,
             json_format: false,
+            sample_rate: default_sample_rate(),
         }
     }
 }
@@ -62,6 +72,8 @@ pub struct SlowQueryLogger {
     config: SlowQueryConfig,
     tx: Option<mpsc::SyncSender<String>>,
     dropped: Arc<AtomicU64>,
+    /// Monotonic counter behind the sampling gate.
+    sample_counter: AtomicU64,
     writer_handle: Mutex<Option<thread::JoinHandle<()>>>,
 }
 
@@ -116,6 +128,7 @@ impl SlowQueryLogger {
             config,
             tx: Some(tx),
             dropped,
+            sample_counter: AtomicU64::new(0),
             writer_handle: Mutex::new(Some(writer_handle)),
         }))
     }
@@ -137,6 +150,9 @@ impl SlowQueryLogger {
         if profile.total_duration_us < self.config.threshold_ms.saturating_mul(1000) {
             return;
         }
+        if !self.should_sample() {
+            return;
+        }
         let Some(ref tx) = self.tx else {
             return;
         };
@@ -155,6 +171,19 @@ impl SlowQueryLogger {
                 self.dropped.fetch_add(1, Ordering::Relaxed);
             }
         }
+    }
+
+    /// Sampling gate for the log file.
+    ///
+    /// Skipped records are not counted in [`Self::dropped`]: that counter means
+    /// "accepted but could not be written", while this is a deliberate rate
+    /// limit applied before the queue.
+    fn should_sample(&self) -> bool {
+        let rate = u64::from(self.config.sample_rate.max(1));
+        if rate == 1 {
+            return true;
+        }
+        self.sample_counter.fetch_add(1, Ordering::Relaxed) % rate == 0
     }
 
     /// Update configuration
@@ -355,10 +384,7 @@ impl SlowQueryLogger {
                             file_size.store(0, Ordering::Relaxed);
                         }
                         Err(e) => {
-                            log::error!(
-                                "Failed to reopen slow query log after rotation: {}",
-                                e
-                            );
+                            log::error!("Failed to reopen slow query log after rotation: {}", e);
                             writer = None;
                         }
                     }
@@ -447,6 +473,32 @@ mod tests {
     }
 
     #[test]
+    fn sample_rate_keeps_one_record_in_n() {
+        let config = SlowQueryConfig {
+            sample_rate: 4,
+            ..temp_config("sample-rate")
+        };
+        let path = config.log_file_path.clone();
+        let logger = SlowQueryLogger::new(config)
+            .expect("logger")
+            .expect("enabled logger");
+
+        for _ in 0..20 {
+            logger.log(&slow_profile());
+        }
+        drop(logger);
+
+        let mut contents = String::new();
+        fs::File::open(&path)
+            .expect("log file")
+            .read_to_string(&mut contents)
+            .expect("read log");
+        let lines = contents.lines().filter(|line| !line.is_empty()).count();
+        assert_eq!(lines, 5, "expected one record in four, got {lines}");
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
     fn disabled_logger_creates_no_file() {
         let config = SlowQueryConfig {
             enabled: false,
@@ -464,7 +516,9 @@ mod tests {
             ..temp_config("threshold")
         };
         let path = config.log_file_path.clone();
-        let logger = SlowQueryLogger::new(config).expect("logger").expect("enabled");
+        let logger = SlowQueryLogger::new(config)
+            .expect("logger")
+            .expect("enabled");
         logger.log(&slow_profile());
         drop(logger);
         let written = fs::read_to_string(&path).unwrap_or_default();
@@ -475,7 +529,9 @@ mod tests {
     fn standard_entry_records_trace_and_duration() {
         let config = temp_config("standard");
         let path = config.log_file_path.clone();
-        let logger = SlowQueryLogger::new(config).expect("logger").expect("enabled");
+        let logger = SlowQueryLogger::new(config)
+            .expect("logger")
+            .expect("enabled");
         logger.log(&slow_profile());
         drop(logger);
 
@@ -496,7 +552,9 @@ mod tests {
             ..temp_config("json")
         };
         let path = config.log_file_path.clone();
-        let logger = SlowQueryLogger::new(config).expect("logger").expect("enabled");
+        let logger = SlowQueryLogger::new(config)
+            .expect("logger")
+            .expect("enabled");
         logger.log(&slow_profile());
         drop(logger);
 
@@ -513,7 +571,9 @@ mod tests {
             buffer_size: 1,
             ..temp_config("bounded")
         };
-        let logger = SlowQueryLogger::new(config).expect("logger").expect("enabled");
+        let logger = SlowQueryLogger::new(config)
+            .expect("logger")
+            .expect("enabled");
         for _ in 0..10_000 {
             logger.log(&slow_profile());
         }

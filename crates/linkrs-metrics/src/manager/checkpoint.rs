@@ -45,6 +45,7 @@ impl StatsManager {
         );
         self.add_value_with_amount(MetricType::CheckpointDataFlushedBytes, bytes_flushed);
         self.add_value_with_amount(MetricType::CheckpointWalFilesTruncated, wal_files_truncated);
+        self.checkpoint_histogram.record(duration);
     }
 
     /// Record a failed checkpoint operation.
@@ -154,10 +155,7 @@ impl StatsManager {
 
     pub fn get_dirty_page_metrics(&self) -> HashMap<MetricType, u64> {
         let mut out = HashMap::new();
-        for mt in [
-            MetricType::DirtyPagesTotal,
-            MetricType::DirtyPagesCount,
-        ] {
+        for mt in [MetricType::DirtyPagesTotal, MetricType::DirtyPagesCount] {
             if let Some(v) = self.get_value(mt) {
                 out.insert(mt, v);
             }

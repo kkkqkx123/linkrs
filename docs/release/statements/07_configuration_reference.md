@@ -488,6 +488,7 @@ Linkrs 使用 TOML 格式的配置文件，默认配置文件为 `config.toml`�
 | verbose_format | bool | false | 是否使用详细格式 |
 | buffer_size | usize | 1024 | 有界异步写队列长度（校验区间 1..=65536）；队列满时丢弃并累加 `linkrs_slow_query_log_dropped_total`，查询线程永不阻塞 |
 | json_format | bool | false | 是否使用 JSON 格式 |
+| sample_rate | u32 | 1 | 落盘采样比例（>0）：`1` 表示每条慢查询都写，`N` 表示每 N 条写 1 条；被跳过的记录不计入 `linkrs_slow_query_log_dropped_total` |
 
 > **注意：** 旧版文档中的 `slow_query_log_dir`、`slow_query_log_retention_days` 已被 `[monitoring.slow_query_log]` 子节取代。
 >
@@ -495,7 +496,7 @@ Linkrs 使用 TOML 格式的配置文件，默认配置文件为 `config.toml`�
 > `[monitoring.slow_query_log].threshold_ms` 用于文件落盘过滤；`QueryManager` 会话事件阈值用于
 > `SlowQueryDetected` 事件触发。三者独立配置，暂不合并。
 >
-> **分位引擎适用范围：** 全局延迟分布使用定长 log-linear 桶（1µs–1s，每十进制 `histogram_buckets_per_decade` 个桶），
+> **分位引擎适用范围：** 全局延迟分布使用定长 log-linear 桶（1µs–100s，每十进制 `histogram_buckets_per_decade` 个桶），
 > `avg/p50/p95/p99` 由桶计数内插得到，Prometheus 侧导出 `_bucket{le}`/`_sum`/`_count`；
 > 按模式聚合的分位（`AggregatedQueryStats p95/p99`）由 t-digest 在读取时估算，写入路径不再计算分位。
 >

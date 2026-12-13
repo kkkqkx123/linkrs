@@ -230,11 +230,15 @@ pub enum MetricType {
     QuerySpillBytes,
     CardinalityDropped,
     ErrorLogsSuppressed,
+    PlanCacheHits,
+    CompiledPlanMemoHits,
+    DmlPlanMemoHits,
+    ActiveSessions,
 }
 
 impl MetricType {
     /// Number of registered metrics.
-    pub const COUNT: usize = 175;
+    pub const COUNT: usize = 179;
 
     /// Every registered metric, in declaration order.
     ///
@@ -415,6 +419,10 @@ impl MetricType {
         MetricType::QuerySpillBytes,
         MetricType::CardinalityDropped,
         MetricType::ErrorLogsSuppressed,
+        MetricType::PlanCacheHits,
+        MetricType::CompiledPlanMemoHits,
+        MetricType::DmlPlanMemoHits,
+        MetricType::ActiveSessions,
     ];
 
     /// Reverse lookup used when restoring a persisted snapshot.
@@ -606,7 +614,10 @@ impl MetricType {
             Self::QuerySpillBytes => MetricKind::Counter,
             Self::CardinalityDropped => MetricKind::Counter,
             Self::ErrorLogsSuppressed => MetricKind::Counter,
-
+            Self::PlanCacheHits => MetricKind::Counter,
+            Self::CompiledPlanMemoHits => MetricKind::Counter,
+            Self::DmlPlanMemoHits => MetricKind::Counter,
+            Self::ActiveSessions => MetricKind::Gauge,
         }
     }
 
@@ -788,7 +799,10 @@ impl MetricType {
             Self::QuerySpillBytes => MetricUnit::Bytes,
             Self::CardinalityDropped => MetricUnit::Count,
             Self::ErrorLogsSuppressed => MetricUnit::Count,
-
+            Self::PlanCacheHits => MetricUnit::Count,
+            Self::CompiledPlanMemoHits => MetricUnit::Count,
+            Self::DmlPlanMemoHits => MetricUnit::Count,
+            Self::ActiveSessions => MetricUnit::Count,
         }
     }
 
@@ -825,6 +839,15 @@ impl MetricType {
             }
             if name.starts_with("linkrs_active_queries") {
                 return "Query counts, stage durations, plan size and result rows.";
+            }
+            if name.starts_with("linkrs_active_sessions") {
+                return "Sessions currently signed in.";
+            }
+            if name.starts_with("linkrs_plan_cache_")
+                || name.starts_with("linkrs_compiled_plan_memo_")
+                || name.starts_with("linkrs_dml_plan_memo_")
+            {
+                return "Queries served from a cached physical plan.";
             }
             if name.starts_with("linkrs_auth_") {
                 return "Session authentication outcomes.";
@@ -1053,11 +1076,15 @@ impl MetricType {
             Self::CheckpointStrategyIncremental => "linkrs_checkpoint_strategy_incremental_total",
             Self::CheckpointStrategyHybrid => "linkrs_checkpoint_strategy_hybrid_total",
             Self::CheckpointStrategyFull => "linkrs_checkpoint_strategy_full_total",
-            Self::CheckpointIncrementalDurationUs => "linkrs_checkpoint_incremental_duration_seconds_total",
+            Self::CheckpointIncrementalDurationUs => {
+                "linkrs_checkpoint_incremental_duration_seconds_total"
+            }
             Self::CheckpointIncrementalBytesFlushed => "linkrs_checkpoint_incremental_bytes_total",
             Self::FactorizationFlattenTotal => "linkrs_factorization_flatten_total",
             Self::FactorizationFallbackTotal => "linkrs_factorization_fallback_total",
-            Self::FactorizationPhysicalMappingFallbackTotal => "linkrs_factorization_physical_mapping_fallback_total",
+            Self::FactorizationPhysicalMappingFallbackTotal => {
+                "linkrs_factorization_physical_mapping_fallback_total"
+            }
             Self::BloomQueries => "linkrs_bloom_queries_total",
             Self::BloomHits => "linkrs_bloom_hits_total",
             Self::EdgeOrphanRows => "linkrs_edge_orphan_rows_total",
@@ -1084,7 +1111,10 @@ impl MetricType {
             Self::QuerySpillBytes => "linkrs_query_spill_bytes_total",
             Self::CardinalityDropped => "linkrs_cardinality_dropped_total",
             Self::ErrorLogsSuppressed => "linkrs_error_logs_suppressed_total",
-
+            Self::PlanCacheHits => "linkrs_plan_cache_hits_total",
+            Self::CompiledPlanMemoHits => "linkrs_compiled_plan_memo_hits_total",
+            Self::DmlPlanMemoHits => "linkrs_dml_plan_memo_hits_total",
+            Self::ActiveSessions => "linkrs_active_sessions",
         }
     }
 }

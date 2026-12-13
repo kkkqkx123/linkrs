@@ -200,8 +200,9 @@ impl MetricType {
 
 `LatencyHistogram` 改为定长桶：
 
-* 1µs–1s 覆盖 6 个数量级，默认每数量级 16 个桶（可配 4..=32，上限预留 32 槽），
-  加 `+Inf` 溢出桶，固定 `DECADES * MAX_BUCKETS_PER_DECADE + 1 = 193` 个 `AtomicU64`，
+* 1µs–100s 覆盖 8 个数量级（最初为 1µs–1s / 6 个数量级，秒级慢查询会被折进 `+Inf`，
+  见 `observability-credibility-and-dimensions.md`），默认每数量级 16 个桶（可配 4..=32，
+  上限预留 32 槽），加 `+Inf` 溢出桶，固定 `DECADES * MAX_BUCKETS_PER_DECADE + 1 = 257` 个 `AtomicU64`，
   桶数组按最大槽位一次性分配，改分辨率不需要重新分配（`set_buckets_per_decade` 先清零）；
 * 记录 = 一次 `fetch_add`（桶 + `_sum` + `_count`），无锁、无采样、无排序；
 * 读取时由桶边界内插出 p50/p95/p99（`le` 桶上界做线性内插），代价 O(桶数)；
@@ -436,7 +437,7 @@ P3 表 10 项中 9 项已实现（见 4.10），只剩两小项因缺少统一�
 | P0-4 资源采样 | 已修 | `observability::resource_sampler` 后台线程 + 快照缓存，去掉请求内 `sleep(100ms)`；目录体积 60s 一次；顺带修正 sysinfo ≥0.26 内存单位为字节却乘以 1024 的 1024 倍误差 |
 | P0-5 活跃查询 | 已修 | 删除 `kill_query`/`signout` 的额外递减；pipeline 守卫负责全局与 `space_name:{name}` 两级计数 |
 | P1-1/2/3 导出规范 | 已修 | `# HELP`/`# TYPE`、真 histogram、index 维度导出、43 个序列改名到基本单位（另删 2 个派生序列、新增 4 个自监控序列）、删除 QPS 与 permille 派生 gauge |
-| P1-4 分位数 | 已修 | 定长 log-linear 桶（默认 16 桶/十进制，1µs–1s），记录一次 `fetch_add`，读取时内插 |
+| P1-4 分位数 | 已修 | 定长 log-linear 桶（默认 16 桶/十进制，覆盖范围后续扩到 1µs–100s），记录一次 `fetch_add`，读取时内插 |
 | P1-5 懒注册 | 已修 | `CounterStore` 数组预注册，`get_value` 恒 `Some` |
 | P1-6 窗口口径 | 已修 | 响应新增 `cumulative`/`latency_scope`；`queries_per_second` 改读时序环最近 5 个完整秒 |
 | P2-1/3/4 | 已修 | 数组化计数器、删除 `MetricValue` 时间戳、删除无消费方的 `last_query_metrics`/`query_metrics_history` |

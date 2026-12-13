@@ -6,7 +6,7 @@ use std::sync::Arc;
 use crate::profile::QueryProfile;
 use crate::utils::micros_to_millis;
 
-use super::core::StatsManager;
+use super::core::{StatementType, StatsManager};
 use super::metric_type::MetricType;
 
 /// Slow query statistics
@@ -42,29 +42,50 @@ impl StatsManager {
             self.aggregated_stats.record_query(&profile, false);
         }
         self.record_timeseries_query(profile.total_duration_us, is_failed);
+        self.record_plan_cache_outcome(&profile);
+        self.record_statement_latency(&profile);
 
         let profile = Arc::new(profile);
-        let trace_id = profile.trace_id.clone();
-        {
-            let mut index = self.profile_index.write();
-            index.insert(trace_id.clone(), profile.clone());
-        }
-        let mut profiles = self.query_profiles.write();
-        let mut evicted = 0u64;
-        while profiles.len() >= self.profile_cache_size.max(1) {
-            if let Some(old) = profiles.pop_front() {
-                evicted += 1;
-                self.profile_index.write().remove(&old.trace_id);
-            }
-        }
-        profiles.push_back(profile);
-        drop(profiles);
+        // One lock for both the ring and the trace index; the eviction count
+        // is turned into a counter after the guard is released.
+        let evicted = {
+            let mut portraits = self.portraits.write();
+            portraits.push(profile, self.profile_cache_size)
+        };
 
         // A portrait ring that is smaller than the query rate silently loses
         // history; expose that instead of hiding it.
         if evicted > 0 {
             self.add_value_with_amount(MetricType::ProfilesDropped, evicted);
         }
+    }
+
+    /// Count plan-cache outcomes carried by the portrait.
+    ///
+    /// The hit ratio is `rate(hits) / rate(linkrs_queries_total)` on the read
+    /// side; storing a derived ratio here would tie its correctness to the
+    /// scrape interval.
+    fn record_plan_cache_outcome(&self, profile: &QueryProfile) {
+        if profile.stages.plan_cache_hit {
+            self.add_value(MetricType::PlanCacheHits);
+        }
+        if profile.stages.compiled_plan_memo_hit {
+            self.add_value(MetricType::CompiledPlanMemoHits);
+        }
+        if profile.stages.dml_plan_memo_hit {
+            self.add_value(MetricType::DmlPlanMemoHits);
+        }
+    }
+
+    /// Record the portrait latency under its statement class.
+    ///
+    /// Only the portrait path knows the statement text, so this is the one
+    /// place that can attribute latency to a class without threading a new
+    /// field through the whole metric pipeline.
+    fn record_statement_latency(&self, profile: &QueryProfile) {
+        let label = crate::aggregated_stats::statement_type_of(&profile.query_text);
+        let statement = StatementType::from_label(label);
+        self.query_latency_by_statement[statement.index()].record_micros(profile.total_duration_us);
     }
 
     pub(crate) fn write_slow_query_log(&self, profile: &QueryProfile) {
@@ -133,7 +154,7 @@ Executor details: {}{}",
     }
 
     pub fn get_recent_queries(&self, limit: usize) -> Vec<QueryProfile> {
-        let profiles = self.query_profiles.read();
+        let profiles = self.portraits.read();
         profiles
             .iter()
             .rev()
@@ -143,7 +164,7 @@ Executor details: {}{}",
     }
 
     pub fn get_slow_queries(&self, limit: usize) -> Vec<QueryProfile> {
-        let profiles = self.query_profiles.read();
+        let profiles = self.portraits.read();
         profiles
             .iter()
             .filter(|profile| profile.total_duration_us >= self.slow_query_threshold_us)
@@ -154,7 +175,7 @@ Executor details: {}{}",
     }
 
     pub fn get_all_slow_queries(&self, limit: usize) -> SlowQueryStats {
-        let profiles = self.query_profiles.read();
+        let profiles = self.portraits.read();
         let slow_queries: Vec<_> = profiles
             .iter()
             .filter(|profile| profile.total_duration_us >= self.slow_query_threshold_us)
@@ -171,10 +192,7 @@ Executor details: {}{}",
             (0.0, 0.0, 0.0)
         } else {
             let min = durations.iter().cloned().fold(f64::INFINITY, f64::min);
-            let max = durations
-                .iter()
-                .cloned()
-                .fold(f64::NEG_INFINITY, f64::max);
+            let max = durations.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
             let avg = durations.iter().sum::<f64>() / durations.len() as f64;
             (min, max, avg)
         };
@@ -189,14 +207,14 @@ Executor details: {}{}",
 
     /// Portrait for one trace id, resolved through the `trace_id` index.
     pub fn get_query_profile(&self, trace_id: &str) -> Option<QueryProfile> {
-        self.profile_index
+        self.portraits
             .read()
             .get(trace_id)
-            .map(|profile| (**profile).clone())
+            .map(|profile| (*profile).clone())
     }
 
     pub fn get_session_queries(&self, session_id: i64, limit: usize) -> Vec<QueryProfile> {
-        let profiles = self.query_profiles.read();
+        let profiles = self.portraits.read();
         profiles
             .iter()
             .filter(|profile| profile.session_id == session_id)
@@ -207,7 +225,7 @@ Executor details: {}{}",
     }
 
     pub fn get_executor_stats_summary(&self) -> HashMap<String, (u64, u64, usize)> {
-        let profiles = self.query_profiles.read();
+        let profiles = self.portraits.read();
         let mut stats: HashMap<String, (u64, u64, usize)> = HashMap::new();
 
         for profile in profiles.iter() {
@@ -253,7 +271,7 @@ Executor details: {}{}",
         to_secs: Option<u64>,
         limit: usize,
     ) -> Vec<QueryProfile> {
-        let profiles = self.query_profiles.read();
+        let profiles = self.portraits.read();
         profiles
             .iter()
             .rev()
@@ -276,11 +294,10 @@ Executor details: {}{}",
     }
 
     pub fn clear_query_cache(&self) {
-        self.query_profiles.write().clear();
-        self.profile_index.write().clear();
+        self.portraits.write().clear();
     }
 
     pub fn query_cache_size(&self) -> usize {
-        self.query_profiles.read().len()
+        self.portraits.read().len()
     }
 }

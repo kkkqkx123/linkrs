@@ -50,12 +50,16 @@ impl StatsManager {
     pub fn record_storage_read(&self, latency_us: u64) {
         self.add_value(MetricType::StorageReadOps);
         self.add_value_with_amount(MetricType::StorageReadLatencyUs, latency_us);
+        // The mean hides whether one slow read or many medium ones produced it,
+        // so every sample also lands in the read histogram.
+        self.storage_read_histogram.record_micros(latency_us);
     }
 
     /// Record a storage write with latency so means are computable.
     pub fn record_storage_write(&self, latency_us: u64) {
         self.add_value(MetricType::StorageWriteOps);
         self.add_value_with_amount(MetricType::StorageWriteLatencyUs, latency_us);
+        self.storage_write_histogram.record_micros(latency_us);
     }
 
     /// Record a storage error.

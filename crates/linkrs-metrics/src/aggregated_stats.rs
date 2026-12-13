@@ -461,8 +461,7 @@ impl AggregatedStatsManager {
         let pattern = normalize_query(text);
         let budget = self.config.max_patterns.max(1024).saturating_mul(2);
         if self.pattern_cache.len() < budget {
-            self.pattern_cache
-                .insert(text.to_string(), pattern.clone());
+            self.pattern_cache.insert(text.to_string(), pattern.clone());
         }
         pattern
     }
@@ -661,26 +660,38 @@ pub fn normalize_query(query: &str) -> QueryPattern {
     QueryPattern::new(normalized, query_type, labels)
 }
 
-/// Extract query type from query text
-fn extract_query_type(query: &str) -> String {
-    let query = query.trim();
-    let first_word = query.split_whitespace().next().unwrap_or("").to_uppercase();
+/// Statement class of a query text, as a stable label.
+///
+/// Shared by the per-pattern aggregator and the per-statement latency
+/// histograms so both attribute a query to the same class.
+pub fn statement_type_of(query: &str) -> &'static str {
+    let first_word = query
+        .trim()
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .to_uppercase();
 
     match first_word.as_str() {
-        "MATCH" | "OPTIONAL" => "MATCH".to_string(),
-        "CREATE" => "CREATE".to_string(),
-        "MERGE" => "MERGE".to_string(),
-        "DELETE" => "DELETE".to_string(),
-        "SET" | "REMOVE" => "UPDATE".to_string(),
-        "INSERT" => "INSERT".to_string(),
-        "UPDATE" => "UPDATE".to_string(),
-        "GO" => "GO".to_string(),
-        "FETCH" => "FETCH".to_string(),
-        "LOOKUP" => "LOOKUP".to_string(),
-        "SHOW" => "SHOW".to_string(),
-        "FIND" => "FIND".to_string(),
-        _ => "OTHER".to_string(),
+        "MATCH" | "OPTIONAL" => "MATCH",
+        "CREATE" => "CREATE",
+        "MERGE" => "MERGE",
+        "DELETE" => "DELETE",
+        "SET" | "REMOVE" => "UPDATE",
+        "INSERT" => "INSERT",
+        "UPDATE" => "UPDATE",
+        "GO" => "GO",
+        "FETCH" => "FETCH",
+        "LOOKUP" => "LOOKUP",
+        "SHOW" => "SHOW",
+        "FIND" => "FIND",
+        _ => "OTHER",
     }
+}
+
+/// Extract query type from query text
+fn extract_query_type(query: &str) -> String {
+    statement_type_of(query).to_string()
 }
 
 /// Extract labels from query text

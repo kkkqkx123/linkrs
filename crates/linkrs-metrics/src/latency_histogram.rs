@@ -7,13 +7,20 @@
 //!
 //! Buckets are geometric: bucket `i` spans `[10^(i/k), 10^((i+1)/k))`
 //! microseconds, where `k` is the configured buckets-per-decade. The covered
-//! range is 1µs .. 1s; anything slower lands in the `+Inf` bucket.
+//! range is 1µs .. 100s, which spans both the microsecond-scale control path
+//! and the multi-second traversals a graph query can produce; anything slower
+//! lands in the `+Inf` bucket.
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
-/// Covered decades: 1µs to 1s.
-const DECADES: usize = 6;
+/// Covered decades: 1µs to 100s.
+///
+/// Six decades (1µs..1s) used to be enough for control-plane latencies, but a
+/// graph traversal routinely crosses the one-second line, and every sample
+/// above the last finite bound was folded into `+Inf`. That made p95/p99
+/// collapse onto the single slowest query, so the range now reaches 100s.
+const DECADES: usize = 8;
 /// Highest supported buckets-per-decade.
 const MAX_BUCKETS_PER_DECADE: usize = 32;
 /// Default buckets-per-decade (~7% worst-case percentile error with linear
@@ -22,7 +29,7 @@ const DEFAULT_BUCKETS_PER_DECADE: usize = 16;
 /// Smallest representable latency in microseconds.
 const MIN_US: u64 = 1;
 /// Upper bound of the bucketed range in microseconds.
-const MAX_US: u64 = 1_000_000;
+const MAX_US: u64 = 100_000_000;
 /// Number of counter slots: every bucket plus the `+Inf` overflow bucket.
 const SLOTS: usize = DECADES * MAX_BUCKETS_PER_DECADE + 1;
 
@@ -41,7 +48,10 @@ impl Clone for LatencyHistogram {
     fn clone(&self) -> Self {
         let histogram = Self::with_buckets_per_decade(self.buckets_per_decade());
         for index in 0..self.active_slots() {
-            histogram.counts[index].store(self.counts[index].load(Ordering::Relaxed), Ordering::Relaxed);
+            histogram.counts[index].store(
+                self.counts[index].load(Ordering::Relaxed),
+                Ordering::Relaxed,
+            );
         }
         histogram
             .sum_us
@@ -146,6 +156,12 @@ impl LatencyHistogram {
     }
 
     /// Calculate arbitrary percentile (0.0 - 100.0) in microseconds.
+    ///
+    /// Samples above the covered range all share the overflow bucket, so the
+    /// percentile inside it is interpolated geometrically between the last
+    /// finite bound and the observed maximum. Returning the maximum outright
+    /// (the previous behaviour) made p95 and p99 both report the slowest single
+    /// query as soon as one multi-second sample appeared.
     pub fn percentile(&self, percentile: f64) -> u64 {
         let total = self.samples.load(Ordering::Relaxed);
         if total == 0 {
@@ -161,19 +177,39 @@ impl LatencyHistogram {
                 continue;
             }
             if cumulative + bucket >= target {
+                let before = cumulative as f64;
+                let fraction = (target as f64 - before) / bucket as f64;
                 if index == overflow {
-                    return self.max_us.load(Ordering::Relaxed);
+                    return self.interpolate_overflow(fraction);
                 }
                 let lower = self.bucket_lower_us(index);
                 let upper = self.bucket_upper_us(index);
-                let before = cumulative as f64;
-                let fraction = (target as f64 - before) / bucket as f64;
                 let value = lower + (upper - lower) * fraction;
-                return value.max(0.0) as u64;
+                // A bucket's upper bound can exceed the largest sample actually
+                // seen, so the interpolated value is clamped to it: a percentile
+                // must never read above the maximum.
+                let max = self.max_us.load(Ordering::Relaxed);
+                return (value.max(0.0) as u64).min(max);
             }
             cumulative += bucket;
         }
         self.max_us.load(Ordering::Relaxed)
+    }
+
+    /// Interpolate a percentile that falls inside the `+Inf` bucket.
+    ///
+    /// The bucket spans `[last_finite_bound, observed_max]`. Geometric
+    /// interpolation matches the log-linear layout of the finite buckets and
+    /// keeps ordering, so a p95 inside the tail still reads below `max`.
+    fn interpolate_overflow(&self, fraction: f64) -> u64 {
+        let max = self.max_us.load(Ordering::Relaxed);
+        let lower = self.bucket_lower_us(self.active_slots() - 1);
+        let upper = max as f64;
+        if !(upper > lower) {
+            return max;
+        }
+        let value = lower * (upper / lower).powf(fraction.clamp(0.0, 1.0));
+        (value as u64).min(max)
     }
 
     /// Calculate P50 (median) in microseconds.
@@ -282,11 +318,7 @@ impl LatencyHistogram {
         // finite bucket bound is the tightest upper bound the snapshot holds.
         let bound = self.bucket_upper_us(self.active_slots() - 2) as u64;
         self.max_us.store(
-            if samples == 0 {
-                0
-            } else {
-                bound.min(sum_us)
-            },
+            if samples == 0 { 0 } else { bound.min(sum_us) },
             Ordering::Relaxed,
         );
         // `min_us` is not recoverable from bucket counts; reporting the
@@ -350,7 +382,8 @@ mod tests {
         let histogram = LatencyHistogram::new();
         histogram.record_micros(10);
         histogram.record_micros(100_000);
-        histogram.record_micros(5_000_000);
+        // Beyond the covered range, so it must land in the overflow bucket.
+        histogram.record_micros(500_000_000);
         let buckets = histogram.buckets();
         assert_eq!(buckets.last().map(|(le, _)| *le), Some(f64::INFINITY));
         assert_eq!(buckets.last().map(|(_, count)| *count), Some(3));
@@ -362,6 +395,52 @@ mod tests {
             previous = le;
             previous_count = count;
         }
+    }
+
+    #[test]
+    fn multi_second_samples_stay_ordered() {
+        let histogram = LatencyHistogram::new();
+        // One sample per bucket up to a second, then a multi-second tail.
+        for micros in 1..=10_000u64 {
+            histogram.record_micros(micros);
+        }
+        histogram.record_micros(3_000_000);
+        histogram.record_micros(60_000_000);
+
+        let p50 = histogram.p50();
+        let p95 = histogram.p95();
+        let p99 = histogram.p99();
+        assert!(p50 < 10_000, "p50 must stay in the fast range, got {p50}");
+        // 95% of the samples are still sub-millisecond: p95 must not be the max.
+        assert!(
+            p95 < 1_000_000,
+            "p95 collapsed onto the tail: {p95}us (max {}us)",
+            histogram.max()
+        );
+        assert!(p95 <= p99, "p95={p95} p99={p99}");
+        assert!(p99 <= histogram.max(), "p99={p99} max={}", histogram.max());
+    }
+
+    #[test]
+    fn tail_only_samples_are_interpolated_not_clamped() {
+        let histogram = LatencyHistogram::new();
+        // Half the samples sit in the covered range, half overflow it.
+        for _ in 0..10 {
+            histogram.record_micros(2_000_000);
+        }
+        for _ in 0..10 {
+            histogram.record_micros(500_000_000);
+        }
+
+        let p50 = histogram.p50();
+        let p95 = histogram.p95();
+        assert!(p50 < p95, "p50={p50} p95={p95}");
+        // Interpolation keeps the percentile strictly below the observed max.
+        assert!(
+            p95 < histogram.max(),
+            "p95={p95} should stay below max={}",
+            histogram.max()
+        );
     }
 
     #[test]

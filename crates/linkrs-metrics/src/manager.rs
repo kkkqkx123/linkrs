@@ -29,7 +29,10 @@ mod transaction;
 
 pub use aggregated::QueryPatternSnapshot;
 pub use checkpoint::{CheckpointSnapshot, CheckpointTriggerReason};
-pub use core::{ResourceSample, StatsManager, TimeseriesBucket, DEFAULT_INDEX_LIMIT, DEFAULT_SPACE_LIMIT};
+pub use core::{
+    PortraitRing, ResourceSample, StatementType, StatsManager, TimeseriesBucket,
+    DEFAULT_INDEX_LIMIT, DEFAULT_SPACE_LIMIT,
+};
 pub use errors::{ErrorSnapshot, RecentErrorView};
 pub use metric_type::{MetricKind, MetricType, MetricUnit};
 pub use profiles::{ExecutorSummary, SlowQueryStats};
@@ -471,6 +474,95 @@ mod tests {
         let by_phase: u64 = snapshot.errors_by_phase.values().sum();
         assert_eq!(by_type, 2);
         assert_eq!(by_phase, 2);
+    }
+
+    #[test]
+    fn test_histogram_resolution_covers_every_histogram() {
+        let stats = StatsManager::new();
+        stats.set_histogram_buckets_per_decade(8);
+        for (key, histogram) in stats.histograms() {
+            assert_eq!(
+                histogram.buckets_per_decade(),
+                8,
+                "histogram '{key}' ignored the configured resolution"
+            );
+        }
+    }
+
+    #[test]
+    fn test_storage_and_checkpoint_latency_histograms() {
+        let stats = StatsManager::new();
+        stats.record_storage_read(1_500);
+        stats.record_storage_write(2_500);
+        stats.record_checkpoint_success(std::time::Duration::from_millis(250), 4096, 1);
+
+        let read = stats.histogram("storage_read").expect("read histogram");
+        assert_eq!(read.count(), 1);
+        assert_eq!(read.sum_us(), 1_500);
+
+        let write = stats.histogram("storage_write").expect("write histogram");
+        assert_eq!(write.count(), 1);
+
+        let checkpoint = stats.histogram("checkpoint").expect("checkpoint histogram");
+        assert_eq!(checkpoint.count(), 1);
+        assert!(checkpoint.sum_us() >= 250_000);
+    }
+
+    #[test]
+    fn test_statement_latency_is_split_by_class() {
+        let stats = StatsManager::new();
+        let mut match_profile =
+            crate::profile::QueryProfile::new(1, "MATCH (n) RETURN n".to_string());
+        match_profile.total_duration_us = 1_000;
+        stats.record_query_profile(match_profile);
+
+        let mut create_profile =
+            crate::profile::QueryProfile::new(2, "CREATE (n:Person {id: 1})".to_string());
+        create_profile.total_duration_us = 5_000;
+        stats.record_query_profile(create_profile);
+
+        assert_eq!(
+            stats.histogram("statement:match").map(|h| h.count()),
+            Some(1)
+        );
+        assert_eq!(
+            stats.histogram("statement:create").map(|h| h.count()),
+            Some(1)
+        );
+        assert_eq!(
+            stats.histogram("statement:delete").map(|h| h.count()),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn test_plan_cache_hits_are_counted() {
+        let stats = StatsManager::new();
+        let mut profile = crate::profile::QueryProfile::new(1, "MATCH (n) RETURN n".to_string());
+        profile.stages.plan_cache_hit = true;
+        profile.stages.compiled_plan_memo_hit = true;
+        stats.record_query_profile(profile);
+
+        assert_eq!(stats.get_value(MetricType::PlanCacheHits), Some(1));
+        assert_eq!(stats.get_value(MetricType::CompiledPlanMemoHits), Some(1));
+        assert_eq!(stats.get_value(MetricType::DmlPlanMemoHits), Some(0));
+    }
+
+    #[test]
+    fn test_portrait_ring_keeps_index_in_sync() {
+        let stats = StatsManager::with_config(true, 2, 1_000_000);
+        for index in 0..3i64 {
+            let mut profile =
+                crate::profile::QueryProfile::new(index, format!("MATCH (n) RETURN {index}"));
+            profile.trace_id = format!("trace-{index}");
+            stats.record_query_profile(profile);
+        }
+        // The evicted portrait must be gone from the order and the index at the
+        // same time, otherwise a detail lookup could return a recycled entry.
+        assert_eq!(stats.query_cache_size(), 2);
+        assert_eq!(stats.get_value(MetricType::ProfilesDropped), Some(1));
+        assert!(stats.get_query_profile("trace-0").is_none());
+        assert!(stats.get_query_profile("trace-2").is_some());
     }
 
     #[test]

@@ -55,19 +55,32 @@ stats.add_index_metric(
 
 ## 三、延迟分布
 
-全局查询延迟用定长 log-linear 桶（默认每十进制 16 个桶，覆盖 1µs–1s，另有 `+Inf` 桶）：
+全局查询延迟用定长 log-linear 桶（默认每十进制 16 个桶，覆盖 **1µs–100s**，另有 `+Inf` 桶）：
 
 * 记录 = 一次桶计数自增 + `_sum`/`_count` 自增，无锁、无采样、无排序；
 * `p50/p95/p99` 由桶边界内插得到，供 `/v1/statistics/*` 的 `latency_percentiles_us` 使用；
-* Prometheus 导出 `linkrs_query_duration_seconds_bucket{le}`、`_sum`、`_count`。
+* 落在 `+Inf` 桶的样本按「最后一个有限桶上界 → 实测最大值」对数内插，因此出现秒级慢查询时
+  `p95` 不会退化成"最大单次延迟"；
+* Prometheus 导出 `linkrs_query_duration_seconds_bucket{le}`、`_sum`、`_count`，
+  `le` 标签统一按 6 位有效数字输出（如 `1.155e-6`、`0.001`、`100`）。
 
-同样形状的直方图还有三个，覆盖查询之外的等待与落盘：
+同样形状的直方图还有七个，覆盖查询之外的等待与落盘：
 
 | 族 | 含义 | 记录点 |
 |---|---|---|
+| `linkrs_query_duration_seconds` | 查询墙钟 | pipeline 记录点 |
+| `linkrs_query_duration_by_statement_seconds{statement_type}` | 按语句类型拆分的查询墙钟 | 查询画像记录点（每条查询一次） |
+| `linkrs_search_duration_seconds` | 全文检索耗时 | 全文检索入口 |
 | `linkrs_wal_fsync_duration_seconds` | 一次 WAL fsync 的耗时 | `WalManager::sync` 与同步提交的 group-commit 等待 |
 | `linkrs_txn_commit_duration_seconds` | 一次事务提交（含 fsync）的墙钟 | `Certifier::commit_transaction` 全路径（RAII 守卫，失败也记） |
 | `linkrs_lock_wait_duration_seconds` | 语句等待快照槽位/并发许可的时间 | MVCC 读时间戳获取的 condvar 等待 |
+| `linkrs_storage_read_duration_seconds` / `linkrs_storage_write_duration_seconds` | 存储层单次读写耗时 | 存储指标装饰器 |
+| `linkrs_checkpoint_duration_seconds` | 一次 checkpoint 的墙钟 | checkpoint 成功返回处 |
+
+`histogram_buckets_per_decade` 对这一组直方图**全部生效**（改分辨率会清空既有样本，因为桶边界移动）。
+
+语句类型标签取值固定为 `match`、`create`、`merge`、`delete`、`update`、`insert`、`go`、`fetch`、
+`lookup`、`show`、`find`、`other`，基数可控；无样本的类型不输出，避免 12×桶数 的空行。
 
 `linkrs_wal_slow_fsyncs_total` 统计**超过 50ms** 的 fsync 次数：平均值会把一次 2s 的
 抖动摊平，计数不会。
@@ -99,7 +112,16 @@ GET /v1/metrics          # text/plain; version=0.0.4，与业务端口同端口
   `linkrs_http_request_duration_seconds`、`linkrs_http_inflight_requests`），
   由中间件记录，因此鉴权失败、404、超时这些**没有进入引擎**的请求也在内；
 * `space` / `index` 维度有基数上限（`space_metric_limit` / `index_metric_limit`），
-  超限的 scope 不再新建，计入 `linkrs_cardinality_dropped_total`。
+  超限的 scope 不再新建，计入 `linkrs_cardinality_dropped_total`；
+* 进程与主机维度由后台采样线程提供，**不在抓取路径上采样**：
+  `process_resident_memory_bytes`、`process_uptime_seconds`、`linkrs_host_memory_used_bytes`、
+  `linkrs_host_memory_total_bytes`、`linkrs_host_cpu_usage_ratio`、
+  `linkrs_storage_dir_bytes{kind="data"|"wal"}`；`linkrs_resource_sample_age_seconds` 表示最近一次
+  采样的年龄，持续增长说明采样线程已停摆；
+* 元信息：`linkrs_build_info{version}` 与 `process_start_time_seconds`。后者让抓取端能识别重启边界——
+  统计快照会把计数器恢复到重启前的值，只有在重启点上看 `process_start_time_seconds` 才能判断
+  "计数回退是重启"还是"真的下降"；跨重启的 `rate()` 仍以重启点为界分段计算；
+* 会话数 `linkrs_active_sessions` 由会话管理器实时提供（渲染时读取），不是指标存储里的存量值。
 
 常用查询：
 
@@ -171,6 +193,8 @@ rate(linkrs_cardinality_dropped_total[5m])
 * `enabled = false` 时不创建目录、不建文件、不起写线程；
 * `threshold_ms` 是文件落盘阈值，落盘还需满足顶层 `slow_query_threshold_ms`；
 * `buffer_size` 是有界队列长度，队列满时丢弃并累加 `linkrs_slow_query_log_dropped_total`；
+* `sample_rate` 控制落盘比例（`1` = 全量，`N` = 每 N 条写 1 条）。被采样跳过的不计入
+  `dropped`——那个计数只表示"已接受但写不进去"，采样是队列之前的有意限流；
 * 写线程在文件打开/轮转失败时降级为停写并记录错误，不会 panic，也不会阻塞查询线程。
 
 ## 七、一次查询记录在哪里
@@ -184,5 +208,15 @@ rate(linkrs_cardinality_dropped_total[5m])
 ## 八、性能预算
 
 `cargo bench -p linkrs-metrics --bench metrics_overhead` 给出单查询记录开销
-（`record_query_metrics_and_profile`）与关闭监控的对照值，目标为单查询 < 200ns、
-开启监控吞吐下降 < 2%。
+（`record_query_metrics_and_profile`）与关闭监控的对照值。当前实测（release，单核）：
+
+| 场景 | 耗时 |
+|---|---|
+| 裸原子自增（基线） | 5.4 ns |
+| `record_query_metrics`（计数 + 直方图） | 86 ns |
+| 指标 + 画像 | 503 ns |
+| 关闭监控 | 1.6 ns |
+| 按 `trace_id` 取画像（1000 条中） | 64 ns |
+
+画像环与 `trace_id` 索引合并到一把读写下，每查询只取一次写锁（原先两次，且淘汰循环内还会
+重复取锁）；直方图记录是三次 `fetch_add`，与桶数无关。

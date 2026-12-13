@@ -25,14 +25,14 @@ pub use error_stats::{
 pub use latency_histogram::LatencyHistogram;
 pub use manager::{
     CheckpointSnapshot, CheckpointTriggerReason, ErrorSnapshot, ExecutorSummary, MetricKind,
-    MetricType, MetricUnit, OutboxState, QueryLatencySnapshot, QueryPatternSnapshot,
-    RecentErrorView, ResourceSample, SearchIndexBreakdown, StatsManager, StorageSnapshot,
-    TimeseriesBucket, TransactionSnapshot, TxnResourceMetrics, DEFAULT_INDEX_LIMIT,
-    DEFAULT_SPACE_LIMIT,
+    MetricType, MetricUnit, OutboxState, PortraitRing, QueryLatencySnapshot, QueryPatternSnapshot,
+    RecentErrorView, ResourceSample, SearchIndexBreakdown, StatementType, StatsManager,
+    StorageSnapshot, TimeseriesBucket, TransactionSnapshot, TxnResourceMetrics,
+    DEFAULT_INDEX_LIMIT, DEFAULT_SPACE_LIMIT,
 };
 pub use metrics::QueryMetrics;
+pub use persistence::{save_on_shutdown, snapshot_path, spawn_snapshot_writer, StatsSnapshot};
 pub use profile::{ExecutorStat, QueryProfile, QueryStatus, StageMetrics};
-pub use persistence::{save_on_shutdown, spawn_snapshot_writer, snapshot_path, StatsSnapshot};
 pub use slow_query_logger::{SlowQueryConfig, SlowQueryLogger};
 pub use utils::{
     calculate_average, calculate_cache_hit_rate, duration_to_micros, format_duration,

@@ -231,6 +231,10 @@ verbose_format = false
 buffer_size = 1024
 # JSON lines format (default false)
 json_format = false
+# Write one in every N slow queries (default 1 = every record). A larger value
+# bounds the file size during a slowdown without counting the skipped records
+# as dropped
+sample_rate = 1
 
 [migration]
 # Rows per migration batch (default 1000)
