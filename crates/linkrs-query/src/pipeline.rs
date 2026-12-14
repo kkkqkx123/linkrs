@@ -301,6 +301,19 @@ impl<S: QueryStorage + 'static> QueryPipelineManager<S> {
         space: &str,
         force: bool,
     ) -> Result<crate::optimizer::stats::CollectedSummary, String> {
+        self.collect_statistics_inner(space, force, None)
+    }
+
+    /// Full collection with an optional property allowlist for query-scoped
+    /// sampling. The public entry stays unpruned (ANALYZE and manual
+    /// refreshes always cover every column); the planning gate passes the
+    /// query's referenced columns so a wide projection samples narrowly.
+    fn collect_statistics_inner(
+        &self,
+        space: &str,
+        force: bool,
+        property_allowlist: Option<&std::collections::HashSet<String>>,
+    ) -> Result<crate::optimizer::stats::CollectedSummary, String> {
         // Per-query wall time for this collection call. Hits and skips
         // report zero so hot probes show no wait on this path.
         let start = std::time::Instant::now();
@@ -346,6 +359,7 @@ impl<S: QueryStorage + 'static> QueryPipelineManager<S> {
             schema_version,
             data_epoch,
             self.statistics_sample_limit,
+            property_allowlist,
         );
         let elapsed_us = start.elapsed().as_micros() as u64;
         if let Ok(summary) = result.as_mut() {
@@ -385,10 +399,12 @@ impl<S: QueryStorage + 'static> QueryPipelineManager<S> {
         &self,
         space: &str,
         plan: &crate::planning::plan::ExecutionPlan,
+        property_allowlist: Option<&std::collections::HashSet<String>>,
     ) -> u64 {
         self.ensure_statistics_inner(
             space,
             crate::optimizer::stats::plan_is_counts_only(plan),
+            property_allowlist,
         )
     }
 
@@ -397,7 +413,12 @@ impl<S: QueryStorage + 'static> QueryPipelineManager<S> {
     /// `statistics_min_epoch_delta` reuse the last collection so
     /// write-heavy workloads do not re-sample on every commit. Failures
     /// degrade to no-statistics fallbacks and never block the query.
-    fn ensure_statistics_inner(&self, space: &str, counts_only: bool) -> u64 {
+    fn ensure_statistics_inner(
+        &self,
+        space: &str,
+        counts_only: bool,
+        property_allowlist: Option<&std::collections::HashSet<String>>,
+    ) -> u64 {
         let stats_manager = self.optimizer_engine.stats_manager();
         let schema_version = self
             .schema_generation
@@ -432,7 +453,7 @@ impl<S: QueryStorage + 'static> QueryPipelineManager<S> {
         let result = if counts_only {
             self.collect_counts(space)
         } else {
-            self.collect_statistics(space, false)
+            self.collect_statistics_inner(space, false, property_allowlist)
         };
         match result {
             Ok(summary) => summary.elapsed_us,

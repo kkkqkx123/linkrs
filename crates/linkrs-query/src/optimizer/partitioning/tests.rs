@@ -871,10 +871,40 @@ fn two_hop_traversal_is_rejected_without_annotation() {
     let plan = PlanNodeEnum::ExpandAll(hop2);
 
     let decision = make_planner().decide(&plan, &view_of(&stats));
+    assert!(
+        decision.partition_spec.is_some(),
+        "unannotated two-hop with sufficient seeds partitions by seed ranges, got: {}",
+        decision.reason
+    );
+    assert!(
+        decision.reason.contains("unanchored"),
+        "unannotated two-hop partitions via the seed path, got: {}",
+        decision.reason
+    );
+}
+
+#[test]
+fn unanchored_two_hop_stays_serial_below_seed_threshold() {
+    use crate::planning::plan::core::nodes::base::plan_node_traits::MultipleInputNode;
+    use crate::planning::plan::core::nodes::traversal::traversal_node::ExpandAllNode;
+
+    let stats = StatisticsManager::new();
+    let mut tag = TagStatistics::new("person".to_string());
+    tag.vertex_count = 10;
+    stats.update_tag_stats(TEST_SPACE, tag);
+    let mut scan = ScanVerticesNode::new(1, "space");
+    scan.set_tag("person");
+    let mut hop1 = ExpandAllNode::new(1, vec!["follows".to_string()], "OUT");
+    hop1.add_input(PlanNodeEnum::ScanVertices(scan));
+    let mut hop2 = ExpandAllNode::new(2, vec!["follows".to_string()], "OUT");
+    hop2.add_input(PlanNodeEnum::ExpandAll(hop1));
+    let plan = PlanNodeEnum::ExpandAll(hop2);
+
+    let decision = make_planner().decide(&plan, &view_of(&stats));
     assert!(decision.partition_spec.is_none());
     assert!(
-        decision.reason.contains("de-materialized"),
-        "unannotated two-hop traversals must be rejected, got: {}",
+        decision.reason.contains("seed threshold"),
+        "small unanchored shapes stay serial, got: {}",
         decision.reason
     );
 }

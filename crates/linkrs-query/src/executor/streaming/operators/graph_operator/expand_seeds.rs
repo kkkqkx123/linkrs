@@ -82,8 +82,14 @@ pub(super) fn row_passes_filter(
 
 /// Pre-resolve the seed-variable slot for the fast expand paths.  Mirrors the
 /// historical extraction priority (`"vid"`, `"src"`, the first col-name
-/// template entry, then column 0) without building a per-row expression
-/// context.
+/// template entry, then the input's destination column) without building a
+/// per-row expression context.
+///
+/// A fused multi-step expand carries the template of its *last* hop, whose
+/// source variable never appears in the input layout. Its seed is the input's
+/// destination column, which expand inputs place last, after any property
+/// bypass columns (those are named `var.prop`). Falling back to column zero
+/// would seed from the first hop's source and count the wrong walks.
 pub(super) fn seed_slot(layout: &SlotLayout, col_names_template: &[String]) -> usize {
     if let Some(slot) = layout.slot_id("vid") {
         return slot;
@@ -96,7 +102,11 @@ pub(super) fn seed_slot(layout: &SlotLayout, col_names_template: &[String]) -> u
             return slot;
         }
     }
-    0
+    let names = layout.names();
+    names
+        .iter()
+        .rposition(|name| !name.contains('.'))
+        .unwrap_or(0)
 }
 
 /// Forward a seed row into an id_only expand output with the source column

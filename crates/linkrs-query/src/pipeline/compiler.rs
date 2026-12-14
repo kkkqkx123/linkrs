@@ -89,15 +89,17 @@ impl<S: QueryStorage + 'static> QueryPipelineManager<S> {
         &mut self,
         plan: crate::planning::plan::ExecutionPlan,
         space_name: Option<&str>,
+        property_allowlist: Option<&std::collections::HashSet<String>>,
     ) -> DBResult<(crate::planning::plan::ExecutionPlan, CompileTimes)> {
         // Statistics freshness gate: missing or stale stamps trigger one
         // best-effort collection, never blocking the query on failure.
         // Count-shaped plans collect counts alone, skipping the property
-        // phase; all other plans take the full collection path. The elapsed
-        // time belongs to this query only; cache hits that never reach
-        // this gate report zero through the caller.
+        // phase; other plans sample only the referenced properties, falling
+        // back to full-width sampling when the shape is unknown (`None`).
+        // The elapsed time belongs to this query only; cache hits that
+        // never reach this gate report zero through the caller.
         let statistics_us = if let Some(space) = space_name {
-            self.ensure_statistics_for_plan(space, &plan)
+            self.ensure_statistics_for_plan(space, &plan, property_allowlist)
         } else {
             0
         };
@@ -165,8 +167,16 @@ impl<S: QueryStorage + 'static> QueryPipelineManager<S> {
         let space_name = query_context
             .space_name()
             .or_else(|| query_context.request_context().space_name.clone());
-        let (optimized, mut times) =
-            self.optimize_execution_plan(execution_plan, space_name.as_deref())?;
+        // Column-pruned stats sampling: the bound statement already lists
+        // the referenced properties for metadata pruning; the same set
+        // scopes statistics sampling so a wide projection does not pay
+        // full-row decode. Unknown shapes pass `None` (full sampling).
+        let referenced = referenced_property_names(bound);
+        let (optimized, mut times) = self.optimize_execution_plan(
+            execution_plan,
+            space_name.as_deref(),
+            referenced.as_ref(),
+        )?;
         times.plan_us = plan_us;
         Ok((optimized, times))
     }
@@ -547,15 +557,23 @@ impl<S: QueryStorage + 'static> QueryPipelineManager<S> {
                     }
                 }
             } else {
+                let pruned_props = referenced_property_names(bound);
                 for tag_name in &referenced_tags {
                     if let Ok(Some(tag)) = schema_manager.get_tag(&space_name, tag_name) {
                         let mut tag_metadata = TagMetadata::new(tag.tag_name.clone(), space_id)
                             .with_tag_id(tag.tag_id);
                         for prop in &tag.properties {
-                            tag_metadata.properties.push(PropertyDefinition::new(
-                                prop.name.clone(),
-                                PropertyType::from(prop.data_type.clone()),
-                            ));
+                            let keep = match pruned_props.as_ref() {
+                                None => true,
+                                Some(set) if set.is_empty() => false,
+                                Some(set) => set.contains(&prop.name) || prop.name == "id",
+                            };
+                            if keep {
+                                tag_metadata.properties.push(PropertyDefinition::new(
+                                    prop.name.clone(),
+                                    PropertyType::from(prop.data_type.clone()),
+                                ));
+                            }
                         }
                         metadata.set_tag_metadata(tag.tag_name.clone(), tag_metadata);
                     }
@@ -567,10 +585,17 @@ impl<S: QueryStorage + 'static> QueryPipelineManager<S> {
                         let mut edge_metadata =
                             EdgeTypeMetadata::new(edge_type.edge_type_name.clone(), space_id);
                         for prop in &edge_type.properties {
-                            edge_metadata.properties.push(PropertyDefinition::new(
-                                prop.name.clone(),
-                                PropertyType::from(prop.data_type.clone()),
-                            ));
+                            let keep = match pruned_props.as_ref() {
+                                None => true,
+                                Some(set) if set.is_empty() => false,
+                                Some(set) => set.contains(&prop.name),
+                            };
+                            if keep {
+                                edge_metadata.properties.push(PropertyDefinition::new(
+                                    prop.name.clone(),
+                                    PropertyType::from(prop.data_type.clone()),
+                                ));
+                            }
                         }
                         metadata.set_edge_type_metadata(
                             edge_type.edge_type_name.clone(),
@@ -800,6 +825,234 @@ impl<S: QueryStorage + 'static> QueryPipelineManager<S> {
             })
             .collect();
         ParameterSchema::new(params)
+    }
+}
+
+/// Property names referenced by a bound statement, for early projection pruning.
+///
+/// Returns `None` when the statement may need whole entities (bare variable
+/// returns, star projections, or unintrospectable shapes) so the caller
+/// keeps the full property list. Returns `Some(set)` (possibly empty for
+/// pure `COUNT`) when only the listed top-level properties are observed.
+/// Unknown nodes and subqueries fall back to `None` (full load).
+fn referenced_property_names(bound: &crate::binder::BoundStatement) -> Option<std::collections::HashSet<String>> {
+    use crate::binder::bound::BoundExpression;
+    use crate::binder::bound::BoundStatement;
+    fn collect_expr(expr: &BoundExpression, out: &mut std::collections::HashSet<String>, bare_var: &mut bool) {
+        match expr {
+            BoundExpression::Property { object, property, .. } => {
+                out.insert(property.clone());
+                collect_expr_nobare(object, out, bare_var);
+            }
+            BoundExpression::TagProperty { property, .. }
+            | BoundExpression::EdgeProperty { property, .. } => {
+                out.insert(property.clone());
+            }
+            BoundExpression::StructField { base, .. } => {
+                collect_expr(base, out, bare_var);
+            }
+            BoundExpression::Variable(_, _) => {
+                *bare_var = true;
+            }
+            BoundExpression::BinaryOp { left, right, .. } => {
+                collect_expr(left, out, bare_var);
+                collect_expr(right, out, bare_var);
+            }
+            BoundExpression::UnaryOp { operand, .. } | BoundExpression::Cast { expr: operand, .. } => {
+                collect_expr(operand, out, bare_var);
+            }
+            BoundExpression::Function(f) => {
+                for arg in &f.args {
+                    collect_expr(arg, out, bare_var);
+                }
+            }
+            BoundExpression::Aggregate(a) => {
+                for arg in &a.arguments {
+                    collect_expr(arg, out, bare_var);
+                }
+                if let Some(filter) = &a.filter {
+                    collect_expr(filter, out, bare_var);
+                }
+            }
+            BoundExpression::List(items, _) => {
+                for item in items {
+                    collect_expr(item, out, bare_var);
+                }
+            }
+            BoundExpression::Map(entries, _) => {
+                for (_, value) in entries {
+                    collect_expr(value, out, bare_var);
+                }
+            }
+            BoundExpression::Case { expr, when_then, else_expr, .. } => {
+                if let Some(e) = expr {
+                    collect_expr(e, out, bare_var);
+                }
+                for (when, then) in when_then {
+                    collect_expr(when, out, bare_var);
+                    collect_expr(then, out, bare_var);
+                }
+                if let Some(e) = else_expr {
+                    collect_expr(e, out, bare_var);
+                }
+            }
+            BoundExpression::Subscript { collection, index, .. } => {
+                collect_expr(collection, out, bare_var);
+                collect_expr(index, out, bare_var);
+            }
+            BoundExpression::WindowFunction { args, over_partition_by, over_order_by, .. } => {
+                for e in args.iter().chain(over_partition_by).chain(over_order_by) {
+                    collect_expr(e, out, bare_var);
+                }
+            }
+            BoundExpression::Predicate { args, .. } => {
+                for arg in args {
+                    collect_expr(arg, out, bare_var);
+                }
+            }
+            BoundExpression::ListComprehension { source, filter, map, .. } => {
+                collect_expr(source, out, bare_var);
+                if let Some(f) = filter {
+                    collect_expr(f, out, bare_var);
+                }
+                if let Some(m) = map {
+                    collect_expr(m, out, bare_var);
+                }
+            }
+            BoundExpression::Reduce { initial, source, mapping, .. } => {
+                collect_expr(initial, out, bare_var);
+                collect_expr(source, out, bare_var);
+                collect_expr(mapping, out, bare_var);
+            }
+            BoundExpression::Path(items, _) | BoundExpression::PathBuild(items, _) => {
+                for item in items {
+                    collect_expr(item, out, bare_var);
+                }
+            }
+            BoundExpression::Subquery { query, .. }
+            | BoundExpression::Exists { query, .. }
+            | BoundExpression::In { subquery: query, .. }
+            | BoundExpression::CountSubquery { query, .. } => {
+                if collect_stmt(query, out).is_none() {
+                    *bare_var = true;
+                }
+            }
+            BoundExpression::Lambda { body, .. } => {
+                collect_expr(body, out, bare_var);
+            }
+            BoundExpression::Literal(..)
+            | BoundExpression::Label(_)
+            | BoundExpression::ParameterRef(..)
+            | BoundExpression::SessionVariable(..)
+            | BoundExpression::Vector(_)
+            | BoundExpression::Pattern(_) => {}
+        }
+    }
+    fn collect_expr_nobare(expr: &BoundExpression, out: &mut std::collections::HashSet<String>, bare_var: &mut bool) {
+        match expr {
+            BoundExpression::Variable(_, _) => {}
+            _ => collect_expr(expr, out, bare_var),
+        }
+    }
+    fn collect_projection(items: &[crate::binder::bound::BoundProjectionItem], out: &mut std::collections::HashSet<String>, bare_var: &mut bool, pure_count: &mut bool) {
+        for item in items {
+            match &item.expression {
+                BoundExpression::Aggregate(_) => {}
+                _ => {
+                    *pure_count = false;
+                }
+            }
+            collect_expr(&item.expression, out, bare_var);
+        }
+    }
+    fn collect_stmt(stmt: &BoundStatement, out: &mut std::collections::HashSet<String>) -> Option<bool> {
+        let mut bare_var = false;
+        let mut pure_count = true;
+        match stmt {
+            BoundStatement::Match(m) => {
+                if let Some(w) = &m.where_clause {
+                    pure_count = false;
+                    collect_expr(&w.condition, out, &mut bare_var);
+                }
+                if let Some(r) = &m.return_clause {
+                    collect_projection(&r.items, out, &mut bare_var, &mut pure_count);
+                    if let Some(w) = &r.where_clause {
+                        pure_count = false;
+                        collect_expr(w, out, &mut bare_var);
+                    }
+                } else {
+                    pure_count = false;
+                }
+                if m.order_by.is_some() || m.limit.is_some() || m.skip.is_some() {
+                    pure_count = false;
+                }
+            }
+            BoundStatement::Return(r) => {
+                collect_projection(&r.items, out, &mut bare_var, &mut pure_count);
+            }
+            BoundStatement::With(w) => {
+                collect_projection(&w.items, out, &mut bare_var, &mut pure_count);
+                if let Some(c) = &w.condition {
+                    collect_expr(c, out, &mut bare_var);
+                    pure_count = false;
+                }
+            }
+            BoundStatement::Unwind(u) => {
+                collect_expr(&u.expression, out, &mut bare_var);
+                pure_count = false;
+            }
+            BoundStatement::GroupBy(g) => {
+                for k in &g.keys {
+                    collect_expr(k, out, &mut bare_var);
+                }
+                for a in &g.aggregates {
+                    for arg in &a.arguments {
+                        collect_expr(arg, out, &mut bare_var);
+                    }
+                }
+                pure_count = false;
+            }
+            BoundStatement::Filter(f) => {
+                collect_expr(&f.condition, out, &mut bare_var);
+                pure_count = false;
+            }
+            BoundStatement::Yield(y) => {
+                collect_projection(&y.items, out, &mut bare_var, &mut pure_count);
+            }
+            BoundStatement::Collect(c) => {
+                collect_projection(&c.items, out, &mut bare_var, &mut pure_count);
+            }
+            BoundStatement::Pipe(p) => {
+                for s in &p.statements {
+                    if collect_stmt(s, out).is_none() {
+                        return None;
+                    }
+                }
+                return Some(true);
+            }
+            BoundStatement::SetOperation(s) => {
+                if collect_stmt(&s.left, out).is_none() || collect_stmt(&s.right, out).is_none() {
+                    return None;
+                }
+                return Some(true);
+            }
+            BoundStatement::Assignment(a) => {
+                if collect_stmt(&a.statement, out).is_none() {
+                    return None;
+                }
+                return Some(true);
+            }
+            _ => return None,
+        }
+        if bare_var && out.is_empty() && !pure_count {
+            return None;
+        }
+        Some(pure_count)
+    }
+    let mut out = std::collections::HashSet::new();
+    match collect_stmt(bound, &mut out) {
+        None => None,
+        Some(_) => Some(out),
     }
 }
 

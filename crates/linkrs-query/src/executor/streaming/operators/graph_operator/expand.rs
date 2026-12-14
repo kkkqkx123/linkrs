@@ -221,6 +221,7 @@ pub(super) fn handle_all(
         handle_count_binding: None,
         runtime: count_runtime.clone(),
     };
+    let mut count_total: i64 = 0;
     while let Some(chunk) = input.advance()? {
         if let Some(reader) = reader_guard.as_deref() {
             // The degree-batch count path ignores per-path repeat rules,
@@ -241,6 +242,10 @@ pub(super) fn handle_all(
                             .to_string(),
                     ));
                 }
+                // Count-only expansion is blocking: every input chunk
+                // contributes walks, so the operator drains the whole input
+                // and emits one total row. Returning after the first
+                // non-empty chunk would report only that chunk's walks.
                 let count = expand_frontier::expand_count_only(
                     chunk,
                     reader,
@@ -248,13 +253,7 @@ pub(super) fn handle_all(
                     step_limits.as_deref(),
                     &mut ctx,
                 )?;
-                if count > 0 {
-                    let out_row = vec![Value::BigInt(count)];
-                    return Ok(Some(DataChunk::new_with_layout(
-                        vec![out_row],
-                        Arc::clone(&op.output_layout),
-                    )));
-                }
+                count_total += count;
                 continue;
             }
 
@@ -417,6 +416,14 @@ pub(super) fn handle_all(
                 )));
             }
         }
+    }
+    // Count-only expansion drained the whole input; publish the total once.
+    if count_total > 0 {
+        let out_row = vec![Value::BigInt(count_total)];
+        return Ok(Some(DataChunk::new_with_layout(
+            vec![out_row],
+            Arc::clone(&op.output_layout),
+        )));
     }
     Ok(None)
 }

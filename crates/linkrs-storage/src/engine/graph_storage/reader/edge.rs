@@ -1229,12 +1229,36 @@ pub(crate) fn neighbor_dst_ids_batch(
             ts,
         );
     }
-    let mut results = Vec::with_capacity(src_ids.len());
+    // A wide frontier stages millions of endpoints; resolving them one call
+    // at a time pays the per-call lookup for every edge. Flatten the staging
+    // into per-seed offsets, resolve each label in one batch, then scatter
+    // back into the per-seed neighbor lists.
+    let mut offsets: Vec<usize> = Vec::with_capacity(src_ids.len() + 1);
+    let mut flat: Vec<(LabelId, u32)> = Vec::new();
     for staged_seed in &staged {
-        let mut neighbors = Vec::with_capacity(staged_seed.len());
-        for (far_label, endpoint) in staged_seed {
-            if let Some(ext) = internal_to_external_vertex_id(ctx, *far_label, *endpoint, ts) {
-                neighbors.push(ext);
+        offsets.push(flat.len());
+        flat.extend_from_slice(staged_seed);
+    }
+    offsets.push(flat.len());
+    let mut by_label: std::collections::HashMap<LabelId, Vec<usize>> =
+        std::collections::HashMap::new();
+    for (position, (label, _)) in flat.iter().enumerate() {
+        by_label.entry(*label).or_default().push(position);
+    }
+    let mut external: Vec<Option<VertexId>> = vec![None; flat.len()];
+    for (label, positions) in by_label {
+        let internals: Vec<u32> = positions.iter().map(|&p| flat[p].1).collect();
+        let resolved_ids = ctx.external_ids_by_internal_batch(label, &internals, ts);
+        for (position, external_id) in positions.into_iter().zip(resolved_ids) {
+            external[position] = external_id;
+        }
+    }
+    let mut results = Vec::with_capacity(src_ids.len());
+    for pair in offsets.windows(2) {
+        let mut neighbors = Vec::with_capacity(pair[1] - pair[0]);
+        for slot in &external[pair[0]..pair[1]] {
+            if let Some(id) = slot {
+                neighbors.push(*id);
             }
         }
         results.push(neighbors);

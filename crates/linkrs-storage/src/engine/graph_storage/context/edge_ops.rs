@@ -196,12 +196,16 @@ impl GraphStorageContext {
     }
 
     /// Insert many edges of one edge type with one staging commit per owner
-    /// partition.
+    /// partition shard.
     ///
     /// Every endpoint resolves once under a single vertex-table read, then
-    /// edges group by owner partition so each edge lands exactly where
-    /// repeated single inserts put it. One partition lock and one staging
-    /// commit serve each group instead of one per edge.
+    /// edges group by owner partition and source group shard so each edge
+    /// lands exactly where repeated single inserts put it. One partition
+    /// lock and one staging commit serve each shard instead of one per
+    /// edge, so the commit cost scales with the touched shards rather than
+    /// the whole table. Shards follow the node-group boundary
+    /// (`DEFAULT_NODE_GROUP_BITS`) and oversized shards split further at
+    /// the caller chunk size, matching the adaptive commit threshold.
     pub fn insert_edges_batch(&self, params: InsertEdgesBatchParams) -> StorageResult<()> {
         if !self.persistent.is_open.load(Ordering::Acquire) {
             return Err(StorageError::storage_not_open());
@@ -292,42 +296,45 @@ impl GraphStorageContext {
         let stats_manager = self.persistent.stats_manager.clone();
         let mut maintenance_requested = false;
         for ((actual_src, actual_dst), indices) in partitions {
-            let key = EdgeTableKey::new(actual_src, actual_dst, params.edge_label);
-            let template_key = EdgeTableKey::new(0, 0, params.edge_label);
-            let entries: Vec<BatchInsertEntry> = indices
-                .iter()
-                .map(|&index| {
-                    let (src_internal, dst_internal, _, _) = resolved[index];
-                    let edge = &params.edges[index];
-                    (
-                        src_internal,
-                        dst_internal,
-                        edge.rank,
-                        edge.properties,
-                        params.ts,
-                    )
-                })
-                .collect();
-            let stats_manager = stats_manager.clone();
-            let requested = self.persistent.data_store.with_edge_partition_mut(
-                key,
-                template_key,
-                |template| {
-                    let mut s = template.schema().clone();
-                    s.src_label = actual_src;
-                    s.dst_label = actual_dst;
-                    let mut table = crate::edge::EdgeStore::new(s)?;
-                    if let Some(stats) = stats_manager {
-                        table.set_stats_manager(stats);
-                    }
-                    Ok(table)
-                },
-                |edge_table| {
-                    edge_table.insert_edges_batch_with_sync(&entries, params.wal_sync)?;
-                    Ok(edge_table.needs_background_maintenance())
-                },
-            )?;
-            maintenance_requested |= requested;
+            let shards = Self::shard_edge_indices(&resolved, &indices);
+            for shard in shards {
+                let key = EdgeTableKey::new(actual_src, actual_dst, params.edge_label);
+                let template_key = EdgeTableKey::new(0, 0, params.edge_label);
+                let entries: Vec<BatchInsertEntry> = shard
+                    .iter()
+                    .map(|&index| {
+                        let (src_internal, dst_internal, _, _) = resolved[index];
+                        let edge = &params.edges[index];
+                        (
+                            src_internal,
+                            dst_internal,
+                            edge.rank,
+                            edge.properties,
+                            params.ts,
+                        )
+                    })
+                    .collect();
+                let stats_manager = stats_manager.clone();
+                let requested = self.persistent.data_store.with_edge_partition_mut(
+                    key,
+                    template_key,
+                    |template| {
+                        let mut s = template.schema().clone();
+                        s.src_label = actual_src;
+                        s.dst_label = actual_dst;
+                        let mut table = crate::edge::EdgeStore::new(s)?;
+                        if let Some(stats) = stats_manager {
+                            table.set_stats_manager(stats);
+                        }
+                        Ok(table)
+                    },
+                    |edge_table| {
+                        edge_table.insert_edges_batch_with_sync(&entries, params.wal_sync)?;
+                        Ok(edge_table.needs_background_maintenance())
+                    },
+                )?;
+                maintenance_requested |= requested;
+            }
         }
         if maintenance_requested {
             self.schedule_background_maintenance();
@@ -532,6 +539,44 @@ impl GraphStorageContext {
                 Some((src_internal, dst_internal, key))
             },
         )
+    }
+
+    /// Split one owner-partition index list into source-group shards.
+    ///
+    /// Each shard holds edges whose source internal id falls in one node
+    /// group (`src >> group_bits`), so a commit touches only the groups in
+    /// the shard instead of the whole table. Oversized shards split further
+    /// at the caller chunk size, sharing the adaptive threshold with vertex
+    /// commit pieces. Order within a shard follows the input order so the
+    /// staging commit stays deterministic.
+    fn shard_edge_indices(
+        resolved: &[(u32, u32, LabelId, LabelId)],
+        indices: &[usize],
+    ) -> Vec<Vec<usize>> {
+        use std::collections::BTreeMap;
+        const GROUP_BITS: u32 = crate::edge::node_group::DEFAULT_NODE_GROUP_BITS;
+        const SHARD_CAP: usize =
+            crate::engine::graph_storage::writer::RECOMMENDED_BATCH_CHUNK_EDGES;
+        let mut by_group: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        for &index in indices {
+            let (src, _, _, _) = resolved[index];
+            let group = (src >> GROUP_BITS) as usize;
+            by_group.entry(group).or_default().push(index);
+        }
+        let mut shards = Vec::new();
+        for (_, group_indices) in by_group {
+            if group_indices.len() <= SHARD_CAP {
+                shards.push(group_indices);
+            } else {
+                for chunk in group_indices.chunks(SHARD_CAP) {
+                    shards.push(chunk.to_vec());
+                }
+            }
+        }
+        if shards.is_empty() {
+            shards.push(indices.to_vec());
+        }
+        shards
     }
 
     /// Resolve one endpoint's internal id and actual owning label (label 0
@@ -1246,6 +1291,12 @@ impl GraphStorageContext {
         projection: Option<&[Arc<str>]>,
     ) -> Vec<Vec<EdgeRecord>> {
         let resolved = self.resolve_node_endpoints(src_label, src_ids, ts);
+        // A wide frontier arrives in discovery order and jumps across the
+        // CSR tables; visiting seeds sorted by (label, internal id) walks
+        // each table sequentially. Results land in `staged[original]` so
+        // output order is unchanged.
+        let mut order: Vec<usize> = (0..resolved.len()).collect();
+        order.sort_by_key(|&i| resolved[i]);
         let arcs = self
             .persistent
             .data_store
@@ -1258,32 +1309,21 @@ impl GraphStorageContext {
                 continue;
             }
             let far_label = table.dst_label();
-            for (index, seed) in resolved.iter().enumerate() {
-                let Some((src_internal, actual_src)) = seed else {
+            for &index in &order {
+                let Some((src_internal, actual_src)) = resolved[index] else {
                     continue;
                 };
-                if table.src_label() != *actual_src {
+                if table.src_label() != actual_src {
                     continue;
                 }
                 for record in
-                    table.out_edges_with_gate_projected(*src_internal, ts, &gate, projection)
+                    table.out_edges_with_gate_projected(src_internal, ts, &gate, projection)
                 {
                     staged[index].push((far_label, record));
                 }
             }
         }
-        staged
-            .into_iter()
-            .map(|records| {
-                records
-                    .into_iter()
-                    .map(|(far_label, mut record)| {
-                        record.dst_vid = endpoint_to_external(self, far_label, record.dst_vid, ts);
-                        record
-                    })
-                    .collect()
-            })
-            .collect()
+        Self::resolve_staged_far_endpoints(self, staged, ts, true)
     }
 
     /// In-direction counterpart of [`Self::out_edges_projected_batch`].
@@ -1296,6 +1336,10 @@ impl GraphStorageContext {
         projection: Option<&[Arc<str>]>,
     ) -> Vec<Vec<EdgeRecord>> {
         let resolved = self.resolve_node_endpoints(dst_label, dst_ids, ts);
+        // Same sequential-CSR visit order as the out-direction batch; output
+        // order still follows the input seed order.
+        let mut order: Vec<usize> = (0..resolved.len()).collect();
+        order.sort_by_key(|&i| resolved[i]);
         let arcs = self
             .persistent
             .data_store
@@ -1308,31 +1352,68 @@ impl GraphStorageContext {
                 continue;
             }
             let far_label = table.src_label();
-            for (index, seed) in resolved.iter().enumerate() {
-                let Some((dst_internal, actual_dst)) = seed else {
+            for &index in &order {
+                let Some((dst_internal, actual_dst)) = resolved[index] else {
                     continue;
                 };
-                if table.dst_label() != *actual_dst {
+                if table.dst_label() != actual_dst {
                     continue;
                 }
                 for record in
-                    table.in_edges_with_gate_projected(*dst_internal, ts, &gate, projection)
+                    table.in_edges_with_gate_projected(dst_internal, ts, &gate, projection)
                 {
                     staged[index].push((far_label, record));
                 }
             }
         }
+        Self::resolve_staged_far_endpoints(self, staged, ts, false)
+    }
+
+    /// Translate staged far endpoints to external ids with one table read
+    /// per label for the whole frontier instead of two lookups per edge.
+    /// `outward` selects the `dst_vid` (out-edges) or `src_vid` (in-edges)
+    /// field. Unresolvable endpoints keep the staged internal vid, matching
+    /// the per-edge `endpoint_to_external` fallback exactly.
+    fn resolve_staged_far_endpoints(
+        ctx: &GraphStorageContext,
+        mut staged: Vec<Vec<(LabelId, EdgeRecord)>>,
+        ts: Timestamp,
+        outward: bool,
+    ) -> Vec<Vec<EdgeRecord>> {
+        let mut by_label: HashMap<LabelId, Vec<(usize, usize, u32)>> = HashMap::new();
+        for (seed_idx, records) in staged.iter().enumerate() {
+            for (rec_idx, (far_label, record)) in records.iter().enumerate() {
+                let staged_vid = if outward {
+                    record.dst_vid
+                } else {
+                    record.src_vid
+                };
+                if let Some(internal) = staged_vid.as_internal_u32() {
+                    by_label
+                        .entry(*far_label)
+                        .or_default()
+                        .push((seed_idx, rec_idx, internal));
+                }
+            }
+        }
+        for (label, positions) in by_label {
+            let internals: Vec<u32> = positions.iter().map(|&(_, _, id)| id).collect();
+            let resolved_ids = ctx.external_ids_by_internal_batch(label, &internals, ts);
+            for ((seed_idx, rec_idx, internal), external) in
+                positions.into_iter().zip(resolved_ids)
+            {
+                let external_vid = external.unwrap_or_else(|| VertexId::from_u32(internal));
+                let record = &mut staged[seed_idx][rec_idx].1;
+                if outward {
+                    record.dst_vid = external_vid;
+                } else {
+                    record.src_vid = external_vid;
+                }
+            }
+        }
         staged
             .into_iter()
-            .map(|records| {
-                records
-                    .into_iter()
-                    .map(|(far_label, mut record)| {
-                        record.src_vid = endpoint_to_external(self, far_label, record.src_vid, ts);
-                        record
-                    })
-                    .collect()
-            })
+            .map(|records| records.into_iter().map(|(_, record)| record).collect())
             .collect()
     }
 
@@ -1562,5 +1643,29 @@ impl GraphStorageContext {
             records.push(record);
         }
         Some(records)
+    }
+}
+
+#[cfg(test)]
+mod shard_tests {
+    use super::*;
+    #[test]
+    fn shard_splits_by_source_group_and_caps_oversized_shards() {
+        let group_bits = crate::edge::node_group::DEFAULT_NODE_GROUP_BITS;
+        let g0 = 0u32;
+        let g1 = 1u32 << group_bits;
+        let resolved = vec![
+            (g0, 1, 1, 1),
+            (g0 + 1, 2, 1, 1),
+            (g1, 3, 1, 1),
+            (g1 + 1, 4, 1, 1),
+        ];
+        let indices = vec![0usize, 1, 2, 3];
+        let shards = GraphStorageContext::shard_edge_indices(&resolved, &indices);
+        assert_eq!(shards.len(), 2);
+        assert_eq!(shards[0].len(), 2);
+        assert_eq!(shards[1].len(), 2);
+        let total: usize = shards.iter().map(Vec::len).sum();
+        assert_eq!(total, 4);
     }
 }

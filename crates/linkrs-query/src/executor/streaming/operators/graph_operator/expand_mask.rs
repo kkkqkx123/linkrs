@@ -191,6 +191,164 @@ pub(super) fn compile_edge_mask(
     Some(EdgeMask { conditions })
 }
 
+/// Build-side destination key set for scan-side pruning.
+///
+/// Holds the known destination ids from the build side (static `IN` list
+/// or a dynamic runtime set). Membership still runs the full row filter;
+/// the set only skips edges that cannot match. Group ids (`id >> 12`)
+/// back the segment-level skip: a group with no overlap never holds a hit.
+/// An empty set prunes everything; `None` (no set) keeps the full path.
+#[derive(Debug, Clone, Default)]
+pub(super) struct BuildKeySet {
+    keys: std::collections::HashSet<linkrs_core::types::storage_ids::VertexId>,
+    groups: std::collections::HashSet<usize>,
+    min: Option<i64>,
+    max: Option<i64>,
+}
+
+impl BuildKeySet {
+    pub const GROUP_BITS: u32 = 12;
+    pub fn from_vids(ids: &[linkrs_core::types::storage_ids::VertexId]) -> Option<Self> {
+        if ids.is_empty() {
+            return None;
+        }
+        let mut set = Self::default();
+        for id in ids {
+            set.keys.insert(*id);
+            if let Some(n) = id.as_int64() {
+                set.min = Some(set.min.map_or(n, |m: i64| m.min(n)));
+                set.max = Some(set.max.map_or(n, |m: i64| m.max(n)));
+                if let Some(u) = id.as_internal_u32() {
+                    set.groups.insert((u >> Self::GROUP_BITS) as usize);
+                }
+            }
+        }
+        if set.keys.is_empty() {
+            return None;
+        }
+        Some(set)
+    }
+    pub fn len(&self) -> usize {
+        self.keys.len()
+    }
+    pub fn contains(&self, id: &linkrs_core::types::storage_ids::VertexId) -> bool {
+        self.keys.contains(id)
+    }
+    pub fn should_skip_group(&self, group: usize) -> bool {
+        !self.groups.is_empty() && !self.groups.contains(&group)
+    }
+    pub fn range(&self) -> Option<(i64, i64)> {
+        self.min.zip(self.max)
+    }
+}
+
+/// Extract a static destination key set from `dst.id IN [...]` or
+/// `dst.id = literal` conjuncts.
+///
+/// Only pure literal lists on the plan destination variable enter the set;
+/// `OR`, functions, parameters, subqueries, or unknown shapes return `None`
+/// so the caller keeps the full scan path.
+///
+/// Expression detail: `dst.id` parses as `Property { object: Variable(dst),
+/// property: "id" }`; some planners emit the attribute form
+/// `Variable(dst) Attribute Variable(id)`. Both spellings are accepted and
+/// mean the same key lookup.
+pub(super) fn compile_dst_key_set(
+    filter: &Option<Expression>,
+    col_names_template: &[String],
+) -> Option<BuildKeySet> {
+    let expr = filter.as_ref()?;
+    let dst_var = col_names_template.get(2)?;
+    if dst_var.is_empty() {
+        return None;
+    }
+    let mut conjuncts = Vec::new();
+    flatten_conjunctions(expr, &mut conjuncts);
+    let mut ids: Vec<linkrs_core::types::storage_ids::VertexId> = Vec::new();
+    for conjunct in conjuncts {
+        if let Some(mut found) = dst_key_conjunct(conjunct, dst_var) {
+            ids.append(&mut found);
+        }
+    }
+    if ids.is_empty() {
+        return None;
+    }
+    ids.sort_by_key(|id| id.as_int64().unwrap_or(i64::MAX));
+    ids.dedup();
+    BuildKeySet::from_vids(&ids)
+}
+
+fn dst_key_conjunct(
+    expr: &Expression,
+    dst_var: &str,
+) -> Option<Vec<linkrs_core::types::storage_ids::VertexId>> {
+    match expr {
+        Expression::Binary { left, op, right } if *op == BinaryOperator::Equal => {
+            let id = dst_key_side(left, dst_var)
+                .and_then(|_| literal_to_vid(right))
+                .or_else(|| {
+                    dst_key_side(right, dst_var).and_then(|_| literal_to_vid(left))
+                })?;
+            Some(vec![id])
+        }
+        Expression::Binary { left, op, right } if *op == BinaryOperator::In => {
+            if dst_key_side(left, dst_var).is_none() {
+                return None;
+            }
+            match right.as_ref() {
+                Expression::List(items) => {
+                    let mut out = Vec::with_capacity(items.len());
+                    for item in items {
+                        out.push(literal_to_vid(item)?);
+                    }
+                    if out.is_empty() {
+                        return None;
+                    }
+                    Some(out)
+                }
+                Expression::Parameter(_) | Expression::SessionVariable(_) => None,
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn dst_key_side(expr: &Expression, dst_var: &str) -> Option<()> {
+    if is_dst_id_expr(expr, dst_var) {
+        Some(())
+    } else {
+        None
+    }
+}
+
+fn is_dst_id_expr(expr: &Expression, dst_var: &str) -> bool {
+    match expr {
+        Expression::Property { object, property } if property == "id" => matches!(
+            object.as_ref(),
+            Expression::Variable(var) if var == dst_var
+        ),
+        Expression::Binary { left, op, right } if *op == BinaryOperator::Attribute => {
+            matches!(
+                (left.as_ref(), right.as_ref()),
+                (Expression::Variable(var), Expression::Variable(prop))
+                    if var == dst_var && prop == "id"
+            )
+        }
+        Expression::Variable(var) if var == &format!("{dst_var}.id") => true,
+        _ => false,
+    }
+}
+
+fn literal_to_vid(expr: &Expression) -> Option<linkrs_core::types::storage_ids::VertexId> {
+    match expr {
+        Expression::Literal(value) => {
+            linkrs_core::types::storage_ids::VertexId::try_from(value).ok()
+        }
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -350,5 +508,21 @@ mod tests {
         // compile even though it mentions the edge variable.
         let filter = Some(prop_eq("r", "weight", Value::Int(5)));
         assert!(compile_edge_mask(&filter, &template()).is_none());
+    }
+
+    #[test]
+    fn build_key_set_prunes_groups_and_falls_back_on_unknown() {
+        let ids = vec![
+            VertexId::from_u32(1),
+            VertexId::from_u32(5000),
+        ];
+        let set = BuildKeySet::from_vids(&ids).expect("key set");
+        assert_eq!(set.len(), 2);
+        assert!(set.contains(&VertexId::from_u32(1)));
+        assert!(!set.contains(&VertexId::from_u32(2)));
+        let g0 = (1u32 >> BuildKeySet::GROUP_BITS) as usize;
+        assert!(!set.should_skip_group(g0));
+        assert!(BuildKeySet::from_vids(&[]).is_none());
+        assert!(compile_dst_key_set(&None, &template()).is_none());
     }
 }

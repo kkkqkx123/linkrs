@@ -73,7 +73,7 @@ fn snapshot_overrides_sampled_envelope_for_vertex_property() {
     let storage = setup();
     let manager = StatisticsManager::new();
 
-    let summary = StatisticsCollector::collect_space(&manager, &storage, "col_stats_e2e", 1, 1, 50)
+    let summary = StatisticsCollector::collect_space(&manager, &storage, "col_stats_e2e", 1, 1, 50, None)
         .expect("collect_space");
 
     assert_eq!(summary.tags, 1);
@@ -92,11 +92,11 @@ fn cache_hit_on_second_collect_with_same_stamp() {
     let storage = setup();
     let manager = StatisticsManager::new();
 
-    let first = StatisticsCollector::collect_space(&manager, &storage, "col_stats_e2e", 1, 1, 50)
+    let first = StatisticsCollector::collect_space(&manager, &storage, "col_stats_e2e", 1, 1, 50, None)
         .expect("collect_space 1");
     assert!(!first.cached);
 
-    let second = StatisticsCollector::collect_space(&manager, &storage, "col_stats_e2e", 1, 1, 50)
+    let second = StatisticsCollector::collect_space(&manager, &storage, "col_stats_e2e", 1, 1, 50, None)
         .expect("collect_space 2");
     assert!(second.cached);
 }
@@ -106,11 +106,11 @@ fn cache_invalidation_on_epoch_bump() {
     let storage = setup();
     let manager = StatisticsManager::new();
 
-    let first = StatisticsCollector::collect_space(&manager, &storage, "col_stats_e2e", 1, 1, 50)
+    let first = StatisticsCollector::collect_space(&manager, &storage, "col_stats_e2e", 1, 1, 50, None)
         .expect("collect_space epoch=1");
     assert!(!first.cached);
 
-    let second = StatisticsCollector::collect_space(&manager, &storage, "col_stats_e2e", 1, 2, 50)
+    let second = StatisticsCollector::collect_space(&manager, &storage, "col_stats_e2e", 1, 2, 50, None)
         .expect("collect_space epoch=2");
     assert!(!second.cached);
 }

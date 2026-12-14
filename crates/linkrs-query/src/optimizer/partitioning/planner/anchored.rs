@@ -62,6 +62,11 @@ pub(crate) fn decide_anchored_traversal(
         _ => true,
     });
     if !hops_ok {
+        if let Some(decision) = decide_unanchored_seed_partition(
+            planner, &chain, statistics, range, layout, snapshot,
+        ) {
+            return Some(decision);
+        }
         return Some(fallback(
                 "anchored traversal hops must be filter-free and de-materialized (id_only/count_only); other columnar hops run unpartitioned",
             ));
@@ -187,6 +192,141 @@ pub(crate) fn decide_anchored_traversal(
                 "invalid configured partition layout: {error}"
             ))),
         }
+}
+
+/// Unanchored seed-partitioned expansion for materialized Walk hops.
+///
+/// Reuses the anchored degree-weighted template when the anchored
+/// de-materialized gate rejects the chain: single-step Walk hops (with or
+/// without row materialization or filters) partition the same seed tag by
+/// the same degree-weighted ranges and the same profit gate. Small seed
+/// counts stay serial; the seed threshold reuses the count-frontier
+/// per-worker floor so no new tuning appears. Serial plan cost semantics
+/// never change: only the partition layout is added.
+fn decide_unanchored_seed_partition(
+    planner: &PartitioningPlanner,
+    chain: &[&PlanNodeEnum],
+    statistics: &StatsView,
+    range: &std::ops::Range<i64>,
+    layout: &PartitioningLayoutInfo,
+    snapshot: &SelectivitySnapshot,
+) -> Option<PartitioningDecision> {
+    use crate::parser::ast::pattern::PathSemantic;
+    let expand_count = chain
+        .iter()
+        .filter(|n| matches!(n, PlanNodeEnum::ExpandAll(_)))
+        .count();
+    if expand_count == 0 {
+        return None;
+    }
+    let supported = chain.iter().all(|n| match n {
+        PlanNodeEnum::ExpandAll(expand) => {
+            expand.filter().is_none()
+                && expand.src_vids().is_empty()
+                && matches!(
+                    expand.path_semantic(),
+                    None | Some(PathSemantic::Walk)
+                )
+                && expand.step_limit().unwrap_or(1) == 1
+        }
+        PlanNodeEnum::ScanVertices(_)
+        | PlanNodeEnum::Filter(_)
+        | PlanNodeEnum::Project(_)
+        | PlanNodeEnum::Flatten(_)
+        | PlanNodeEnum::Limit(_)
+        | PlanNodeEnum::Sort(_)
+        | PlanNodeEnum::Aggregate(_)
+        | PlanNodeEnum::TopN(_)
+        | PlanNodeEnum::Dedup(_)
+        | PlanNodeEnum::Window(_) => true,
+        _ => false,
+    });
+    if !supported {
+        return None;
+    }
+    let PlanNodeEnum::ScanVertices(scan) = chain[chain.len() - 1] else {
+        return None;
+    };
+    let Some(tag) = scan.tag() else {
+        return None;
+    };
+    let rows = statistics.vertex_count(tag);
+    if rows == 0 {
+        return None;
+    }
+    let filtered = planner.estimate_filtered_rows(chain, rows, tag, statistics, snapshot);
+    let seeds_per_worker = 32u64;
+    let min_seeds = (planner.config().max_workers.max(2) as u64).saturating_mul(seeds_per_worker);
+    if filtered < min_seeds {
+        return Some(fallback(format!(
+            "estimated unanchored seeds ({filtered}) are below the seed threshold ({min_seeds})"
+        )));
+    }
+    let fanout = chain
+        .iter()
+        .filter_map(|node| match node {
+            PlanNodeEnum::ExpandAll(expand) => Some(hop_fanout(statistics, expand.edge_types())),
+            _ => None,
+        })
+        .fold(1u64, |accumulated, hop| {
+            accumulated.saturating_mul(hop).max(1)
+        });
+    let work = filtered.saturating_mul(fanout);
+    let desired = planner.desired_partition_count(work, PartitionCostShape::Traversal);
+    let (saving, overhead, fixed, per_partition, exchange, gate_reason) =
+        planner.cost_gate_details(work, work, desired, PartitionCostShape::Traversal);
+    if let Some(reason) = gate_reason {
+        let ledger = PartitioningPlanner::profit_ledger(
+            saving,
+            fixed,
+            per_partition,
+            desired,
+            exchange,
+            overhead,
+            false,
+        );
+        return Some(fallback(format!("{ledger}; {reason}")));
+    }
+    let first_hop_out = chain.iter().find_map(|node| match node {
+        PlanNodeEnum::ExpandAll(expand) => Some(!matches!(expand.direction(), "in")),
+        _ => None,
+    });
+    let (ranges, weighting) = match (first_hop_out, statistics.degree_sketch(tag)) {
+        (Some(use_out), Some(sketch)) => {
+            match split_weighted_ranges(range, desired, &sketch, use_out) {
+                Some(weighted) => (weighted, "degree-weighted"),
+                None => (split_range(range, desired), "uniform"),
+            }
+        }
+        _ => (split_range(range, desired), "uniform"),
+    };
+    let source = PartitionSource::VertexId {
+        tag: tag.to_string(),
+    };
+    let layout_version =
+        planner.layout_signature_with_layout(&source, &PartitionStrategy::Range, layout);
+    match PartitionSpec::try_new(ranges, source, Some(layout_version)) {
+        Ok(spec) => Some(PartitioningDecision {
+            partition_spec: Some(spec),
+            reason: {
+                let ledger = PartitioningPlanner::profit_ledger(
+                    saving,
+                    fixed,
+                    per_partition,
+                    desired,
+                    exchange,
+                    overhead,
+                    true,
+                );
+                format!(
+                    "partitioned unanchored traversal by '{tag}' seed ranges into {desired} {weighting} partitions; {ledger}"
+                )
+            },
+        }),
+        Err(error) => Some(fallback(format!(
+            "invalid configured partition layout: {error}"
+        ))),
+    }
 }
 
 /// Walk a linear chain that ends in a tagged vertex scan. `Flatten` is

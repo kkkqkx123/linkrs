@@ -143,6 +143,7 @@ impl StatisticsCollector {
         schema_version: u64,
         data_epoch: u64,
         sample_limit: usize,
+        property_allowlist: Option<&std::collections::HashSet<String>>,
     ) -> Result<CollectedSummary, String> {
         let version_known = schema_version != 0 && data_epoch != 0;
         if version_known && manager.space_stamp(space) == Some((schema_version, data_epoch)) {
@@ -174,8 +175,14 @@ impl StatisticsCollector {
         )?;
         let s_edges = t_edges.map(|t| t.elapsed().as_micros()).unwrap_or(0);
         let t_props = sdiag.then(std::time::Instant::now);
-        let properties =
-            Self::collect_property_stats(manager, &*storage, space, data_epoch, sample_limit)?;
+        let properties = Self::collect_property_stats(
+            manager,
+            &*storage,
+            space,
+            data_epoch,
+            sample_limit,
+            property_allowlist,
+        )?;
         let s_props = t_props.map(|t| t.elapsed().as_micros()).unwrap_or(0);
         if sdiag {
             eprintln!(
@@ -418,7 +425,7 @@ impl StatisticsCollector {
         sample_limit: usize,
         offset: usize,
     ) -> Result<(f64, f64), String> {
-        let vertices = Self::sample_vertices_by_tag(storage, space, tag_name, sample_limit, offset);
+        let vertices = Self::sample_vertices_by_tag(storage, space, tag_name, sample_limit, offset, None);
         let sample_len = vertices.len();
         if sample_len == 0 {
             return Ok((0.0, 0.0));
@@ -463,6 +470,7 @@ impl StatisticsCollector {
         tag_name: &str,
         sample_limit: usize,
         offset: usize,
+        projection: Option<&[String]>,
     ) -> Vec<Vertex> {
         if sample_limit == 0 {
             return Vec::new();
@@ -471,6 +479,19 @@ impl StatisticsCollector {
         options.tag = Some(tag_name.to_string());
         options.limit = Some(sample_limit);
         options.offset = offset;
+        // Column-pruned sampling: a wide projection only decodes the
+        // referenced columns instead of the whole row. The cursor honors
+        // the projection during the scan; the fallback path truncates to
+        // the same window and filters below, so both paths observe the
+        // same rows with fewer decoded columns.
+        if let Some(columns) = projection {
+            options.projection = Some(
+                columns
+                    .iter()
+                    .map(|name| crate::storage::RequiredProperty::new(name.clone()))
+                    .collect(),
+            );
+        }
         if let Ok(mut cursor) = storage.create_vertex_cursor(space, &options) {
             let mut out: Vec<Vertex> = Vec::new();
             while out.len() < sample_limit {
@@ -524,7 +545,7 @@ impl StatisticsCollector {
         for window in 0..WINDOWS {
             let offset = (window as u64 * vertex_count / WINDOWS as u64) as usize;
             let vertices =
-                Self::sample_vertices_by_tag(storage, space, tag_name, PER_WINDOW, offset);
+                Self::sample_vertices_by_tag(storage, space, tag_name, PER_WINDOW, offset, None);
             if vertices.is_empty() {
                 break;
             }
@@ -936,12 +957,21 @@ impl StatisticsCollector {
     /// (10 buckets) so range selectivity has a production source; joint
     /// combination stats for the full property set per tag/edge give
     /// GROUP BY cardinality a source with NDV-product fallback.
+    ///
+    /// `property_allowlist` prunes the collected columns to the query's
+    /// referenced properties (`None` collects everything): the sample scan
+    /// decodes only the kept columns and NDV/histogram work skips the rest.
+    /// Row counts still follow the full width so the sampled window matches
+    /// the unpruned pass. Pruned passes only narrow cost inputs; missing
+    /// property stats degrade to planner defaults, so correctness is
+    /// unaffected and a repeated query still reports a zero-cost hit.
     fn collect_property_stats(
         manager: &StatisticsManager,
         storage: &dyn QueryStorage,
         space: &str,
         data_epoch: u64,
         sample_limit: usize,
+        property_allowlist: Option<&std::collections::HashSet<String>>,
     ) -> Result<usize, String> {
         // Stable distinct-count key for a value: type-tagged canonical form.
         fn ndv_key(v: &linkrs_core::Value) -> String {
@@ -969,11 +999,29 @@ impl StatisticsCollector {
         })?;
         for tag_info in &tag_infos {
             let tag_name = &tag_info.tag_name;
+            if tag_info.properties.is_empty() {
+                continue;
+            }
+            // Column prune: tags with no referenced property contribute no
+            // cost input to this query, so skip their sampling entirely.
+            let kept_props: Vec<&linkrs_core::types::PropertyDef> = match property_allowlist {
+                Some(allow) => tag_info
+                    .properties
+                    .iter()
+                    .filter(|prop| allow.contains(&prop.name))
+                    .collect(),
+                None => tag_info.properties.iter().collect(),
+            };
+            if property_allowlist.is_some() && kept_props.is_empty() {
+                continue;
+            }
             let total = storage.count_vertices_by_tag(space, tag_name).unwrap_or(0) as usize;
             let prop_sample_limit =
                 Self::capped_sample_limit(sample_limit, tag_info.properties.len());
             let offset =
                 Self::vertex_tag_offset(total, prop_sample_limit, data_epoch, tag_name);
+            let kept_names: Vec<String> =
+                kept_props.iter().map(|prop| prop.name.clone()).collect();
 
             // Sample a window of vertices for this tag (no full materialization).
             // TEMP-DIAG: sample timing; remove after the stats tax is fixed.
@@ -985,6 +1033,7 @@ impl StatisticsCollector {
                 tag_name,
                 prop_sample_limit,
                 offset,
+                Some(&kept_names),
             );
             if pdiag {
                 eprintln!(
@@ -994,10 +1043,6 @@ impl StatisticsCollector {
                     t_sample.map(|t| t.elapsed().as_micros()).unwrap_or(0)
                 );
             }
-            if tag_info.properties.is_empty() {
-                continue;
-            }
-
             // Build NDV per property via exact distinct count on the sample;
             // the same pass maintains the per-column min/max envelope and
             // retains sampled values for histogram construction.
@@ -1005,7 +1050,7 @@ impl StatisticsCollector {
                 HashMap::new();
             let mut stats_per_prop: HashMap<String, PropertyStatistics> = HashMap::new();
             let mut samples_per_prop: HashMap<String, Vec<linkrs_core::Value>> = HashMap::new();
-            for prop in &tag_info.properties {
+            for prop in &kept_props {
                 distinct_per_prop.insert(prop.name.clone(), std::collections::HashSet::new());
                 stats_per_prop.insert(
                     prop.name.clone(),
@@ -1014,8 +1059,10 @@ impl StatisticsCollector {
                 samples_per_prop.insert(prop.name.clone(), Vec::new());
             }
             let mut joint_set: std::collections::HashSet<String> = std::collections::HashSet::new();
-            let mut prop_names: Vec<String> =
-                tag_info.properties.iter().map(|p| p.name.clone()).collect();
+            let mut prop_names: Vec<String> = kept_props
+                .iter()
+                .map(|p| p.name.clone())
+                .collect();
             prop_names.sort();
             for vertex in &vertices {
                 let tag_props = &vertex.tag.properties;
@@ -1105,6 +1152,25 @@ impl StatisticsCollector {
         })?;
         for edge_info in &edge_infos {
             let edge_type = &edge_info.edge_type_name;
+            if edge_info.properties.is_empty() {
+                continue;
+            }
+            // Same column prune as the vertex path: edge types with no
+            // referenced property skip sampling; the row scan itself has
+            // no projection pushdown, so pruning saves the NDV, envelope
+            // and histogram work per skipped column.
+            let kept_edge_props: Vec<&linkrs_core::types::PropertyDef> =
+                match property_allowlist {
+                    Some(allow) => edge_info
+                        .properties
+                        .iter()
+                        .filter(|prop| allow.contains(&prop.name))
+                        .collect(),
+                    None => edge_info.properties.iter().collect(),
+                };
+            if property_allowlist.is_some() && kept_edge_props.is_empty() {
+                continue;
+            }
             let total = storage.count_edges_by_type(space, edge_type).unwrap_or(0) as usize;
             let edge_prop_sample_limit =
                 Self::capped_sample_limit(sample_limit, edge_info.properties.len());
@@ -1127,14 +1193,11 @@ impl StatisticsCollector {
                     })
                 })
                 .unwrap_or_default();
-            if edge_info.properties.is_empty() {
-                continue;
-            }
             let mut distinct_per_prop: HashMap<String, std::collections::HashSet<String>> =
                 HashMap::new();
             let mut stats_per_prop: HashMap<String, PropertyStatistics> = HashMap::new();
             let mut samples_per_prop: HashMap<String, Vec<linkrs_core::Value>> = HashMap::new();
-            for prop in &edge_info.properties {
+            for prop in &kept_edge_props {
                 distinct_per_prop.insert(prop.name.clone(), std::collections::HashSet::new());
                 stats_per_prop.insert(
                     prop.name.clone(),
@@ -1143,8 +1206,7 @@ impl StatisticsCollector {
                 samples_per_prop.insert(prop.name.clone(), Vec::new());
             }
             let mut joint_set: std::collections::HashSet<String> = std::collections::HashSet::new();
-            let mut prop_names: Vec<String> = edge_info
-                .properties
+            let mut prop_names: Vec<String> = kept_edge_props
                 .iter()
                 .map(|p| p.name.clone())
                 .collect();
@@ -1186,7 +1248,7 @@ impl StatisticsCollector {
                 combo.update(joint_set.len() as u64, edges.len() as u64);
                 manager.update_property_combo_stats(space, combo);
             }
-            for prop_def in &edge_info.properties {
+            for prop_def in &kept_edge_props {
                 let sampled_distinct = distinct_per_prop
                     .get(&prop_def.name)
                     .map(|s| s.len() as u64)

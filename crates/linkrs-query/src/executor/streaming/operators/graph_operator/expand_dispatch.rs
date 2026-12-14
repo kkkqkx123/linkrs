@@ -17,7 +17,7 @@ use linkrs_core::{Edge, EdgeDirection, Value, Vertex};
 use super::super::visited_set::VisitedSet;
 use super::expand_buffer::visible_rows;
 use super::expand_columnar::check_output_layout;
-use super::expand_mask::compile_edge_mask;
+use super::expand_mask::{compile_edge_mask, EdgeMask};
 use super::expand_seeds::{materialize_rowless_rows, row_passes_filter, seed_slot};
 use super::ExpandCtx;
 
@@ -456,6 +456,29 @@ pub(super) fn expand_on_chunk(
     let dst_bypass = dst_bypass_opt.unwrap_or_default();
 
     let mut out_rows = Vec::new();
+    if step_limit == 1
+        && matches!(
+            ctx.path_semantic.clone(),
+            None | Some(PathSemantic::Walk) | Some(PathSemantic::Trail) | Some(PathSemantic::Acyclic)
+        )
+        && seed_vertices.iter().all(|v| v.is_some())
+    {
+        if let Some(batched) = expand_single_layer_batched(
+            reader,
+            space_name,
+            edge_types,
+            direction,
+            ctx,
+            &seed_vids,
+            &seed_rows,
+            &seed_vertices,
+            &edge_bypass,
+            &dst_bypass,
+            edge_mask.as_ref(),
+        )? {
+            return finish_expand_chunk(batched, output_layout);
+        }
+    }
     for ((vid, row), seed_vertex) in seed_vids
         .iter()
         .zip(seed_rows.iter())
@@ -577,6 +600,230 @@ pub(super) fn expand_on_chunk(
     )?;
 
     Ok(Some(DataChunk::new_with_layout(out_rows, output_layout)))
+}
+
+fn finish_expand_chunk(
+    out_rows: Vec<Vec<Value>>,
+    output_layout: Arc<SlotLayout>,
+) -> Result<Option<DataChunk>, QueryError> {
+    if out_rows.is_empty() {
+        return Ok(None);
+    }
+    check_output_layout(
+        &output_layout,
+        output_layout.len(),
+        out_rows.first().map(Vec::len),
+    )?;
+    Ok(Some(DataChunk::new_with_layout(out_rows, output_layout)))
+}
+
+/// Layer-batched single-step expansion for the generic row path.
+///
+/// Collects one layer of frontier edges with a single batched storage read
+/// instead of one call per seed, then replays per-seed filtering in the
+/// original seed and edge order. Semantics match the per-seed runtime for
+/// single hops: visited contains only the seed, per-path checks reduce to a
+/// self-loop guard, and every surviving edge still runs the full row
+/// filter. Returns `None` when the shape needs the per-seed runtime path.
+#[allow(clippy::too_many_arguments)]
+fn expand_single_layer_batched(
+    reader: &dyn QueryStorage,
+    space_name: &str,
+    edge_types: &[String],
+    direction: EdgeDirection,
+    ctx: &ExpandCtx,
+    seed_vids: &[VertexId],
+    seed_rows: &[Vec<Value>],
+    seed_vertices: &[Option<Vertex>],
+    edge_bypass: &[String],
+    dst_bypass: &[String],
+    edge_mask: Option<&EdgeMask>,
+) -> Result<Option<Vec<Vec<Value>>>, QueryError> {
+    if seed_vids.is_empty() {
+        return Ok(Some(Vec::new()));
+    }
+    let batches = match reader.get_node_edges_projected_batch(
+        space_name,
+        seed_vids,
+        direction,
+        edge_types,
+        None,
+    ) {
+        Ok(batches) => batches,
+        Err(_) => return Ok(None),
+    };
+    if batches.len() != seed_vids.len() {
+        return Ok(None);
+    }
+    struct KeptEdge {
+        seed_idx: usize,
+        edge: Edge,
+        dst: VertexId,
+    }
+    let dst_keys = super::expand_mask::compile_dst_key_set(ctx.filter_expr, &ctx.col_names_template);
+    let mut kept: Vec<KeptEdge> = Vec::new();
+    for (seed_idx, (seed_vid, edges)) in seed_vids.iter().zip(batches.iter()).enumerate() {
+        if let Some(token) = ctx.cancel_token.clone() {
+            if token.is_cancelled() {
+                return Err(QueryError::execution(
+                    "Query cancelled during traversal".to_string(),
+                ));
+            }
+        }
+        for edge in edges {
+            if let Some(mask) = edge_mask {
+                if !mask.matches(edge) {
+                    continue;
+                }
+            }
+            let dst = match direction {
+                EdgeDirection::Out => *edge.dst(),
+                EdgeDirection::In => *edge.src(),
+                EdgeDirection::Both => {
+                    if edge.src() == seed_vid {
+                        *edge.dst()
+                    } else {
+                        *edge.src()
+                    }
+                }
+            };
+            if let Some(keys) = dst_keys.as_ref() {
+                if !keys.contains(&dst) {
+                    continue;
+                }
+            }
+            kept.push(KeptEdge {
+                seed_idx,
+                edge: edge.clone(),
+                dst,
+            });
+        }
+        let _ = seed_vertices.get(seed_idx);
+    }
+    if kept.is_empty() {
+        if !ctx.include_empty_paths {
+            return Ok(Some(Vec::new()));
+        }
+        let mut out_rows = Vec::new();
+        for (seed_idx, row) in seed_rows.iter().enumerate() {
+            let _ = seed_idx;
+            let mut out_row = row.clone();
+            out_row.push(Value::Null(linkrs_core::NullType::Null));
+            out_row.push(Value::Null(linkrs_core::NullType::Null));
+            for _ in edge_bypass {
+                out_row.push(Value::Null(linkrs_core::NullType::Null));
+            }
+            for _ in dst_bypass {
+                out_row.push(Value::Null(linkrs_core::NullType::Null));
+            }
+            let mut out_col_names = ctx.col_names_template.clone();
+            out_col_names.push("_expand_edge".to_string());
+            out_col_names.push("_expand_dst".to_string());
+            if row_passes_filter(&out_row, &out_col_names, ctx.filter_expr) {
+                out_rows.push(out_row);
+            }
+        }
+        return Ok(Some(out_rows));
+    }
+    let dst_tag = match ctx.dst_tag.is_empty() {
+        true => None,
+        false => Some(ctx.dst_tag),
+    };
+    let all_dst: Vec<VertexId> = kept.iter().map(|k| k.dst).collect();
+    let destinations: Vec<Option<Vertex>> = if let Some(tag) = dst_tag.as_deref() {
+        match reader.get_vertices_batch(space_name, tag, &all_dst) {
+            Ok(rows) => rows,
+            Err(_) => return Ok(None),
+        }
+    } else {
+        let mut resolved: Vec<Option<Vertex>> = Vec::with_capacity(all_dst.len());
+        for k in &kept {
+            let tag_opt = crate::executor::traversal::graph_reader::resolve_neighbor_tag(
+                reader,
+                space_name,
+                &k.edge,
+                &k.dst,
+                ctx.dst_tag,
+            );
+            match tag_opt {
+                Some(tag) => match reader.get_vertex(space_name, &tag, &k.dst) {
+                    Ok(v) => resolved.push(v),
+                    Err(_) => return Ok(None),
+                },
+                None => resolved.push(None),
+            }
+        }
+        resolved
+    };
+    let mut out_rows: Vec<Vec<Value>> = Vec::new();
+    let mut emitted_per_seed: Vec<bool> = vec![false; seed_rows.len()];
+    for (kept_edge, dst_vertex) in kept.iter().zip(destinations.iter()) {
+        let Some(vertex) = dst_vertex else { continue };
+        let row = &seed_rows[kept_edge.seed_idx];
+        let mut out_row = row.clone();
+        out_row.push(Value::Edge(Box::new(kept_edge.edge.clone())));
+        out_row.push(Value::Vertex(Box::new(vertex.clone())));
+        for prop in edge_bypass {
+            out_row.push(edge_bypass_value(&kept_edge.edge, prop));
+        }
+        for prop in dst_bypass {
+            out_row.push(dst_bypass_value(Some(vertex), prop));
+        }
+        let mut out_col_names = ctx.col_names_template.clone();
+        out_col_names.push("_expand_edge".to_string());
+        out_col_names.push("_expand_dst".to_string());
+        if row_passes_filter(&out_row, &out_col_names, ctx.filter_expr) {
+            emitted_per_seed[kept_edge.seed_idx] = true;
+            out_rows.push(out_row);
+        }
+    }
+    if ctx.include_empty_paths {
+        let mut with_empty = Vec::with_capacity(out_rows.len() + seed_rows.len());
+        let mut by_seed: Vec<Vec<Vec<Value>>> = vec![Vec::new(); seed_rows.len()];
+        for (kept_edge, dst_vertex) in kept.iter().zip(destinations.iter()) {
+            let Some(vertex) = dst_vertex else { continue };
+            let row = &seed_rows[kept_edge.seed_idx];
+            let mut out_row = row.clone();
+            out_row.push(Value::Edge(Box::new(kept_edge.edge.clone())));
+            out_row.push(Value::Vertex(Box::new(vertex.clone())));
+            for prop in edge_bypass {
+                out_row.push(edge_bypass_value(&kept_edge.edge, prop));
+            }
+            for prop in dst_bypass {
+                out_row.push(dst_bypass_value(Some(vertex), prop));
+            }
+            let mut out_col_names = ctx.col_names_template.clone();
+            out_col_names.push("_expand_edge".to_string());
+            out_col_names.push("_expand_dst".to_string());
+            if row_passes_filter(&out_row, &out_col_names, ctx.filter_expr) {
+                by_seed[kept_edge.seed_idx].push(out_row);
+            }
+        }
+        for (seed_idx, row) in seed_rows.iter().enumerate() {
+            if by_seed[seed_idx].is_empty() && !emitted_per_seed[seed_idx] {
+                let mut out_row = row.clone();
+                out_row.push(Value::Null(linkrs_core::NullType::Null));
+                out_row.push(Value::Null(linkrs_core::NullType::Null));
+                for _ in edge_bypass {
+                    out_row.push(Value::Null(linkrs_core::NullType::Null));
+                }
+                for _ in dst_bypass {
+                    out_row.push(Value::Null(linkrs_core::NullType::Null));
+                }
+                let mut out_col_names = ctx.col_names_template.clone();
+                out_col_names.push("_expand_edge".to_string());
+                out_col_names.push("_expand_dst".to_string());
+                if row_passes_filter(&out_row, &out_col_names, ctx.filter_expr)
+                {
+                    with_empty.push(out_row);
+                }
+            } else {
+                with_empty.extend(by_seed[seed_idx].drain(..));
+            }
+        }
+        return Ok(Some(with_empty));
+    }
+    Ok(Some(out_rows))
 }
 
 pub(super) fn traverse_on_chunk_with_semantic(

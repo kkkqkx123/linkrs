@@ -998,6 +998,21 @@ impl TxnStaging {
         std::mem::take(&mut self.index_ops)
     }
 
+    /// Drain at most `limit` pending index operations for sharded replay.
+    ///
+    /// Each commit shard replays only its own slice so the replay cost
+    /// stays bounded by the shard instead of the whole transaction.
+    /// Remaining operations stay staged for later shards.
+    pub(crate) fn take_index_ops_budgeted(&mut self, limit: usize) -> Vec<StagedIndexOp> {
+        if limit == 0 || self.index_ops.is_empty() {
+            return Vec::new();
+        }
+        if self.index_ops.len() <= limit {
+            return std::mem::take(&mut self.index_ops);
+        }
+        self.index_ops.drain(..limit).collect()
+    }
+
     /// Discard every staged row without touching global state, returning
     /// the `(label, reserved id)` pairs of the dropped insert rows for the
     /// caller to release.
@@ -1546,7 +1561,6 @@ impl super::GraphStorageContext {
         };
         let piece_rows = ((piece_bytes / avg_row_bytes).max(1_000).min(500_000)) as usize;
         let mut applied: Vec<AppliedLabel> = Vec::new();
-        let mut spilled_index_ops: Vec<StagedIndexOp> = Vec::new();
         for label in labels {
             // Spilled runs replay first, in spill order, one commit piece
             // per run. Memory drains after, in budgeted pieces.
@@ -1590,7 +1604,10 @@ impl super::GraphStorageContext {
                 self.record_commit_mapping(label, &commit, ts);
                 self.mark_vertex_modified(label);
                 applied.push(AppliedLabel::from_commit(label, ts, commit));
-                spilled_index_ops.extend(file.index_ops);
+                if let Err(error) = self.replay_staged_index_ops(file.index_ops, ts) {
+                    self.undo_applied_staging(&applied);
+                    return Err(error);
+                }
             }
             loop {
                 // Invalidations are collected per piece: updates, deletes
@@ -1649,13 +1666,22 @@ impl super::GraphStorageContext {
                 }
                 self.mark_vertex_modified(label);
                 applied.push(AppliedLabel::from_commit(label, ts, commit));
+                let shard_ops = buffer.lock().take_index_ops_budgeted(piece_rows);
+                if !shard_ops.is_empty() {
+                    if let Err(error) = self.replay_staged_index_ops(shard_ops, ts) {
+                        self.undo_applied_staging(&applied);
+                        return Err(error);
+                    }
+                }
             }
         }
-        spilled_index_ops.extend(buffer.lock().take_index_ops());
-        let maintenance = self.replay_staged_index_ops(spilled_index_ops, ts);
-        if let Err(error) = maintenance {
-            self.undo_applied_staging(&applied);
-            return Err(error);
+        let tail_ops = buffer.lock().take_index_ops();
+        if !tail_ops.is_empty() {
+            let maintenance = self.replay_staged_index_ops(tail_ops, ts);
+            if let Err(error) = maintenance {
+                self.undo_applied_staging(&applied);
+                return Err(error);
+            }
         }
         self.persistent.txn_staging.remove(&transaction_id);
         Ok(applied)
@@ -1999,5 +2025,22 @@ mod tests {
         // Text keys never spill: the range guard cannot cover them.
         assert!(staging.spilled_runs.is_empty());
         assert!(staging.pending_insert_row(1, &tkey).is_some());
+    }
+
+    #[test]
+    fn budgeted_index_drain_bounds_shard_replay() {
+        let mut staging = TxnStaging::new(10);
+        for i in 0..5 {
+            staging.stage_index_op(StagedIndexOp::Delete {
+                space_id: 1,
+                vid: Value::BigInt(i),
+                tag: "n".to_string(),
+            });
+        }
+        let first = staging.take_index_ops_budgeted(2);
+        assert_eq!(first.len(), 2);
+        let second = staging.take_index_ops_budgeted(10);
+        assert_eq!(second.len(), 3);
+        assert!(staging.take_index_ops().is_empty());
     }
 }

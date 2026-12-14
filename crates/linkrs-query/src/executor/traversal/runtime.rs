@@ -131,10 +131,10 @@ impl<'a> TraversalRuntime<'a> {
         ) {
             return self.expand_weighted();
         }
-        while let Some(item) = match self.config.order {
-            TraversalOrder::Bfs => self.frontier.pop_front(),
-            TraversalOrder::Dfs => self.frontier.pop_back(),
-        } {
+        if matches!(self.config.order, TraversalOrder::Bfs) {
+            return self.expand_frontier_batched();
+        }
+        while let Some(item) = self.frontier.pop_back() {
             // Check cancel at each frontier item boundary
             self.check_cancel()?;
 
@@ -226,6 +226,125 @@ impl<'a> TraversalRuntime<'a> {
             self.stats.update_frontier(self.frontier.len());
         }
 
+        self.exhausted = true;
+        Ok(())
+    }
+
+    /// BFS layer-batched expansion.
+    ///
+    /// Drains up to one layer-batch from the FIFO frontier with a single
+    /// batched edge read, then expands each item in FIFO order. Result and
+    /// frontier order match the per-item path exactly; DFS keeps the
+    /// sequential path above so stack order never changes.
+    fn expand_frontier_batched(&mut self) -> Result<(), QueryError> {
+        const LAYER_BATCH: usize = 64;
+        while !self.frontier.is_empty() {
+            self.check_cancel()?;
+            if self.exhausted || self.check_limit() {
+                self.exhausted = true;
+                return Ok(());
+            }
+            let take = LAYER_BATCH.min(self.frontier.len());
+            let mut layer: Vec<TraversalItem> = Vec::with_capacity(take);
+            for _ in 0..take {
+                if let Some(item) = self.frontier.pop_front() {
+                    layer.push(item);
+                }
+            }
+            if layer.is_empty() {
+                break;
+            }
+            let ids: Vec<VertexId> = layer.iter().map(|item| item.vertex_id).collect();
+            let batched: Option<Vec<Vec<Edge>>> = self.reader.get_edges_batch(
+                &self.config.space_name,
+                &ids,
+                self.config.direction,
+                &self.config.edge_types,
+            );
+            let batched_ok = batched.as_ref().is_some_and(|b| b.len() == ids.len());
+            let empty: Vec<Vec<Edge>> = Vec::new();
+            let batch_slice: &[Vec<Edge>] = if batched_ok {
+                batched.as_ref().expect("checked")
+            } else {
+                &empty
+            };
+            for (index, item) in layer.into_iter().enumerate() {
+                self.check_cancel()?;
+                if self.exhausted || self.check_limit() {
+                    self.exhausted = true;
+                    return Ok(());
+                }
+                if item.depth >= self.config.max_depth {
+                    continue;
+                }
+                let live_edges: Vec<Edge> = if batched_ok {
+                    batch_slice[index].clone()
+                } else {
+                    self.reader.get_edges(
+                        &self.config.space_name,
+                        &item.vertex_id,
+                        self.config.direction,
+                        &self.config.edge_types,
+                    )
+                };
+                self.stats.record_edge_scan(live_edges.len());
+                for edge in &live_edges {
+                    self.check_cancel()?;
+                    if self.check_limit() {
+                        self.exhausted = true;
+                        return Ok(());
+                    }
+                    let neighbor_id =
+                        self.reader
+                            .get_neighbor_id(edge, &item.vertex_id, self.config.direction);
+                    let path_rejected = is_path_rejected(
+                        self.config.path_semantic.clone(),
+                        &item.path_vertices,
+                        &item.path_edges,
+                        &neighbor_id,
+                        &edge_key(edge),
+                    );
+                    if path_rejected || !self.should_visit(&neighbor_id) {
+                        continue;
+                    }
+                    if self.config.visited_policy != VisitedPolicy::None {
+                        self.visited.insert(neighbor_id);
+                    }
+                    if let Some(vertex) = self.reader.get_neighbor_vertex(
+                        &self.config.space_name,
+                        edge,
+                        &neighbor_id,
+                        &self.config.vertex_tag,
+                    ) {
+                        self.stats.record_vertex_visit();
+                        let new_depth = item.depth + 1;
+                        self.stats.update_depth(new_depth);
+                        if self.should_emit(new_depth) {
+                            self.results.push_back(TraversalEvent {
+                                vertex: vertex.clone(),
+                                depth: new_depth,
+                                edge: Some(edge.clone()),
+                            });
+                            self.total_emitted += 1;
+                            self.stats.record_path_emitted();
+                        }
+                        let mut path_vertices = item.path_vertices.clone();
+                        path_vertices.insert(neighbor_id);
+                        let mut path_edges = item.path_edges.clone();
+                        path_edges.insert(edge_key(edge));
+                        self.frontier.push_back(TraversalItem {
+                            vertex_id: neighbor_id,
+                            vertex,
+                            depth: new_depth,
+                            edge: Some(edge.clone()),
+                            path_vertices,
+                            path_edges,
+                        });
+                    }
+                }
+                self.stats.update_frontier(self.frontier.len());
+            }
+        }
         self.exhausted = true;
         Ok(())
     }

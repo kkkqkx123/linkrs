@@ -10,6 +10,71 @@ use std::sync::Arc;
 
 use super::GraphStorageContext;
 
+/// Edge shard manifest for incremental checkpoints.
+///
+/// Lists which edge tables were flushed (`touched`) and which reused the
+/// previous checkpoint files (`carried`). The manifest is the shard
+/// inventory for one checkpoint: recovery validates it before loading any
+/// table, and a missing, unparsable, or mismatched manifest fails closed
+/// instead of falling back to a full rewrite.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct EdgeShardManifest {
+    pub version: u32,
+    pub touched: Vec<String>,
+    pub carried: Vec<String>,
+}
+
+impl EdgeShardManifest {
+    pub const FILE_NAME: &'static str = "_shard_manifest.json";
+    pub fn write_to(&self, edge_dir: &Path) -> StorageResult<()> {
+        let path = edge_dir.join(Self::FILE_NAME);
+        let bytes = serde_json::to_vec_pretty(self).map_err(|e| {
+            StorageError::serialize_error(format!("edge shard manifest encode failed: {e}"))
+        })?;
+        crate::compression::write_shadow_file(&path, &bytes)?;
+        Ok(())
+    }
+    pub fn read_from(edge_dir: &Path) -> StorageResult<Self> {
+        let path = edge_dir.join(Self::FILE_NAME);
+        if !path.exists() {
+            return Err(StorageError::deserialize_error(format!(
+                "edge shard manifest missing at {}: not an incremental checkpoint",
+                path.display()
+            )));
+        }
+        let bytes = std::fs::read(&path).map_err(|e| {
+            StorageError::io_error(format!("edge shard manifest read failed: {e}"))
+        })?;
+        let manifest: Self = serde_json::from_slice(&bytes).map_err(|e| {
+            StorageError::deserialize_error(format!(
+                "edge shard manifest format mismatch at {}: {e}",
+                path.display()
+            ))
+        })?;
+        if manifest.version != 1 {
+            return Err(StorageError::deserialize_error(format!(
+                "edge shard manifest version {} unsupported at {}",
+                manifest.version,
+                path.display()
+            )));
+        }
+        Ok(manifest)
+    }
+    pub fn validate_dirs(&self, edge_dir: &Path) -> StorageResult<()> {
+        for name in self.touched.iter().chain(self.carried.iter()) {
+            let dir = edge_dir.join(name);
+            if !dir.exists() {
+                return Err(StorageError::deserialize_error(format!(
+                    "edge shard manifest lists missing table dir {} at {}",
+                    name,
+                    edge_dir.display()
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
 impl GraphStorageContext {
     /// Monotonic checkpoint epoch for table commit manifests. Sourced from
     /// the published checkpoint sequence (the scheduler's single-flight
@@ -244,6 +309,20 @@ impl GraphStorageContext {
                     )?;
                     Ok(())
                 })?;
+            let touched: Vec<String> = self.persistent.data_store.with_edge_tables(|tables| {
+                tables
+                    .keys()
+                    .map(|key| format!("{}_{}_{}", key.src_label, key.dst_label, key.edge_label))
+                    .collect()
+            });
+            let manifest = EdgeShardManifest {
+                version: 1,
+                touched,
+                carried: Vec::new(),
+            };
+            if let Err(e) = manifest.write_to(&edge_dir) {
+                log::warn!("edge shard manifest write failed: {e}");
+            }
         }
 
         let index_dir = data_dir.join("indexes");
@@ -543,6 +622,8 @@ impl GraphStorageContext {
                     .map(|(key, arc)| (*key, arc.clone()))
                     .collect()
             });
+            let touched: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+            let carried: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
             self.runtime
                 .checkpoint_flush_pool
                 .install(|| -> StorageResult<()> {
@@ -588,6 +669,9 @@ impl GraphStorageContext {
                                                         "incremental",
                                                     );
                                                 }
+                                                if let Ok(mut guard) = carried.lock() {
+                                                    guard.push(table_name.clone());
+                                                }
                                                 return Ok(());
                                             }
                                             Ok(false) => {}
@@ -609,7 +693,7 @@ impl GraphStorageContext {
                             );
                             let kind = table.flush(&table_dir, compression)?;
                             log::info!(
-                                "Edge flush {}_{}_{} kind={:?}",
+                                "Edge checkpoint flush {}_{}_{} kind={:?}",
                                 key.src_label,
                                 key.dst_label,
                                 key.edge_label,
@@ -623,11 +707,22 @@ impl GraphStorageContext {
                                     crate::edge::EdgeCheckpointKind::Rebalance => "edge-rebalance",
                                 });
                             }
+                            if let Ok(mut guard) = touched.lock() {
+                                guard.push(table_name.clone());
+                            }
                             Ok(())
                         },
                     )?;
                     Ok(())
                 })?;
+            let manifest = EdgeShardManifest {
+                version: 1,
+                touched: touched.lock().map(|g| (*g).clone()).unwrap_or_default(),
+                carried: carried.lock().map(|g| (*g).clone()).unwrap_or_default(),
+            };
+            if let Err(e) = manifest.write_to(&edge_dir) {
+                log::warn!("edge shard manifest write failed: {e}");
+            }
         }
 
         let index_dir = data_dir.join("indexes");
@@ -734,6 +829,8 @@ impl GraphStorageContext {
                 }
                 let edge_dir = checkpoint_paths.edges_dir();
                 if edge_dir.exists() {
+                    let manifest = EdgeShardManifest::read_from(&edge_dir)?;
+                    manifest.validate_dirs(&edge_dir)?;
                     for entry in fs::read_dir(&edge_dir)? {
                         let entry = entry?;
                         let path = entry.path();
@@ -854,6 +951,8 @@ impl GraphStorageContext {
 
         let edge_dir = checkpoint_paths.edges_dir();
         if edge_dir.exists() {
+            let manifest = EdgeShardManifest::read_from(&edge_dir)?;
+            manifest.validate_dirs(&edge_dir)?;
             for entry in fs::read_dir(&edge_dir)? {
                 let entry = entry?;
                 let path = entry.path();
@@ -915,5 +1014,29 @@ impl GraphStorageContext {
         self.rebuild_vertex_id_domains();
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod shard_manifest_tests {
+    use super::EdgeShardManifest;
+    #[test]
+    fn manifest_roundtrip_and_missing_dir_fails_closed() {
+        let dir = tempfile::tempdir().expect("manifest dir");
+        let manifest = EdgeShardManifest {
+            version: 1,
+            touched: vec!["1_1_1".to_string()],
+            carried: vec!["1_1_2".to_string()],
+        };
+        manifest.write_to(dir.path()).expect("write manifest");
+        let loaded = EdgeShardManifest::read_from(dir.path()).expect("read manifest");
+        assert_eq!(loaded.version, 1);
+        assert_eq!(loaded.touched, vec!["1_1_1".to_string()]);
+        assert!(loaded.validate_dirs(dir.path()).is_err());
+        std::fs::create_dir_all(dir.path().join("1_1_1")).unwrap();
+        std::fs::create_dir_all(dir.path().join("1_1_2")).unwrap();
+        assert!(loaded.validate_dirs(dir.path()).is_ok());
+        let empty = tempfile::tempdir().expect("empty dir");
+        assert!(EdgeShardManifest::read_from(empty.path()).is_err());
     }
 }

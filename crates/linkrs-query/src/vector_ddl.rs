@@ -347,6 +347,7 @@ mod tests {
 /// `true` pins the quantized codes in memory, `false` follows the collection
 /// placement. `Cold` has no boolean spelling and stays reachable only through
 /// the engine API.
+#[cfg(feature = "vector")]
 fn quantization_memory(always_ram: Option<bool>) -> Option<simvec::Memory> {
     always_ram.map(|always_ram| {
         if always_ram {

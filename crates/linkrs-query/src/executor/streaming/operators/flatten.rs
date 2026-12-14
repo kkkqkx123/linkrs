@@ -108,10 +108,19 @@ pub(crate) fn flatten_next_batch(
 /// Row order follows `positions`; rows are gathered column-wise through the
 /// shared batch primitive while `typed_columns` keeps its dedicated gather
 /// path so the vectorized layout is preserved end to end.
+///
+/// `positions` are absolute row indices into a chunk whose selection was
+/// already taken, so rows gather by direct indexing. Transposing the whole
+/// buffered chunk to a columnar batch per emitted batch would make one
+/// flatten quadratic in the buffered row count, which is exactly the shape a
+/// wide frontier produces.
 fn build_flatten_batch_chunk(chunk: &DataChunk, positions: &[usize]) -> DataChunk {
     let layout = chunk.get_layout();
     let schema = chunk.schema.clone();
-    let rows = chunk.to_batch().gather(positions).to_rows();
+    let rows = positions
+        .iter()
+        .map(|&position| chunk.rows[position].clone())
+        .collect();
     let typed_columns = chunk.typed_columns.as_ref().map(|cols| {
         cols.iter()
             .map(|col| gather_typed_column(col, positions))

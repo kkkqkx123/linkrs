@@ -150,9 +150,14 @@ pub(super) fn handle_bi_expand(
             let reader = storage_lock.read();
             let dir = EdgeDirection::Both;
             let col_names = chunk.col_names();
+            let filtered_types: Vec<String> = edge_types
+                .iter()
+                .filter(|t| t.as_str() != "both")
+                .cloned()
+                .collect();
 
-            let mut out_rows = Vec::new();
-            for (_, row) in expand_buffer::visible_rows(&chunk) {
+            let mut seed_rows: Vec<(usize, linkrs_core::types::VertexId)> = Vec::new();
+            for (index, row) in expand_buffer::visible_rows(&chunk) {
                 if let Some(rt) = op.runtime.as_ref() {
                     rt.ensure_not_cancelled()?;
                 }
@@ -170,18 +175,25 @@ pub(super) fn handle_bi_expand(
                         ));
                     }
                 };
+                seed_rows.push((index, vid));
+            }
+            let seed_vids: Vec<linkrs_core::types::VertexId> =
+                seed_rows.iter().map(|(_, vid)| *vid).collect();
+            let edge_batches = reader.get_node_edges_projected_batch(
+                space_name,
+                &seed_vids,
+                dir,
+                &filtered_types,
+                None,
+            )?;
+            let mut out_rows = Vec::new();
+            for ((vid, row), edges) in seed_rows
+                .iter()
+                .map(|(index, vid)| (*vid, &chunk.rows[*index]))
+                .zip(edge_batches.iter())
+            {
                 {
-                    let edges = reader.get_node_edges(
-                        space_name,
-                        &vid,
-                        dir,
-                        &edge_types
-                            .iter()
-                            .filter(|t| t.as_str() != "both")
-                            .cloned()
-                            .collect::<Vec<_>>(),
-                    )?;
-                    for e in &edges {
+                    for e in edges {
                         let neighbor_id = if e.src() == &vid { *e.dst() } else { *e.src() };
                         let Some(neighbor_tag) =
                             crate::executor::traversal::graph_reader::resolve_neighbor_tag(

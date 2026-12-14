@@ -155,6 +155,24 @@ impl<'a> TraversalGraphReader<'a> {
             .unwrap_or_default()
     }
 
+    /// Layer-batched edge read for BFS frontier batches.
+    ///
+    /// One storage call serves the whole layer instead of one call per
+    /// seed; order and content match repeated `get_edges` calls. A storage
+    /// error falls back to per-seed reads at the call site, never to
+    /// dropped frontier items.
+    pub fn get_edges_batch(
+        &self,
+        space_name: &str,
+        vertex_ids: &[VertexId],
+        direction: EdgeDirection,
+        edge_types: &[String],
+    ) -> Option<Vec<Vec<Edge>>> {
+        self.storage
+            .get_node_edges_projected_batch(space_name, vertex_ids, direction, edge_types, None)
+            .ok()
+    }
+
     pub fn filter_edges<'b>(&self, edges: &'b [Edge], edge_types: &[String]) -> Vec<&'b Edge> {
         if edge_types.is_empty() {
             edges.iter().collect()

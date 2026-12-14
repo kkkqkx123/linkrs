@@ -164,3 +164,65 @@ fn click_single_block_count_uses_counts_only_collection() {
         "first-run collection must stay under one second, got {first_us}us"
     );
 }
+
+/// Wide projection shapes must keep their correctness while planning from
+/// the referenced columns only.
+///
+/// A count fast path never exercises projection pruning: the select list is
+/// what decides which metadata columns are materialized. This case reads two
+/// of the wide tag's columns, so it proves the pruned metadata still
+/// resolves every referenced property and that the cached plan returns the
+/// same rows on the second run.
+#[test]
+fn click_wide_projection_keeps_rows_and_reuses_the_plan() {
+    let nrows = rows();
+    let ncols = cols();
+    let storage = setup_storage(nrows, ncols);
+    let mut pipeline = QueryPipelineManager::with_optimizer(
+        storage.clone(),
+        Arc::new(StatsManager::new()),
+        Arc::new(OptimizerEngine::default()),
+    );
+
+    // Column zero mirrors the vertex id, so `c000 < 10` selects ids 0..9 and
+    // the projection reads two further columns of the same rows.
+    let query = "MATCH (n:Click) WHERE n.c000 < 10 RETURN n.c001, n.c002";
+    let (first, _, first_profile) = pipeline
+        .execute_query_with_profile(query, 1, Some(space_info(&storage)))
+        .expect("first wide projection should succeed");
+    let rows_first = match first {
+        ExecutionResult::DataSet { data, .. } => data.rows,
+        other => panic!("unexpected result: {other:?}"),
+    };
+    assert_eq!(rows_first.len(), 10, "ten rows satisfy c000 < 10");
+    for (offset, row) in rows_first.iter().enumerate() {
+        let id = offset as i64;
+        assert_eq!(
+            row,
+            &vec![Value::BigInt(id * 1_000 + 1), Value::BigInt(id * 1_000 + 2)],
+            "projected columns must match the inserted values"
+        );
+    }
+
+    let (second, _, second_profile) = pipeline
+        .execute_query_with_profile(query, 2, Some(space_info(&storage)))
+        .expect("second wide projection should succeed");
+    let rows_second = match second {
+        ExecutionResult::DataSet { data, .. } => data.rows,
+        other => panic!("unexpected result: {other:?}"),
+    };
+    assert_eq!(rows_second, rows_first, "cached plan must emit the same rows");
+
+    eprintln!(
+        "CLICK-PROJECTION rows={nrows} cols={ncols} first_statistics_us={} \
+         second_statistics_us={} plan_cache_hit={}",
+        first_profile.stages.statistics_us,
+        second_profile.stages.statistics_us,
+        second_profile.stages.plan_cache_hit
+            || second_profile.stages.compiled_plan_memo_hit
+    );
+    assert_eq!(
+        second_profile.stages.statistics_us, 0,
+        "second run must skip statistics collection"
+    );
+}
