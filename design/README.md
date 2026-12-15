@@ -22,7 +22,8 @@
 
 - `theme`：声明在 `@theme` 里，既生成 Tailwind 工具类（`rounded-md`、`text-sm`、`shadow-lg`、`bg-primary`）又被组件类引用。颜色、字号阶梯、圆角、阴影都在这里，改动它等于同时改工具类和组件样式。
 - `root`：声明在 `:root` 里，只被手写 CSS 与桌面端 `metric()` 读取。间距阶梯（`--size-*`）、控件高度、焦点环、表格单元格内边距在这里。
-- `dense`：`:root[data-density='dense']` 的紧凑模式覆盖值。
+- `dense`：`[data-density='dense']` 的紧凑模式覆盖值（可声明在根元素上整站生效，
+  也可声明在单个表格容器上做局部紧凑）。
 - `dark`：`.dark` 的暗色覆盖值。
 
 因此新增或迁移 token 时，先确定它“是否需要生成工具类”：需要就放 `@theme`（`theme` 块），不需要才放 `:root`（`root` 块）。把需要生成工具类的 token 放进 `:root` 会导致工具类走 Tailwind 默认值，两边静默不一致。

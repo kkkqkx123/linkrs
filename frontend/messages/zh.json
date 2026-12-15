@@ -35,6 +35,7 @@
 	"common.cancel": "取消",
 	"common.clear": "清空",
 	"common.close": "关闭",
+	"common.more": "更多",
 	"common.confirm": "确认",
 	"common.confirmDelete": "确定要删除 \"{name}\" 吗？此操作不可撤销。",
 	"common.confirmDeleteItem": "确定要删除 \"{name}\" 吗？",

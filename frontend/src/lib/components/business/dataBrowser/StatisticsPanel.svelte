@@ -5,12 +5,14 @@
 	let { statistics }: { statistics: Statistics | null } = $props();
 </script>
 
-<div class="w-64 border-l border-line p-5 bg-secondary overflow-y-auto">
+<div
+	class="w-full xl:w-64 border-t xl:border-t-0 xl:border-l border-line p-4 xl:p-5 bg-secondary overflow-y-auto"
+>
 	<h2 class="ui-section-title">
 		{t('dataBrowser.statistics')}
 	</h2>
 	{#if statistics}
-		<div class="space-y-2 text-sm">
+		<div class="grid grid-cols-2 gap-1 text-sm xl:grid-cols-1 xl:gap-2">
 			<div class="flex justify-between">
 				<span class="text-muted">{t('dataBrowser.vertices')}:</span><span
 					class="font-medium text-ink">{statistics.totalVertices ?? '-'}</span
@@ -34,7 +36,6 @@
 		</div>
 	{:else}
 		<p class="text-muted text-xs">
-			{t('common.refresh')}
 			{t('common.loading')}
 		</p>
 	{/if}

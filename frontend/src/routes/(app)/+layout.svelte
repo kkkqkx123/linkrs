@@ -19,7 +19,9 @@
 	// Canvas-like pages (graph, data browser) use the full working area;
 	// form/config pages stay centered with a readable max width.
 	const WIDE_ROUTES = ['/data-browser'];
-	const wide = $derived(WIDE_ROUTES.some((r) => page.url.pathname.startsWith(r)));
+	const wide = $derived(
+		WIDE_ROUTES.some((r) => page.url.pathname.startsWith(r)),
+	);
 
 	$effect(() => {
 		applyRouteDensity(page.url.pathname);
@@ -27,8 +29,7 @@
 
 	onMount(() => {
 		window.addEventListener('keydown', handleGlobalKeydown);
-		return () =>
-			window.removeEventListener('keydown', handleGlobalKeydown);
+		return () => window.removeEventListener('keydown', handleGlobalKeydown);
 	});
 
 	onMount(async () => {
@@ -58,13 +59,13 @@
 	<LoadingScreen />
 {:else if authState.current}
 	<div
-		class="flex h-screen overflow-hidden bg-page transition-colors duration-300"
+		class="flex h-dvh overflow-hidden bg-page transition-colors duration-300"
 	>
 		<Sidebar />
 		<div class="flex flex-col flex-1 min-w-0">
 			<Header />
 			<main
-				class="flex-1 overflow-auto py-8 px-7 bg-page transition-colors duration-300"
+				class="flex-1 overflow-auto py-4 px-4 md:py-8 md:px-7 bg-page transition-colors duration-300"
 			>
 				<div class={wide ? 'w-full' : 'max-w-[1500px] mx-auto w-full'}>
 					{@render children()}

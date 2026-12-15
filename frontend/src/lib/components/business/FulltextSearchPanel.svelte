@@ -128,7 +128,7 @@
 
 	{#if searched && !loading && !error}
 		{#if rows.length > 0}
-			<div class="overflow-x-auto">
+			<div class="ui-table-frame">
 				<table class="ui-table w-full">
 					<thead>
 						<tr>
@@ -213,7 +213,7 @@
 				{t('schema.rebuild')}
 			</button>
 			<button
-				class="ui-btn ui-btn-muted ui-btn-xs"
+				class="ui-btn ui-btn-soft ui-btn-xs"
 				onclick={() =>
 					runManage(() =>
 						fulltextService.clear({

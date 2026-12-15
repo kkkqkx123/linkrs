@@ -35,6 +35,7 @@
 	"common.cancel": "Cancel",
 	"common.clear": "Clear",
 	"common.close": "Close",
+	"common.more": "More",
 	"common.confirm": "Confirm",
 	"common.confirmDelete": "Delete \"{name}\"? This cannot be undone.",
 	"common.confirmDeleteItem": "Delete \"{name}\"?",

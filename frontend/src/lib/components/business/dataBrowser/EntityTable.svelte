@@ -84,7 +84,9 @@
 
 	// Without a selected type the table has nothing to list, so the two empty
 	// reasons stay distinct.
-	const emptyMessage = $derived(selectedFilter ? emptyFiltered : emptyNoSelection);
+	const emptyMessage = $derived(
+		selectedFilter ? emptyFiltered : emptyNoSelection,
+	);
 	const emptyHintText = $derived(selectedFilter ? emptyHint : undefined);
 
 	function extraValue(row: T, key: string): string | number {
@@ -110,12 +112,12 @@
 	columns={tableColumns}
 	{rows}
 	rowKey={(row) => row.id}
-	loading={loading}
-	total={total}
+	{loading}
+	{total}
 	{page}
 	{pageSize}
 	{icon}
-	emptyMessage={emptyMessage}
+	{emptyMessage}
 	emptyHint={emptyHintText}
 	{onPageChange}
 	{onPageSizeChange}
@@ -131,31 +133,29 @@
 		{:else if column.key === 'id'}
 			{row.id}
 		{:else if column.key === 'actions'}
-			<button class="ui-link text-xs" onclick={() => onViewDetail(row)}
-				>{t('dataBrowser.viewDetail')}</button
-			>
-			<button
-				class="ml-2 text-success hover:text-success text-xs cursor-pointer"
-				onclick={() => onViewInGraph(row)}
-				>{t('graphPreview.openInGraph')}</button
-			>
-			<button
-				class="ml-2 text-muted hover:text-ink text-xs cursor-pointer"
-				onclick={() => onCopyId(row)}>{t('dataBrowser.copyId')}</button
-			>
-			<button
-				class="ml-2 text-warning hover:text-warning text-xs cursor-pointer"
-				onclick={() => onEdit(row)}
-				>{t('dataBrowser.editUpdate')}</button
-			>
-			<button
-				class="ml-2 ui-link-danger text-xs"
-				onclick={() => onDelete(row)}
-				>{t('dataBrowser.editDelete')}</button
-			>
+			<div class="flex flex-wrap items-center gap-x-3 gap-y-1">
+				<button class="ui-link text-xs" onclick={() => onViewDetail(row)}
+					>{t('dataBrowser.viewDetail')}</button
+				>
+				<button class="ui-link text-xs" onclick={() => onViewInGraph(row)}
+					>{t('graphPreview.openInGraph')}</button
+				>
+				<button
+					class="text-xs text-muted hover:text-ink cursor-pointer"
+					onclick={() => onCopyId(row)}>{t('dataBrowser.copyId')}</button
+				>
+				<button class="ui-link text-xs" onclick={() => onEdit(row)}
+					>{t('dataBrowser.editUpdate')}</button
+				>
+				<button class="ui-link-danger text-xs" onclick={() => onDelete(row)}
+					>{t('dataBrowser.editDelete')}</button
+				>
+			</div>
 		{:else if column.key.startsWith('property:')}
 			<span class="block max-w-40 truncate"
-				>{formatCellValue(row.properties[column.key.slice('property:'.length)])}</span
+				>{formatCellValue(
+					row.properties[column.key.slice('property:'.length)],
+				)}</span
 			>
 		{:else}
 			{extraValue(row, column.key)}

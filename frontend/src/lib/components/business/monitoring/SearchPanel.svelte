@@ -117,8 +117,8 @@
 		<p class="text-xs font-medium text-muted mt-3 mb-1">
 			{t('monitoring.byIndex')}
 		</p>
-		<div class="overflow-x-auto">
-			<table class="ui-table ui-table-dense min-w-full font-mono">
+		<div class="ui-table-frame">
+			<table class="ui-table min-w-full font-mono">
 				<tbody>
 					{#each byIndex.slice(0, 8) as entry (entry.index)}
 						<tr>

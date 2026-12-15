@@ -336,7 +336,7 @@
 					{adding ? t('common.loading') : t('batch.addItems')}
 				</button>
 				<button
-					class="ui-btn ui-btn-success ui-btn-sm"
+					class="ui-btn ui-btn-primary ui-btn-sm"
 					onclick={executeJob}
 					disabled={executing || !trimmedId || !executeAllowed}
 				>
@@ -377,7 +377,9 @@
 					<h3 class="text-xs text-muted mt-3 mb-1">
 						{t('batch.progress')}
 					</h3>
-					<div class="grid grid-cols-2 md:grid-cols-5 gap-2 text-sm font-mono">
+					<div
+						class="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-5 gap-2 text-sm font-mono"
+					>
 						<div>total: {progress.total ?? 0}</div>
 						<div>processed: {progress.processed ?? 0}</div>
 						<div>succeeded: {progress.succeeded ?? 0}</div>

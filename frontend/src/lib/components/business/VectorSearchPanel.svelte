@@ -192,7 +192,7 @@
 
 	{#if searched && !loading && !error}
 		{#if rows.length > 0}
-			<div class="overflow-x-auto">
+			<div class="ui-table-frame">
 				<table class="ui-table w-full">
 					<thead>
 						<tr>
@@ -245,7 +245,7 @@
 				{manageLoading ? t('common.loading') : t('vector.list')}
 			</button>
 		</div>
-		<div class="grid md:grid-cols-4 gap-2 text-sm mb-3">
+		<div class="grid grid-cols-2 lg:grid-cols-4 gap-2 text-sm mb-3">
 			<div class="ui-field">
 				<span class="text-xs text-muted">{t('vector.spaceId')}</span>
 				<SpaceIdSelect bind:spaceId {currentSpace} />
@@ -329,7 +329,7 @@
 				{t('schema.rebuild')}
 			</button>
 			<button
-				class="ui-btn ui-btn-muted ui-btn-xs"
+				class="ui-btn ui-btn-soft ui-btn-xs"
 				onclick={() =>
 					runManage(() =>
 						vectorService.clear({

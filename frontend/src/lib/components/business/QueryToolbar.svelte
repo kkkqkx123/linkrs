@@ -85,7 +85,7 @@
 		</button>
 	{/if}
 	<button
-		class="ui-btn ui-btn-info ui-btn-sm"
+		class="ui-btn ui-btn-info"
 		onclick={onStreamExecute}
 		disabled={isBusy || !streamEligibility.eligible}
 		title={streamEligibility.mode === 'single' && parametersCount > 0
@@ -95,7 +95,7 @@
 		{t('console.execStream')}
 	</button>
 	<button
-		class="ui-btn ui-btn-ghost ui-btn-sm"
+		class="ui-btn ui-btn-ghost"
 		onclick={onCursorExecute}
 		disabled={isBusy || streamEligibility.mode !== 'single'}
 		title={t('console.cursorExecuteHint')}
@@ -134,7 +134,7 @@
 		{t('console.format')}
 	</button>
 	<select
-		class="ui-input ui-input-sm cursor-pointer"
+		class="ui-input ui-input-sm w-40 cursor-pointer"
 		value={executionPreference}
 		onchange={(e) =>
 			onPreferenceChange(e.currentTarget.value as ExecutionPreference)}

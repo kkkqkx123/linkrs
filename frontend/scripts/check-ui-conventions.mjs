@@ -132,7 +132,63 @@ for (const file of files) {
 				`${where}: hand-rolled status dot — use .ui-dot with a tone`,
 			);
 		}
+
+		// A button's size comes from the shared control tiers; a text utility
+		// on top of it silently forks a fourth size.
+		if (
+			/\bui-btn\b/.test(classes) &&
+			/\btext-(xs|sm|base|headline)\b/.test(classes)
+		) {
+			problems.push(
+				`${where}: text-* utility on a ui-btn — pick ui-btn-sm / ui-btn-xs`,
+			);
+		}
+
+		// Overlay stacking is owned by the z ladder; arbitrary values drift
+		// above (or below) dialogs and toasts without anyone noticing.
+		for (const match of classes.matchAll(/\bz-\[[^\]]+\]/g)) {
+			problems.push(
+				`${where}: "${match[0]}" is outside the z ladder (z-10/20/40/50)`,
+			);
+		}
+
+		// A fixed rem width does not shrink on a narrow window. Panels pick a
+		// size tier or clamp against the viewport instead.
+		for (const match of classes.matchAll(/\bw-\[\d+(?:\.\d+)?rem\]/g)) {
+			problems.push(
+				`${where}: "${match[0]}" is a fixed width — use a size tier or clamp to the viewport`,
+			);
+		}
 	});
+}
+
+/* ------------------------------------------------------------------ pages -- */
+
+// Every app page renders inside one of the two page frames; without it the
+// title row, vertical rhythm and scroll container differ from screen to screen.
+const PAGE_FRAMES = /\bui-page(-doc)?\b/;
+
+for (const file of files) {
+	const rel = relative(srcDir, file).replace(/\\/g, '/');
+	if (!rel.startsWith('routes/(app)/') || !rel.endsWith('+page.svelte'))
+		continue;
+	if (!PAGE_FRAMES.test(readFileSync(file, 'utf8')))
+		problems.push(
+			`${rel}: no page frame — wrap the content in ui-page or ui-page-doc`,
+		);
+}
+
+/* ----------------------------------------------------------------- tables -- */
+
+// A table outside a scrolling frame cannot scroll on a narrow window, so its
+// columns get squeezed until the cells wrap mid-word.
+for (const file of files) {
+	const text = readFileSync(file, 'utf8');
+	if (text.includes('<table') && !text.includes('ui-table-frame')) {
+		problems.push(
+			`${relative(srcDir, file).replace(/\\/g, '/')}: <table> is outside a scrolling frame — wrap it in .ui-table-frame`,
+		);
+	}
 }
 
 /* -------------------------------------------------------------- app.css ---- */

@@ -65,3 +65,25 @@ export function openCommandPalette(): void {
 export function closeCommandPalette(): void {
 	commandPaletteOpen.set(false);
 }
+
+/* Breakpoint that separates the desktop shell from the narrow-window shell.
+   It matches Tailwind's `lg`, so the CSS and the store never disagree. */
+const WIDE_LAYOUT = '(min-width: 1024px)';
+
+function isWideLayout(): boolean {
+	return (
+		typeof window !== 'undefined' && window.matchMedia(WIDE_LAYOUT).matches
+	);
+}
+
+/**
+ * Sidebar rail state. Below `lg` the rail drops to icons only so the content
+ * area keeps a usable width; above it the rail follows the draggable width.
+ */
+export const sidebarCollapsed = writable(!isWideLayout());
+
+if (typeof window !== 'undefined') {
+	window.matchMedia(WIDE_LAYOUT).addEventListener('change', (event) => {
+		sidebarCollapsed.set(!event.matches);
+	});
+}

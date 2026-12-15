@@ -2,10 +2,7 @@
 	import { t } from '$i18n';
 	import EmptyState from '$components/common/EmptyState.svelte';
 	import { Copy } from '@lucide/svelte';
-	import {
-		classifyPayload,
-		recordColumns,
-	} from '$utils/structuredPayload';
+	import { classifyPayload, recordColumns } from '$utils/structuredPayload';
 	import { copyToClipboard } from '$utils/function';
 
 	let { payload }: { payload: unknown } = $props();
@@ -42,7 +39,7 @@
 </script>
 
 {#if classified.shape === 'records'}
-	<div class="overflow-x-auto">
+	<div class="ui-table-frame">
 		<table class="ui-table w-full">
 			<thead>
 				<tr class="bg-secondary">

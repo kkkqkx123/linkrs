@@ -697,9 +697,11 @@
 			</div>
 		{/if}
 
-		<div class="flex-1 ui-card ui-card-flush overflow-hidden flex">
+		<div
+			class="flex-1 ui-card ui-card-flush overflow-hidden flex flex-col xl:flex-row"
+		>
 			<div class="flex-1 flex flex-col overflow-hidden">
-				<div class="flex border-b border-line">
+				<div class="flex border-b border-line overflow-x-auto">
 					<button
 						class="ui-tab {activeTab === 'vertices' ? 'ui-tab-active' : ''}"
 						onclick={() => handleTabChange('vertices')}
@@ -863,7 +865,7 @@
 	open={editOpen && conflictState === 'detected'}
 	title={t('dataBrowser.edit.changed')}
 	onClose={() => (conflictState = 'none')}
-	class="w-[28rem]"
+	size="lg"
 >
 	<p class="text-sm text-muted mb-3">
 		{t('dataBrowser.edit.conflict')}
@@ -901,7 +903,7 @@
 		? t('dataBrowser.create.titleVertex')
 		: t('dataBrowser.create.titleEdge')}
 	onClose={closeCreate}
-	class="w-[28rem]"
+	size="lg"
 >
 	<div class="space-y-3 text-sm">
 		{#if createKind === 'vertex'}
@@ -1001,7 +1003,7 @@
 	<Modal
 		title={t('common.delete')}
 		onClose={() => (deleteConfirm = null)}
-		class="w-[26rem]"
+		size="md"
 	>
 		<p class="text-sm text-muted">
 			{t('dataBrowser.delete.confirm', {

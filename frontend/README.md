@@ -24,20 +24,19 @@ npm install
 npm run dev          # dev server against a backend on :9758
 npm run dev:mock     # dev server against the in-repo mock layer
 npm run build        # static bundle in build/
-npm run check        # i18n catalogue check + svelte-check
+npm run check        # i18n + design tokens + UI conventions + svelte-check + mock
 npm run test         # node:test unit tests
-npm run test:e2e     # Playwright E2E against the mock layer (chromium)
 npm run lint         # eslint
 npm run gen:api      # regenerate the OpenAPI contract types
 ```
 
 `build/` is a static site; serve it with SPA fallback to `index.html`.
 
-The E2E suite (`e2e/`, wired by `playwright.config.ts`) boots `npm run
-dev:mock` on :3011 itself and drives the real UI: login, query execution and
-result views, schema tabs, the data browser and monitoring (including the
-live-stream badge and its polling fallback). The first run needs
-`npx playwright install chromium`.
+`npm run check` runs the gates in order: `check:i18n` (both catalogues carry the
+same keys), `check:tokens` (`design/tokens.json` matches `src/app.css`),
+`check:ui` (component classes are all declared and used, corner radii and type
+sizes stay on their ladders, app pages use a shared page frame), then
+`svelte-check` and the mock-coverage assertions.
 
 ## Configuration
 
@@ -89,7 +88,7 @@ consciously:
   `HttpOnly` + `SameSite=Strict` attributes would remove that exposure at the
   cost of adding a server-rendered origin; revisit when the studio is ever
   served beyond localhost.
-- `dompurify` is pinned in `package.json > pnpm.overrides` as a transitive
+- `dompurify` is pinned in `package.json > overrides` as a transitive
   dependency security pin only; the app itself does not import it. XSS defense
   relies on Svelte's automatic escaping of interpolated text; the codebase
   renders no `{@html}` at all — keep it that way when editing components.

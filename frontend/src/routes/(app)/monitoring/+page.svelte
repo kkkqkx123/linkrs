@@ -307,7 +307,7 @@
 	<!-- Queries -->
 	<QueryStatsPanel {queries} {database} {patterns} {executors} />
 
-	<h2 class="text-xs font-medium text-muted mb-1">
+	<h2 class="ui-section-title">
 		{t('monitoring.slowQueries')}
 	</h2>
 	<SlowQueryTable

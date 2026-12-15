@@ -127,8 +127,9 @@
 	--table-cell-pad-x: var(--size-8);
 }
 
-/* Dense UI density: compact table rows for ops-heavy pages */
-:root[data-density='dense'] {
+/* Dense UI density: compact table rows for ops-heavy pages. Declared on any
+   element so a single table can opt in as well as the whole app. */
+[data-density='dense'] {
 	--table-cell-pad-y: var(--size-2);
 	--table-cell-pad-x: var(--size-4);
 }
@@ -398,6 +399,7 @@
 		color: var(--color-text);
 		cursor: pointer;
 		user-select: none;
+		white-space: nowrap;
 		transition:
 			background-color 0.15s ease,
 			color 0.15s ease,
@@ -426,17 +428,9 @@
 		font-size: var(--text-xs);
 		line-height: var(--text-xs--line-height);
 	}
-	/* Semantic tones. Success/primary are solid and dim via brightness on
-	   hover; warn/danger follow the reference theme's soft style: light
-	   tinted background, matching deep text. */
-	.ui-btn-success {
-		background: var(--color-success);
-		border-color: var(--color-success);
-		color: #fff;
-	}
-	.ui-btn-success:hover:not(:disabled) {
-		filter: brightness(0.94);
-	}
+	/* Semantic tones. Primary is the solid brand action; info is the solid
+	   informational action. Warn/danger follow the reference theme's soft style:
+	   light tinted background, matching deep text. */
 	.ui-btn-warn {
 		background: var(--color-warning-light);
 		border-color: color-mix(in srgb, var(--color-warning) 45%, transparent);
@@ -447,13 +441,6 @@
 	}
 	.dark .ui-btn-warn {
 		border-color: color-mix(in srgb, var(--color-warning) 45%, transparent);
-	}
-	.ui-btn-muted {
-		background: var(--color-text-secondary);
-		color: #fff;
-	}
-	.ui-btn-muted:hover:not(:disabled) {
-		background: var(--color-text);
 	}
 	.ui-btn-info {
 		background: var(--color-info);
@@ -625,23 +612,28 @@
 		font-size: var(--text-xs);
 		line-height: var(--text-xs--line-height);
 	}
-	/* Outer frame of a scrolling table: same surface radius as a card */
+	/* Outer frame of a scrolling table: same surface radius as a card. The
+	   surface lives on the frame so a sticky first column can inherit the row
+	   background (including hover and highlighted rows) without a colour seam. */
 	.ui-table-frame {
 		overflow: auto;
 		border: 1px solid var(--color-border-light);
 		border-radius: var(--radius-md);
+		background: var(--color-bg-white);
 	}
 
-	/* Dense variant: compact monitoring/detail tables with small type */
-	.ui-table-dense th {
-		padding: var(--size-2) var(--size-5);
-		font-size: var(--text-xs);
-		line-height: var(--text-xs--line-height);
-	}
-	.ui-table-dense td {
-		padding: var(--size-2) var(--size-5);
-		font-size: var(--text-xs);
-		line-height: var(--text-xs--line-height);
+	/* Below the desktop breakpoint tables scroll horizontally; pinning the
+	   first column keeps the row identity visible while scrolling. */
+	@media (max-width: 1279px) {
+		.ui-table-frame .ui-table th:first-child,
+		.ui-table-frame .ui-table td:first-child {
+			position: sticky;
+			left: 0;
+			z-index: 1;
+		}
+		.ui-table-frame .ui-table td:first-child {
+			background: inherit;
+		}
 	}
 
 	/* Key-value diagnostic list: labelled rows with hairline dividers, as the
@@ -758,7 +750,7 @@
 	}
 	.ui-seg-active {
 		background: var(--color-bg-white);
-		color: var(--color-info);
+		color: var(--color-primary);
 	}
 
 	/* Icon button: chromeless dismiss/close action. Sized on the compact
@@ -906,7 +898,7 @@
 		display: inline-block;
 		width: 1.5rem;
 		height: 1.5rem;
-		border: 2px solid var(--color-info);
+		border: 2px solid var(--color-primary);
 		border-top-color: transparent;
 		border-radius: 9999px;
 		animation: ui-spin 1s linear infinite;
@@ -1023,6 +1015,16 @@
 	.ui-toolbar .ui-btn {
 		margin: 0;
 	}
+	/* Inside a wrapping toolbar a control sizes to its content instead of
+	   filling the row: the 100% width of ui-input would otherwise turn every
+	   select into a full-width line of its own. */
+	.ui-toolbar > .ui-input,
+	.ui-toolbar > label > .ui-input,
+	.ui-toolbar > .ui-field > .ui-input {
+		width: auto;
+		min-width: 8rem;
+		max-width: 20rem;
+	}
 
 	/* KPI cards: 4-column stat grid with caption label and headline number */
 	.ui-kpis {
@@ -1102,15 +1104,26 @@
 		text-overflow: ellipsis;
 	}
 
-	/* Drawer: floating side panel for history and favorites */
+	/* Drawer: floating side panel for history and favorites. The shell owns the
+	   column layout; the body scrolls so the header and footer stay pinned. */
 	.ui-drawer {
 		position: relative;
+		display: flex;
+		flex-direction: column;
 		width: 24rem;
 		max-width: 90vw;
 		height: 100%;
-		overflow-y: auto;
+		overflow: hidden;
 		background: var(--color-bg-white);
 		box-shadow: var(--shadow-lg);
+	}
+	/* Narrow windows: the drawer takes the full width instead of leaving a
+	   sliver of dimmed page behind. */
+	@media (max-width: 767px) {
+		.ui-drawer {
+			width: 100%;
+			max-width: 100%;
+		}
 	}
 } /* @layer components */
 

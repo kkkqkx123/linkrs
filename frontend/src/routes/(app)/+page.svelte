@@ -38,7 +38,7 @@
 	onDestroy(() => monitoringStore.stop());
 </script>
 
-<div class="max-w-5xl mx-auto space-y-6 animate-fade-in">
+<div class="ui-page-doc animate-fade-in">
 	<!-- Live overview -->
 	<PageHeader title={t('app.title')}>
 		<button

@@ -136,7 +136,7 @@
 			</h3>
 			{#if !managedExternally}
 				<button
-					class="ui-btn ui-btn-ghost text-xs"
+					class="ui-btn ui-btn-ghost ui-btn-xs"
 					onclick={loadActiveTransactions}
 					disabled={txLoading}
 				>
@@ -155,7 +155,7 @@
 					<li class="flex items-center justify-between gap-2">
 						<span>#{tx.transaction_id} {tx.state} {tx.owner}</span>
 						<button
-							class="ui-btn ui-btn-danger text-xs"
+							class="ui-btn ui-btn-danger ui-btn-xs"
 							onclick={() => killTransaction(tx.transaction_id)}
 						>
 							{t('monitoring.kill')}

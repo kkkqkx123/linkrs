@@ -27,7 +27,7 @@
 	} = $props();
 </script>
 
-<Modal {open} {title} {onClose} class="w-[26rem]">
+<Modal {open} {title} {onClose} size="sm">
 	<p class="text-sm text-muted whitespace-pre-wrap">{message}</p>
 	{#snippet footer()}
 		<button class="ui-btn ui-btn-ghost" onclick={onClose}>

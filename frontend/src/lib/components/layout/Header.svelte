@@ -9,7 +9,7 @@
 	import HealthMonitor from '$components/business/monitoring/HealthMonitor.svelte';
 	import { toggleDensity, density, openCommandPalette } from '$stores/ui';
 	import { fromStore } from 'svelte/store';
-	import { Rows3, Search, User } from '@lucide/svelte';
+	import { Rows3, Search, User, MoreHorizontal } from '@lucide/svelte';
 
 	const densityState = fromStore(density);
 	function densityLabel(d: 'comfortable' | 'dense'): string {
@@ -17,6 +17,17 @@
 	}
 
 	const store = fromStore(connectionStore);
+
+	// Below the desktop breakpoint the secondary appearance controls move into
+	// a menu so the single header row keeps fitting the viewport.
+	let appearanceMenuOpen = $state(false);
+	let appearanceEl: HTMLDivElement | null = null;
+
+	function closeAppearanceMenu(event: PointerEvent) {
+		if (!appearanceEl?.contains(event.target as Node)) {
+			appearanceMenuOpen = false;
+		}
+	}
 
 	function roleLabel(role: UiRole | null): string {
 		if (role === 'admin') return t('auth.role.admin');
@@ -26,18 +37,30 @@
 	}
 </script>
 
+<svelte:window
+	onpointerdown={(event) => {
+		if (appearanceMenuOpen) closeAppearanceMenu(event);
+	}}
+	onkeydown={(event) => {
+		if (appearanceMenuOpen && event.key === 'Escape')
+			appearanceMenuOpen = false;
+	}}
+/>
+
 <header
-	class="bg-surface border-b border-line flex items-center justify-between px-7 flex-shrink-0 transition-colors duration-300"
+	class="bg-surface border-b border-line flex items-center justify-between gap-3 px-4 md:px-7 flex-shrink-0 transition-colors duration-300"
 	style="height: var(--comp-height-top)"
 >
-	<div class="flex items-center gap-3">
-		<span class="text-base font-semibold text-ink">{t('app.title')}</span>
+	<div class="flex items-center gap-3 min-w-0">
+		<span class="text-base font-semibold text-ink whitespace-nowrap"
+			>{t('app.title')}</span
+		>
 		{#if store.current.isVerified}
 			<div class="h-4 w-px bg-line"></div>
 			<SpaceSelector />
 		{/if}
 	</div>
-	<div class="flex items-center gap-3">
+	<div class="flex items-center gap-3 flex-shrink-0">
 		<button
 			type="button"
 			class="ui-btn ui-btn-ghost ui-btn-sm"
@@ -48,30 +71,61 @@
 			<Search size={16} />
 			<kbd class="ui-kbd hidden md:inline-flex">Ctrl K</kbd>
 		</button>
-		<LanguageSwitcher />
-		<ThemeToggle />
 		<HealthMonitor />
-		<button
-			type="button"
-			class="ui-icon-btn"
-			title={densityLabel(densityState.current)}
-			aria-label={densityLabel(densityState.current)}
-			onclick={toggleDensity}
-		>
-			<Rows3 size={16} />
-		</button>
+		<div class="hidden lg:flex items-center gap-3">
+			<LanguageSwitcher />
+			<ThemeToggle />
+			<button
+				type="button"
+				class="ui-icon-btn"
+				title={densityLabel(densityState.current)}
+				aria-label={densityLabel(densityState.current)}
+				onclick={toggleDensity}
+			>
+				<Rows3 size={16} />
+			</button>
+		</div>
+		<div class="relative lg:hidden" bind:this={appearanceEl}>
+			<button
+				type="button"
+				class="ui-icon-btn"
+				aria-label={t('common.more')}
+				aria-expanded={appearanceMenuOpen}
+				onclick={() => (appearanceMenuOpen = !appearanceMenuOpen)}
+			>
+				<MoreHorizontal size={16} />
+			</button>
+			{#if appearanceMenuOpen}
+				<div
+					class="absolute right-0 top-full mt-2 z-20 w-56 ui-card shadow-lg p-3 flex flex-col items-start gap-3"
+				>
+					<LanguageSwitcher />
+					<ThemeToggle />
+					<button
+						type="button"
+						class="ui-btn ui-btn-soft ui-btn-sm w-full justify-start"
+						onclick={toggleDensity}
+					>
+						<Rows3 size={16} />
+						{densityLabel(densityState.current)}
+					</button>
+				</div>
+			{/if}
+		</div>
 		{#if store.current.isVerified}
 			{#if store.current.mustChangePassword}
 				<span class="ui-badge ui-badge-warn">
 					{t('login.mustChangePassword')}
 				</span>
 			{/if}
-			<span class="flex items-center gap-1.5 text-sm text-muted">
+			<span
+				class="hidden lg:flex items-center gap-1.5 text-sm text-muted whitespace-nowrap"
+			>
 				<User size={16} />
 				{store.current.connectionInfo.username}
 			</span>
 			{#if store.current.role}
-				<span class="ui-badge ui-badge-info">
+				<span class="ui-badge ui-badge-info hidden lg:inline-flex">
 					{roleLabel(store.current.role)}
 				</span>
 			{/if}

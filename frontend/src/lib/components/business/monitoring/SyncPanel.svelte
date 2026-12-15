@@ -75,7 +75,9 @@
 		const needle = degradedFilter.trim().toLowerCase();
 		if (!needle) return degradedRows;
 		return degradedRows.filter((row) =>
-			String(row.target ?? '').toLowerCase().includes(needle),
+			String(row.target ?? '')
+				.toLowerCase()
+				.includes(needle),
 		);
 	});
 
@@ -577,7 +579,7 @@
 		<div class="flex flex-wrap items-center justify-between gap-2 mb-3">
 			<h2 class="ui-section-title mb-0">{t('monitoring.retention')}</h2>
 			<button
-				class="ui-btn ui-btn-muted ui-btn-xs"
+				class="ui-btn ui-btn-soft ui-btn-xs"
 				onclick={runRetention}
 				disabled={syncLoading}
 			>

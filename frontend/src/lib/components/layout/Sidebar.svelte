@@ -3,6 +3,7 @@
 	import { page } from '$app/state';
 	import { t } from '$i18n';
 	import { canManageUsers } from '$stores/connection';
+	import { sidebarCollapsed } from '$stores/ui';
 	import { storage } from '$utils/storage';
 	import { fromStore } from 'svelte/store';
 	import {
@@ -15,15 +16,23 @@
 	const path = $derived(page.url.pathname);
 	const managesUsers = fromStore(canManageUsers);
 
-	// ---- 侧栏宽度:可拖拽调节,持久化到 localStorage ----
-	// 下限是物理诚实值:图标约 20px + gap 8px + 链接 px-3 24px + 导航 p-3 24px.
-	// 到达下限时图标完整显示、标签自然收为零,不留死区.
-	// 上限 300 容纳长标签不换行;默认 176 只是回退,首次加载以实测贴合宽度为准.
+	// ---- Sidebar width: drag to resize, persisted in localStorage ----
+	// The lower bound is the physically honest value: icon plus gap plus link
+	// padding. At that width the icon stays whole and the label collapses to
+	// zero instead of leaving dead space. The upper bound keeps long labels on
+	// one line; the default is only a fallback, the first load fits the measured
+	// content width.
 	const SIDEBAR_DEFAULT = 176;
 	const SIDEBAR_MIN = 76;
 	const SIDEBAR_MAX = 300;
+	// Icon-only rail used when the window is too narrow for labels. Narrower
+	// than the drag lower bound because the label column is gone entirely.
+	const SIDEBAR_RAIL = 64;
 	const SNAP_PX = 6;
 	const WIDTH_KEY = 'layout.sidebar-width';
+
+	const collapsedStore = fromStore(sidebarCollapsed);
+	const collapsed = $derived(collapsedStore.current);
 
 	function loadWidth(): number {
 		const saved = Number(storage.get<string>(WIDTH_KEY));
@@ -37,23 +46,48 @@
 	let resizing = $state(false);
 	let navEl: HTMLElement | null = null;
 
+	/** Rendered width: the icon rail while collapsed, the draggable width above. */
+	const railWidth = $derived(collapsed ? SIDEBAR_RAIL : width);
+
 	function persist() {
 		storage.set(WIDTH_KEY, String(Math.round(width)));
 	}
 
-	// 边缘贴合文字:最宽一行的完整内容宽度 + 导航内边距.
-	// 标签始终保留在 DOM 中只做省略裁剪,因此 scrollWidth 就是文字全宽.
+	/**
+	 * Width that fits the widest label exactly. The link itself is clipped by
+	 * `overflow: hidden`, so its scrollWidth never reports the untruncated text;
+	 * the label span is the element whose scrollWidth does. Take the widest
+	 * label across all rows, then add the fixed parts of a row — icon column,
+	 * gap, link padding and the transparent accent border.
+	 */
 	function measureFitWidth(): number {
-		if (!navEl) return SIDEBAR_DEFAULT;
-		let maxRow = 0;
-		navEl.querySelectorAll('a').forEach((row) => {
-			maxRow = Math.max(maxRow, (row as HTMLElement).scrollWidth);
+		const rows = navEl?.querySelectorAll('a') ?? [];
+		const firstRow = rows[0];
+		if (!firstRow) return SIDEBAR_DEFAULT;
+
+		let widestLabel = 0;
+		rows.forEach((row) => {
+			const text = row.querySelector<HTMLElement>('span.truncate');
+			if (text) widestLabel = Math.max(widestLabel, text.scrollWidth);
 		});
-		const cs = getComputedStyle(navEl);
-		const pad = parseFloat(cs.paddingLeft) + parseFloat(cs.paddingRight);
+		if (widestLabel === 0) return SIDEBAR_DEFAULT;
+
+		const style = getComputedStyle(firstRow);
+		const icon = firstRow.querySelector<HTMLElement>('span');
+		const iconWidth = icon?.getBoundingClientRect().width ?? 20;
+		const gap = parseFloat(style.gap || style.columnGap) || 8;
+		const padding =
+			parseFloat(style.paddingLeft) +
+			parseFloat(style.paddingRight) +
+			parseFloat(style.borderLeftWidth) +
+			parseFloat(style.borderRightWidth);
+
 		return Math.min(
 			SIDEBAR_MAX,
-			Math.max(SIDEBAR_MIN, Math.ceil(maxRow + pad) + 1),
+			Math.max(
+				SIDEBAR_MIN,
+				Math.ceil(widestLabel + iconWidth + gap + padding) + 1,
+			),
 		);
 	}
 
@@ -63,8 +97,9 @@
 	}
 
 	onMount(() => {
-		// 无存档时不使用拍脑袋的默认值,直接贴合当前语言下的内容宽度.
-		// 必须等字体就绪再测量,否则按回退字体量出的宽度偏小,标签会被截断.
+		// Without a stored width, fit the current language instead of guessing.
+		// Measuring must wait for the fonts: a width taken from the fallback face
+		// is narrower than the real one and would clip the labels.
 		if (storage.get<string>(WIDTH_KEY) === null) {
 			document.fonts.ready.then(() => {
 				width = measureFitWidth();
@@ -130,45 +165,56 @@
 
 <div
 	class="flex flex-shrink-0 relative"
-	style="width: {width}px; min-width: {SIDEBAR_MIN}px"
+	style="width: {railWidth}px; min-width: {collapsed
+		? SIDEBAR_RAIL
+		: SIDEBAR_MIN}px"
 >
 	<aside
 		class="w-full bg-nav text-nav-text flex flex-col overflow-y-auto overflow-x-hidden transition-colors duration-300 {resizing
 			? 'pointer-events-none select-none'
 			: ''}"
 	>
-		<div class="px-5 py-5 border-b border-nav-border">
+		<div class="py-5 border-b border-nav-border {collapsed ? 'px-2' : 'px-5'}">
 			<p
-				class="text-base font-bold text-nav-brand truncate whitespace-nowrap overflow-hidden"
+				class="text-base font-bold text-nav-brand truncate whitespace-nowrap overflow-hidden {collapsed
+					? 'text-center'
+					: ''}"
 				title="Linkrs"
 			>
-				Linkrs
+				{collapsed ? 'L' : 'Linkrs'}
 			</p>
-			<p class="text-xs mt-1.5 text-nav-muted">
-				{t('app.title')}
-			</p>
+			{#if !collapsed}
+				<p class="text-xs mt-1.5 text-nav-muted">
+					{t('app.title')}
+				</p>
+			{/if}
 		</div>
 		<nav bind:this={navEl} class="flex-1 py-2">
 			<ul class="ui-nav">
 				{#each groupedItems as section (section.group)}
-					<li class="ui-nav-title" aria-hidden="true">{t(section.label)}</li>
+					{#if !collapsed}
+						<li class="ui-nav-title" aria-hidden="true">{t(section.label)}</li>
+					{/if}
 					{#each section.items as item (item.key)}
 						<li>
 							<a
 								href={item.route}
 								title={t(item.label)}
 								onpointerenter={() => prefetchGraphChunk(item)}
-								class="flex items-center gap-2 overflow-hidden whitespace-nowrap {isActive(
-									item,
-								)
-									? 'active'
-									: ''}"
+								class="flex items-center gap-2 overflow-hidden whitespace-nowrap {collapsed
+									? 'justify-center px-2'
+									: ''} {isActive(item) ? 'active' : ''}"
 							>
-								<!-- 固定宽度图标列,保证各行文字起始位置对齐 -->
-								<span class="flex-shrink-0 w-5 text-center flex items-center justify-center">
+								<!-- Fixed-width icon column so every row starts its label at the same x -->
+								<span
+									class="flex-shrink-0 w-5 text-center flex items-center justify-center"
+								>
 									<item.icon size={18} />
 								</span>
-								<span class="min-w-0 flex-1 truncate">{t(item.label)}</span>
+								<span
+									class="min-w-0 flex-1 truncate {collapsed ? 'hidden' : ''}"
+									>{t(item.label)}</span
+								>
 							</a>
 						</li>
 					{/each}
@@ -176,19 +222,21 @@
 			</ul>
 		</nav>
 	</aside>
-	<div
-		role="separator"
-		aria-orientation="vertical"
-		aria-valuenow={Math.round(width)}
-		aria-valuemin={SIDEBAR_MIN}
-		aria-valuemax={SIDEBAR_MAX}
-		title="{t('sidebar.resizeHint')} ({t('sidebar.fitHint')})"
-		class="absolute top-0 right-[-6px] w-3 h-full cursor-col-resize touch-none z-10 flex justify-center {resizing
-			? 'bg-primary/40'
-			: 'bg-transparent hover:bg-primary/25'} transition-colors"
-		onpointerdown={startResize}
-		ondblclick={fitWidth}
-	>
-		<div class="w-1 h-full bg-current opacity-0"></div>
-	</div>
+	{#if !collapsed}
+		<div
+			role="separator"
+			aria-orientation="vertical"
+			aria-valuenow={Math.round(width)}
+			aria-valuemin={SIDEBAR_MIN}
+			aria-valuemax={SIDEBAR_MAX}
+			title="{t('sidebar.resizeHint')} ({t('sidebar.fitHint')})"
+			class="absolute top-0 right-[-6px] w-3 h-full cursor-col-resize touch-none z-10 flex justify-center {resizing
+				? 'bg-primary/40'
+				: 'bg-transparent hover:bg-primary/25'} transition-colors"
+			onpointerdown={startResize}
+			ondblclick={fitWidth}
+		>
+			<div class="w-1 h-full bg-current opacity-0"></div>
+		</div>
+	{/if}
 </div>

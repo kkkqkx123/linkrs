@@ -591,7 +591,7 @@
 					{/if}
 				{:else if activeTab === 'tags'}
 					<ListToolbar
-						bind:search={search}
+						bind:search
 						placeholder={t('schema.search')}
 						onSearchChange={() => (tablePage = 1)}
 					>
@@ -651,7 +651,7 @@
 					</DataTable>
 				{:else if activeTab === 'edges'}
 					<ListToolbar
-						bind:search={search}
+						bind:search
 						placeholder={t('schema.search')}
 						onSearchChange={() => (tablePage = 1)}
 					>
@@ -711,7 +711,7 @@
 					</DataTable>
 				{:else if activeTab === 'indexes'}
 					<ListToolbar
-						bind:search={search}
+						bind:search
 						placeholder={t('schema.search')}
 						onSearchChange={() => (tablePage = 1)}
 					>
@@ -769,7 +769,7 @@
 					</DataTable>
 				{:else if activeTab === 'functions'}
 					<ListToolbar
-						bind:search={search}
+						bind:search
 						placeholder={t('schema.search')}
 						onSearchChange={() => (tablePage = 1)}
 					>
@@ -810,7 +810,9 @@
 					<button
 						class="ui-btn ui-btn-primary mb-4"
 						onclick={registerFunction}
-						disabled={isLoadingFunctions || !newFunctionName || !newFunctionImpl}
+						disabled={isLoadingFunctions ||
+							!newFunctionName ||
+							!newFunctionImpl}
 					>
 						{t('common.create')}
 					</button>
@@ -855,7 +857,9 @@
 						<pre class="ui-pre max-h-64">{functionsResult}</pre>
 					{/if}
 				{:else if activeTab === 'versions'}
-					<div class="grid md:grid-cols-5 gap-2 text-sm mb-3">
+					<div
+						class="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-5 gap-2 text-sm mb-3"
+					>
 						<label class="flex flex-col gap-1 text-xs text-muted">
 							{t('migration.space')}
 							<input
@@ -1048,7 +1052,7 @@
 	open={showCreateSpace}
 	title={t('schema.createSpace')}
 	onClose={() => (showCreateSpace = false)}
-	class="w-96"
+	size="lg"
 >
 	<div class="space-y-3">
 		<div>
@@ -1114,7 +1118,7 @@
 	open={showCreateTag}
 	title={t('schema.createTag')}
 	onClose={() => (showCreateTag = false)}
-	class="w-96"
+	size="lg"
 >
 	<div class="space-y-3">
 		<div>
@@ -1172,7 +1176,7 @@
 	open={showCreateEdge}
 	title={t('schema.createEdge')}
 	onClose={() => (showCreateEdge = false)}
-	class="w-96"
+	size="lg"
 >
 	<div class="space-y-3">
 		<div>
@@ -1230,7 +1234,7 @@
 	open={showCreateIndex}
 	title={t('schema.createIndex')}
 	onClose={() => (showCreateIndex = false)}
-	class="w-96"
+	size="lg"
 >
 	<div class="space-y-3">
 		<div>

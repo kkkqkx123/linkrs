@@ -33,7 +33,10 @@ function block(pattern) {
 
 function merged(pattern) {
 	const result = {};
-	const global = new RegExp(pattern.source, pattern.flags.includes('g') ? pattern.flags : `${pattern.flags}g`);
+	const global = new RegExp(
+		pattern.source,
+		pattern.flags.includes('g') ? pattern.flags : `${pattern.flags}g`,
+	);
 	for (const match of css.matchAll(global)) {
 		Object.assign(result, declarations(match[1]));
 	}
@@ -45,7 +48,7 @@ function merged(pattern) {
 const actual = {
 	theme: merged(/@theme(?:\s+inline)?\s*\{([\s\S]*?)\}/),
 	root: block(/:root\s*\{([\s\S]*?)\}/),
-	dense: block(/:root\[data-density='dense'\]\s*\{([\s\S]*?)\}/),
+	dense: block(/\[data-density='dense'\]\s*\{([\s\S]*?)\}/),
 	dark: block(/\.dark\s*\{([\s\S]*?)\}/),
 };
 
@@ -82,5 +85,10 @@ if (failures.length > 0) {
 	process.exit(1);
 }
 
-const count = Object.values(actual).reduce((sum, part) => sum + Object.keys(part).length, 0);
-console.log(`design token check passed: ${count} variables across 4 CSS blocks`);
+const count = Object.values(actual).reduce(
+	(sum, part) => sum + Object.keys(part).length,
+	0,
+);
+console.log(
+	`design token check passed: ${count} variables across 4 CSS blocks`,
+);

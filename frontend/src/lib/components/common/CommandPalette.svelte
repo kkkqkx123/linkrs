@@ -99,7 +99,7 @@
 {#if open.current}
 	<!-- svelte-ignore a11y_no_static_element_interactions, a11y_click_events_have_key_events -->
 	<div
-		class="fixed inset-0 z-50 bg-mask flex items-start justify-center pt-[12vh] px-4"
+		class="fixed inset-0 z-40 bg-mask flex items-start justify-center pt-[12vh] px-4"
 		onclick={closeCommandPalette}
 	>
 		<div

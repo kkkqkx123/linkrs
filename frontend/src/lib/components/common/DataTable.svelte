@@ -25,6 +25,7 @@
 		cell,
 		header,
 		rowClass,
+		/* Opt this one table into the dense density without changing the page. */
 		dense = false,
 		loading = false,
 		error = null,
@@ -63,15 +64,23 @@
 	} = $props();
 
 	function valueOf(row: T, key: string): string {
-		return formatCellValue(
-			(row as unknown as Record<string, unknown>)[key],
-		);
+		return formatCellValue((row as unknown as Record<string, unknown>)[key]);
 	}
 </script>
 
-<ListState {loading} {error} empty={rows.length === 0} {emptyMessage} {emptyHint} {icon}>
-	<div class="ui-table-frame {klass}">
-		<table class="ui-table w-full" class:ui-table-dense={dense}>
+<ListState
+	{loading}
+	{error}
+	empty={rows.length === 0}
+	{emptyMessage}
+	{emptyHint}
+	{icon}
+>
+	<div
+		class="ui-table-frame {klass}"
+		data-density={dense ? 'dense' : undefined}
+	>
+		<table class="ui-table w-full">
 			<thead>
 				<tr>
 					{#each columns as column (column.key)}

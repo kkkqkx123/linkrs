@@ -169,7 +169,7 @@
 		<h2 class="ui-section-title">
 			{t('transfer.import')}
 		</h2>
-		<div class="grid md:grid-cols-4 gap-2 text-sm mb-3">
+		<div class="grid grid-cols-2 lg:grid-cols-4 gap-2 text-sm mb-3">
 			<label class="ui-field">
 				{t('transfer.space')}
 				<input class="ui-input ui-input-sm font-mono" bind:value={space} />

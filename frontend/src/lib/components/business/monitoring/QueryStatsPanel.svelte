@@ -130,11 +130,11 @@
 	<p class="text-xs font-medium text-muted mb-1">
 		{t('monitoring.topPatterns')}
 	</p>
-	<div class="overflow-x-auto mb-4">
+	<div class="ui-table-frame mb-4">
 		{#if patterns.length === 0}
 			<EmptyState message={t('monitoring.noData')} />
 		{:else}
-			<table class="ui-table ui-table-dense min-w-full">
+			<table class="ui-table min-w-full">
 				<thead>
 					<tr>
 						<th>{t('monitoring.pattern')}</th>
@@ -185,11 +185,11 @@
 	<p class="text-xs font-medium text-muted mb-1">
 		{t('monitoring.executors')}
 	</p>
-	<div class="overflow-x-auto">
+	<div class="ui-table-frame">
 		{#if executors.length === 0}
 			<EmptyState message={t('monitoring.noData')} />
 		{:else}
-			<table class="ui-table ui-table-dense min-w-full">
+			<table class="ui-table min-w-full">
 				<thead>
 					<tr>
 						<th>{t('monitoring.executor')}</th>

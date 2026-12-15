@@ -61,7 +61,7 @@
 	}
 </script>
 
-<Modal {open} {title} {onClose} class="w-[28rem]">
+<Modal {open} {title} {onClose} size="lg">
 	<div class="space-y-2">
 		{#each keys as key (key)}
 			{@const isChanged = changed(key)}
