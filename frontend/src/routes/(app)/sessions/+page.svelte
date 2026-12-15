@@ -6,7 +6,8 @@
 	import { canManageUsers } from '$stores/connection';
 	import PageHeader from '$components/layout/PageHeader.svelte';
 	import ConfirmDialog from '$components/common/ConfirmDialog.svelte';
-	import EmptyState from '$components/common/EmptyState.svelte';
+	import DataTable from '$components/common/DataTable.svelte';
+	import ListToolbar from '$components/common/ListToolbar.svelte';
 	import {
 		connectionService,
 		type SessionListItem,
@@ -15,6 +16,33 @@
 
 	let sessions = $state<SessionListItem[]>([]);
 	let loading = $state(false);
+	let query = $state('');
+	let page = $state(1);
+	const PAGE_SIZE = 20;
+
+	const filtered = $derived.by(() => {
+		const needle = query.trim().toLowerCase();
+		if (!needle) return sessions;
+		return sessions.filter(
+			(session) =>
+				session.username.toLowerCase().includes(needle) ||
+				(session.space_name ?? '').toLowerCase().includes(needle),
+		);
+	});
+	const pageCount = $derived(
+		Math.max(1, Math.ceil(filtered.length / PAGE_SIZE)),
+	);
+	const currentPage = $derived(Math.min(page, pageCount));
+	const pageRows = $derived(
+		filtered.slice((currentPage - 1) * PAGE_SIZE, currentPage * PAGE_SIZE),
+	);
+	const columns = $derived([
+		{ key: 'id', header: 'ID' },
+		{ key: 'username', header: t('common.username'), mono: true },
+		{ key: 'space', header: t('users.space') },
+		{ key: 'graph', header: 'Graph' },
+		{ key: 'actions', header: t('common.actions') },
+	]);
 
 	function reportError(
 		err: unknown,
@@ -92,42 +120,41 @@
 	</PageHeader>
 
 	<section class="ui-card p-6">
-		{#if sessions.length === 0}
-			<EmptyState message={t('sessions.empty')} />
-		{:else}
-			<div class="overflow-x-auto">
-				<table class="ui-table w-full">
-					<thead>
-						<tr>
-							<th>ID</th>
-							<th>{t('common.username')}</th>
-							<th>{t('users.space')}</th>
-							<th>Graph</th>
-							<th>{t('common.actions')}</th>
-						</tr>
-					</thead>
-					<tbody>
-						{#each sessions as session (session.session_id)}
-							<tr>
-								<td><span class="ui-copyable">{session.session_id}</span></td>
-								<td class="font-mono">{session.username}</td>
-								<td>{session.space_name ?? '—'}</td>
-								<td>{session.graph_addr ?? '—'}</td>
-								<td>
-									<button
-										class="ui-btn ui-btn-danger-outline ui-btn-xs"
-										onclick={() => terminateSession(session.session_id)}
-										disabled={loading}
-									>
-										{t('sessions.terminate')}
-									</button>
-								</td>
-							</tr>
-						{/each}
-					</tbody>
-				</table>
-			</div>
-		{/if}
+		<ListToolbar
+			bind:search={query}
+			placeholder={t('sessions.search')}
+			onSearchChange={() => (page = 1)}
+		/>
+		<DataTable
+			{columns}
+			rows={pageRows}
+			rowKey={(session) => session.session_id}
+			total={filtered.length}
+			page={currentPage}
+			pageSize={PAGE_SIZE}
+			onPageChange={(next) => (page = next)}
+			emptyMessage={t('sessions.empty')}
+		>
+			{#snippet cell(column, session)}
+				{#if column.key === 'id'}
+					<span class="ui-copyable">{session.session_id}</span>
+				{:else if column.key === 'username'}
+					{session.username}
+				{:else if column.key === 'space'}
+					{session.space_name ?? '—'}
+				{:else if column.key === 'graph'}
+					{session.graph_addr ?? '—'}
+				{:else}
+					<button
+						class="ui-btn ui-btn-danger-outline ui-btn-xs"
+						onclick={() => terminateSession(session.session_id)}
+						disabled={loading}
+					>
+						{t('sessions.terminate')}
+					</button>
+				{/if}
+			{/snippet}
+		</DataTable>
 	</section>
 </div>
 

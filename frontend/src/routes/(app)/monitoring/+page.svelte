@@ -1,5 +1,6 @@
 <script lang="ts">
-	import EmptyState from '$components/common/EmptyState.svelte';
+	import DataTable from '$components/common/DataTable.svelte';
+	import ListToolbar from '$components/common/ListToolbar.svelte';
 	import { onDestroy, onMount } from 'svelte';
 	import { get, fromStore } from 'svelte/store';
 	import { t } from '$i18n';
@@ -110,6 +111,38 @@
 		}));
 		return [...slow, ...local].sort((a, b) => b.at - a.at).slice(0, 50);
 	});
+
+	let auditQuery = $state('');
+	let auditKind = $state('');
+	let auditPage = $state(1);
+	const AUDIT_PAGE_SIZE = 20;
+
+	const auditKinds = $derived(
+		[...new Set(auditEvents.map((event) => event.kind))].sort(),
+	);
+	const filteredAuditEvents = $derived.by(() => {
+		const needle = auditQuery.trim().toLowerCase();
+		return auditEvents.filter(
+			(event) =>
+				(!auditKind || event.kind === auditKind) &&
+				(!needle || event.summary.toLowerCase().includes(needle)),
+		);
+	});
+	const auditPageCount = $derived(
+		Math.max(1, Math.ceil(filteredAuditEvents.length / AUDIT_PAGE_SIZE)),
+	);
+	const auditCurrentPage = $derived(Math.min(auditPage, auditPageCount));
+	const auditPageRows = $derived(
+		filteredAuditEvents.slice(
+			(auditCurrentPage - 1) * AUDIT_PAGE_SIZE,
+			auditCurrentPage * AUDIT_PAGE_SIZE,
+		),
+	);
+	const auditColumns = $derived([
+		{ key: 'time', header: t('monitoring.auditTime'), mono: true },
+		{ key: 'kind', header: t('common.type'), mono: true },
+		{ key: 'summary', header: t('monitoring.query'), mono: true },
+	]);
 
 	function logThreshold(kind: string, summary: string) {
 		auditLog = appendAuditLog(kind, summary);
@@ -328,32 +361,49 @@
 		<h2 class="ui-section-title">
 			{t('monitoring.audit')}
 		</h2>
-		{#if auditEvents.length === 0}
-			<EmptyState message={t('monitoring.noData')} />
-		{:else}
-			<div class="overflow-x-auto max-h-64 overflow-y-auto">
-				<table class="ui-table w-full">
-					<thead>
-						<tr>
-							<th>{t('monitoring.auditTime')}</th>
-							<th>{t('common.type')}</th>
-							<th>{t('monitoring.query')}</th>
-						</tr>
-					</thead>
-					<tbody>
-						{#each auditEvents as event (event.traceId ?? `${event.kind}-${event.at}-${event.summary}`)}
-							<tr>
-								<td class="font-mono text-xs whitespace-nowrap">
-									{new Date(event.at).toLocaleString()}
-								</td>
-								<td class="font-mono text-xs">{event.kind}</td>
-								<td class="font-mono text-xs break-all">{event.summary}</td>
-							</tr>
-						{/each}
-					</tbody>
-				</table>
-			</div>
-		{/if}
+		<ListToolbar
+			bind:search={auditQuery}
+			placeholder={t('monitoring.auditSearch')}
+			onSearchChange={() => (auditPage = 1)}
+		>
+			<select
+				class="ui-input ui-input-sm"
+				aria-label={t('common.type')}
+				value={auditKind}
+				onchange={(event) => {
+					auditKind = event.currentTarget.value;
+					auditPage = 1;
+				}}
+			>
+				<option value="">{t('common.all')} · {t('common.type')}</option>
+				{#each auditKinds as kind (kind)}
+					<option value={kind}>{kind}</option>
+				{/each}
+			</select>
+		</ListToolbar>
+		<DataTable
+			columns={auditColumns}
+			rows={auditPageRows}
+			rowKey={(event) =>
+				event.traceId ?? `${event.kind}-${event.at}-${event.summary}`}
+			total={filteredAuditEvents.length}
+			page={auditCurrentPage}
+			pageSize={AUDIT_PAGE_SIZE}
+			onPageChange={(next) => (auditPage = next)}
+			emptyMessage={t('monitoring.noData')}
+		>
+			{#snippet cell(column, event)}
+				{#if column.key === 'time'}
+					<span class="whitespace-nowrap"
+						>{new Date(event.at).toLocaleString()}</span
+					>
+				{:else if column.key === 'kind'}
+					{event.kind}
+				{:else}
+					<span class="break-all">{event.summary}</span>
+				{/if}
+			{/snippet}
+		</DataTable>
 	</section>
 
 	<!-- Portrait drawer -->

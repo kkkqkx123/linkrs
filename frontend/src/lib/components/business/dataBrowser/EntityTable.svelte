@@ -4,8 +4,8 @@
 >
 	import { t } from '$i18n';
 	import type { LucideIcon } from '@lucide/svelte';
-	import EmptyState from '$components/common/EmptyState.svelte';
-	import LoadingState from '$components/common/LoadingState.svelte';
+	import DataTable from '$components/common/DataTable.svelte';
+	import ListToolbar from '$components/common/ListToolbar.svelte';
 	import { formatCellValue } from '$utils/parseData';
 
 	/** Extra entity columns rendered between the ID column and the properties. */
@@ -38,8 +38,8 @@
 		onCopyId,
 		onEdit,
 		onDelete,
-		onPrevPage,
-		onNextPage,
+		onPageChange,
+		onPageSizeChange,
 	}: {
 		filterOptions: string[];
 		filterLabel: string;
@@ -63,109 +63,102 @@
 		onCopyId: (row: T) => void;
 		onEdit: (row: T) => void;
 		onDelete: (row: T) => void;
-		onPrevPage: () => void;
-		onNextPage: () => void;
+		onPageChange: (page: number) => void;
+		onPageSizeChange: (pageSize: number) => void;
 	} = $props();
+
+	const tableColumns = $derived([
+		{ key: 'select', header: '' },
+		{ key: 'id', header: 'ID', mono: true },
+		...columns.map((column) => ({
+			key: column.header,
+			header: column.header,
+			mono: column.mono,
+		})),
+		...properties.map((property) => ({
+			key: `property:${property}`,
+			header: property,
+		})),
+		{ key: 'actions', header: t('common.actions') },
+	]);
+
+	// Without a selected type the table has nothing to list, so the two empty
+	// reasons stay distinct.
+	const emptyMessage = $derived(selectedFilter ? emptyFiltered : emptyNoSelection);
+	const emptyHintText = $derived(selectedFilter ? emptyHint : undefined);
+
+	function extraValue(row: T, key: string): string | number {
+		const column = columns.find((item) => item.header === key);
+		return column ? column.value(row) : '';
+	}
 </script>
 
-<div class="mb-4">
+<ListToolbar>
 	<select
-		class="ui-input"
+		class="ui-input ui-input-sm"
 		value={selectedFilter || ''}
 		onchange={onFilterChange}
 	>
 		<option value="">-- {filterLabel} --</option>
-		{#each filterOptions as opt (opt)}
-			<option value={opt}>{opt}</option>
+		{#each filterOptions as option (option)}
+			<option value={option}>{option}</option>
 		{/each}
 	</select>
-</div>
+</ListToolbar>
 
-{#if loading}
-	<LoadingState />
-{:else if rows.length > 0}
-	<div class="overflow-x-auto">
-		<table class="ui-table w-full">
-			<thead>
-				<tr>
-					<th>{t('dataBrowser.batch.deletedColumn')}</th>
-					<th>ID</th>
-					{#each columns as col (col.header)}
-						<th>{col.header}</th>
-					{/each}
-					{#each properties as prop (prop)}
-						<th>{prop}</th>
-					{/each}
-					<th>{t('common.actions')}</th>
-				</tr>
-			</thead>
-			<tbody>
-				{#each rows as row (row.id)}
-					<tr>
-						<td>
-							<input
-								type="checkbox"
-								class="cursor-pointer"
-								checked={selectedIds.has(String(row.id))}
-								onchange={() => onToggleSelect(String(row.id))}
-							/>
-						</td>
-						<td class="font-mono">{row.id}</td>
-						{#each columns as col (col.header)}
-							<td class={col.mono ? 'font-mono' : ''}>{col.value(row)}</td>
-						{/each}
-						{#each properties as prop (prop)}
-							<td class="max-w-40 truncate"
-								>{formatCellValue(row.properties[prop])}</td
-							>
-						{/each}
-						<td>
-							<button class="ui-link text-xs" onclick={() => onViewDetail(row)}
-								>{t('dataBrowser.viewDetail')}</button
-							>
-							<button
-								class="ml-2 text-success hover:text-success text-xs cursor-pointer"
-								onclick={() => onViewInGraph(row)}
-								>{t('graphPreview.openInGraph')}</button
-							>
-							<button
-								class="ml-2 text-muted hover:text-ink text-xs cursor-pointer"
-								onclick={() => onCopyId(row)}>{t('dataBrowser.copyId')}</button
-							>
-							<button
-								class="ml-2 text-warning hover:text-warning text-xs cursor-pointer"
-								onclick={() => onEdit(row)}
-								>{t('dataBrowser.editUpdate')}</button
-							>
-							<button
-								class="ml-2 ui-link-danger text-xs"
-								onclick={() => onDelete(row)}
-								>{t('dataBrowser.editDelete')}</button
-							>
-						</td>
-					</tr>
-				{/each}
-			</tbody>
-		</table>
-	</div>
-	<div class="flex items-center justify-between mt-4 text-sm text-muted">
-		<span>{t('dataBrowser.total')}: {total} {t('dataBrowser.items')}</span>
-		<div class="flex gap-2">
-			<button
-				class="ui-btn ui-btn-ghost ui-btn-sm"
-				disabled={page <= 1}
-				onclick={onPrevPage}>{t('common.prev')}</button
+<DataTable
+	columns={tableColumns}
+	{rows}
+	rowKey={(row) => row.id}
+	loading={loading}
+	total={total}
+	{page}
+	{pageSize}
+	{icon}
+	emptyMessage={emptyMessage}
+	emptyHint={emptyHintText}
+	{onPageChange}
+	{onPageSizeChange}
+>
+	{#snippet cell(column, row)}
+		{#if column.key === 'select'}
+			<input
+				type="checkbox"
+				class="cursor-pointer"
+				checked={selectedIds.has(String(row.id))}
+				onchange={() => onToggleSelect(String(row.id))}
+			/>
+		{:else if column.key === 'id'}
+			{row.id}
+		{:else if column.key === 'actions'}
+			<button class="ui-link text-xs" onclick={() => onViewDetail(row)}
+				>{t('dataBrowser.viewDetail')}</button
 			>
-			<span class="px-3 py-1 text-muted">{t('common.page')} {page}</span>
 			<button
-				class="ui-btn ui-btn-ghost ui-btn-sm"
-				disabled={page * pageSize >= total}
-				onclick={onNextPage}>{t('common.next')}</button
+				class="ml-2 text-success hover:text-success text-xs cursor-pointer"
+				onclick={() => onViewInGraph(row)}
+				>{t('graphPreview.openInGraph')}</button
 			>
-		</div>
-	</div>
-{:else if selectedFilter}
-	<EmptyState {icon} message={emptyFiltered} hint={emptyHint} />
-{:else}
-	<EmptyState {icon} message={emptyNoSelection} />
-{/if}
+			<button
+				class="ml-2 text-muted hover:text-ink text-xs cursor-pointer"
+				onclick={() => onCopyId(row)}>{t('dataBrowser.copyId')}</button
+			>
+			<button
+				class="ml-2 text-warning hover:text-warning text-xs cursor-pointer"
+				onclick={() => onEdit(row)}
+				>{t('dataBrowser.editUpdate')}</button
+			>
+			<button
+				class="ml-2 ui-link-danger text-xs"
+				onclick={() => onDelete(row)}
+				>{t('dataBrowser.editDelete')}</button
+			>
+		{:else if column.key.startsWith('property:')}
+			<span class="block max-w-40 truncate"
+				>{formatCellValue(row.properties[column.key.slice('property:'.length)])}</span
+			>
+		{:else}
+			{extraValue(row, column.key)}
+		{/if}
+	{/snippet}
+</DataTable>

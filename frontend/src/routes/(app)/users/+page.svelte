@@ -1,5 +1,6 @@
 <script lang="ts">
-	import EmptyState from '$components/common/EmptyState.svelte';
+	import DataTable from '$components/common/DataTable.svelte';
+	import ListToolbar from '$components/common/ListToolbar.svelte';
 	import { onMount } from 'svelte';
 	import { goto } from '$app/navigation';
 	import { get } from 'svelte/store';
@@ -25,6 +26,11 @@
 	let ownNewPassword = $state('');
 	let ownConfirmPassword = $state('');
 
+	let roleFilter = $state('');
+	let statusFilter = $state('');
+	let page = $state(1);
+	const PAGE_SIZE = 20;
+
 	// Pending confirmation; the dialog owns the decision, the action runs only
 	// after explicit confirmation.
 	let pendingConfirm = $state<{
@@ -33,11 +39,48 @@
 		run: () => Promise<void>;
 	} | null>(null);
 
-	const filtered = $derived(
-		users.filter((user) =>
-			user.username.toLowerCase().includes(query.trim().toLowerCase()),
-		),
+	const roleOptions = $derived(
+		[
+			...new Set(
+				users
+					.map((user) => user.role)
+					.filter((role): role is string => !!role),
+			),
+		].sort(),
 	);
+	const statusOptions = $derived(
+		[
+			...new Set(
+				users
+					.map((user) => user.status)
+					.filter((status): status is string => !!status),
+			),
+		].sort(),
+	);
+	const filtered = $derived.by(() => {
+		const needle = query.trim().toLowerCase();
+		return users.filter((user) => {
+			const matchesQuery =
+				!needle || user.username.toLowerCase().includes(needle);
+			const matchesRole = !roleFilter || user.role === roleFilter;
+			const matchesStatus = !statusFilter || user.status === statusFilter;
+			return matchesQuery && matchesRole && matchesStatus;
+		});
+	});
+	const pageCount = $derived(
+		Math.max(1, Math.ceil(filtered.length / PAGE_SIZE)),
+	);
+	const currentPage = $derived(Math.min(page, pageCount));
+	const pageRows = $derived(
+		filtered.slice((currentPage - 1) * PAGE_SIZE, currentPage * PAGE_SIZE),
+	);
+	const columns = $derived([
+		{ key: 'username', header: t('common.username'), mono: true },
+		{ key: 'role', header: t('users.role') },
+		{ key: 'status', header: t('users.status') },
+		{ key: 'lastActive', header: t('users.lastActive') },
+		{ key: 'actions', header: t('common.actions') },
+	]);
 
 	onMount(async () => {
 		if (!get(canManageUsers)) {
@@ -257,137 +300,152 @@
 	</section>
 
 	<section class="ui-card p-6">
-		<div class="ui-toolbar">
-			<input
-				class="ui-input w-full"
-				placeholder={t('users.search')}
-				bind:value={query}
-			/>
-		</div>
-		{#if filtered.length === 0}
-			<EmptyState message={t('users.empty')} />
-		{:else}
-			<div class="overflow-x-auto">
-				<table class="ui-table w-full">
-					<thead>
-						<tr>
-							<th>{t('common.username')}</th>
-							<th>{t('users.role')}</th>
-							<th>{t('users.status')}</th>
-							<th>{t('users.lastActive')}</th>
-							<th>{t('common.actions')}</th>
-						</tr>
-					</thead>
-					<tbody>
-						{#each filtered as user (user.username)}
-							<tr>
-								<td class="font-mono">{user.username}</td>
-								<td>{user.role ?? '—'}</td>
-								<td>
-									{user.status ?? (fallback ? '—' : t('users.enabled'))}
-								</td>
-								<td>{user.lastActive ?? '—'}</td>
-								<td>
-									<div class="flex flex-wrap gap-2">
-										<button
-											class="ui-btn ui-btn-ghost ui-btn-sm"
-											onclick={() =>
-												(resetTarget =
-													resetTarget === user.username ? null : user.username)}
-										>
-											{t('users.resetPassword')}
-										</button>
-										{#if !fallback}
-											<button
-												class="ui-btn ui-btn-ghost ui-btn-sm"
-												onclick={() => requestToggle(user, false)}
-												disabled={loading}
-											>
-												{t('users.disable')}
-											</button>
-											<button
-												class="ui-btn ui-btn-ghost ui-btn-sm"
-												onclick={() => requestToggle(user, true)}
-												disabled={loading}
-											>
-												{t('users.enable')}
-											</button>
-										{/if}
-										<button
-											class="ui-btn ui-btn-ghost ui-btn-sm"
-											onclick={() =>
-												(roleTarget =
-													roleTarget === user.username ? null : user.username)}
-										>
-											{t('users.grant')}
-										</button>
-										<button
-											class="ui-btn ui-btn-danger-outline ui-btn-xs"
-											onclick={() => requestDeleteUser(user)}
-											disabled={loading}
-										>
-											{t('users.deleteUser')}
-										</button>
-									</div>
-									{#if roleTarget === user.username}
-										<div class="mt-2 flex flex-wrap gap-2">
-											<input
-												class="ui-input ui-input-sm"
-												placeholder={t('users.space')}
-												bind:value={roleSpace}
-												disabled={loading}
-											/>
-											<input
-												class="ui-input ui-input-sm"
-												placeholder={t('users.role')}
-												bind:value={roleName}
-												disabled={loading}
-											/>
-											<button
-												class="ui-btn ui-btn-primary ui-btn-sm"
-												onclick={() => submitGrant(user)}
-												disabled={loading ||
-													!roleSpace.trim() ||
-													!roleName.trim()}
-											>
-												{t('users.grant')}
-											</button>
-											<button
-												class="ui-btn ui-btn-ghost ui-btn-sm"
-												onclick={() => submitRevoke(user)}
-												disabled={loading ||
-													!roleSpace.trim() ||
-													!roleName.trim()}
-											>
-												{t('users.revoke')}
-											</button>
-										</div>
-									{/if}
-									{#if resetTarget === user.username}
-										<div class="mt-2 flex gap-2">
-											<input
-												type="password"
-												class="ui-input ui-input-sm"
-												placeholder={t('common.password')}
-												bind:value={resetPassword}
-												disabled={loading}
-											/>
-											<button
-												class="ui-btn ui-btn-primary ui-btn-sm"
-												onclick={() => submitReset(user)}
-												disabled={loading || !resetPassword.trim()}
-											>
-												{t('common.save')}
-											</button>
-										</div>
-									{/if}
-								</td>
-							</tr>
-						{/each}
-					</tbody>
-				</table>
-			</div>
-		{/if}
+		<ListToolbar
+			bind:search={query}
+			placeholder={t('users.search')}
+			onSearchChange={() => (page = 1)}
+		>
+			<select
+				class="ui-input ui-input-sm"
+				aria-label={t('users.role')}
+				value={roleFilter}
+				onchange={(event) => {
+					roleFilter = event.currentTarget.value;
+					page = 1;
+				}}
+			>
+				<option value="">{t('common.all')} · {t('users.role')}</option>
+				{#each roleOptions as option (option)}
+					<option value={option}>{option}</option>
+				{/each}
+			</select>
+			<select
+				class="ui-input ui-input-sm"
+				aria-label={t('users.status')}
+				value={statusFilter}
+				onchange={(event) => {
+					statusFilter = event.currentTarget.value;
+					page = 1;
+				}}
+			>
+				<option value="">{t('common.all')} · {t('users.status')}</option>
+				{#each statusOptions as option (option)}
+					<option value={option}>{option}</option>
+				{/each}
+			</select>
+		</ListToolbar>
+		<DataTable
+			{columns}
+			rows={pageRows}
+			rowKey={(user) => user.username}
+			total={filtered.length}
+			page={currentPage}
+			pageSize={PAGE_SIZE}
+			onPageChange={(next) => (page = next)}
+			emptyMessage={t('users.empty')}
+		>
+			{#snippet cell(column, user)}
+				{#if column.key === 'username'}
+					{user.username}
+				{:else if column.key === 'role'}
+					{user.role ?? '—'}
+				{:else if column.key === 'status'}
+					{user.status ?? (fallback ? '—' : t('users.enabled'))}
+				{:else if column.key === 'lastActive'}
+					{user.lastActive ?? '—'}
+				{:else}
+					<div class="flex flex-wrap gap-2">
+						<button
+							class="ui-btn ui-btn-ghost ui-btn-sm"
+							onclick={() =>
+								(resetTarget =
+									resetTarget === user.username ? null : user.username)}
+						>
+							{t('users.resetPassword')}
+						</button>
+						{#if !fallback}
+							<button
+								class="ui-btn ui-btn-ghost ui-btn-sm"
+								onclick={() => requestToggle(user, false)}
+								disabled={loading}
+							>
+								{t('users.disable')}
+							</button>
+							<button
+								class="ui-btn ui-btn-ghost ui-btn-sm"
+								onclick={() => requestToggle(user, true)}
+								disabled={loading}
+							>
+								{t('users.enable')}
+							</button>
+						{/if}
+						<button
+							class="ui-btn ui-btn-ghost ui-btn-sm"
+							onclick={() =>
+								(roleTarget =
+									roleTarget === user.username ? null : user.username)}
+						>
+							{t('users.grant')}
+						</button>
+						<button
+							class="ui-btn ui-btn-danger-outline ui-btn-xs"
+							onclick={() => requestDeleteUser(user)}
+							disabled={loading}
+						>
+							{t('users.deleteUser')}
+						</button>
+					</div>
+					{#if roleTarget === user.username}
+						<div class="mt-2 flex flex-wrap gap-2">
+							<input
+								class="ui-input ui-input-sm"
+								placeholder={t('users.space')}
+								bind:value={roleSpace}
+								disabled={loading}
+							/>
+							<input
+								class="ui-input ui-input-sm"
+								placeholder={t('users.role')}
+								bind:value={roleName}
+								disabled={loading}
+							/>
+							<button
+								class="ui-btn ui-btn-primary ui-btn-sm"
+								onclick={() => submitGrant(user)}
+								disabled={loading || !roleSpace.trim() || !roleName.trim()}
+							>
+								{t('users.grant')}
+							</button>
+							<button
+								class="ui-btn ui-btn-ghost ui-btn-sm"
+								onclick={() => submitRevoke(user)}
+								disabled={loading || !roleSpace.trim() || !roleName.trim()}
+							>
+								{t('users.revoke')}
+							</button>
+						</div>
+					{/if}
+					{#if resetTarget === user.username}
+						<div class="mt-2 flex gap-2">
+							<input
+								type="password"
+								class="ui-input ui-input-sm"
+								placeholder={t('common.password')}
+								bind:value={resetPassword}
+								disabled={loading}
+							/>
+							<button
+								class="ui-btn ui-btn-primary ui-btn-sm"
+								onclick={() => submitReset(user)}
+								disabled={loading || !resetPassword.trim()}
+							>
+								{t('common.save')}
+							</button>
+						</div>
+					{/if}
+				{/if}
+			{/snippet}
+		</DataTable>
 	</section>
 </div>
 

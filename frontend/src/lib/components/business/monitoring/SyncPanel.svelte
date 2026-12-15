@@ -2,6 +2,8 @@
 	import { onMount } from 'svelte';
 	import { t } from '$i18n';
 	import ConfirmDialog from '$components/common/ConfirmDialog.svelte';
+	import DataTable from '$components/common/DataTable.svelte';
+	import ListToolbar from '$components/common/ListToolbar.svelte';
 	import {
 		syncService,
 		type SyncStatusResponse,
@@ -60,10 +62,22 @@
 	let filterTarget = $state('');
 	let filterIndexId = $state('');
 	let filterGeneration = $state('');
-	let pageLimit = $state(20);
-	let pageOffset = $state(0);
+	let page = $state(1);
+	const PAGE_SIZE = 20;
 	let deadRows = $state<DeadLetterRow[]>([]);
 	let degradedRows = $state<DegradedRangeRow[]>([]);
+	let degradedFilter = $state('');
+
+	// The backend does not report a dead-letter total, so a full page is the
+	// only signal that another page may exist.
+	const hasMoreDeadLetters = $derived(deadRows.length === PAGE_SIZE);
+	const filteredDegradedRows = $derived.by(() => {
+		const needle = degradedFilter.trim().toLowerCase();
+		if (!needle) return degradedRows;
+		return degradedRows.filter((row) =>
+			String(row.target ?? '').toLowerCase().includes(needle),
+		);
+	});
 
 	function stringifyPayload(payload: unknown): string {
 		try {
@@ -175,8 +189,8 @@
 			generation: filterGeneration.trim()
 				? Number(filterGeneration)
 				: undefined,
-			limit: pageLimit,
-			offset: pageOffset,
+			limit: PAGE_SIZE,
+			offset: (page - 1) * PAGE_SIZE,
 		};
 	}
 
@@ -207,12 +221,12 @@
 	}
 
 	async function applyDeadLetterFilter() {
-		pageOffset = 0;
+		page = 1;
 		await loadSyncDiagnostics();
 	}
 
-	async function changeDeadLetterPage(delta: number) {
-		pageOffset = Math.max(0, pageOffset + delta);
+	async function changeDeadLetterPage(next: number) {
+		page = Math.max(1, next);
 		await loadSyncDiagnostics();
 	}
 
@@ -339,7 +353,7 @@
 		};
 	}
 
-	function cell(row: Record<string, unknown>, key: string): string {
+	function cellText(row: Record<string, unknown>, key: string): string {
 		const value = row[key];
 		if (value === null || value === undefined) return '—';
 		return String(value);
@@ -412,7 +426,7 @@
 			{t('monitoring.requeueAll')}
 		</button>
 	</div>
-	<div class="flex flex-wrap gap-1 mb-3">
+	<ListToolbar>
 		<input
 			class="ui-input ui-input-xs w-36"
 			placeholder={t('monitoring.dlqFilterTarget')}
@@ -430,104 +444,86 @@
 			inputmode="numeric"
 			bind:value={filterGeneration}
 		/>
-		<button
-			class="ui-btn ui-btn-ghost ui-btn-xs"
-			onclick={applyDeadLetterFilter}
-			disabled={syncLoading}
-		>
-			{t('monitoring.applyFilter')}
-		</button>
-		<button
-			class="ui-btn ui-btn-ghost ui-btn-xs"
-			onclick={() => changeDeadLetterPage(-pageLimit)}
-			disabled={syncLoading || pageOffset === 0}
-		>
-			{t('monitoring.prevPage')}
-		</button>
-		<button
-			class="ui-btn ui-btn-ghost ui-btn-xs"
-			onclick={() => changeDeadLetterPage(pageLimit)}
-			disabled={syncLoading}
-		>
-			{t('monitoring.nextPage')}
-		</button>
-	</div>
-	{#if deadRows.length === 0}
-		<p class="text-sm text-muted">{t('monitoring.noData')}</p>
-	{:else}
-		<div class="overflow-x-auto">
-			<table class="ui-table ui-table-dense min-w-full font-mono">
-				<thead>
-					<tr>
-						<th>event_id</th>
-						<th>target</th>
-						<th>index_id</th>
-						<th>generation</th>
-						<th>lsn</th>
-						<th>attempts</th>
-						<th>last_error</th>
-						<th>{t('common.actions')}</th>
-					</tr>
-				</thead>
-				<tbody>
-					{#each deadRows as row, i (String((row as Record<string, unknown>).event_id ?? i))}
-						<tr>
-							<td>{cell(row as Record<string, unknown>, 'event_id')}</td>
-							<td>{cell(row as Record<string, unknown>, 'target')}</td>
-							<td>{cell(row as Record<string, unknown>, 'index_id')}</td>
-							<td>{cell(row as Record<string, unknown>, 'generation')}</td>
-							<td>{cell(row as Record<string, unknown>, 'lsn')}</td>
-							<td>{cell(row as Record<string, unknown>, 'attempts')}</td>
-							<td class="max-w-48 truncate"
-								>{cell(row as Record<string, unknown>, 'last_error')}</td
-							>
-							<td>
-								<button
-									class="ui-link"
-									onclick={() => requeueRow(row)}
-									disabled={syncLoading}
-								>
-									{t('monitoring.requeueRow')}
-								</button>
-							</td>
-						</tr>
-					{/each}
-				</tbody>
-			</table>
-		</div>
-	{/if}
+		{#snippet actions()}
+			<button
+				class="ui-btn ui-btn-ghost ui-btn-xs"
+				onclick={applyDeadLetterFilter}
+				disabled={syncLoading}
+			>
+				{t('monitoring.applyFilter')}
+			</button>
+		{/snippet}
+	</ListToolbar>
+	<DataTable
+		dense
+		columns={[
+			{ key: 'event_id', header: 'event_id', mono: true },
+			{ key: 'target', header: 'target', mono: true },
+			{ key: 'index_id', header: 'index_id', mono: true },
+			{ key: 'generation', header: 'generation', mono: true },
+			{ key: 'lsn', header: 'lsn', mono: true },
+			{ key: 'attempts', header: 'attempts', mono: true },
+			{ key: 'last_error', header: 'last_error', mono: true },
+			{ key: 'actions', header: t('common.actions') },
+		]}
+		rows={deadRows}
+		rowKey={(row) =>
+			String(
+				row.event_id ??
+					`${String(row.target)}-${String(row.index_id)}-${String(row.lsn)}`,
+			)}
+		{page}
+		pageSize={PAGE_SIZE}
+		hasMore={hasMoreDeadLetters}
+		onPageChange={changeDeadLetterPage}
+		emptyMessage={t('monitoring.noData')}
+	>
+		{#snippet cell(column, row)}
+			{#if column.key === 'last_error'}
+				<span class="block max-w-48 truncate"
+					>{cellText(row as Record<string, unknown>, 'last_error')}</span
+				>
+			{:else if column.key === 'actions'}
+				<button
+					class="ui-link"
+					onclick={() => requeueRow(row)}
+					disabled={syncLoading}
+				>
+					{t('monitoring.requeueRow')}
+				</button>
+			{:else}
+				{cellText(row as Record<string, unknown>, column.key)}
+			{/if}
+		{/snippet}
+	</DataTable>
 </section>
 
 <section class="ui-card p-6">
 	<h2 class="ui-section-title">{t('monitoring.degradedRanges')}</h2>
-	{#if degradedRows.length === 0}
-		<p class="text-sm text-muted">{t('monitoring.noData')}</p>
-	{:else}
-		<div class="overflow-x-auto">
-			<table class="ui-table ui-table-dense min-w-full font-mono">
-				<thead>
-					<tr>
-						<th>target</th>
-						<th>index_id</th>
-						<th>generation</th>
-						<th>start_lsn</th>
-						<th>end_lsn</th>
-					</tr>
-				</thead>
-				<tbody>
-					{#each degradedRows as row, i (`${cell(row as Record<string, unknown>, 'target')}-${i}`)}
-						<tr>
-							<td>{cell(row as Record<string, unknown>, 'target')}</td>
-							<td>{cell(row as Record<string, unknown>, 'index_id')}</td>
-							<td>{cell(row as Record<string, unknown>, 'generation')}</td>
-							<td>{cell(row as Record<string, unknown>, 'start_lsn')}</td>
-							<td>{cell(row as Record<string, unknown>, 'end_lsn')}</td>
-						</tr>
-					{/each}
-				</tbody>
-			</table>
-		</div>
-	{/if}
+	<ListToolbar
+		bind:search={degradedFilter}
+		placeholder={t('monitoring.degradedFilterTarget')}
+	/>
+	<DataTable
+		dense
+		columns={[
+			{ key: 'target', header: 'target', mono: true },
+			{ key: 'index_id', header: 'index_id', mono: true },
+			{ key: 'generation', header: 'generation', mono: true },
+			{ key: 'start_lsn', header: 'start_lsn', mono: true },
+			{ key: 'end_lsn', header: 'end_lsn', mono: true },
+		]}
+		rows={filteredDegradedRows}
+		rowKey={(row) =>
+			`${String(row.target)}-${String(row.index_id)}-${String(
+				row.generation,
+			)}-${String(row.start_lsn)}-${String(row.end_lsn)}`}
+		emptyMessage={t('monitoring.noData')}
+	>
+		{#snippet cell(column, row)}
+			{cellText(row as Record<string, unknown>, column.key)}
+		{/snippet}
+	</DataTable>
 	<div class="grid grid-cols-2 gap-1 mt-3 max-w-xl">
 		<input
 			class="ui-input ui-input-xs"

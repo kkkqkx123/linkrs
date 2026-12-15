@@ -1,6 +1,8 @@
 <script lang="ts">
 	import { t, type MessageKey } from '$i18n';
 	import PageHeader from '$components/layout/PageHeader.svelte';
+	import DataTable from '$components/common/DataTable.svelte';
+	import ListToolbar from '$components/common/ListToolbar.svelte';
 	import { transferService } from '$services/transfer';
 	import { resolveSessionId } from '$utils/http';
 	import { storage } from '$utils/storage';
@@ -29,6 +31,34 @@
 	let records = $state<TransferRecord[]>(
 		storage.get<TransferRecord[]>(RECORDS_KEY, []) ?? [],
 	);
+
+	let recordQuery = $state('');
+	let recordPage = $state(1);
+	const PAGE_SIZE = 20;
+	const filteredRecords = $derived.by(() => {
+		const needle = recordQuery.trim().toLowerCase();
+		if (!needle) return records;
+		return records.filter(
+			(record) =>
+				record.kind.toLowerCase().includes(needle) ||
+				record.summary.toLowerCase().includes(needle),
+		);
+	});
+	const recordPageCount = $derived(
+		Math.max(1, Math.ceil(filteredRecords.length / PAGE_SIZE)),
+	);
+	const recordCurrentPage = $derived(Math.min(recordPage, recordPageCount));
+	const recordRows = $derived(
+		filteredRecords.slice(
+			(recordCurrentPage - 1) * PAGE_SIZE,
+			recordCurrentPage * PAGE_SIZE,
+		),
+	);
+	const recordColumns = $derived([
+		{ key: 'time', header: t('transfer.recordTime'), mono: true },
+		{ key: 'kind', header: t('common.type'), mono: true },
+		{ key: 'summary', header: t('transfer.recordSummary'), mono: true },
+	]);
 
 	// Local operation trace of the existing import/export calls. It is a
 	// logical transfer log only, never presented as backup or restore.
@@ -241,43 +271,43 @@
 	{/if}
 
 	<section class="ui-card p-6">
-		<div class="flex items-center justify-between mb-1">
-			<h2 class="ui-section-title mb-0">
-				{t('transfer.records')}
-			</h2>
-			<button
-				class="ui-btn ui-btn-ghost ui-btn-sm"
-				onclick={clearRecords}
-				disabled={records.length === 0}
-			>
-				{t('common.clear')}
-			</button>
-		</div>
-		{#if records.length === 0}
-			<p class="text-sm text-muted">{t('transfer.recordsEmpty')}</p>
-		{:else}
-			<div class="overflow-x-auto">
-				<table class="ui-table w-full">
-					<thead>
-						<tr>
-							<th>{t('transfer.recordTime')}</th>
-							<th>{t('common.type')}</th>
-							<th>{t('transfer.recordSummary')}</th>
-						</tr>
-					</thead>
-					<tbody>
-						{#each records as record, idx (idx)}
-							<tr>
-								<td class="font-mono text-xs">
-									{new Date(record.at).toLocaleString()}
-								</td>
-								<td class="font-mono text-xs">{record.kind}</td>
-								<td class="font-mono text-xs break-all">{record.summary}</td>
-							</tr>
-						{/each}
-					</tbody>
-				</table>
-			</div>
-		{/if}
+		<h2 class="ui-section-title">
+			{t('transfer.records')}
+		</h2>
+		<ListToolbar
+			bind:search={recordQuery}
+			placeholder={t('transfer.searchRecords')}
+			onSearchChange={() => (recordPage = 1)}
+		>
+			{#snippet actions()}
+				<button
+					class="ui-btn ui-btn-ghost ui-btn-sm"
+					onclick={clearRecords}
+					disabled={records.length === 0}
+				>
+					{t('common.clear')}
+				</button>
+			{/snippet}
+		</ListToolbar>
+		<DataTable
+			columns={recordColumns}
+			rows={recordRows}
+			rowKey={(record) => `${record.at}-${record.kind}-${record.summary}`}
+			total={filteredRecords.length}
+			page={recordCurrentPage}
+			pageSize={PAGE_SIZE}
+			onPageChange={(next) => (recordPage = next)}
+			emptyMessage={t('transfer.recordsEmpty')}
+		>
+			{#snippet cell(column, record)}
+				{#if column.key === 'time'}
+					{new Date(record.at).toLocaleString()}
+				{:else if column.key === 'kind'}
+					{record.kind}
+				{:else}
+					<span class="break-all">{record.summary}</span>
+				{/if}
+			{/snippet}
+		</DataTable>
 	</section>
 </div>

@@ -1,5 +1,7 @@
 <script lang="ts">
 	import EmptyState from '$components/common/EmptyState.svelte';
+	import DataTable from '$components/common/DataTable.svelte';
+	import ListToolbar from '$components/common/ListToolbar.svelte';
 	import { onMount } from 'svelte';
 	import { t } from '$i18n';
 	import PageHeader from '$components/layout/PageHeader.svelte';
@@ -22,6 +24,46 @@
 	let transactionSnapshot = $state<TransactionMetrics | null>(null);
 	let activeTransactions = $state<ActiveTransaction[]>([]);
 	let loading = $state(false);
+
+	let ownerQuery = $state('');
+	let stateFilter = $state('');
+	let blockingOnly = $state(false);
+	let page = $state(1);
+	const PAGE_SIZE = 20;
+
+	const stateOptions = $derived(
+		[...new Set(activeTransactions.map((txn) => txn.state))].sort(),
+	);
+	const filteredTransactions = $derived.by(() => {
+		const needle = ownerQuery.trim().toLowerCase();
+		return activeTransactions.filter((txn) => {
+			const matchesOwner =
+				!needle || String(txn.owner).toLowerCase().includes(needle);
+			const matchesState = !stateFilter || txn.state === stateFilter;
+			const matchesBlocking = !blockingOnly || hasBlockingReason(txn);
+			return matchesOwner && matchesState && matchesBlocking;
+		});
+	});
+	const pageCount = $derived(
+		Math.max(1, Math.ceil(filteredTransactions.length / PAGE_SIZE)),
+	);
+	const currentPage = $derived(Math.min(page, pageCount));
+	const pageRows = $derived(
+		filteredTransactions.slice(
+			(currentPage - 1) * PAGE_SIZE,
+			currentPage * PAGE_SIZE,
+		),
+	);
+	const columns = $derived([
+		{ key: 'id', header: 'id' },
+		{ key: 'state', header: t('common.status') },
+		{ key: 'owner', header: t('monitoring.owner') },
+		{ key: 'duration', header: t('monitoring.duration') },
+		{ key: 'staged', header: 'staged' },
+		{ key: 'undo', header: 'undo' },
+		{ key: 'blocking', header: t('monitoring.blocking') },
+		{ key: 'actions', header: t('common.actions') },
+	]);
 
 	// Savepoint inspector: the table row selects which transaction is expanded.
 	let savepointTxn = $state<number | null>(null);
@@ -255,82 +297,106 @@
 		<h3 class="ui-section-title">
 			{t('monitoring.activeTransactions')} ({activeTransactions.length})
 		</h3>
-		{#if activeTransactions.length === 0}
-			<EmptyState message={t('monitoring.noData')} />
-		{:else}
-			<div class="overflow-x-auto">
-				<table class="ui-table ui-table-dense min-w-full font-mono">
-					<thead>
-						<tr>
-							<th>id</th>
-							<th>{t('common.status')}</th>
-							<th>owner</th>
-							<th>{t('monitoring.duration')}</th>
-							<th>staged</th>
-							<th>undo</th>
-							<th>{t('monitoring.blocking')}</th>
-							<th>{t('common.actions')}</th>
-						</tr>
-					</thead>
-					<tbody>
-						{#each activeTransactions as txn (txn.transaction_id)}
-							<tr>
-								<td>{txn.transaction_id}</td>
-								<td>{txn.state}</td>
-								<td>{txn.owner}</td>
-								<td>{formatLatencyMs(txn.elapsed_ms)}</td>
-								<td>{txn.staged_bytes}</td>
-								<td>{txn.undo_bytes}</td>
-								<td
-									>{hasBlockingReason(txn)
-										? String(txn.blocking_reason)
-										: '—'}</td
-								>
-								<td class="flex flex-wrap gap-2">
-									<button
-										class="ui-link"
-										onclick={() => commitTransaction(txn.transaction_id)}
-										disabled={loading}
-									>
-										{t('monitoring.commit')}
-									</button>
-									<button
-										class="ui-link"
-										onclick={() => rollbackTransaction(txn.transaction_id)}
-										disabled={loading}
-									>
-										{t('monitoring.rollback')}
-									</button>
-									<button
-										class="ui-link"
-										onclick={() => openSavepoints(txn.transaction_id)}
-										disabled={savepointBusy}
-									>
-										{t('monitoring.savepoints')}
-									</button>
-									<button
-										class="ui-link-danger"
-										onclick={() => killTransaction(txn.transaction_id)}
-										disabled={loading}
-									>
-										{t('monitoring.kill')}
-									</button>
-									{#if hasBlockingReason(txn)}
-										<button
-											class="ui-link"
-											onclick={() => retryTransactionOutbox(txn.transaction_id)}
-											disabled={loading}
-										>
-											{t('monitoring.retryTxnOutbox')}
-										</button>
-									{/if}
-								</td>
-							</tr>
-						{/each}
-					</tbody>
-				</table>
-			</div>
-		{/if}
+		<ListToolbar
+			bind:search={ownerQuery}
+			placeholder={t('monitoring.owner')}
+			onSearchChange={() => (page = 1)}
+		>
+			<select
+				class="ui-input ui-input-sm"
+				aria-label={t('common.status')}
+				value={stateFilter}
+				onchange={(event) => {
+					stateFilter = event.currentTarget.value;
+					page = 1;
+				}}
+			>
+				<option value="">{t('common.all')} · {t('common.status')}</option>
+				{#each stateOptions as option (option)}
+					<option value={option}>{option}</option>
+				{/each}
+			</select>
+			<label class="flex items-center gap-1 text-xs text-muted">
+				<input
+					type="checkbox"
+					checked={blockingOnly}
+					onchange={(event) => {
+						blockingOnly = event.currentTarget.checked;
+						page = 1;
+					}}
+				/>
+				{t('monitoring.blocking')}
+			</label>
+		</ListToolbar>
+		<DataTable
+			dense
+			{columns}
+			rows={pageRows}
+			rowKey={(txn) => txn.transaction_id}
+			total={filteredTransactions.length}
+			page={currentPage}
+			pageSize={PAGE_SIZE}
+			onPageChange={(next) => (page = next)}
+			emptyMessage={t('monitoring.noData')}
+		>
+			{#snippet cell(column, txn)}
+				{#if column.key === 'id'}
+					{txn.transaction_id}
+				{:else if column.key === 'state'}
+					{txn.state}
+				{:else if column.key === 'owner'}
+					{txn.owner}
+				{:else if column.key === 'duration'}
+					{formatLatencyMs(txn.elapsed_ms)}
+				{:else if column.key === 'staged'}
+					{txn.staged_bytes}
+				{:else if column.key === 'undo'}
+					{txn.undo_bytes}
+				{:else if column.key === 'blocking'}
+					{hasBlockingReason(txn) ? String(txn.blocking_reason) : '—'}
+				{:else}
+					<div class="flex flex-wrap gap-2">
+						<button
+							class="ui-link"
+							onclick={() => commitTransaction(txn.transaction_id)}
+							disabled={loading}
+						>
+							{t('monitoring.commit')}
+						</button>
+						<button
+							class="ui-link"
+							onclick={() => rollbackTransaction(txn.transaction_id)}
+							disabled={loading}
+						>
+							{t('monitoring.rollback')}
+						</button>
+						<button
+							class="ui-link"
+							onclick={() => openSavepoints(txn.transaction_id)}
+							disabled={savepointBusy}
+						>
+							{t('monitoring.savepoints')}
+						</button>
+						<button
+							class="ui-link-danger"
+							onclick={() => killTransaction(txn.transaction_id)}
+							disabled={loading}
+						>
+							{t('monitoring.kill')}
+						</button>
+						{#if hasBlockingReason(txn)}
+							<button
+								class="ui-link"
+								onclick={() => retryTransactionOutbox(txn.transaction_id)}
+								disabled={loading}
+							>
+								{t('monitoring.retryTxnOutbox')}
+							</button>
+						{/if}
+					</div>
+				{/if}
+			{/snippet}
+		</DataTable>
 	</section>
 
 	{#if savepointTxn !== null}

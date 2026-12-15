@@ -11,6 +11,8 @@
 	import PageSkeleton from '$components/common/PageSkeleton.svelte';
 	import LoadingState from '$components/common/LoadingState.svelte';
 	import EmptyState from '$components/common/EmptyState.svelte';
+	import DataTable from '$components/common/DataTable.svelte';
+	import ListToolbar from '$components/common/ListToolbar.svelte';
 	import ConfirmDialog from '$components/common/ConfirmDialog.svelte';
 	import Modal from '$components/common/Modal.svelte';
 	import SchemaAlterModal from '$components/business/SchemaAlterModal.svelte';
@@ -221,6 +223,49 @@
 	}
 
 	const dataTypes = Object.values(DATA_TYPE_LABELS).filter(Boolean);
+
+	// Shared list state: every schema tab renders one list at a time, so a
+	// single search box and page counter are enough.
+	let search = $state('');
+	let tablePage = $state(1);
+	const PAGE_SIZE = 20;
+
+	function matchesName(name: string): boolean {
+		const needle = search.trim().toLowerCase();
+		return !needle || name.toLowerCase().includes(needle);
+	}
+
+	function paginate<T>(rows: T[]) {
+		const pageCount = Math.max(1, Math.ceil(rows.length / PAGE_SIZE));
+		const current = Math.min(tablePage, pageCount);
+		return {
+			page: current,
+			total: rows.length,
+			rows: rows.slice((current - 1) * PAGE_SIZE, current * PAGE_SIZE),
+		};
+	}
+
+	const filteredTags = $derived(tags.filter((tag) => matchesName(tag.name)));
+	const tagPage = $derived(paginate(filteredTags));
+	const filteredEdges = $derived(
+		edgeTypes.filter((edge) => matchesName(edge.name)),
+	);
+	const edgePage = $derived(paginate(filteredEdges));
+	const filteredIndexes = $derived(
+		indexes.filter((index) => matchesName(index.name)),
+	);
+	const indexPage = $derived(paginate(filteredIndexes));
+	const filteredFunctions = $derived(functions.filter(matchesName));
+	const functionPage = $derived(paginate(filteredFunctions));
+
+	// Tabs share this component instance, so a tab switch starts the new list
+	// from an unfiltered first page.
+	$effect(() => {
+		if (activeTab) {
+			search = '';
+			tablePage = 1;
+		}
+	});
 
 	onMount(() => {
 		const unsub = schemaStore.subscribe((s) => {
@@ -516,229 +561,232 @@
 				{#if activeTab === 'spaces'}
 					{#if isLoadingSpaces}
 						<LoadingState />
-					{:else if spaces.length === 0}
-						<EmptyState message={t('schema.noSpaces')} />
 					{:else}
-						<div class="overflow-x-auto">
-							<table class="ui-table w-full">
-								<thead>
-									<tr>
-										<th>{t('common.name')}</th>
-										<th>{t('schema.vidType')}</th>
-										<th>{t('common.actions')}</th>
-									</tr>
-								</thead>
-								<tbody>
-									{#each spaces as space (space.name)}
-										<tr
-											class="hover:bg-hover {currentSpace === space.name
-												? 'bg-info-light'
-												: ''}"
-										>
-											<td class="font-medium">{space.name}</td>
-											<td class="font-mono">{space.vid_type}</td>
-											<td>
-												<button
-													class="ui-link-danger text-xs"
-													onclick={() => deleteSpace(space.name)}
-													>{t('common.delete')}</button
-												>
-											</td>
-										</tr>
-									{/each}
-								</tbody>
-							</table>
-						</div>
+						<DataTable
+							columns={[
+								{ key: 'name', header: t('common.name') },
+								{ key: 'vid', header: t('schema.vidType'), mono: true },
+								{ key: 'actions', header: t('common.actions') },
+							]}
+							rows={spaces}
+							rowKey={(space) => space.name}
+							rowClass={(space) =>
+								currentSpace === space.name ? 'bg-info-light' : ''}
+							emptyMessage={t('schema.noSpaces')}
+						>
+							{#snippet cell(column, space)}
+								{#if column.key === 'name'}
+									<span class="font-medium">{space.name}</span>
+								{:else if column.key === 'vid'}
+									{space.vid_type}
+								{:else}
+									<button
+										class="ui-link-danger text-xs"
+										onclick={() => deleteSpace(space.name)}
+										>{t('common.delete')}</button
+									>
+								{/if}
+							{/snippet}
+						</DataTable>
 					{/if}
 				{:else if activeTab === 'tags'}
-					<div class="flex justify-between items-center mb-4">
+					<ListToolbar
+						bind:search={search}
+						placeholder={t('schema.search')}
+						onSearchChange={() => (tablePage = 1)}
+					>
 						<span class="text-sm text-muted"
-							>{tags.length} {t('sidebar.tags')}</span
+							>{filteredTags.length} {t('sidebar.tags')}</span
 						>
-						<button
-							class="ui-btn ui-btn-primary"
-							onclick={() => {
-								showCreateTag = true;
-							}}>+ {t('schema.createTag')}</button
-						>
-					</div>
-					{#if isLoadingTags}
-						<LoadingState />
-					{:else if tags.length === 0}
-						<EmptyState message={t('schema.noTags')} />
-					{:else}
-						<div class="overflow-x-auto">
-							<table class="ui-table w-full">
-								<thead>
-									<tr>
-										<th>{t('common.name')}</th>
-										<th>{t('common.properties')}</th>
-										<th>{t('common.actions')}</th>
-									</tr>
-								</thead>
-								<tbody>
-									{#each tags as tag (tag.name)}
-										<tr>
-											<td class="font-medium">{tag.name}</td>
-											<td>
-												{#if tag.properties?.length}
-													<span class="text-xs text-muted"
-														>{tag.properties
-															.map((p) => p.name)
-															.join(', ')}</span
-													>
-												{:else}
-													<span class="text-xs text-muted"
-														>{t('common.noProperties')}</span
-													>
-												{/if}
-											</td>
-											<td>
-												<button
-													class="ui-link text-xs"
-													onclick={() => (alterTagName = tag.name)}
-													>{t('schema.alter')}</button
-												>
-												<button
-													class="ml-2 ui-link-danger text-xs"
-													onclick={() => deleteTag(tag.name)}
-													>{t('common.delete')}</button
-												>
-											</td>
-										</tr>
-									{/each}
-								</tbody>
-							</table>
-						</div>
-					{/if}
+						{#snippet actions()}
+							<button
+								class="ui-btn ui-btn-primary ui-btn-sm"
+								onclick={() => {
+									showCreateTag = true;
+								}}>+ {t('schema.createTag')}</button
+							>
+						{/snippet}
+					</ListToolbar>
+					<DataTable
+						columns={[
+							{ key: 'name', header: t('common.name') },
+							{ key: 'properties', header: t('common.properties') },
+							{ key: 'actions', header: t('common.actions') },
+						]}
+						rows={tagPage.rows}
+						rowKey={(tag) => tag.name}
+						total={tagPage.total}
+						page={tagPage.page}
+						pageSize={PAGE_SIZE}
+						loading={isLoadingTags}
+						onPageChange={(next) => (tablePage = next)}
+						emptyMessage={t('schema.noTags')}
+					>
+						{#snippet cell(column, tag)}
+							{#if column.key === 'name'}
+								<span class="font-medium">{tag.name}</span>
+							{:else if column.key === 'properties'}
+								{#if tag.properties?.length}
+									<span class="text-xs text-muted"
+										>{tag.properties.map((p) => p.name).join(', ')}</span
+									>
+								{:else}
+									<span class="text-xs text-muted"
+										>{t('common.noProperties')}</span
+									>
+								{/if}
+							{:else}
+								<button
+									class="ui-link text-xs"
+									onclick={() => (alterTagName = tag.name)}
+									>{t('schema.alter')}</button
+								>
+								<button
+									class="ml-2 ui-link-danger text-xs"
+									onclick={() => deleteTag(tag.name)}
+									>{t('common.delete')}</button
+								>
+							{/if}
+						{/snippet}
+					</DataTable>
 				{:else if activeTab === 'edges'}
-					<div class="flex justify-between items-center mb-4">
+					<ListToolbar
+						bind:search={search}
+						placeholder={t('schema.search')}
+						onSearchChange={() => (tablePage = 1)}
+					>
 						<span class="text-sm text-muted"
-							>{edgeTypes.length} {t('sidebar.edges')}</span
+							>{filteredEdges.length} {t('sidebar.edges')}</span
 						>
-						<button
-							class="ui-btn ui-btn-primary"
-							onclick={() => {
-								showCreateEdge = true;
-							}}>+ {t('schema.createEdge')}</button
-						>
-					</div>
-					{#if isLoadingEdgeTypes}
-						<LoadingState />
-					{:else if edgeTypes.length === 0}
-						<EmptyState message={t('schema.noEdges')} />
-					{:else}
-						<div class="overflow-x-auto">
-							<table class="ui-table w-full">
-								<thead>
-									<tr>
-										<th>{t('common.name')}</th>
-										<th>{t('common.properties')}</th>
-										<th>{t('common.actions')}</th>
-									</tr>
-								</thead>
-								<tbody>
-									{#each edgeTypes as edge (edge.name)}
-										<tr>
-											<td class="font-medium">{edge.name}</td>
-											<td>
-												{#if edge.properties?.length}
-													<span class="text-xs text-muted"
-														>{edge.properties
-															.map((p) => p.name)
-															.join(', ')}</span
-													>
-												{:else}
-													<span class="text-xs text-muted"
-														>{t('common.noProperties')}</span
-													>
-												{/if}
-											</td>
-											<td>
-												<button
-													class="ui-link text-xs"
-													onclick={() => (alterEdgeName = edge.name)}
-													>{t('schema.alter')}</button
-												>
-												<button
-													class="ml-2 ui-link-danger text-xs"
-													onclick={() => deleteEdge(edge.name)}
-													>{t('common.delete')}</button
-												>
-											</td>
-										</tr>
-									{/each}
-								</tbody>
-							</table>
-						</div>
-					{/if}
+						{#snippet actions()}
+							<button
+								class="ui-btn ui-btn-primary ui-btn-sm"
+								onclick={() => {
+									showCreateEdge = true;
+								}}>+ {t('schema.createEdge')}</button
+							>
+						{/snippet}
+					</ListToolbar>
+					<DataTable
+						columns={[
+							{ key: 'name', header: t('common.name') },
+							{ key: 'properties', header: t('common.properties') },
+							{ key: 'actions', header: t('common.actions') },
+						]}
+						rows={edgePage.rows}
+						rowKey={(edge) => edge.name}
+						total={edgePage.total}
+						page={edgePage.page}
+						pageSize={PAGE_SIZE}
+						loading={isLoadingEdgeTypes}
+						onPageChange={(next) => (tablePage = next)}
+						emptyMessage={t('schema.noEdges')}
+					>
+						{#snippet cell(column, edge)}
+							{#if column.key === 'name'}
+								<span class="font-medium">{edge.name}</span>
+							{:else if column.key === 'properties'}
+								{#if edge.properties?.length}
+									<span class="text-xs text-muted"
+										>{edge.properties.map((p) => p.name).join(', ')}</span
+									>
+								{:else}
+									<span class="text-xs text-muted"
+										>{t('common.noProperties')}</span
+									>
+								{/if}
+							{:else}
+								<button
+									class="ui-link text-xs"
+									onclick={() => (alterEdgeName = edge.name)}
+									>{t('schema.alter')}</button
+								>
+								<button
+									class="ml-2 ui-link-danger text-xs"
+									onclick={() => deleteEdge(edge.name)}
+									>{t('common.delete')}</button
+								>
+							{/if}
+						{/snippet}
+					</DataTable>
 				{:else if activeTab === 'indexes'}
-					<div class="flex justify-between items-center mb-4">
+					<ListToolbar
+						bind:search={search}
+						placeholder={t('schema.search')}
+						onSearchChange={() => (tablePage = 1)}
+					>
 						<span class="text-sm text-muted"
-							>{indexes.length} {t('sidebar.indexes')}</span
+							>{filteredIndexes.length} {t('sidebar.indexes')}</span
 						>
-						<button
-							class="ui-btn ui-btn-primary"
-							onclick={() => {
-								showCreateIndex = true;
-							}}>+ {t('schema.createIndex')}</button
-						>
-					</div>
-					{#if isLoadingIndexes}
-						<LoadingState />
-					{:else if indexes.length === 0}
-						<EmptyState message={t('schema.noIndexes')} />
-					{:else}
-						<div class="overflow-x-auto">
-							<table class="ui-table w-full">
-								<thead>
-									<tr>
-										<th>{t('common.name')}</th>
-										<th>{t('common.type')}</th>
-										<th>{t('common.entity')}</th>
-										<th>{t('common.fields')}</th>
-										<th>{t('common.actions')}</th>
-									</tr>
-								</thead>
-								<tbody>
-									{#each indexes as idx (idx.name)}
-										<tr>
-											<td class="font-medium">{idx.name}</td>
-											<td>{idx.index_type}</td>
-											<td>{idx.entity_type}: {idx.entity_name}</td>
-											<td>{idx.fields?.join(', ')}</td>
-											<td>
-												<button
-													class="ui-link text-xs"
-													onclick={() => rebuildIndex(idx.name)}
-													>{t('schema.rebuild')}</button
-												>
-												<button
-													class="ml-2 ui-link-danger text-xs"
-													onclick={() => deleteIndex(idx.name)}
-													>{t('common.delete')}</button
-												>
-											</td>
-										</tr>
-									{/each}
-								</tbody>
-							</table>
-						</div>
-					{/if}
+						{#snippet actions()}
+							<button
+								class="ui-btn ui-btn-primary ui-btn-sm"
+								onclick={() => {
+									showCreateIndex = true;
+								}}>+ {t('schema.createIndex')}</button
+							>
+						{/snippet}
+					</ListToolbar>
+					<DataTable
+						columns={[
+							{ key: 'name', header: t('common.name') },
+							{ key: 'type', header: t('common.type') },
+							{ key: 'entity', header: t('common.entity') },
+							{ key: 'fields', header: t('common.fields') },
+							{ key: 'actions', header: t('common.actions') },
+						]}
+						rows={indexPage.rows}
+						rowKey={(index) => index.name}
+						total={indexPage.total}
+						page={indexPage.page}
+						pageSize={PAGE_SIZE}
+						loading={isLoadingIndexes}
+						onPageChange={(next) => (tablePage = next)}
+						emptyMessage={t('schema.noIndexes')}
+					>
+						{#snippet cell(column, index)}
+							{#if column.key === 'name'}
+								<span class="font-medium">{index.name}</span>
+							{:else if column.key === 'type'}
+								{index.index_type}
+							{:else if column.key === 'entity'}
+								{index.entity_type}: {index.entity_name}
+							{:else if column.key === 'fields'}
+								{index.fields?.join(', ')}
+							{:else}
+								<button
+									class="ui-link text-xs"
+									onclick={() => rebuildIndex(index.name)}
+									>{t('schema.rebuild')}</button
+								>
+								<button
+									class="ml-2 ui-link-danger text-xs"
+									onclick={() => deleteIndex(index.name)}
+									>{t('common.delete')}</button
+								>
+							{/if}
+						{/snippet}
+					</DataTable>
 				{:else if activeTab === 'functions'}
-					<div class="flex justify-between items-center mb-4">
+					<ListToolbar
+						bind:search={search}
+						placeholder={t('schema.search')}
+						onSearchChange={() => (tablePage = 1)}
+					>
 						<span class="text-sm text-muted">
-							{functions.length}
+							{filteredFunctions.length}
 							{t('sidebar.functions')}
 						</span>
-						<button
-							class="ui-btn ui-btn-primary"
-							onclick={loadFunctions}
-							disabled={isLoadingFunctions}
-						>
-							{t('common.refresh')}
-						</button>
-					</div>
+						{#snippet actions()}
+							<button
+								class="ui-btn ui-btn-primary ui-btn-sm"
+								onclick={loadFunctions}
+								disabled={isLoadingFunctions}
+							>
+								{t('common.refresh')}
+							</button>
+						{/snippet}
+					</ListToolbar>
 					{#if functionsError}
 						<p class="text-xs text-error mb-2">{functionsError}</p>
 					{/if}
@@ -762,9 +810,7 @@
 					<button
 						class="ui-btn ui-btn-primary mb-4"
 						onclick={registerFunction}
-						disabled={isLoadingFunctions ||
-							!newFunctionName ||
-							!newFunctionImpl}
+						disabled={isLoadingFunctions || !newFunctionName || !newFunctionImpl}
 					>
 						{t('common.create')}
 					</button>
@@ -773,35 +819,37 @@
 					{:else if functions.length === 0 && !functionsResult}
 						<EmptyState message={t('functions.empty')} />
 					{:else}
-						<div class="overflow-x-auto mb-4">
-							<table class="ui-table w-full">
-								<thead>
-									<tr>
-										<th>{t('common.name')}</th>
-										<th>{t('common.actions')}</th>
-									</tr>
-								</thead>
-								<tbody>
-									{#each functions as name (name)}
-										<tr>
-											<td>{name}</td>
-											<td>
-												<button
-													class="ui-link text-xs"
-													onclick={() => showFunctionInfo(name)}
-													>{t('common.detail')}</button
-												>
-												<button
-													class="ml-2 ui-link-danger text-xs"
-													onclick={() => unregisterFunction(name)}
-													>{t('common.delete')}</button
-												>
-											</td>
-										</tr>
-									{/each}
-								</tbody>
-							</table>
-						</div>
+						<DataTable
+							columns={[
+								{ key: 'name', header: t('common.name') },
+								{ key: 'actions', header: t('common.actions') },
+							]}
+							rows={functionPage.rows}
+							rowKey={(name) => name}
+							total={functionPage.total}
+							page={functionPage.page}
+							pageSize={PAGE_SIZE}
+							onPageChange={(next) => (tablePage = next)}
+							emptyMessage={t('functions.empty')}
+							class="mb-4"
+						>
+							{#snippet cell(column, name)}
+								{#if column.key === 'name'}
+									{name}
+								{:else}
+									<button
+										class="ui-link text-xs"
+										onclick={() => showFunctionInfo(name)}
+										>{t('common.detail')}</button
+									>
+									<button
+										class="ml-2 ui-link-danger text-xs"
+										onclick={() => unregisterFunction(name)}
+										>{t('common.delete')}</button
+									>
+								{/if}
+							{/snippet}
+						</DataTable>
 					{/if}
 					{#if functionsResult}
 						<pre class="ui-pre max-h-64">{functionsResult}</pre>

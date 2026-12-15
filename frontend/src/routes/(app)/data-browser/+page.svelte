@@ -765,12 +765,12 @@
 							onCopyId={(v) => copyText(String(v.id))}
 							onEdit={(v) => openEdit(v, 'vertex')}
 							onDelete={(v) => requestDelete(v, 'vertex')}
-							onPrevPage={() => {
-								dataBrowserStore.setVertexPage(vertexPage - 1);
+							onPageChange={(next) => {
+								dataBrowserStore.setVertexPage(next);
 								loadVertices();
 							}}
-							onNextPage={() => {
-								dataBrowserStore.setVertexPage(vertexPage + 1);
+							onPageSizeChange={(size) => {
+								dataBrowserStore.setVertexPageSize(size);
 								loadVertices();
 							}}
 						/>
@@ -811,12 +811,12 @@
 							onCopyId={(e) => copyText(String(e.src))}
 							onEdit={(e) => openEdit(e, 'edge')}
 							onDelete={(e) => requestDelete(e, 'edge')}
-							onPrevPage={() => {
-								dataBrowserStore.setEdgePage(edgePage - 1);
+							onPageChange={(next) => {
+								dataBrowserStore.setEdgePage(next);
 								loadEdges();
 							}}
-							onNextPage={() => {
-								dataBrowserStore.setEdgePage(edgePage + 1);
+							onPageSizeChange={(size) => {
+								dataBrowserStore.setEdgePageSize(size);
 								loadEdges();
 							}}
 						/>
