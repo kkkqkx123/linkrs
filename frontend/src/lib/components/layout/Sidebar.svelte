@@ -1,7 +1,7 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import { page } from '$app/state';
-	import { t } from '$i18n';
+	import { getLocale, t } from '$i18n';
 	import { canManageUsers } from '$stores/connection';
 	import { sidebarCollapsed } from '$stores/ui';
 	import { storage } from '$utils/storage';
@@ -31,18 +31,39 @@
 	const SNAP_PX = 6;
 	const WIDTH_KEY = 'layout.sidebar-width';
 
+	interface StoredWidth {
+		width: number;
+		/** Language the width was measured in; labels of another language differ. */
+		locale: string;
+	}
+
 	const collapsedStore = fromStore(sidebarCollapsed);
 	const collapsed = $derived(collapsedStore.current);
 
-	function loadWidth(): number {
-		const saved = Number(storage.get<string>(WIDTH_KEY));
-		if (Number.isFinite(saved)) {
-			return Math.min(SIDEBAR_MAX, Math.max(SIDEBAR_MIN, saved));
-		}
-		return SIDEBAR_DEFAULT;
+	function clampWidth(value: number): number {
+		return Math.min(SIDEBAR_MAX, Math.max(SIDEBAR_MIN, value));
 	}
 
-	let width = $state(loadWidth());
+	/** Stored width; a bare number is the pre-locale entry and still counts. */
+	function readStoredWidth(): StoredWidth | null {
+		const saved = storage.get<unknown>(WIDTH_KEY);
+		if (typeof saved === 'number' && Number.isFinite(saved)) {
+			return { width: clampWidth(saved), locale: '' };
+		}
+		if (saved && typeof saved === 'object') {
+			const record = saved as Partial<StoredWidth>;
+			if (typeof record.width === 'number' && Number.isFinite(record.width)) {
+				return {
+					width: clampWidth(record.width),
+					locale: typeof record.locale === 'string' ? record.locale : '',
+				};
+			}
+		}
+		return null;
+	}
+
+	const storedWidth = readStoredWidth();
+	let width = $state(storedWidth?.width ?? SIDEBAR_DEFAULT);
 	let resizing = $state(false);
 	let navEl: HTMLElement | null = null;
 
@@ -50,7 +71,11 @@
 	const railWidth = $derived(collapsed ? SIDEBAR_RAIL : width);
 
 	function persist() {
-		storage.set(WIDTH_KEY, String(Math.round(width)));
+		const entry: StoredWidth = {
+			width: Math.round(width),
+			locale: getLocale(),
+		};
+		storage.set(WIDTH_KEY, entry);
 	}
 
 	/**
@@ -97,14 +122,16 @@
 	}
 
 	onMount(() => {
-		// Without a stored width, fit the current language instead of guessing.
-		// Measuring must wait for the fonts: a width taken from the fallback face
-		// is narrower than the real one and would clip the labels.
-		if (storage.get<string>(WIDTH_KEY) === null) {
-			document.fonts.ready.then(() => {
-				width = measureFitWidth();
-			});
-		}
+		// The stored width already fits the language it was measured in, so it
+		// renders without a jump. Only a missing entry or a language change
+		// needs a measurement, and that has to wait for the fonts: a width taken
+		// from the fallback face would clip the labels.
+		const locale = getLocale();
+		if (storedWidth && storedWidth.locale === locale) return;
+		document.fonts.ready.then(() => {
+			width = measureFitWidth();
+			persist();
+		});
 	});
 
 	function startResize(e: PointerEvent) {

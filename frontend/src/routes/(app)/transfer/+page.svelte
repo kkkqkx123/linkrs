@@ -6,6 +6,8 @@
 	import { transferService } from '$services/transfer';
 	import { resolveSessionId } from '$utils/http';
 	import { storage } from '$utils/storage';
+	import { pageSlice } from '$utils/pagination';
+	import { DEFAULT_PAGE_SIZE } from '$config/pagination';
 	import { notificationStore } from '$stores/notification';
 
 	let space = $state('');
@@ -34,7 +36,6 @@
 
 	let recordQuery = $state('');
 	let recordPage = $state(1);
-	const PAGE_SIZE = 20;
 	const filteredRecords = $derived.by(() => {
 		const needle = recordQuery.trim().toLowerCase();
 		if (!needle) return records;
@@ -44,15 +45,8 @@
 				record.summary.toLowerCase().includes(needle),
 		);
 	});
-	const recordPageCount = $derived(
-		Math.max(1, Math.ceil(filteredRecords.length / PAGE_SIZE)),
-	);
-	const recordCurrentPage = $derived(Math.min(recordPage, recordPageCount));
-	const recordRows = $derived(
-		filteredRecords.slice(
-			(recordCurrentPage - 1) * PAGE_SIZE,
-			recordCurrentPage * PAGE_SIZE,
-		),
+	const recordView = $derived(
+		pageSlice(filteredRecords, recordPage, DEFAULT_PAGE_SIZE),
 	);
 	const recordColumns = $derived([
 		{ key: 'time', header: t('transfer.recordTime'), mono: true },
@@ -291,11 +285,11 @@
 		</ListToolbar>
 		<DataTable
 			columns={recordColumns}
-			rows={recordRows}
+			rows={recordView.rows}
 			rowKey={(record) => `${record.at}-${record.kind}-${record.summary}`}
-			total={filteredRecords.length}
-			page={recordCurrentPage}
-			pageSize={PAGE_SIZE}
+			total={recordView.total}
+			page={recordView.page}
+			pageSize={DEFAULT_PAGE_SIZE}
 			onPageChange={(next) => (recordPage = next)}
 			emptyMessage={t('transfer.recordsEmpty')}
 		>

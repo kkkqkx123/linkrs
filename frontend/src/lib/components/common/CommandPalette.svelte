@@ -11,6 +11,7 @@
 	import { canManageUsers } from '$stores/connection';
 	import { toggleTheme } from '$stores/theme';
 	import { filterCommands, type PaletteCommand } from '$utils/commandPalette';
+	import { overlay } from '$lib/actions/overlay';
 
 	const open = fromStore(commandPaletteOpen);
 	const managesUsers = fromStore(canManageUsers);
@@ -103,6 +104,7 @@
 		onclick={closeCommandPalette}
 	>
 		<div
+			use:overlay
 			class="ui-card w-full max-w-lg overflow-hidden"
 			role="dialog"
 			tabindex="-1"

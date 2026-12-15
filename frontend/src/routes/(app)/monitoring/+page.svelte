@@ -26,6 +26,8 @@
 	import SearchPanel from '$components/business/monitoring/SearchPanel.svelte';
 	import PageHeader from '$components/layout/PageHeader.svelte';
 	import { formatCount } from '$utils/metricsFormat';
+	import { pageSlice } from '$utils/pagination';
+	import { DEFAULT_PAGE_SIZE } from '$config/pagination';
 	import { TREND_RANGES, type TrendRange } from '$utils/timeWindow';
 
 	const monitorState = fromStore(monitoringStore);
@@ -115,7 +117,6 @@
 	let auditQuery = $state('');
 	let auditKind = $state('');
 	let auditPage = $state(1);
-	const AUDIT_PAGE_SIZE = 20;
 
 	const auditKinds = $derived(
 		[...new Set(auditEvents.map((event) => event.kind))].sort(),
@@ -128,15 +129,8 @@
 				(!needle || event.summary.toLowerCase().includes(needle)),
 		);
 	});
-	const auditPageCount = $derived(
-		Math.max(1, Math.ceil(filteredAuditEvents.length / AUDIT_PAGE_SIZE)),
-	);
-	const auditCurrentPage = $derived(Math.min(auditPage, auditPageCount));
-	const auditPageRows = $derived(
-		filteredAuditEvents.slice(
-			(auditCurrentPage - 1) * AUDIT_PAGE_SIZE,
-			auditCurrentPage * AUDIT_PAGE_SIZE,
-		),
+	const auditView = $derived(
+		pageSlice(filteredAuditEvents, auditPage, DEFAULT_PAGE_SIZE),
 	);
 	const auditColumns = $derived([
 		{ key: 'time', header: t('monitoring.auditTime'), mono: true },
@@ -225,7 +219,7 @@
 				type="number"
 				min="1"
 				max="100"
-				class="w-16 ui-input ui-input-sm font-mono"
+				class="basis-16 ui-input ui-input-sm font-mono"
 				bind:value={thresholds.cpuPercent}
 				onchange={() =>
 					logThreshold('threshold', `cpu > ${thresholds.cpuPercent}%`)}
@@ -246,7 +240,7 @@
 				type="number"
 				min="1"
 				max="100"
-				class="w-16 ui-input ui-input-sm font-mono"
+				class="basis-16 ui-input ui-input-sm font-mono"
 				bind:value={thresholds.memPercent}
 				onchange={() =>
 					logThreshold('threshold', `memory > ${thresholds.memPercent}%`)}
@@ -266,7 +260,7 @@
 			<input
 				type="number"
 				min="1"
-				class="w-20 ui-input ui-input-sm font-mono"
+				class="basis-20 ui-input ui-input-sm font-mono"
 				bind:value={thresholds.slowMs}
 				onchange={() =>
 					logThreshold('threshold', `slow queries > ${thresholds.slowMs}ms`)}
@@ -383,12 +377,12 @@
 		</ListToolbar>
 		<DataTable
 			columns={auditColumns}
-			rows={auditPageRows}
+			rows={auditView.rows}
 			rowKey={(event) =>
 				event.traceId ?? `${event.kind}-${event.at}-${event.summary}`}
-			total={filteredAuditEvents.length}
-			page={auditCurrentPage}
-			pageSize={AUDIT_PAGE_SIZE}
+			total={auditView.total}
+			page={auditView.page}
+			pageSize={DEFAULT_PAGE_SIZE}
 			onPageChange={(next) => (auditPage = next)}
 			emptyMessage={t('monitoring.noData')}
 		>

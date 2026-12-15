@@ -93,8 +93,7 @@
 			class="w-full text-center text-sm ui-link-danger py-2"
 			onclick={onClear}
 		>
-			{t('common.delete')}
-			{t('console.history')}
+			{t('console.clearHistory')}
 		</button>
 	{/if}
 </Drawer>

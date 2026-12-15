@@ -3,6 +3,7 @@
 	import ListToolbar from '$components/common/ListToolbar.svelte';
 	import { onMount } from 'svelte';
 	import { goto } from '$app/navigation';
+	import { page as routePage } from '$app/state';
 	import { get } from 'svelte/store';
 	import { t, type MessageKey } from '$i18n';
 	import { canManageUsers } from '$stores/connection';
@@ -10,11 +11,17 @@
 	import PageHeader from '$components/layout/PageHeader.svelte';
 	import ConfirmDialog from '$components/common/ConfirmDialog.svelte';
 	import { usersService, type ManagedUser } from '$services/users';
+	import { DEFAULT_PAGE_SIZE } from '$config/pagination';
+	import { pageCountOf, pageSlice } from '$utils/pagination';
+	import { readInt, writeQuery } from '$utils/queryState';
 
+	const initialUrl = routePage.url;
 	let users = $state<ManagedUser[]>([]);
-	let fallback = $state(false);
+	let serverPaged = $state(true);
+	let total = $state(0);
+	let listError = $state<string | null>(null);
 	let loading = $state(false);
-	let query = $state('');
+	let query = $state(initialUrl.searchParams.get('q') ?? '');
 	let newUsername = $state('');
 	let newPassword = $state('');
 	let resetTarget = $state<string | null>(null);
@@ -26,10 +33,16 @@
 	let ownNewPassword = $state('');
 	let ownConfirmPassword = $state('');
 
-	let roleFilter = $state('');
-	let statusFilter = $state('');
-	let page = $state(1);
-	const PAGE_SIZE = 20;
+	let roleFilter = $state(initialUrl.searchParams.get('role') ?? '');
+	let statusFilter = $state(initialUrl.searchParams.get('status') ?? '');
+	let page = $state(readInt(initialUrl, 'page', 1));
+	let pageSize = $state(readInt(initialUrl, 'pageSize', DEFAULT_PAGE_SIZE));
+
+	// Fixed ladders: deriving the options from the current page would make the
+	// filter list shrink to whatever this page happens to contain.
+	const ROLE_OPTIONS = ['God', 'Admin', 'Dba', 'User', 'Guest'];
+	const STATUS_OPTIONS = ['enabled', 'disabled'];
+	const SEARCH_DEBOUNCE_MS = 250;
 
 	// Pending confirmation; the dialog owns the decision, the action runs only
 	// after explicit confirmation.
@@ -39,25 +52,10 @@
 		run: () => Promise<void>;
 	} | null>(null);
 
-	const roleOptions = $derived(
-		[
-			...new Set(
-				users
-					.map((user) => user.role)
-					.filter((role): role is string => !!role),
-			),
-		].sort(),
-	);
-	const statusOptions = $derived(
-		[
-			...new Set(
-				users
-					.map((user) => user.status)
-					.filter((status): status is string => !!status),
-			),
-		].sort(),
-	);
+	// The fallback track lists every user at once, so filters and paging run
+	// locally; the server track only holds the current page.
 	const filtered = $derived.by(() => {
+		if (serverPaged) return users;
 		const needle = query.trim().toLowerCase();
 		return users.filter((user) => {
 			const matchesQuery =
@@ -67,12 +65,10 @@
 			return matchesQuery && matchesRole && matchesStatus;
 		});
 	});
-	const pageCount = $derived(
-		Math.max(1, Math.ceil(filtered.length / PAGE_SIZE)),
-	);
-	const currentPage = $derived(Math.min(page, pageCount));
-	const pageRows = $derived(
-		filtered.slice((currentPage - 1) * PAGE_SIZE, currentPage * PAGE_SIZE),
+	const view = $derived(
+		serverPaged
+			? { rows: users, total, page: Math.min(page, pageCountOf(total, pageSize)) }
+			: pageSlice(filtered, page, pageSize),
 	);
 	const columns = $derived([
 		{ key: 'username', header: t('common.username'), mono: true },
@@ -81,6 +77,23 @@
 		{ key: 'lastActive', header: t('users.lastActive') },
 		{ key: 'actions', header: t('common.actions') },
 	]);
+
+	// Keep the address bar in step with the list window, so a refresh or a
+	// shared link restores the same view.
+	$effect(() => {
+		const next = writeQuery(routePage.url, {
+			page: page > 1 ? String(page) : null,
+			pageSize: pageSize === DEFAULT_PAGE_SIZE ? null : String(pageSize),
+			q: query.trim() || null,
+			role: roleFilter || null,
+			status: statusFilter || null,
+		});
+		if (next.search === routePage.url.search) return;
+		void goto(`?${next.searchParams.toString()}`, {
+			replace: true,
+			reset: false,
+		});
+	});
 
 	onMount(async () => {
 		if (!get(canManageUsers)) {
@@ -112,11 +125,45 @@
 	}
 
 	async function loadUsers() {
-		await runAction(async () => {
-			const result = await usersService.list();
+		loading = true;
+		listError = null;
+		try {
+			const result = await usersService.list({
+				page,
+				pageSize,
+				q: query.trim(),
+				role: roleFilter,
+				status: statusFilter,
+			});
 			users = result.users;
-			fallback = result.fallback;
-		});
+			total = result.total;
+			serverPaged = result.serverPaged;
+			const clamped = Math.min(page, pageCountOf(total, pageSize));
+			if (clamped !== page) {
+				page = clamped;
+				if (serverPaged) await loadUsers();
+			}
+		} catch (err) {
+			listError =
+				err instanceof Error ? err.message : t('notification.requestFailed');
+		} finally {
+			loading = false;
+		}
+	}
+
+	// One debounce for the text filter so typing does not issue a request per
+	// keystroke; selects apply immediately.
+	let searchTimer: ReturnType<typeof setTimeout> | undefined;
+
+	function reloadFromFirstPage(debounced: boolean) {
+		page = 1;
+		if (!serverPaged) return;
+		if (searchTimer) clearTimeout(searchTimer);
+		if (!debounced) {
+			void loadUsers();
+			return;
+		}
+		searchTimer = setTimeout(() => void loadUsers(), SEARCH_DEBOUNCE_MS);
 	}
 
 	async function createUser() {
@@ -229,7 +276,7 @@
 		</button>
 	</PageHeader>
 
-	{#if fallback}
+	{#if !serverPaged}
 		<p class="ui-alert ui-alert-warn">
 			{t('users.queryFallback')}
 		</p>
@@ -303,7 +350,7 @@
 		<ListToolbar
 			bind:search={query}
 			placeholder={t('users.search')}
-			onSearchChange={() => (page = 1)}
+			onSearchChange={() => reloadFromFirstPage(true)}
 		>
 			<select
 				class="ui-input ui-input-sm"
@@ -311,11 +358,11 @@
 				value={roleFilter}
 				onchange={(event) => {
 					roleFilter = event.currentTarget.value;
-					page = 1;
+					reloadFromFirstPage(false);
 				}}
 			>
 				<option value="">{t('common.all')} · {t('users.role')}</option>
-				{#each roleOptions as option (option)}
+				{#each ROLE_OPTIONS as option (option)}
 					<option value={option}>{option}</option>
 				{/each}
 			</select>
@@ -325,23 +372,32 @@
 				value={statusFilter}
 				onchange={(event) => {
 					statusFilter = event.currentTarget.value;
-					page = 1;
+					reloadFromFirstPage(false);
 				}}
 			>
 				<option value="">{t('common.all')} · {t('users.status')}</option>
-				{#each statusOptions as option (option)}
+				{#each STATUS_OPTIONS as option (option)}
 					<option value={option}>{option}</option>
 				{/each}
 			</select>
 		</ListToolbar>
 		<DataTable
 			{columns}
-			rows={pageRows}
+			rows={view.rows}
 			rowKey={(user) => user.username}
-			total={filtered.length}
-			page={currentPage}
-			pageSize={PAGE_SIZE}
-			onPageChange={(next) => (page = next)}
+			total={view.total}
+			page={view.page}
+			{pageSize}
+			onPageChange={(next) => {
+				page = next;
+				if (serverPaged) void loadUsers();
+			}}
+			onPageSizeChange={(size) => {
+				pageSize = size;
+				reloadFromFirstPage(false);
+			}}
+			{loading}
+			error={listError}
 			emptyMessage={t('users.empty')}
 		>
 			{#snippet cell(column, user)}
@@ -350,7 +406,7 @@
 				{:else if column.key === 'role'}
 					{user.role ?? '—'}
 				{:else if column.key === 'status'}
-					{user.status ?? (fallback ? '—' : t('users.enabled'))}
+					{user.status ?? (!serverPaged ? '—' : t('users.enabled'))}
 				{:else if column.key === 'lastActive'}
 					{user.lastActive ?? '—'}
 				{:else}
@@ -363,7 +419,7 @@
 						>
 							{t('users.resetPassword')}
 						</button>
-						{#if !fallback}
+						{#if serverPaged}
 							<button
 								class="ui-btn ui-btn-ghost ui-btn-sm"
 								onclick={() => requestToggle(user, false)}

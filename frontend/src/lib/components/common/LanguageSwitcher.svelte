@@ -4,11 +4,16 @@
 		setLocale,
 		SUPPORTED_LOCALES,
 		type Locale,
+		type MessageKey,
 		t,
 	} from '$i18n';
 
-	// Endonyms: a language is named in itself, so these are never translated.
-	const LABELS: Record<Locale, string> = { en: 'English', zh: '中文' };
+	// Endonyms: a language is named in itself, so the catalogue holds the same
+	// text in every locale and the source stays free of non-English literals.
+	const LABELS: Record<Locale, MessageKey> = {
+		en: 'locale.name.en',
+		zh: 'locale.name.zh',
+	};
 
 	const current = getLocale();
 </script>
@@ -23,7 +28,7 @@
 			// every message in the active language.
 			onclick={() => setLocale(code)}
 		>
-			{LABELS[code]}
+			{t(LABELS[code])}
 		</button>
 	{/each}
 </div>

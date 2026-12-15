@@ -18,18 +18,20 @@
 		type SavepointInfo,
 	} from '$services/operations';
 	import { formatLatencyMs } from '$utils/metricsFormat';
+	import { pageSlice } from '$utils/pagination';
+	import { DEFAULT_PAGE_SIZE } from '$config/pagination';
 	import { notificationStore } from '$stores/notification';
 
 	let overview = $state<OverviewResponse | null>(null);
 	let transactionSnapshot = $state<TransactionMetrics | null>(null);
 	let activeTransactions = $state<ActiveTransaction[]>([]);
 	let loading = $state(false);
+	let listError = $state<string | null>(null);
 
 	let ownerQuery = $state('');
 	let stateFilter = $state('');
 	let blockingOnly = $state(false);
 	let page = $state(1);
-	const PAGE_SIZE = 20;
 
 	const stateOptions = $derived(
 		[...new Set(activeTransactions.map((txn) => txn.state))].sort(),
@@ -44,15 +46,8 @@
 			return matchesOwner && matchesState && matchesBlocking;
 		});
 	});
-	const pageCount = $derived(
-		Math.max(1, Math.ceil(filteredTransactions.length / PAGE_SIZE)),
-	);
-	const currentPage = $derived(Math.min(page, pageCount));
-	const pageRows = $derived(
-		filteredTransactions.slice(
-			(currentPage - 1) * PAGE_SIZE,
-			currentPage * PAGE_SIZE,
-		),
+	const view = $derived(
+		pageSlice(filteredTransactions, page, DEFAULT_PAGE_SIZE),
 	);
 	const columns = $derived([
 		{ key: 'id', header: 'id' },
@@ -95,6 +90,7 @@
 
 	async function load() {
 		loading = true;
+		listError = null;
 		try {
 			const [ov, metrics, txns] = await Promise.all([
 				statisticsService.overview(),
@@ -114,6 +110,8 @@
 				savepoints = await operationsService.savepoints(savepointTxn);
 			}
 		} catch (err) {
+			listError =
+				err instanceof Error ? err.message : t('notification.requestFailed');
 			reportError(err);
 		} finally {
 			loading = false;
@@ -331,13 +329,14 @@
 		<DataTable
 			dense
 			{columns}
-			rows={pageRows}
+			rows={view.rows}
 			rowKey={(txn) => txn.transaction_id}
-			total={filteredTransactions.length}
-			page={currentPage}
-			pageSize={PAGE_SIZE}
+			total={view.total}
+			page={view.page}
+			pageSize={DEFAULT_PAGE_SIZE}
 			onPageChange={(next) => (page = next)}
 			emptyMessage={t('monitoring.noData')}
+			error={listError}
 		>
 			{#snippet cell(column, txn)}
 				{#if column.key === 'id'}

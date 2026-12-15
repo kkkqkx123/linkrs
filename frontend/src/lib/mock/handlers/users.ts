@@ -18,11 +18,49 @@ function requireUser(name: string) {
 	return user;
 }
 
+/** Page window bounds shared with the backend contract. */
+const MAX_PAGE_SIZE = 200;
+
+function readInt(value: unknown, fallback: number): number {
+	const numeric = Number(value);
+	return Number.isFinite(numeric) && numeric >= 0
+		? Math.floor(numeric)
+		: fallback;
+}
+
+function readWindow(query: { limit?: unknown; offset?: unknown }) {
+	const rawLimit = query.limit;
+	const limit =
+		rawLimit === undefined ? null : readInt(rawLimit, Number.NaN);
+	if (limit !== null && (Number.isNaN(limit) || limit < 1 || limit > MAX_PAGE_SIZE)) {
+		throw new MockFailure(
+			400,
+			'INVALID_PAGE_SIZE',
+			`limit must be between 1 and ${MAX_PAGE_SIZE}`,
+		);
+	}
+	return { limit, offset: readInt(query.offset, 0) };
+}
+
 export const usersHandlers: MockRegistry = {
-	'GET /v1/users': (() => {
+	'GET /v1/users': ((ctx) => {
 		const fault = faultFor('schema');
 		if (fault) throw new MockFailure(fault.status, fault.code, fault.message);
-		return { users: getStore().users.map((user) => ({ ...user })) };
+		const query = typeof ctx.query.q === 'string' ? ctx.query.q.toLowerCase() : '';
+		const role = typeof ctx.query.role === 'string' ? ctx.query.role : '';
+		const status = typeof ctx.query.status === 'string' ? ctx.query.status : '';
+		const { limit, offset } = readWindow(ctx.query);
+		const rows = getStore()
+			.users.filter(
+				(user) =>
+					(!query || user.username.toLowerCase().includes(query)) &&
+					(!role || user.role === role) &&
+					(!status || user.status === status),
+			)
+			.sort((left, right) => left.username.localeCompare(right.username))
+			.map((user) => ({ ...user }));
+		const page = limit === null ? rows.slice(offset) : rows.slice(offset, offset + limit);
+		return { users: page, total: rows.length };
 	}) satisfies MockEntry,
 
 	'POST /v1/users': ((ctx) => {

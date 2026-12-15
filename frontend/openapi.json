@@ -3984,6 +3984,37 @@
           "Session"
         ],
         "operationId": "get_v1_sessions",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Maximum rows returned; omit for all",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "description": "Rows to skip",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "description": "Case-insensitive match on username or space name",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "Session list",
@@ -3994,6 +4025,9 @@
                 }
               }
             }
+          },
+          "400": {
+            "description": "Bad request"
           },
           "403": {
             "description": "Forbidden"
@@ -5372,6 +5406,55 @@
           "Auth"
         ],
         "operationId": "get_v1_users",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Maximum rows returned; omit for all",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "description": "Rows to skip",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "description": "Case-insensitive username substring",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "role",
+            "in": "query",
+            "description": "Exact role filter",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "status",
+            "in": "query",
+            "description": "Exact status filter (`enabled` / `disabled`)",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "User list",
@@ -5382,6 +5465,9 @@
                 }
               }
             }
+          },
+          "400": {
+            "description": "Bad request"
           },
           "401": {
             "description": "Unauthorized"
@@ -13371,6 +13457,12 @@
             "items": {
               "$ref": "#/components/schemas/SessionListItem"
             }
+          },
+          "total": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Rows matching the filters, independent of `limit` / `offset`.",
+            "minimum": 0
           }
         }
       },
@@ -14685,6 +14777,12 @@
         "type": "object",
         "description": "User list response for the management view.",
         "properties": {
+          "total": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Rows matching the filters, independent of `limit` / `offset`.",
+            "minimum": 0
+          },
           "users": {
             "type": "array",
             "items": {

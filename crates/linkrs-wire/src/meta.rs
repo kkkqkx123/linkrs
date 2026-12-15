@@ -65,6 +65,9 @@ pub struct UserListItem {
 pub struct UserListResponse {
     #[serde(default)]
     pub users: Vec<UserListItem>,
+    /// Rows matching the filters, independent of `limit` / `offset`.
+    #[serde(default)]
+    pub total: u64,
 }
 
 /// Logout request
@@ -959,6 +962,9 @@ pub struct SessionListItem {
 pub struct SessionListResponse {
     #[serde(default)]
     pub sessions: Vec<SessionListItem>,
+    /// Rows matching the filters, independent of `limit` / `offset`.
+    #[serde(default)]
+    pub total: u64,
 }
 
 /// Session detail payload.

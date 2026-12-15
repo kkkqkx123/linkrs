@@ -2,6 +2,7 @@
 	import type { Snippet } from 'svelte';
 	import { t } from '$i18n';
 	import IconButton from '$components/common/IconButton.svelte';
+	import { overlay } from '$lib/actions/overlay';
 
 	/**
 	 * Centered dialog shell: dimmed mask, card panel, title header with a close
@@ -38,20 +39,9 @@
 	} as const;
 
 	const titleId = `modal-title-${Math.random().toString(36).slice(2, 9)}`;
-	let panelEl = $state<HTMLElement | null>(null);
 
-	// The dialog owns focus and background scrolling while it is open: focus
-	// moves into the panel and the page behind stops scrolling. Both are
-	// restored when the dialog closes or unmounts.
-	$effect(() => {
-		if (!open) return;
-		const previous = document.body.style.overflow;
-		document.body.style.overflow = 'hidden';
-		requestAnimationFrame(() => panelEl?.focus());
-		return () => {
-			document.body.style.overflow = previous;
-		};
-	});
+	// Focus, background scrolling and focus return are owned by the `overlay`
+	// action so dialogs nested inside dialogs release them in order.
 </script>
 
 <svelte:window
@@ -73,7 +63,7 @@
 			onclick={onClose}
 		></div>
 		<div
-			bind:this={panelEl}
+			use:overlay
 			tabindex="-1"
 			class="relative ui-card ui-card-flush shadow-lg {SIZES[
 				size

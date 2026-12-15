@@ -134,7 +134,7 @@
 		{t('console.format')}
 	</button>
 	<select
-		class="ui-input ui-input-sm w-40 cursor-pointer"
+		class="ui-input ui-input-sm basis-40 cursor-pointer"
 		value={executionPreference}
 		onchange={(e) =>
 			onPreferenceChange(e.currentTarget.value as ExecutionPreference)}
@@ -152,7 +152,7 @@
 				min="1"
 				max="10000000"
 				step="100"
-				class="w-24 ui-input ui-input-sm font-mono"
+				class="basis-24 ui-input ui-input-sm font-mono"
 				value={autoStreamThreshold}
 				onchange={(e) => onThresholdChange(Number(e.currentTarget.value))}
 			/>

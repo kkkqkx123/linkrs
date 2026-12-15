@@ -426,6 +426,43 @@ async function route(method, path, options = {}) {
 		incoming.payload.data.neighbors.length,
 		0,
 	);
+
+	// The management lists page on the server too: pages must partition the
+	// sorted list and the total must stay independent of the window.
+	const allUsers = await route('GET', '/v1/users');
+	const userPage = await route('GET', '/v1/users', {
+		query: { limit: 1, offset: 0 },
+	});
+	const secondUserPage = await route('GET', '/v1/users', {
+		query: { limit: 1, offset: 1 },
+	});
+	equal('user page is one row', userPage.payload.users.length, 1);
+	equal(
+		'user total ignores the window',
+		userPage.payload.total,
+		allUsers.payload.total,
+	);
+	equal(
+		'user pages partition the sorted list',
+		[userPage.payload.users[0].username, secondUserPage.payload.users[0].username],
+		allUsers.payload.users.slice(0, 2).map((user) => user.username),
+	);
+	check(
+		'user pages do not overlap',
+		userPage.payload.users[0].username !==
+			secondUserPage.payload.users[0].username,
+	);
+
+	const allSessions = await route('GET', '/v1/sessions');
+	const sessionPage = await route('GET', '/v1/sessions', {
+		query: { limit: 1, offset: 0 },
+	});
+	equal('session page is one row', sessionPage.payload.sessions.length, 1);
+	equal(
+		'session total ignores the window',
+		sessionPage.payload.total,
+		allSessions.payload.total,
+	);
 }
 
 // --- retrieval -----------------------------------------------------------

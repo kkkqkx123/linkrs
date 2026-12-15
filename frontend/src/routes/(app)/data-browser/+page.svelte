@@ -41,6 +41,8 @@
 	import EditPreviewModal from '$components/business/EditPreviewModal.svelte';
 	import type { VertexData, EdgeData } from '$types/dataBrowser';
 	import { parseDataBrowserTab, retrievalHitId } from '$utils/dataBrowserTab';
+	import { readInt, writeQuery } from '$utils/queryState';
+	import { DATA_BROWSER_PAGE_SIZE } from '$config/pagination';
 	import { copyToClipboard } from '$utils/function';
 	import { queryService } from '$services/query';
 
@@ -77,6 +79,38 @@
 	// Fetch the tag list whenever the space changes (including the initial one).
 	$effect(() => {
 		if (currentSpace) schemaStore.fetchTags(currentSpace);
+	});
+
+	// Restore the list window from the address bar. The store outlives
+	// navigation, so this also resets the window when the page is revisited;
+	// the page size is applied first because it resets the page.
+	{
+		const url = page.url;
+		dataBrowserStore.setVertexPageSize(
+			readInt(url, 'vpageSize', DATA_BROWSER_PAGE_SIZE),
+		);
+		dataBrowserStore.setEdgePageSize(
+			readInt(url, 'epageSize', DATA_BROWSER_PAGE_SIZE),
+		);
+		dataBrowserStore.setVertexPage(readInt(url, 'vpage', 1));
+		dataBrowserStore.setEdgePage(readInt(url, 'epage', 1));
+	}
+
+	// Keep the address bar in step with the visible window.
+	$effect(() => {
+		const next = writeQuery(page.url, {
+			vpage: vertexPage > 1 ? String(vertexPage) : null,
+			epage: edgePage > 1 ? String(edgePage) : null,
+			vpageSize:
+				vertexPageSize === DATA_BROWSER_PAGE_SIZE ? null : String(vertexPageSize),
+			epageSize:
+				edgePageSize === DATA_BROWSER_PAGE_SIZE ? null : String(edgePageSize),
+		});
+		if (next.search === page.url.search) return;
+		void goto(`?${next.searchParams.toString()}`, {
+			replace: true,
+			reset: false,
+		});
 	});
 
 	onMount(() => {
@@ -830,12 +864,16 @@
 			<StatisticsPanel {statistics} />
 		</div>
 	</div>
+{:else if schemaState.current.isLoadingSpaces}
+	<div class="ui-card p-8 text-center">
+		<p class="text-muted">
+			{t('common.loading')}
+		</p>
+	</div>
 {:else}
 	<div class="ui-card p-8 text-center">
 		<p class="text-muted">
-			{t('common.select')}
-			{t('sidebar.spaces')}
-			{t('common.loading')}
+			{t('dataBrowser.selectSpace')}
 		</p>
 	</div>
 {/if}

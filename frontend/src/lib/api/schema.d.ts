@@ -4434,6 +4434,11 @@ export interface components {
         /** @description Session listing payload. */
         SessionListResponse: {
             sessions?: components["schemas"]["SessionListItem"][];
+            /**
+             * Format: int64
+             * @description Rows matching the filters, independent of `limit` / `offset`.
+             */
+            total?: number;
         };
         /** @description Session response */
         SessionResponse: {
@@ -4871,6 +4876,11 @@ export interface components {
         };
         /** @description User list response for the management view. */
         UserListResponse: {
+            /**
+             * Format: int64
+             * @description Rows matching the filters, independent of `limit` / `offset`.
+             */
+            total?: number;
             users?: components["schemas"]["UserListItem"][];
         };
         /** @description Verify the response. */
@@ -8511,7 +8521,14 @@ export interface operations {
     };
     get_v1_sessions: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Maximum rows returned; omit for all */
+                limit?: number;
+                /** @description Rows to skip */
+                offset?: number;
+                /** @description Case-insensitive match on username or space name */
+                q?: string;
+            };
             header?: never;
             path?: never;
             cookie?: never;
@@ -8526,6 +8543,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["SessionListResponse"];
                 };
+            };
+            /** @description Bad request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Forbidden */
             403: {
@@ -9748,7 +9772,18 @@ export interface operations {
     };
     get_v1_users: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Maximum rows returned; omit for all */
+                limit?: number;
+                /** @description Rows to skip */
+                offset?: number;
+                /** @description Case-insensitive username substring */
+                q?: string;
+                /** @description Exact role filter */
+                role?: string;
+                /** @description Exact status filter (`enabled` / `disabled`) */
+                status?: string;
+            };
             header?: never;
             path?: never;
             cookie?: never;
@@ -9763,6 +9798,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["UserListResponse"];
                 };
+            };
+            /** @description Bad request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Unauthorized */
             401: {

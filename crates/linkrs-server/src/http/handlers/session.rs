@@ -1,5 +1,5 @@
 use axum::{
-    extract::{Extension, Json, Path, State},
+    extract::{Extension, Json, Path, Query, State},
     http::StatusCode,
     response::Json as JsonResponse,
 };
@@ -8,7 +8,9 @@ use linkrs_wire::meta::{
     SessionListResponse, SessionResponse, SetVariableRequest, SetVariableResponse,
     VariableSnapshotResponse,
 };
+use serde::Deserialize;
 
+use crate::http::pagination::{matches_query, PageWindow};
 use crate::http::{error::HttpError, state::AppState};
 use crate::storage::{
     StorageClient, StorageOperationContextOps, StorageSchemaContextOps, StorageSyncContextOps,
@@ -98,13 +100,27 @@ pub async fn create<
     }))
 }
 
+/// Query parameters for the session list endpoint.
+#[derive(Debug, Deserialize)]
+pub struct SessionListQuery {
+    pub limit: Option<usize>,
+    pub offset: Option<usize>,
+    pub q: Option<String>,
+}
+
 #[utoipa::path(
     get,
     operation_id = "get_v1_sessions",
     path = "/v1/sessions",
     tag = "Session",
+    params(
+        ("limit" = Option<usize>, Query, description = "Maximum rows returned; omit for all"),
+        ("offset" = Option<usize>, Query, description = "Rows to skip"),
+        ("q" = Option<String>, Query, description = "Case-insensitive match on username or space name")
+    ),
     responses(
         (status = 200, body = SessionListResponse, description = "Session list"),
+        (status = 400, description = "Bad request"),
         (status = 403, description = "Forbidden"),
         (status = 500, description = "Internal error")
     )
@@ -121,10 +137,14 @@ pub async fn list_sessions<
 >(
     State(state): State<AppState<S>>,
     Extension(session_id): Extension<i64>,
+    Query(params): Query<SessionListQuery>,
 ) -> Result<JsonResponse<SessionListResponse>, HttpError> {
     super::authz::require_admin_session(&state, session_id)?;
+    let window = PageWindow::new(params.limit, params.offset)?;
+    let query = params.q.map(|q| q.to_lowercase());
+
     let sessions = state.server.get_graph_service().list_sessions().await;
-    let items: Vec<SessionListItem> = sessions
+    let mut items: Vec<SessionListItem> = sessions
         .into_iter()
         .map(|info| SessionListItem {
             session_id: info.session_id,
@@ -133,8 +153,21 @@ pub async fn list_sessions<
             graph_addr: info.graph_addr,
             active_queries: info.active_queries as u64,
         })
+        .filter(|item| {
+            query.as_ref().is_none_or(|q| {
+                matches_query(&item.username, q)
+                    || item
+                        .space_name
+                        .as_deref()
+                        .is_some_and(|space| matches_query(space, q))
+            })
+        })
         .collect();
-    Ok(JsonResponse(SessionListResponse { sessions: items }))
+    // Session storage iterates a concurrent map, so the page window is only
+    // stable when the order is fixed by id first.
+    items.sort_by_key(|item| item.session_id);
+    let (sessions, total) = window.slice(items);
+    Ok(JsonResponse(SessionListResponse { sessions, total }))
 }
 
 #[utoipa::path(

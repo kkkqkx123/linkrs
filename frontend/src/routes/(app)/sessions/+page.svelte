@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import { goto } from '$app/navigation';
+	import { page as routePage } from '$app/state';
 	import { get } from 'svelte/store';
 	import { t, type MessageKey } from '$i18n';
 	import { canManageUsers } from '$stores/connection';
@@ -13,29 +14,21 @@
 		type SessionListItem,
 	} from '$services/connection';
 	import { notificationStore } from '$stores/notification';
+	import { DEFAULT_PAGE_SIZE } from '$config/pagination';
+	import { pageCountOf } from '$utils/pagination';
+	import { readInt, writeQuery } from '$utils/queryState';
 
+	const initialUrl = routePage.url;
 	let sessions = $state<SessionListItem[]>([]);
+	let total = $state(0);
+	let listError = $state<string | null>(null);
 	let loading = $state(false);
-	let query = $state('');
-	let page = $state(1);
-	const PAGE_SIZE = 20;
+	let query = $state(initialUrl.searchParams.get('q') ?? '');
+	let page = $state(readInt(initialUrl, 'page', 1));
+	let pageSize = $state(readInt(initialUrl, 'pageSize', DEFAULT_PAGE_SIZE));
+	const SEARCH_DEBOUNCE_MS = 250;
 
-	const filtered = $derived.by(() => {
-		const needle = query.trim().toLowerCase();
-		if (!needle) return sessions;
-		return sessions.filter(
-			(session) =>
-				session.username.toLowerCase().includes(needle) ||
-				(session.space_name ?? '').toLowerCase().includes(needle),
-		);
-	});
-	const pageCount = $derived(
-		Math.max(1, Math.ceil(filtered.length / PAGE_SIZE)),
-	);
-	const currentPage = $derived(Math.min(page, pageCount));
-	const pageRows = $derived(
-		filtered.slice((currentPage - 1) * PAGE_SIZE, currentPage * PAGE_SIZE),
-	);
+	const currentPage = $derived(Math.min(page, pageCountOf(total, pageSize)));
 	const columns = $derived([
 		{ key: 'id', header: 'ID' },
 		{ key: 'username', header: t('common.username'), mono: true },
@@ -69,6 +62,21 @@
 		if (pending) await pending.run();
 	}
 
+	// Keep the address bar in step with the list window, so a refresh or a
+	// shared link restores the same view.
+	$effect(() => {
+		const next = writeQuery(routePage.url, {
+			page: page > 1 ? String(page) : null,
+			pageSize: pageSize === DEFAULT_PAGE_SIZE ? null : String(pageSize),
+			q: query.trim() || null,
+		});
+		if (next.search === routePage.url.search) return;
+		void goto(`?${next.searchParams.toString()}`, {
+			replace: true,
+			reset: false,
+		});
+	});
+
 	onMount(async () => {
 		if (!get(canManageUsers)) {
 			await goto('/');
@@ -79,14 +87,38 @@
 
 	async function loadSessions() {
 		loading = true;
+		listError = null;
 		try {
-			const result = await connectionService.sessions.list();
+			const result = await connectionService.sessions.list({
+				page,
+				pageSize,
+				q: query.trim(),
+			});
 			sessions = result.sessions;
+			total = result.total;
+			const clamped = Math.min(page, pageCountOf(total, pageSize));
+			if (clamped !== page) {
+				page = clamped;
+				await loadSessions();
+			}
 		} catch (err) {
-			reportError(err, 'sessions.loadFailed');
+			listError =
+				err instanceof Error ? err.message : t('notification.requestFailed');
 		} finally {
 			loading = false;
 		}
+	}
+
+	let searchTimer: ReturnType<typeof setTimeout> | undefined;
+
+	function reloadFromFirstPage(debounced: boolean) {
+		page = 1;
+		if (searchTimer) clearTimeout(searchTimer);
+		if (!debounced) {
+			void loadSessions();
+			return;
+		}
+		searchTimer = setTimeout(() => void loadSessions(), SEARCH_DEBOUNCE_MS);
 	}
 
 	async function terminateSession(id: number) {
@@ -123,16 +155,25 @@
 		<ListToolbar
 			bind:search={query}
 			placeholder={t('sessions.search')}
-			onSearchChange={() => (page = 1)}
+			onSearchChange={() => reloadFromFirstPage(true)}
 		/>
 		<DataTable
 			{columns}
-			rows={pageRows}
+			rows={sessions}
 			rowKey={(session) => session.session_id}
-			total={filtered.length}
+			{total}
 			page={currentPage}
-			pageSize={PAGE_SIZE}
-			onPageChange={(next) => (page = next)}
+			{pageSize}
+			onPageChange={(next) => {
+				page = next;
+				void loadSessions();
+			}}
+			onPageSizeChange={(size) => {
+				pageSize = size;
+				reloadFromFirstPage(false);
+			}}
+			{loading}
+			error={listError}
 			emptyMessage={t('sessions.empty')}
 		>
 			{#snippet cell(column, session)}

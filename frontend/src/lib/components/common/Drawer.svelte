@@ -2,6 +2,7 @@
 	import type { Snippet } from 'svelte';
 	import { t } from '$i18n';
 	import IconButton from '$components/common/IconButton.svelte';
+	import { overlay } from '$lib/actions/overlay';
 
 	/**
 	 * Right-side drawer shell: dimmed mask plus a side panel with a title
@@ -27,19 +28,6 @@
 	} = $props();
 
 	const titleId = `drawer-title-${Math.random().toString(36).slice(2, 9)}`;
-	let panelEl = $state<HTMLElement | null>(null);
-
-	// Same ownership as the modal: focus moves into the panel and the page
-	// behind stops scrolling while the drawer is open.
-	$effect(() => {
-		if (!open) return;
-		const previous = document.body.style.overflow;
-		document.body.style.overflow = 'hidden';
-		requestAnimationFrame(() => panelEl?.focus());
-		return () => {
-			document.body.style.overflow = previous;
-		};
-	});
 </script>
 
 <svelte:window
@@ -56,7 +44,7 @@
 			onclick={onClose}
 		></div>
 		<div
-			bind:this={panelEl}
+			use:overlay
 			class="ui-drawer outline-none {klass}"
 			role="dialog"
 			aria-modal="true"

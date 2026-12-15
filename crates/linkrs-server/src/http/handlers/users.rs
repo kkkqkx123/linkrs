@@ -1,5 +1,5 @@
 use axum::{
-    extract::{Extension, Path, State},
+    extract::{Extension, Path, Query, State},
     http::StatusCode,
     response::Json as JsonResponse,
     Json,
@@ -8,7 +8,9 @@ use linkrs_wire::meta::{
     CreateUserRequest, GrantRoleRequest, ResetPasswordRequest, RevokeRoleRequest, UserListItem,
     UserListResponse,
 };
+use serde::Deserialize;
 
+use crate::http::pagination::{matches_query, PageWindow};
 use crate::http::{error::HttpError, state::AppState};
 use crate::storage::{
     StorageClient, StorageOperationContextOps, StorageSchemaContextOps, StorageSyncContextOps,
@@ -46,13 +48,31 @@ fn map_admin_error(message: String) -> HttpError {
     }
 }
 
+/// Query parameters for the user list endpoint.
+#[derive(Debug, Deserialize)]
+pub struct UserListQuery {
+    pub limit: Option<usize>,
+    pub offset: Option<usize>,
+    pub q: Option<String>,
+    pub role: Option<String>,
+    pub status: Option<String>,
+}
+
 #[utoipa::path(
     get,
     operation_id = "get_v1_users",
     path = "/v1/users",
     tag = "Auth",
+    params(
+        ("limit" = Option<usize>, Query, description = "Maximum rows returned; omit for all"),
+        ("offset" = Option<usize>, Query, description = "Rows to skip"),
+        ("q" = Option<String>, Query, description = "Case-insensitive username substring"),
+        ("role" = Option<String>, Query, description = "Exact role filter"),
+        ("status" = Option<String>, Query, description = "Exact status filter (`enabled` / `disabled`)")
+    ),
     responses(
         (status = 200, body = UserListResponse, description = "User list"),
+        (status = 400, description = "Bad request"),
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Forbidden"),
         (status = 500, description = "Internal error")
@@ -70,6 +90,7 @@ pub async fn list<
 >(
     State(state): State<AppState<S>>,
     Extension(session_id): Extension<i64>,
+    Query(params): Query<UserListQuery>,
 ) -> Result<JsonResponse<UserListResponse>, HttpError> {
     let graph_service = state.server.get_graph_service();
     let session = graph_service
@@ -81,9 +102,32 @@ pub async fn list<
     if !permission_manager.is_admin(&username) {
         return Err(HttpError::forbidden("Admin permission required"));
     }
+
+    let window = PageWindow::new(params.limit, params.offset)?;
+    let query = params.q.map(|q| q.to_lowercase());
+
+    // `list_users_detailed` is sorted by username, so the page window is stable
+    // across requests.
     let users: Vec<UserListItem> = graph_service
         .list_users_detailed()
         .into_iter()
+        .filter(|detail| {
+            query
+                .as_ref()
+                .is_none_or(|q| matches_query(&detail.username, q))
+        })
+        .filter(|detail| {
+            params
+                .role
+                .as_ref()
+                .is_none_or(|role| detail.role.as_deref() == Some(role.as_str()))
+        })
+        .filter(|detail| {
+            params
+                .status
+                .as_ref()
+                .is_none_or(|status| detail.status == *status)
+        })
         .map(|detail| UserListItem {
             username: detail.username,
             role: detail.role,
@@ -91,7 +135,9 @@ pub async fn list<
             last_active: detail.last_active,
         })
         .collect();
-    Ok(JsonResponse(UserListResponse { users }))
+
+    let (users, total) = window.slice(users);
+    Ok(JsonResponse(UserListResponse { users, total }))
 }
 
 #[utoipa::path(

@@ -17,7 +17,13 @@
 	 * Static list table: scrolling frame, three states and an optional page
 	 * footer. Streaming result tables stay on `VirtualTable`, which owns
 	 * appended rows and frozen column widths.
+	 *
+	 * One page of rows is the unit here: callers paginate (server or client)
+	 * above this component, so a render above `MAX_ROWS` means the page window
+	 * was skipped. Result sets that genuinely exceed one page belong in
+	 * `VirtualTable` instead of a half-virtualized table.
 	 */
+	const MAX_ROWS = 200;
 	let {
 		columns,
 		rows,
@@ -66,6 +72,14 @@
 	function valueOf(row: T, key: string): string {
 		return formatCellValue((row as unknown as Record<string, unknown>)[key]);
 	}
+
+	$effect(() => {
+		if (import.meta.env.DEV && rows.length > MAX_ROWS) {
+			console.warn(
+				`DataTable received ${rows.length} rows; paginate above ${MAX_ROWS} and keep large result sets on VirtualTable.`,
+			);
+		}
+	});
 </script>
 
 <ListState

@@ -25,7 +25,7 @@
 	{#if placeholder}
 		<input
 			type="search"
-			class="ui-input ui-input-sm w-64"
+			class="ui-input ui-input-sm"
 			{placeholder}
 			value={search}
 			oninput={(event) => {

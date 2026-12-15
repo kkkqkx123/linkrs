@@ -505,7 +505,7 @@
 		<div class="flex items-center gap-2 ml-auto flex-wrap">
 			<input
 				type="text"
-				class="ui-input ui-input-sm w-44 md:w-56 shrink-0"
+				class="ui-input ui-input-sm basis-44 md:basis-56 shrink-0"
 				placeholder={t('graph.search')}
 				value={searchQuery}
 				oninput={(e) =>
@@ -527,7 +527,7 @@
 				{t('graph.style')}
 			</button>
 			<select
-				class="ui-input ui-input-sm w-32 shrink-0"
+				class="ui-input ui-input-sm basis-32 shrink-0"
 				aria-label={t('graph.layoutLabel')}
 				value={layout}
 				onchange={handleLayoutChange}

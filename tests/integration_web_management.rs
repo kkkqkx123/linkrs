@@ -479,3 +479,210 @@ async fn test_auth_middleware_invalid_session() {
     let response = app.oneshot(request).await.unwrap();
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
 }
+
+/// Administrator session used by the management endpoints.
+async fn admin_session_id(
+    web_state: &linkrs_server::web::WebState<linkrs::storage::GraphStorage>,
+) -> i64 {
+    web_state
+        .core_state
+        .server
+        .get_graph_service()
+        .get_session_manager()
+        .create_session("root".to_string(), "127.0.0.1".to_string())
+        .await
+        .expect("admin session")
+        .id()
+}
+
+/// Seed three accounts whose names share a marker so the `q` filter can isolate
+/// them from the built-in administrator account.
+fn seed_paged_users(web_state: &linkrs_server::web::WebState<linkrs::storage::GraphStorage>) {
+    let graph_service = web_state.core_state.server.get_graph_service();
+    for name in ["page_alpha", "page_beta", "page_gamma"] {
+        graph_service
+            .admin_create_user("root", name, "Paginat1on!Pass")
+            .unwrap_or_else(|err| panic!("failed to seed {name}: {err}"));
+    }
+}
+
+/// Router for the authenticated `/v1` surface, which owns the management
+/// endpoints under test.
+fn api_router(
+    web_state: &linkrs_server::web::WebState<linkrs::storage::GraphStorage>,
+) -> axum::Router {
+    linkrs_server::http::router::create_router(web_state.core_state.clone(), None)
+        .expect("api router")
+}
+
+/// Read a JSON body out of a response.
+async fn json_body(response: axum::response::Response) -> serde_json::Value {
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("response body");
+    serde_json::from_slice(&bytes).expect("json body")
+}
+
+/// `/v1/users` honours `limit` / `offset` and reports the filtered total.
+#[tokio::test]
+async fn test_users_pagination_window_and_total() {
+    let (web_state, _session_id) = create_test_web_state().await;
+    seed_paged_users(&web_state);
+    let admin = admin_session_id(&web_state).await;
+    let app = api_router(&web_state);
+
+    let first_page = Request::builder()
+        .method("GET")
+        .uri("/v1/users?q=page_&limit=2&offset=0")
+        .header("X-Session-ID", admin.to_string())
+        .body(Body::empty())
+        .unwrap();
+    let response = app.clone().oneshot(first_page).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let payload = json_body(response).await;
+    let users = payload["users"].as_array().expect("users array");
+    assert_eq!(users.len(), 2);
+    assert_eq!(payload["total"], 3, "total ignores the page window");
+    assert_eq!(users[0]["username"], "page_alpha");
+    assert_eq!(users[1]["username"], "page_beta");
+
+    let second_page = Request::builder()
+        .method("GET")
+        .uri("/v1/users?q=page_&limit=2&offset=2")
+        .header("X-Session-ID", admin.to_string())
+        .body(Body::empty())
+        .unwrap();
+    let response = app.clone().oneshot(second_page).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let payload = json_body(response).await;
+    let users = payload["users"].as_array().expect("users array");
+    assert_eq!(users.len(), 1);
+    assert_eq!(users[0]["username"], "page_gamma");
+    assert_eq!(payload["total"], 3);
+
+    let status_filtered = Request::builder()
+        .method("GET")
+        .uri("/v1/users?q=page_&status=enabled")
+        .header("X-Session-ID", admin.to_string())
+        .body(Body::empty())
+        .unwrap();
+    let response = app.clone().oneshot(status_filtered).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let payload = json_body(response).await;
+    assert_eq!(payload["total"], 3);
+
+    let role_filtered = Request::builder()
+        .method("GET")
+        .uri("/v1/users?q=page_&role=God")
+        .header("X-Session-ID", admin.to_string())
+        .body(Body::empty())
+        .unwrap();
+    let response = app.clone().oneshot(role_filtered).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let payload = json_body(response).await;
+    assert_eq!(payload["total"], 0, "role filter applies before pagination");
+    assert!(payload["users"].as_array().expect("users array").is_empty());
+}
+
+/// Out-of-range page sizes are rejected instead of silently clamped.
+#[tokio::test]
+async fn test_users_pagination_rejects_invalid_limit() {
+    let (web_state, _session_id) = create_test_web_state().await;
+    let admin = admin_session_id(&web_state).await;
+    let app = api_router(&web_state);
+
+    for limit in ["0", "201"] {
+        let request = Request::builder()
+            .method("GET")
+            .uri(format!("/v1/users?limit={limit}"))
+            .header("X-Session-ID", admin.to_string())
+            .body(Body::empty())
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(
+            response.status(),
+            StatusCode::BAD_REQUEST,
+            "limit={limit} must be rejected"
+        );
+    }
+}
+
+/// `/v1/sessions` pages over an id-ordered list so pages never overlap.
+#[tokio::test]
+async fn test_sessions_pagination_is_stable() {
+    let (web_state, _session_id) = create_test_web_state().await;
+    let admin = admin_session_id(&web_state).await;
+    {
+        let graph_service = web_state.core_state.server.get_graph_service();
+        let session_manager = graph_service.get_session_manager();
+        for name in ["page_sess_a", "page_sess_b", "page_sess_c"] {
+            session_manager
+                .create_session(name.to_string(), "127.0.0.1".to_string())
+                .await
+                .expect("seed session");
+        }
+    }
+    let app = api_router(&web_state);
+
+    let all = Request::builder()
+        .method("GET")
+        .uri("/v1/sessions?q=page_sess_")
+        .header("X-Session-ID", admin.to_string())
+        .body(Body::empty())
+        .unwrap();
+    let response = app.clone().oneshot(all).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let payload = json_body(response).await;
+    assert_eq!(payload["total"], 3);
+    let all_ids: Vec<i64> = payload["sessions"]
+        .as_array()
+        .expect("sessions array")
+        .iter()
+        .map(|row| row["session_id"].as_i64().expect("session id"))
+        .collect();
+    assert_eq!(all_ids.len(), 3);
+    assert!(
+        all_ids.windows(2).all(|pair| pair[0] < pair[1]),
+        "rows must be ordered by session id"
+    );
+
+    let first_page = Request::builder()
+        .method("GET")
+        .uri("/v1/sessions?q=page_sess_&limit=2&offset=0")
+        .header("X-Session-ID", admin.to_string())
+        .body(Body::empty())
+        .unwrap();
+    let response = app.clone().oneshot(first_page).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let payload = json_body(response).await;
+    assert_eq!(payload["total"], 3);
+    let first_ids: Vec<i64> = payload["sessions"]
+        .as_array()
+        .expect("sessions array")
+        .iter()
+        .map(|row| row["session_id"].as_i64().expect("session id"))
+        .collect();
+    assert_eq!(first_ids.len(), 2);
+
+    let second_page = Request::builder()
+        .method("GET")
+        .uri("/v1/sessions?q=page_sess_&limit=2&offset=2")
+        .header("X-Session-ID", admin.to_string())
+        .body(Body::empty())
+        .unwrap();
+    let response = app.oneshot(second_page).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let payload = json_body(response).await;
+    assert_eq!(payload["total"], 3);
+    let second_ids: Vec<i64> = payload["sessions"]
+        .as_array()
+        .expect("sessions array")
+        .iter()
+        .map(|row| row["session_id"].as_i64().expect("session id"))
+        .collect();
+    assert_eq!(second_ids.len(), 1);
+
+    let mut paged = first_ids.clone();
+    paged.extend(second_ids);
+    assert_eq!(paged, all_ids, "pages must partition the full list");
+}

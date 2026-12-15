@@ -25,6 +25,30 @@ interface LoginBody {
 	password?: unknown;
 }
 
+/** Page window bounds shared with the backend contract. */
+const MAX_PAGE_SIZE = 200;
+
+function readInt(value: unknown, fallback: number): number {
+	const numeric = Number(value);
+	return Number.isFinite(numeric) && numeric >= 0
+		? Math.floor(numeric)
+		: fallback;
+}
+
+/** `null` means "every row", matching the optional backend limit. */
+function readLimit(value: unknown): number | null {
+	if (value === undefined) return null;
+	const limit = readInt(value, Number.NaN);
+	if (Number.isNaN(limit) || limit < 1 || limit > MAX_PAGE_SIZE) {
+		throw new MockFailure(
+			400,
+			'INVALID_PAGE_SIZE',
+			`limit must be between 1 and ${MAX_PAGE_SIZE}`,
+		);
+	}
+	return limit;
+}
+
 function sessionPayload(sessionId: number) {
 	const session = requireSession(sessionId);
 	return {
@@ -111,20 +135,35 @@ export const connectionHandlers: MockRegistry = {
 		return sessionPayload(session.session_id);
 	}) satisfies MockEntry,
 
-	'GET /v1/sessions': (() => ({
-		sessions: getStore().sessions.map((session) => ({
-			session_id: session.session_id,
-			username: session.username,
-			space_name: session.space_name,
-			graph_addr: session.graph_addr,
-			timezone: session.timezone,
-			active_queries: getStore().queries.filter(
-				(query) =>
-					query.session_id === session.session_id && query.status === 'running',
-			).length,
-			has_transaction: session.transaction_id !== null,
-		})),
-	})) satisfies MockEntry,
+	'GET /v1/sessions': ((ctx) => {
+		const query = typeof ctx.query.q === 'string' ? ctx.query.q.toLowerCase() : '';
+		const limit = readLimit(ctx.query.limit);
+		const offset = readInt(ctx.query.offset, 0);
+		const rows = getStore()
+			.sessions.filter(
+				(session) =>
+					!query ||
+					session.username.toLowerCase().includes(query) ||
+					session.space_name.toLowerCase().includes(query),
+			)
+			.sort((left, right) => left.session_id - right.session_id)
+			.map((session) => ({
+				session_id: session.session_id,
+				username: session.username,
+				space_name: session.space_name,
+				graph_addr: session.graph_addr,
+				timezone: session.timezone,
+				active_queries: getStore().queries.filter(
+					(entry) =>
+						entry.session_id === session.session_id && entry.status === 'running',
+				).length,
+				has_transaction: session.transaction_id !== null,
+			}));
+		return {
+			sessions: limit === null ? rows.slice(offset) : rows.slice(offset, offset + limit),
+			total: rows.length,
+		};
+	}) satisfies MockEntry,
 
 	'GET /v1/sessions/{id}': ((ctx) =>
 		sessionPayload(Number(ctx.path.id ?? 0))) satisfies MockEntry,

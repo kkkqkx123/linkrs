@@ -15,9 +15,23 @@ export interface ManagedUser {
 	lastActive: string | null;
 }
 
+export interface UserListParams {
+	page: number;
+	pageSize: number;
+	q?: string;
+	role?: string;
+	status?: string;
+}
+
 export interface UserListResult {
 	users: ManagedUser[];
-	fallback: boolean;
+	/** Rows matching the filters, independent of the page window. */
+	total: number;
+	/**
+	 * Whether the rows are one server page. The query-channel fallback can
+	 * only list everything at once, so the page filters and pages locally.
+	 */
+	serverPaged: boolean;
 }
 
 function asRecord(value: unknown): Record<string, unknown> {
@@ -64,17 +78,39 @@ function quoteIdent(value: string): string {
 interface UserListPayload {
 	users?: Array<Record<string, unknown>>;
 	data?: Array<Record<string, unknown>>;
+	total?: number;
 }
 
-async function listViaHttp(): Promise<ManagedUser[]> {
-	const payload = await call<UserListPayload>(client.GET('/v1/users'));
+async function listViaHttp(
+	params: UserListParams,
+): Promise<{ users: ManagedUser[]; total: number }> {
+	const payload = await call<UserListPayload>(
+		client.GET('/v1/users', {
+			params: {
+				query: {
+					limit: params.pageSize,
+					offset: (params.page - 1) * params.pageSize,
+					q: params.q || undefined,
+					role: params.role || undefined,
+					status: params.status || undefined,
+				},
+			},
+		}),
+	);
 	const record = asRecord(payload);
 	const raw = Array.isArray(record.users)
 		? (record.users as Array<Record<string, unknown>>)
 		: Array.isArray(record.data)
 			? (record.data as Array<Record<string, unknown>>)
 			: [];
-	return raw.map(normalizeUser);
+	const users = raw.map(normalizeUser);
+	return {
+		users,
+		total:
+			typeof record.total === 'number' && Number.isFinite(record.total)
+				? record.total
+				: users.length,
+	};
 }
 
 async function listViaQuery(): Promise<ManagedUser[]> {
@@ -93,11 +129,13 @@ async function runAdminStatement(query: string): Promise<void> {
 }
 
 export const usersService = {
-	list: async (): Promise<UserListResult> => {
+	list: async (params: UserListParams): Promise<UserListResult> => {
 		try {
-			return { users: await listViaHttp(), fallback: false };
+			const page = await listViaHttp(params);
+			return { ...page, serverPaged: true };
 		} catch {
-			return { users: await listViaQuery(), fallback: true };
+			const users = await listViaQuery();
+			return { users, total: users.length, serverPaged: false };
 		}
 	},
 

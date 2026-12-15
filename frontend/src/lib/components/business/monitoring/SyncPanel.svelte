@@ -430,18 +430,18 @@
 	</div>
 	<ListToolbar>
 		<input
-			class="ui-input ui-input-xs w-36"
+			class="ui-input ui-input-xs"
 			placeholder={t('monitoring.dlqFilterTarget')}
 			bind:value={filterTarget}
 		/>
 		<input
-			class="ui-input ui-input-xs w-36"
+			class="ui-input ui-input-xs"
 			placeholder={t('monitoring.dlqFilterIndex')}
 			inputmode="numeric"
 			bind:value={filterIndexId}
 		/>
 		<input
-			class="ui-input ui-input-xs w-36"
+			class="ui-input ui-input-xs"
 			placeholder={t('monitoring.dlqFilterGeneration')}
 			inputmode="numeric"
 			bind:value={filterGeneration}
@@ -478,6 +478,8 @@
 		pageSize={PAGE_SIZE}
 		hasMore={hasMoreDeadLetters}
 		onPageChange={changeDeadLetterPage}
+		loading={syncLoading}
+		error={syncError}
 		emptyMessage={t('monitoring.noData')}
 	>
 		{#snippet cell(column, row)}

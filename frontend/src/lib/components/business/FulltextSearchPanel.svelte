@@ -19,6 +19,17 @@
 	let query = $state('');
 	let limit = $state(10);
 
+	// Retrieval results render in one static table, so the request itself is
+	// bounded instead of the result being truncated after the fact.
+	const MAX_LIMIT = 200;
+
+	function clampLimit(): number {
+		const numeric = Number(limit);
+		const bounded = Number.isFinite(numeric) ? Math.floor(numeric) : 10;
+		limit = Math.min(MAX_LIMIT, Math.max(1, bounded));
+		return limit;
+	}
+
 	let loading = $state(false);
 	let error = $state<string | null>(null);
 	let columns = $state<string[]>([]);
@@ -55,7 +66,7 @@
 	async function runSearch() {
 		error = null;
 		if (!currentSpace || !indexName.trim() || !query.trim()) return;
-		const statement = `SEARCH INDEX ${indexName.trim()} MATCH ${quoteLiteral(query.trim())} LIMIT ${limit}`;
+		const statement = `SEARCH INDEX ${indexName.trim()} MATCH ${quoteLiteral(query.trim())} LIMIT ${clampLimit()}`;
 		loading = true;
 		searched = true;
 		try {
@@ -81,7 +92,6 @@
 <div class="space-y-4">
 	<p class="text-xs text-muted">
 		{t('dataBrowser.retrieval.runHintFulltext')}
-		{t('dataBrowser.retrieval.manageHint')}
 	</p>
 
 	<div class="grid md:grid-cols-3 gap-2 text-sm">
@@ -106,8 +116,10 @@
 			<input
 				type="number"
 				min="1"
+				max={MAX_LIMIT}
 				class="ui-input ui-input-sm font-mono"
 				bind:value={limit}
+				onchange={clampLimit}
 			/>
 		</label>
 	</div>

@@ -8,6 +8,8 @@
 	import { schemaStore } from '$stores/schema';
 	import { theme } from '$stores/theme';
 	import { DATA_TYPE_LABELS } from '$config/constants';
+	import { DEFAULT_PAGE_SIZE } from '$config/pagination';
+	import { pageSlice } from '$utils/pagination';
 	import PageSkeleton from '$components/common/PageSkeleton.svelte';
 	import LoadingState from '$components/common/LoadingState.svelte';
 	import EmptyState from '$components/common/EmptyState.svelte';
@@ -228,35 +230,30 @@
 	// single search box and page counter are enough.
 	let search = $state('');
 	let tablePage = $state(1);
-	const PAGE_SIZE = 20;
 
 	function matchesName(name: string): boolean {
 		const needle = search.trim().toLowerCase();
 		return !needle || name.toLowerCase().includes(needle);
 	}
 
-	function paginate<T>(rows: T[]) {
-		const pageCount = Math.max(1, Math.ceil(rows.length / PAGE_SIZE));
-		const current = Math.min(tablePage, pageCount);
-		return {
-			page: current,
-			total: rows.length,
-			rows: rows.slice((current - 1) * PAGE_SIZE, current * PAGE_SIZE),
-		};
-	}
-
 	const filteredTags = $derived(tags.filter((tag) => matchesName(tag.name)));
-	const tagPage = $derived(paginate(filteredTags));
+	const tagPage = $derived(pageSlice(filteredTags, tablePage, DEFAULT_PAGE_SIZE));
 	const filteredEdges = $derived(
 		edgeTypes.filter((edge) => matchesName(edge.name)),
 	);
-	const edgePage = $derived(paginate(filteredEdges));
+	const edgePage = $derived(
+		pageSlice(filteredEdges, tablePage, DEFAULT_PAGE_SIZE),
+	);
 	const filteredIndexes = $derived(
 		indexes.filter((index) => matchesName(index.name)),
 	);
-	const indexPage = $derived(paginate(filteredIndexes));
+	const indexPage = $derived(
+		pageSlice(filteredIndexes, tablePage, DEFAULT_PAGE_SIZE),
+	);
 	const filteredFunctions = $derived(functions.filter(matchesName));
-	const functionPage = $derived(paginate(filteredFunctions));
+	const functionPage = $derived(
+		pageSlice(filteredFunctions, tablePage, DEFAULT_PAGE_SIZE),
+	);
 
 	// Tabs share this component instance, so a tab switch starts the new list
 	// from an unfiltered first page.
@@ -571,7 +568,7 @@
 							rows={spaces}
 							rowKey={(space) => space.name}
 							rowClass={(space) =>
-								currentSpace === space.name ? 'bg-info-light' : ''}
+								currentSpace === space.name ? '[--row-bg:var(--color-info-light)]' : ''}
 							emptyMessage={t('schema.noSpaces')}
 						>
 							{#snippet cell(column, space)}
@@ -617,7 +614,7 @@
 						rowKey={(tag) => tag.name}
 						total={tagPage.total}
 						page={tagPage.page}
-						pageSize={PAGE_SIZE}
+						pageSize={DEFAULT_PAGE_SIZE}
 						loading={isLoadingTags}
 						onPageChange={(next) => (tablePage = next)}
 						emptyMessage={t('schema.noTags')}
@@ -677,7 +674,7 @@
 						rowKey={(edge) => edge.name}
 						total={edgePage.total}
 						page={edgePage.page}
-						pageSize={PAGE_SIZE}
+						pageSize={DEFAULT_PAGE_SIZE}
 						loading={isLoadingEdgeTypes}
 						onPageChange={(next) => (tablePage = next)}
 						emptyMessage={t('schema.noEdges')}
@@ -739,7 +736,7 @@
 						rowKey={(index) => index.name}
 						total={indexPage.total}
 						page={indexPage.page}
-						pageSize={PAGE_SIZE}
+						pageSize={DEFAULT_PAGE_SIZE}
 						loading={isLoadingIndexes}
 						onPageChange={(next) => (tablePage = next)}
 						emptyMessage={t('schema.noIndexes')}
@@ -830,7 +827,7 @@
 							rowKey={(name) => name}
 							total={functionPage.total}
 							page={functionPage.page}
-							pageSize={PAGE_SIZE}
+							pageSize={DEFAULT_PAGE_SIZE}
 							onPageChange={(next) => (tablePage = next)}
 							emptyMessage={t('functions.empty')}
 							class="mb-4"

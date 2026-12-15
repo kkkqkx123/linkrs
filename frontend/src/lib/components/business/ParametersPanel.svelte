@@ -75,7 +75,7 @@
 							type="text"
 							bind:value={row.name}
 							placeholder={t('common.name')}
-							class="w-1/3 ui-input ui-input-sm font-mono"
+							class="basis-1/3 ui-input ui-input-sm font-mono"
 						/>
 						<input
 							type="text"
@@ -107,7 +107,7 @@
 							type="text"
 							bind:value={row.name}
 							placeholder={t('common.name')}
-							class="w-1/3 ui-input ui-input-sm font-mono"
+							class="basis-1/3 ui-input ui-input-sm font-mono"
 						/>
 						<input
 							type="text"

@@ -65,14 +65,23 @@ export interface SessionListItem {
 	active_queries?: number;
 }
 
-export interface SessionListResult {
-	sessions: SessionListItem[];
+export interface SessionListParams {
+	page: number;
+	pageSize: number;
+	q?: string;
 }
 
-function asSessionList(value: unknown): SessionListItem[] {
+export interface SessionListResult {
+	sessions: SessionListItem[];
+	/** Rows matching the filters, independent of the page window. */
+	total: number;
+	serverPaged: boolean;
+}
+
+function asSessionList(value: unknown): SessionListResult {
 	const record = isRecord(value) ? value : {};
 	const raw = Array.isArray(record.sessions) ? record.sessions : [];
-	return asArray(raw).map((entry) => ({
+	const sessions = asArray(raw).map((entry) => ({
 		session_id: typeof entry.session_id === 'number' ? entry.session_id : 0,
 		username: typeof entry.username === 'string' ? entry.username : '',
 		space_name:
@@ -80,10 +89,16 @@ function asSessionList(value: unknown): SessionListItem[] {
 		graph_addr:
 			typeof entry.graph_addr === 'string' ? entry.graph_addr : undefined,
 		active_queries:
-			typeof entry.active_queries === 'number'
-				? entry.active_queries
-				: undefined,
+			typeof entry.active_queries === 'number' ? entry.active_queries : undefined,
 	}));
+	return {
+		sessions,
+		total:
+			typeof record.total === 'number' && Number.isFinite(record.total)
+				? record.total
+				: sessions.length,
+		serverPaged: true,
+	};
 }
 
 export const connectionService = {
@@ -109,10 +124,20 @@ export const connectionService = {
 					} as CreateSessionRequest,
 				}),
 			),
-		list: async (): Promise<SessionListResult> =>
-			({
-				sessions: asSessionList(await call<unknown>(client.GET('/v1/sessions'))),
-			}),
+		list: async (params: SessionListParams): Promise<SessionListResult> =>
+			asSessionList(
+				await call<unknown>(
+					client.GET('/v1/sessions', {
+						params: {
+							query: {
+								limit: params.pageSize,
+								offset: (params.page - 1) * params.pageSize,
+								q: params.q || undefined,
+							},
+						},
+					}),
+				),
+			),
 		get: async (id: number): Promise<SessionDetail> =>
 			asSessionDetail(
 				await call<unknown>(

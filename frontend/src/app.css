@@ -599,8 +599,15 @@
 		border-bottom: 1px solid var(--color-border-light);
 		vertical-align: middle;
 	}
+	/* Row surface as a variable: the sticky first column paints the same colour
+	   as its row, so a highlighted or hovered row has no seam while the table
+	   scrolls sideways. */
+	.ui-table tbody tr {
+		--row-bg: var(--color-bg-white);
+	}
 	.ui-table tbody tr:hover {
-		background: var(--color-bg-hover);
+		--row-bg: var(--color-bg-hover);
+		background: var(--row-bg);
 	}
 	.ui-table tbody tr:last-child td {
 		border-bottom: 1px solid var(--color-border-light);
@@ -631,9 +638,17 @@
 			left: 0;
 			z-index: 1;
 		}
+		/* The row surface, not `inherit`: a transparent row would let the cells
+		   scrolling underneath show through the pinned column. */
 		.ui-table-frame .ui-table td:first-child {
-			background: inherit;
+			background: var(--row-bg);
 		}
+	}
+
+	/* List body wrapper: dims the already rendered rows while a refresh is in
+	   flight instead of replacing them with the loading placeholder. */
+	.ui-list-body[data-loading='true'] {
+		opacity: 0.6;
 	}
 
 	/* Key-value diagnostic list: labelled rows with hairline dividers, as the

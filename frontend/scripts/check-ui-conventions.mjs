@@ -26,6 +26,18 @@ function walk(dir) {
 	return out;
 }
 
+/** Source files whose text must stay English (comments included). */
+function walkSources(dir) {
+	const exts = ['.svelte', '.ts', '.mjs', '.css'];
+	const out = [];
+	for (const entry of readdirSync(dir)) {
+		const full = join(dir, entry);
+		if (statSync(full).isDirectory()) out.push(...walkSources(full));
+		else if (exts.some((ext) => entry.endsWith(ext))) out.push(full);
+	}
+	return out;
+}
+
 const files = walk(srcDir);
 const css = readFileSync(cssPath, 'utf8');
 
@@ -98,7 +110,12 @@ for (const file of files) {
 		}
 		// Only utility tokens inside class attributes are styling decisions;
 		// component props such as `rounded="md"` are part of a component API.
-		const classes = [...line.matchAll(/class="([^"]*)"/g)]
+		// `class:name` directives count as classes too, otherwise a conditional
+		// `class:ui-btn` would slip past every rule below.
+		const classes = [
+			...line.matchAll(/class="([^"]*)"/g),
+			...line.matchAll(/\bclass:([a-zA-Z0-9_:-]+)/g),
+		]
 			.map((m) => m[1])
 			.join(' ');
 		if (classes === '') return;
@@ -159,6 +176,47 @@ for (const file of files) {
 				`${where}: "${match[0]}" is a fixed width — use a size tier or clamp to the viewport`,
 			);
 		}
+
+		// Toolbar controls size themselves through `.ui-toolbar`'s scope rule; a
+		// width utility silently overrides it and breaks the wrapping layout.
+		if (
+			/\bui-input\b/.test(classes) &&
+			/(?<![\w-])w-(?:\d|\[)/.test(classes)
+		) {
+			problems.push(
+				`${where}: width utility on a ui-input — let .ui-toolbar size the control`,
+			);
+		}
+	});
+}
+
+/* ------------------------------------------------------------------- text -- */
+
+// Two `t()` calls in a row render as one sentence with no separators, which no
+// translator can reorder or inflect. The pair belongs in one message key.
+for (const file of files) {
+	const rel = relative(srcDir, file).replace(/\\/g, '/');
+	const text = readFileSync(file, 'utf8');
+	for (const match of text.matchAll(
+		/\{t\('([^']+)'\)\}\s*\{t\('([^']+)'\)\}/g,
+	)) {
+		problems.push(
+			`${rel}: adjacent t('${match[1]}') and t('${match[2]}') — merge into one message key`,
+		);
+	}
+}
+
+/* ---------------------------------------------------------------- english -- */
+
+// Source stays English: user-visible strings go through the catalogue and
+// comments are read by everyone.
+const CJK = /[\u3000-\u303f\u4e00-\u9fff\uff00-\uffef]/;
+for (const file of walkSources(srcDir)) {
+	const rel = relative(srcDir, file).replace(/\\/g, '/');
+	const lines = readFileSync(file, 'utf8').split('\n');
+	lines.forEach((line, index) => {
+		if (CJK.test(line))
+			problems.push(`${rel}:${index + 1}: non-English text — move it to messages/`);
 	});
 }
 

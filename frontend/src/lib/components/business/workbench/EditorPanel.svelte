@@ -267,7 +267,7 @@
 			bind:this={editorRef}
 			bind:value={editorContent}
 			{isDark}
-			placeholder="{t('console.queryPlaceholder')} {t('console.executeHint')}"
+			placeholder={t('console.queryPlaceholderHint')}
 			{onExecute}
 			onCursorStatement={(text) => (cursorStatement = text)}
 			historyProvider={() => history.map((item) => item.query)}

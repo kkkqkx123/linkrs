@@ -8,6 +8,10 @@
 	 * Shared loading / error / empty branch for list views. Pages render one
 	 * state component instead of repeating the same three-way conditional
 	 * around every table.
+	 *
+	 * A failed request keeps whatever rows are already rendered below the
+	 * alert, and a refresh over existing rows dims them instead of replacing
+	 * them, so the list never flashes "empty" while a request is in flight.
 	 */
 	let {
 		loading = false,
@@ -28,12 +32,15 @@
 	} = $props();
 </script>
 
-{#if loading}
-	<LoadingState />
-{:else if error}
+{#if error}
 	<p class="ui-alert ui-alert-error">{error}</p>
-{:else if empty}
+{/if}
+{#if loading && empty}
+	<LoadingState />
+{:else if empty && !error}
 	<EmptyState {icon} message={emptyMessage} hint={emptyHint} />
-{:else}
-	{@render children?.()}
+{:else if !empty}
+	<div class="ui-list-body" aria-busy={loading} data-loading={loading}>
+		{@render children?.()}
+	</div>
 {/if}

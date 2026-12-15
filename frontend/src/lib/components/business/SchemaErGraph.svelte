@@ -115,7 +115,7 @@
 		</span>
 		<input
 			type="text"
-			class="ml-auto ui-input ui-input-sm w-40"
+			class="ml-auto ui-input ui-input-sm basis-40"
 			placeholder={t('common.search')}
 			value={search}
 			oninput={(e) => (search = (e.target as HTMLInputElement).value)}
