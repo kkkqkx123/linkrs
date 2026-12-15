@@ -267,8 +267,8 @@ impl<S: QueryStorage + 'static> QueryPipelineManager<S> {
             execution_plan.set_logical_plan(LogicalPlan::new(logical_root));
         }
         let (optimized, _) =
-            self.optimize_execution_plan(execution_plan, Some(space_name), None)?;
-        let physical = self.build_physical_plan(&optimized, query_context)?;
+            self.optimize_execution_plan(execution_plan, Some(space_name), None, None)?;
+        let (physical, _, _) = self.build_physical_plan(&optimized, query_context)?;
         let result = self.execute_compiled_with_scope(
             physical,
             query_context.clone(),

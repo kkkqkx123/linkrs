@@ -613,3 +613,57 @@ fn fill_many_into_matches_repeated_single_row_fills() {
     // Row 0 lost (0,2) to the delete, row 2 is empty.
     assert_eq!(batched.len(), 3);
 }
+
+#[test]
+fn multi_projected_matches_single_and_prefilters_groups() {
+    use crate::mvcc_visibility::PendingGate;
+    use std::collections::HashSet;
+    let schema = create_test_schema();
+    let mut table = EdgeTable::with_config(schema, EdgeTableConfig::default()).unwrap();
+    table
+        .insert_edge(0, 1, 0, &[("weight".into(), Value::Double(1.0))], 100)
+        .unwrap();
+    table
+        .insert_edge(0, 4103, 0, &[("weight".into(), Value::Double(2.0))], 100)
+        .unwrap();
+    table
+        .insert_edge(9, 1, 0, &[("weight".into(), Value::Double(3.0))], 100)
+        .unwrap();
+
+    let vm = linkrs_transaction::VersionManager::new();
+    let gate = PendingGate::new(&vm, None);
+    // Parity: one shared property decode matches repeated single-seed reads.
+    let single0 = table.out_edges_with_gate_projected(0, 200, &gate, None);
+    let single9 = table.out_edges_with_gate_projected(9, 200, &gate, None);
+    let multi = table.out_edges_with_gate_projected_multi(&[0, 9], 200, &gate, None, None);
+    assert_eq!(multi.len(), 2);
+    assert_eq!(multi[0].len(), single0.len());
+    assert_eq!(multi[1].len(), single9.len());
+    for (got, want) in multi[0].iter().zip(single0.iter()) {
+        assert_eq!(got.dst_vid, want.dst_vid);
+        assert_eq!(got.properties, want.properties);
+    }
+    // Group pre-filter keeps group 0 only: seed 0 loses the 4103 edge.
+    let g0: HashSet<usize> = [0].into_iter().collect();
+    let filtered =
+        table.out_edges_with_gate_projected_multi(&[0, 9], 200, &gate, None, Some(&g0));
+    assert_eq!(filtered[0].len(), 1);
+    assert_eq!(filtered[0][0].dst_vid.as_internal_u32(), Some(1));
+    assert_eq!(filtered[1].len(), 1);
+    // An empty set disables filtering.
+    let empty: HashSet<usize> = HashSet::new();
+    let unfiltered =
+        table.out_edges_with_gate_projected_multi(&[0, 9], 200, &gate, None, Some(&empty));
+    assert_eq!(unfiltered[0].len(), 2);
+    // In-direction counterpart filters by source group the same way.
+    let in_multi = table.in_edges_with_gate_projected_multi(&[1], 200, &gate, None, None);
+    assert_eq!(in_multi.len(), 1);
+    assert_eq!(in_multi[0].len(), 2);
+    let in_filtered =
+        table.in_edges_with_gate_projected_multi(&[1], 200, &gate, None, Some(&g0));
+    assert_eq!(in_filtered[0].len(), 2);
+    let g5: HashSet<usize> = [5].into_iter().collect();
+    let in_dropped =
+        table.in_edges_with_gate_projected_multi(&[1], 200, &gate, None, Some(&g5));
+    assert!(in_dropped[0].is_empty());
+}

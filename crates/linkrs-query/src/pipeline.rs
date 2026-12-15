@@ -41,6 +41,12 @@ use std::sync::Arc;
 /// keeps the common bulk-load shapes resident while bounding memory.
 pub(crate) const DML_SHAPE_CACHE_CAP: usize = 16;
 
+/// Capacity of the exact-text read-query AST cache. Repeat executions of
+/// one query text share the immutable parse tree and skip the parser;
+/// binding still runs per execution so parameters and session state stay
+/// exact. Cleared together with the plan cache.
+pub(crate) const READ_AST_CACHE_CAP: usize = 64;
+
 /// Capacities of the two independent pre-bind memo instances. Lookup is a
 /// linear scan, which is cheap at this size.
 pub(crate) const DML_PLAN_MEMO_CAP: usize = DML_SHAPE_CACHE_CAP;
@@ -128,6 +134,14 @@ pub struct QueryPipelineManager<S: QueryStorage + 'static> {
     pub(crate) dml_template_ast: BoundedLru<String, Arc<crate::parser::ast::stmt::Ast>>,
     pub(crate) dml_template_ast_parse_count: std::sync::atomic::AtomicU64,
     pub(crate) dml_template_ast_hit_count: std::sync::atomic::AtomicU64,
+    /// Parsed ASTs of read-query texts, keyed by exact query text. Shares
+    /// the immutable parse tree across repeat executions to skip the
+    /// parser on the warm path; binding still runs per execution. Unlike
+    /// DML templates it is dropped on any DDL/catalog change because read
+    /// texts may embed macro expansions and type aliases.
+    pub(crate) read_ast_cache: BoundedLru<String, Arc<crate::parser::ast::stmt::Ast>>,
+    pub(crate) read_ast_parse_count: std::sync::atomic::AtomicU64,
+    pub(crate) read_ast_hit_count: std::sync::atomic::AtomicU64,
     /// Retained password-history depth threaded into every query context so
     /// user-management plans rotate history uniformly across channels.
     pub(crate) password_history_depth: usize,
@@ -208,6 +222,9 @@ impl<S: QueryStorage + 'static> QueryPipelineManager<S> {
             dml_template_ast: BoundedLru::new(DML_SHAPE_CACHE_CAP),
             dml_template_ast_parse_count: std::sync::atomic::AtomicU64::new(0),
             dml_template_ast_hit_count: std::sync::atomic::AtomicU64::new(0),
+            read_ast_cache: BoundedLru::new(READ_AST_CACHE_CAP),
+            read_ast_parse_count: std::sync::atomic::AtomicU64::new(0),
+            read_ast_hit_count: std::sync::atomic::AtomicU64::new(0),
             password_history_depth: 0,
         }
     }
@@ -301,7 +318,7 @@ impl<S: QueryStorage + 'static> QueryPipelineManager<S> {
         space: &str,
         force: bool,
     ) -> Result<crate::optimizer::stats::CollectedSummary, String> {
-        self.collect_statistics_inner(space, force, None)
+        self.collect_statistics_inner(space, force, None, None)
     }
 
     /// Full collection with an optional property allowlist for query-scoped
@@ -313,6 +330,7 @@ impl<S: QueryStorage + 'static> QueryPipelineManager<S> {
         space: &str,
         force: bool,
         property_allowlist: Option<&std::collections::HashSet<String>>,
+        table_allowlist: Option<&std::collections::HashSet<String>>,
     ) -> Result<crate::optimizer::stats::CollectedSummary, String> {
         // Per-query wall time for this collection call. Hits and skips
         // report zero so hot probes show no wait on this path.
@@ -360,6 +378,7 @@ impl<S: QueryStorage + 'static> QueryPipelineManager<S> {
             data_epoch,
             self.statistics_sample_limit,
             property_allowlist,
+            table_allowlist,
         );
         let elapsed_us = start.elapsed().as_micros() as u64;
         if let Ok(summary) = result.as_mut() {
@@ -393,18 +412,26 @@ impl<S: QueryStorage + 'static> QueryPipelineManager<S> {
     /// Plan-aware statistics gate: count-shaped plans (bare scans feeding a
     /// distinct-free, group-free aggregate) consult the counts-only stamp
     /// and collect counts alone, skipping the property phase that dominates
-    /// wide-table collection cost. All other plans take the full path.
+    /// wide-table collection cost. Fixed-shape management and write plans
+    /// (DDL, COPY, transaction control, inspection) skip collection
+    /// entirely: their executors never consult statistics. All other plans
+    /// take the full path.
     /// Returns the wall time spent collecting for this query.
     pub(crate) fn ensure_statistics_for_plan(
         &self,
         space: &str,
         plan: &crate::planning::plan::ExecutionPlan,
         property_allowlist: Option<&std::collections::HashSet<String>>,
+        table_allowlist: Option<&std::collections::HashSet<String>>,
     ) -> u64 {
+        if crate::optimizer::stats::plan_skips_statistics(plan) {
+            return 0;
+        }
         self.ensure_statistics_inner(
             space,
             crate::optimizer::stats::plan_is_counts_only(plan),
             property_allowlist,
+            table_allowlist,
         )
     }
 
@@ -418,6 +445,7 @@ impl<S: QueryStorage + 'static> QueryPipelineManager<S> {
         space: &str,
         counts_only: bool,
         property_allowlist: Option<&std::collections::HashSet<String>>,
+        table_allowlist: Option<&std::collections::HashSet<String>>,
     ) -> u64 {
         let stats_manager = self.optimizer_engine.stats_manager();
         let schema_version = self
@@ -451,9 +479,9 @@ impl<S: QueryStorage + 'static> QueryPipelineManager<S> {
             }
         }
         let result = if counts_only {
-            self.collect_counts(space)
+            self.collect_counts(space, table_allowlist)
         } else {
-            self.collect_statistics_inner(space, false, property_allowlist)
+            self.collect_statistics_inner(space, false, property_allowlist, table_allowlist)
         };
         match result {
             Ok(summary) => summary.elapsed_us,
@@ -475,6 +503,7 @@ impl<S: QueryStorage + 'static> QueryPipelineManager<S> {
     pub fn collect_counts(
         &self,
         space: &str,
+        table_allowlist: Option<&std::collections::HashSet<String>>,
     ) -> Result<crate::optimizer::stats::CollectedSummary, String> {
         let start = std::time::Instant::now();
         let _guard = match self.statistics_collect_lock.try_lock() {
@@ -511,6 +540,7 @@ impl<S: QueryStorage + 'static> QueryPipelineManager<S> {
             schema_version,
             data_epoch,
             self.statistics_sample_limit,
+            table_allowlist,
         );
         let elapsed_us = start.elapsed().as_micros() as u64;
         if let Ok(summary) = result.as_mut() {
@@ -637,6 +667,9 @@ impl<S: QueryStorage + 'static> QueryPipelineManager<S> {
             dml_template_ast: BoundedLru::new(DML_SHAPE_CACHE_CAP),
             dml_template_ast_parse_count: std::sync::atomic::AtomicU64::new(0),
             dml_template_ast_hit_count: std::sync::atomic::AtomicU64::new(0),
+            read_ast_cache: BoundedLru::new(READ_AST_CACHE_CAP),
+            read_ast_parse_count: std::sync::atomic::AtomicU64::new(0),
+            read_ast_hit_count: std::sync::atomic::AtomicU64::new(0),
             password_history_depth: 0,
         }
     }
@@ -693,11 +726,15 @@ impl<S: QueryStorage + 'static> QueryPipelineManager<S> {
         self.plan_cache.stats()
     }
 
-    /// Clear both pre-bind memo instances without touching the DML template
-    /// AST cache. DDL and full cache clears share this single entry point.
+    /// Clear both pre-bind memo instances and the read-query AST cache.
+    /// DDL and full cache clears share this single entry point. The DML
+    /// template AST cache survives here because normalized templates carry
+    /// no schema references; read texts may embed macro expansions and
+    /// type aliases, so their parse cache is dropped with the memos.
     pub(crate) fn clear_prebind_memos(&self) {
         self.dml_plan_memo.clear();
         self.compiled_plan_memo.clear();
+        self.read_ast_cache.clear();
     }
 
     pub fn clear_plan_cache(&self) {
@@ -1009,5 +1046,27 @@ impl<S: QueryStorage + 'static> QueryPipelineManager<S> {
         ast: Arc<crate::parser::ast::stmt::Ast>,
     ) {
         self.dml_template_ast.store(normalized_text, ast);
+    }
+
+    /// Look up a parsed read-query AST by exact query text. Hits are moved
+    /// to the front (cheap LRU approximation for the linear-scan map).
+    pub(crate) fn lookup_read_ast(
+        &self,
+        query_text: &str,
+    ) -> Option<Arc<crate::parser::ast::stmt::Ast>> {
+        let ast = self.read_ast_cache.get(query_text)?;
+        self.read_ast_hit_count.fetch_add(1, Ordering::Relaxed);
+        Some(ast)
+    }
+
+    /// Store a parsed read-query AST, evicting the least recently used
+    /// entry beyond [`READ_AST_CACHE_CAP`]. Parse failures are never
+    /// stored; only a successfully parsed tree enters the cache.
+    pub(crate) fn store_read_ast(
+        &self,
+        query_text: String,
+        ast: Arc<crate::parser::ast::stmt::Ast>,
+    ) {
+        self.read_ast_cache.store(query_text, ast);
     }
 }

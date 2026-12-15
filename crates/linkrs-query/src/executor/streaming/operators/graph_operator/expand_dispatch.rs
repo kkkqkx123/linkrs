@@ -642,12 +642,21 @@ fn expand_single_layer_batched(
     if seed_vids.is_empty() {
         return Ok(Some(Vec::new()));
     }
-    let batches = match reader.get_node_edges_projected_batch(
+    let dst_keys = super::expand_mask::compile_dst_key_set(ctx.filter_expr, &ctx.col_names_template);
+    // Push the key-set groups into the storage read so far-end neighbors
+    // outside every key group skip property decoding. The exact key check
+    // below still runs per edge; an empty group set keeps the full read.
+    let dst_groups = dst_keys.as_ref().and_then(|keys| {
+        let groups = keys.groups();
+        (!groups.is_empty()).then_some(groups)
+    });
+    let batches = match reader.get_node_edges_projected_batch_with_dst_groups(
         space_name,
         seed_vids,
         direction,
         edge_types,
         None,
+        dst_groups,
     ) {
         Ok(batches) => batches,
         Err(_) => return Ok(None),
@@ -660,7 +669,6 @@ fn expand_single_layer_batched(
         edge: Edge,
         dst: VertexId,
     }
-    let dst_keys = super::expand_mask::compile_dst_key_set(ctx.filter_expr, &ctx.col_names_template);
     let mut kept: Vec<KeptEdge> = Vec::new();
     for (seed_idx, (seed_vid, edges)) in seed_vids.iter().zip(batches.iter()).enumerate() {
         if let Some(token) = ctx.cancel_token.clone() {

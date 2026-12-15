@@ -446,6 +446,26 @@ pub trait StorageReader: Send + Sync + std::fmt::Debug {
         Ok(out)
     }
 
+    /// Projected edge fanout with a destination-group pre-filter.
+    ///
+    /// `dst_groups` holds `internal_id >> INTERNAL_ID_GROUP_BITS` groups
+    /// from a downstream key set; the native engine drops far-end
+    /// neighbors outside those groups before decoding edge properties.
+    /// The default ignores the filter and serves the exact batch above,
+    /// so non-native engines keep their behavior unchanged.
+    fn get_node_edges_projected_batch_with_dst_groups(
+        &self,
+        space: &str,
+        node_ids: &[VertexId],
+        direction: EdgeDirection,
+        edge_types: &[String],
+        projection: Option<&[Arc<str>]>,
+        dst_groups: Option<&std::collections::HashSet<usize>>,
+    ) -> Result<Vec<Vec<Edge>>, StorageError> {
+        let _ = dst_groups;
+        self.get_node_edges_projected_batch(space, node_ids, direction, edge_types, projection)
+    }
+
     /// Topology-only edge fanout for a batch of source vertices.
     ///
     /// The default converts a topology-only projected read; the native

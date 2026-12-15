@@ -106,6 +106,59 @@ fn is_subquery(expr: &Expression) -> bool {
     )
 }
 
+/// Whether `plan` executes a fixed-shape command whose optimization makes
+/// no statistics-driven choice, so collection can be skipped entirely.
+///
+/// Covers DDL management, COPY, transaction control and system inspection:
+/// these operators run fixed executors that never consult NDV, degree or
+/// census inputs. Missing statistics degrade to planner defaults that
+/// fixed-shape plans ignore, so skipping is pure saving with no plan
+/// change. Read-bearing nodes (`PipeDelete*`, merges, fulltext/vector
+/// search, `InQueryCall`, `LoadFrom`) are deliberately excluded: their
+/// embedded read legs may still use cost inputs.
+///
+/// The gate is conservative by construction: any unrecognized node falls
+/// back to the counts-only/full decision, never to skipping.
+pub fn plan_skips_statistics(plan: &ExecutionPlan) -> bool {
+    let Some(root) = plan.root.as_ref() else {
+        return false;
+    };
+    matches!(
+        root,
+        PlanNodeEnum::SpaceManage(_)
+            | PlanNodeEnum::TagManage(_)
+            | PlanNodeEnum::EdgeManage(_)
+            | PlanNodeEnum::IndexManage(_)
+            | PlanNodeEnum::UserManage(_)
+            | PlanNodeEnum::FulltextManage(_)
+            | PlanNodeEnum::VectorManage(_)
+            | PlanNodeEnum::MacroManage(_)
+            | PlanNodeEnum::TypeManage(_)
+            | PlanNodeEnum::SequenceManage(_)
+            | PlanNodeEnum::CopyFrom(_)
+            | PlanNodeEnum::CopyTo(_)
+            | PlanNodeEnum::InsertVertices(_)
+            | PlanNodeEnum::InsertEdges(_)
+            | PlanNodeEnum::DeleteVertices(_)
+            | PlanNodeEnum::DeleteEdges(_)
+            | PlanNodeEnum::DeleteIndex(_)
+            | PlanNodeEnum::BeginTransaction(_)
+            | PlanNodeEnum::Commit(_)
+            | PlanNodeEnum::Rollback(_)
+            | PlanNodeEnum::Savepoint(_)
+            | PlanNodeEnum::ReleaseSavepoint(_)
+            | PlanNodeEnum::ShowStats(_)
+            | PlanNodeEnum::ShowConfigs(_)
+            | PlanNodeEnum::ShowQueries(_)
+            | PlanNodeEnum::ShowSessions(_)
+            | PlanNodeEnum::ShowFunctions(_)
+            | PlanNodeEnum::ShowGraphs(_)
+            | PlanNodeEnum::ShowMacros(_)
+            | PlanNodeEnum::ShowAttachedDatabases(_)
+            | PlanNodeEnum::ShowExtensions(_)
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -150,5 +203,33 @@ mod tests {
             }),
         };
         assert!(!expr_is_property_free(&expr));
+    }
+
+    #[test]
+    fn fixed_shape_commands_skip_statistics() {
+        use crate::planning::plan::core::nodes::CopyFromNode;
+        let copy = CopyFromNode::new(
+            0,
+            "bench".to_string(),
+            crate::planning::plan::core::nodes::CopyTarget::Edge("E".to_string()),
+            Vec::new(),
+            false,
+            true,
+            '|',
+            0,
+        );
+        let plan = ExecutionPlan::new(Some(PlanNodeEnum::CopyFrom(copy)));
+        assert!(plan_skips_statistics(&plan));
+        assert!(!plan_is_counts_only(&plan));
+    }
+
+    #[test]
+    fn read_shapes_never_skip_statistics() {
+        use crate::planning::plan::core::nodes::ScanVerticesNode;
+        let scan = ScanVerticesNode::new(0, "bench");
+        let plan = ExecutionPlan::new(Some(PlanNodeEnum::ScanVertices(scan)));
+        assert!(!plan_skips_statistics(&plan));
+        let plan = ExecutionPlan::new(None);
+        assert!(!plan_skips_statistics(&plan));
     }
 }

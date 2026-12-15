@@ -426,6 +426,10 @@ pub(crate) fn get_node_edges_projected(
 /// Schema resolution and edge-table locking are shared across the whole
 /// batch; per-seed ordering, property projection and TTL filtering match
 /// repeated [`get_node_edges_projected`] calls.
+///
+/// `dst_groups` pre-filters far-end neighbors by destination group before
+/// decoding edge properties; see the batch methods on
+/// [`GraphStorageContext`]. A missing or empty set keeps the full read.
 pub(crate) fn get_node_edges_projected_batch(
     ctx: &GraphStorageContext,
     space: &str,
@@ -433,6 +437,7 @@ pub(crate) fn get_node_edges_projected_batch(
     direction: EdgeDirection,
     edge_types: &[String],
     projection: Option<&[Arc<str>]>,
+    dst_groups: Option<&std::collections::HashSet<usize>>,
 ) -> StorageResult<Vec<Vec<Edge>>> {
     record_schema_read(ctx, space);
     let space_info = ctx
@@ -471,6 +476,7 @@ pub(crate) fn get_node_edges_projected_batch(
                     &normalized,
                     ts,
                     projection,
+                    dst_groups,
                 );
                 for (index, records) in batches.into_iter().enumerate() {
                     for record in records {
@@ -495,6 +501,7 @@ pub(crate) fn get_node_edges_projected_batch(
                     &normalized,
                     ts,
                     projection,
+                    dst_groups,
                 );
                 for (index, records) in batches.into_iter().enumerate() {
                     for record in records {
@@ -519,6 +526,7 @@ pub(crate) fn get_node_edges_projected_batch(
                     &normalized,
                     ts,
                     projection,
+                    dst_groups,
                 );
                 let in_batches = ctx.in_edges_projected_batch(
                     edge_label_id,
@@ -526,6 +534,7 @@ pub(crate) fn get_node_edges_projected_batch(
                     &normalized,
                     ts,
                     projection,
+                    dst_groups,
                 );
                 for (index, (out_records, in_records)) in
                     out_batches.into_iter().zip(in_batches).enumerate()

@@ -441,7 +441,9 @@ impl<S: StorageClient + Clone + 'static> QueryApi<S> {
             .saturating_add(profile.stages.validate_us)
             .saturating_add(profile.stages.plan_us)
             .saturating_add(profile.stages.optimize_us)
-            .saturating_add(profile.stages.statistics_us);
+            .saturating_add(profile.stages.statistics_us)
+            .saturating_add(profile.stages.snapshot_us)
+            .saturating_add(profile.stages.assemble_us);
         match execution {
             ExecutionResult::Error(msg) => Err(CoreError::Internal(msg)),
             other => Ok(QueryResult::new(
@@ -458,6 +460,8 @@ impl<S: StorageClient + Clone + 'static> QueryApi<S> {
                     optimize_us: profile.stages.optimize_us,
                     statistics_us: profile.stages.statistics_us,
                     cache_probe_us: profile.stages.cache_probe_us,
+                    snapshot_us: profile.stages.snapshot_us,
+                    assemble_us: profile.stages.assemble_us,
                     plan_cache_hit: profile.stages.plan_cache_hit,
                     compiled_plan_memo_hit: profile.stages.compiled_plan_memo_hit,
                     dml_plan_memo_hit: profile.stages.dml_plan_memo_hit,

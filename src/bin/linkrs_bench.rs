@@ -34,7 +34,8 @@ fn main() {
         _ => {
             eprintln!(
                 "usage:\n  linkrs-bench copy --dataset <name> --csv-dir <dir> \
-                 --script <file.cypher> --db <path> [--force]\n  \
+                 --script <file.cypher> --db <path> [--force] \
+                 [--checkpoint-threshold-bytes N]\n  \
                  linkrs-bench run --db <path> --space <name> --benchmark-dir <dir> \
                  [--warmup N] [--run N] [--out <dir>] [--threads N]
                  [--max-memory-mb N]
@@ -109,6 +110,8 @@ struct CompileDetail {
     optimize_us: Vec<u64>,
     statistics_us: Vec<u64>,
     cache_probe_us: Vec<u64>,
+    snapshot_us: Vec<u64>,
+    assemble_us: Vec<u64>,
     cache_hits: usize,
     compiled_memo_hits: usize,
     dml_memo_hits: usize,
@@ -121,6 +124,8 @@ impl CompileDetail {
         self.optimize_us.push(metadata.optimize_us);
         self.statistics_us.push(metadata.statistics_us);
         self.cache_probe_us.push(metadata.cache_probe_us);
+        self.snapshot_us.push(metadata.snapshot_us);
+        self.assemble_us.push(metadata.assemble_us);
         if metadata.plan_cache_hit {
             self.cache_hits += 1;
         }
@@ -339,6 +344,14 @@ fn cmd_copy(args: &[String]) {
     let script = PathBuf::from(required(args, "--script"));
     let db = PathBuf::from(required(args, "--db"));
     let force = args.iter().any(|a| a == "--force");
+    // Parsed before any IO so an invalid threshold fails fast.
+    let checkpoint_threshold_bytes = opt_value(args, "--checkpoint-threshold-bytes")
+        .map(|value| {
+            value.parse::<u64>().unwrap_or_else(|_| {
+                die(format!("invalid --checkpoint-threshold-bytes {value}"))
+            })
+        })
+        .unwrap_or(u64::MAX);
 
     // Serialized-dir layout: everything lives next to the database file.
     let sidecar_dir = db
@@ -366,16 +379,19 @@ fn cmd_copy(args: &[String]) {
     let prepare_dir = sidecar_dir.join("prepare");
     fs::create_dir_all(&prepare_dir).unwrap_or_else(|e| die(format!("create prepare dir: {e}")));
 
-    // Bulk-import mode: intermediate automatic checkpoints are deferred to
-    // close. Every statement beyond the WAL threshold would otherwise trigger
-    // a full-database rewrite (time quadratic in statements, memory linear in
-    // database size), which OOM-killed a 12M-row LDBC import. Durability
-    // during the run still comes from the WAL; checkpoint_on_close persists
-    // the single final state. Snapshots of a half-built database are useless
-    // and double every rewrite, so they stay off here; `run` takes its own.
+    // Bulk-import mode defers intermediate automatic checkpoints to
+    // close by default: every statement beyond the WAL threshold would
+    // otherwise trigger a full-database rewrite (time quadratic in
+    // statements, memory linear in database size), which OOM-killed a 12M-row
+    // LDBC import. `--checkpoint-threshold-bytes N` re-arms them at a fixed
+    // WAL interval so the checkpoint-cost slope can be measured across
+    // database sizes. Durability during the run still comes from the WAL;
+    // checkpoint_on_close persists the single final state. Snapshots of a
+    // half-built database are useless and double every rewrite, so they
+    // stay off here; `run` takes its own.
     let mut config = DatabaseConfig::file(&db)
         .with_checkpoint_on_close(true)
-        .with_checkpoint_threshold_bytes(u64::MAX)
+        .with_checkpoint_threshold_bytes(checkpoint_threshold_bytes)
         .with_auto_checkpoint_interval(Duration::from_secs(24 * 3600))
         .with_max_wal_bytes(100 * 1024 * 1024 * 1024)
         .with_snapshots(false);
@@ -1873,6 +1889,8 @@ fn write_run_result(
         field("optimize", &detail.optimize_us);
         field("statistics", &detail.statistics_us);
         field("cache_probe", &detail.cache_probe_us);
+        field("snapshot", &detail.snapshot_us);
+        field("assemble", &detail.assemble_us);
         let _ = writeln!(json, "  \"plan_cache_hits\": {},", detail.cache_hits);
         let _ = writeln!(
             json,

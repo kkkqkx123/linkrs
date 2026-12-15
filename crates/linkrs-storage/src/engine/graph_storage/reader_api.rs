@@ -203,7 +203,27 @@ impl StorageReader for GraphStorage {
         projection: Option<&[Arc<str>]>,
     ) -> Result<Vec<Vec<Edge>>, StorageError> {
         reader::get_node_edges_projected_batch(
-            &self.ctx, space, node_ids, direction, edge_types, projection,
+            &self.ctx, space, node_ids, direction, edge_types, projection, None,
+        )
+    }
+
+    fn get_node_edges_projected_batch_with_dst_groups(
+        &self,
+        space: &str,
+        node_ids: &[VertexId],
+        direction: linkrs_core::EdgeDirection,
+        edge_types: &[String],
+        projection: Option<&[Arc<str>]>,
+        dst_groups: Option<&std::collections::HashSet<usize>>,
+    ) -> Result<Vec<Vec<Edge>>, StorageError> {
+        reader::get_node_edges_projected_batch(
+            &self.ctx,
+            space,
+            node_ids,
+            direction,
+            edge_types,
+            projection,
+            dst_groups,
         )
     }
 

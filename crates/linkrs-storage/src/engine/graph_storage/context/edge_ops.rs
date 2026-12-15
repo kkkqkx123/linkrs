@@ -21,6 +21,13 @@ type LabelPair = (LabelId, LabelId);
 type EdgeEndpoints = Vec<(u32, u32, i64)>;
 type PartitionedEdges = Vec<(LabelPair, EdgeEndpoints)>;
 
+/// Seeds per shared property-decode segment in the projected frontier batch.
+///
+/// Bounds the transient hot/id/decode buffers of one table call while the
+/// sorted seed order keeps each segment contiguous in the CSR tables.
+/// Output order is unaffected: results scatter back to the seed positions.
+const PROJECTED_MULTI_SEGMENT_SEEDS: usize = 512;
+
 /// Parent-major topology entries with prefix offsets. The scan appends each
 /// parent's visible edges in one run, so no event buffer or scatter cursor is
 /// needed between the CSR walk and the packed arrays.
@@ -1289,6 +1296,7 @@ impl GraphStorageContext {
         src_ids: &[VertexId],
         ts: Timestamp,
         projection: Option<&[Arc<str>]>,
+        dst_groups: Option<&std::collections::HashSet<usize>>,
     ) -> Vec<Vec<EdgeRecord>> {
         let resolved = self.resolve_node_endpoints(src_label, src_ids, ts);
         // A wide frontier arrives in discovery order and jumps across the
@@ -1309,6 +1317,7 @@ impl GraphStorageContext {
                 continue;
             }
             let far_label = table.dst_label();
+            let mut segment: Vec<(usize, u32)> = Vec::new();
             for &index in &order {
                 let Some((src_internal, actual_src)) = resolved[index] else {
                     continue;
@@ -1316,10 +1325,19 @@ impl GraphStorageContext {
                 if table.src_label() != actual_src {
                     continue;
                 }
-                for record in
-                    table.out_edges_with_gate_projected(src_internal, ts, &gate, projection)
-                {
-                    staged[index].push((far_label, record));
+                segment.push((index, src_internal));
+            }
+            for chunk in segment.chunks(PROJECTED_MULTI_SEGMENT_SEEDS) {
+                let internals: Vec<u32> = chunk.iter().map(|&(_, src)| src).collect();
+                let batches = table.out_edges_with_gate_projected_multi(
+                    &internals,
+                    ts,
+                    &gate,
+                    projection,
+                    dst_groups,
+                );
+                for ((seed_idx, _), records) in chunk.iter().zip(batches) {
+                    staged[*seed_idx].extend(records.into_iter().map(|record| (far_label, record)));
                 }
             }
         }
@@ -1334,6 +1352,7 @@ impl GraphStorageContext {
         dst_ids: &[VertexId],
         ts: Timestamp,
         projection: Option<&[Arc<str>]>,
+        src_groups: Option<&std::collections::HashSet<usize>>,
     ) -> Vec<Vec<EdgeRecord>> {
         let resolved = self.resolve_node_endpoints(dst_label, dst_ids, ts);
         // Same sequential-CSR visit order as the out-direction batch; output
@@ -1352,6 +1371,7 @@ impl GraphStorageContext {
                 continue;
             }
             let far_label = table.src_label();
+            let mut segment: Vec<(usize, u32)> = Vec::new();
             for &index in &order {
                 let Some((dst_internal, actual_dst)) = resolved[index] else {
                     continue;
@@ -1359,10 +1379,19 @@ impl GraphStorageContext {
                 if table.dst_label() != actual_dst {
                     continue;
                 }
-                for record in
-                    table.in_edges_with_gate_projected(dst_internal, ts, &gate, projection)
-                {
-                    staged[index].push((far_label, record));
+                segment.push((index, dst_internal));
+            }
+            for chunk in segment.chunks(PROJECTED_MULTI_SEGMENT_SEEDS) {
+                let internals: Vec<u32> = chunk.iter().map(|&(_, dst)| dst).collect();
+                let batches = table.in_edges_with_gate_projected_multi(
+                    &internals,
+                    ts,
+                    &gate,
+                    projection,
+                    src_groups,
+                );
+                for ((seed_idx, _), records) in chunk.iter().zip(batches) {
+                    staged[*seed_idx].extend(records.into_iter().map(|record| (far_label, record)));
                 }
             }
         }

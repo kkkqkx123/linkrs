@@ -207,7 +207,6 @@ pub(super) struct BuildKeySet {
 }
 
 impl BuildKeySet {
-    pub const GROUP_BITS: u32 = 12;
     pub fn from_vids(ids: &[linkrs_core::types::storage_ids::VertexId]) -> Option<Self> {
         if ids.is_empty() {
             return None;
@@ -219,7 +218,9 @@ impl BuildKeySet {
                 set.min = Some(set.min.map_or(n, |m: i64| m.min(n)));
                 set.max = Some(set.max.map_or(n, |m: i64| m.max(n)));
                 if let Some(u) = id.as_internal_u32() {
-                    set.groups.insert((u >> Self::GROUP_BITS) as usize);
+                    set.groups.insert(
+                        (u >> linkrs_core::types::storage_ids::INTERNAL_ID_GROUP_BITS) as usize,
+                    );
                 }
             }
         }
@@ -236,6 +237,12 @@ impl BuildKeySet {
     }
     pub fn should_skip_group(&self, group: usize) -> bool {
         !self.groups.is_empty() && !self.groups.contains(&group)
+    }
+    /// Destination groups for the storage batch pre-filter. An empty set
+    /// means the keys carry no internal form, so the caller must pass no
+    /// filter and keep the full read path.
+    pub fn groups(&self) -> &std::collections::HashSet<usize> {
+        &self.groups
     }
     pub fn range(&self) -> Option<(i64, i64)> {
         self.min.zip(self.max)
@@ -520,7 +527,7 @@ mod tests {
         assert_eq!(set.len(), 2);
         assert!(set.contains(&VertexId::from_u32(1)));
         assert!(!set.contains(&VertexId::from_u32(2)));
-        let g0 = (1u32 >> BuildKeySet::GROUP_BITS) as usize;
+        let g0 = (1u32 >> linkrs_core::types::storage_ids::INTERNAL_ID_GROUP_BITS) as usize;
         assert!(!set.should_skip_group(g0));
         assert!(BuildKeySet::from_vids(&[]).is_none());
         assert!(compile_dst_key_set(&None, &template()).is_none());

@@ -279,6 +279,8 @@ pub struct ExecutionMetadata {
     pub optimize_us: u64,
     pub statistics_us: u64,
     pub cache_probe_us: u64,
+    pub snapshot_us: u64,
+    pub assemble_us: u64,
     pub plan_cache_hit: bool,
     pub compiled_plan_memo_hit: bool,
     pub dml_plan_memo_hit: bool,

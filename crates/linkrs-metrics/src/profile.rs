@@ -17,6 +17,10 @@ pub struct StageMetrics {
     pub optimize_us: u64,
     pub execute_us: u64,
     pub statistics_us: u64,
+    /// Time spent pinning the read snapshot for physical assembly.
+    pub snapshot_us: u64,
+    /// Time spent assembling the physical plan from the optimized plan.
+    pub assemble_us: u64,
     /// Time spent probing the plan cache and checking its layout version.
     pub cache_probe_us: u64,
     /// Whether a compiled physical plan was served from the cache.
@@ -36,6 +40,8 @@ impl StageMetrics {
             optimize_us: metrics.optimize_time_us,
             execute_us: metrics.execute_time_us,
             statistics_us: metrics.statistics_time_us,
+            snapshot_us: metrics.snapshot_time_us,
+            assemble_us: metrics.assemble_time_us,
             cache_probe_us: 0,
             plan_cache_hit: false,
             compiled_plan_memo_hit: false,
@@ -71,6 +77,14 @@ impl StageMetrics {
 
     pub fn statistics_ms(&self) -> f64 {
         micros_to_millis(self.statistics_us)
+    }
+
+    pub fn snapshot_ms(&self) -> f64 {
+        micros_to_millis(self.snapshot_us)
+    }
+
+    pub fn assemble_ms(&self) -> f64 {
+        micros_to_millis(self.assemble_us)
     }
 }
 

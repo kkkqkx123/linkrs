@@ -13,6 +13,14 @@ impl<S: QueryStorage + 'static> QueryPipelineManager<S> {
         &mut self,
         query_text: &str,
     ) -> DBResult<crate::parser::ParserResult> {
+        // Exact-text parse cache: repeat executions of one query share the
+        // immutable tree and skip the parser. Binding still runs per
+        // execution, and failures never enter the cache. The DML-shape path
+        // resolves its own normalized templates before reaching here, so
+        // literal-varying DML texts do not thrash this map.
+        if let Some(ast) = self.lookup_read_ast(query_text) {
+            return Ok(crate::parser::ParserResult { ast });
+        }
         let mut parser = Parser::new(query_text)
             // User-defined type aliases resolve in CAST targets and DDL
             // column types against the shared engine-wide catalog.
@@ -33,6 +41,9 @@ impl<S: QueryStorage + 'static> QueryPipelineManager<S> {
                 parser.take_errors(),
             )));
         }
+        self.read_ast_parse_count
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.store_read_ast(query_text.to_string(), result.ast.clone());
         Ok(result)
     }
 

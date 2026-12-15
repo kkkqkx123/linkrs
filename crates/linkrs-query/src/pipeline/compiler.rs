@@ -22,6 +22,8 @@ pub(crate) struct CompileTimes {
     pub plan_us: u64,
     pub optimize_us: u64,
     pub cache_probe_us: u64,
+    pub snapshot_us: u64,
+    pub assemble_us: u64,
     pub plan_cache_hit: bool,
     pub compiled_plan_memo_hit: bool,
     pub dml_plan_memo_hit: bool,
@@ -34,6 +36,8 @@ impl CompileTimes {
             plan_us: 0,
             optimize_us: 0,
             cache_probe_us: probe_us,
+            snapshot_us: 0,
+            assemble_us: 0,
             plan_cache_hit: true,
             compiled_plan_memo_hit: false,
             dml_plan_memo_hit: false,
@@ -90,6 +94,7 @@ impl<S: QueryStorage + 'static> QueryPipelineManager<S> {
         plan: crate::planning::plan::ExecutionPlan,
         space_name: Option<&str>,
         property_allowlist: Option<&std::collections::HashSet<String>>,
+        table_allowlist: Option<&std::collections::HashSet<String>>,
     ) -> DBResult<(crate::planning::plan::ExecutionPlan, CompileTimes)> {
         // Statistics freshness gate: missing or stale stamps trigger one
         // best-effort collection, never blocking the query on failure.
@@ -99,7 +104,7 @@ impl<S: QueryStorage + 'static> QueryPipelineManager<S> {
         // The elapsed time belongs to this query only; cache hits that
         // never reach this gate report zero through the caller.
         let statistics_us = if let Some(space) = space_name {
-            self.ensure_statistics_for_plan(space, &plan, property_allowlist)
+            self.ensure_statistics_for_plan(space, &plan, property_allowlist, table_allowlist)
         } else {
             0
         };
@@ -142,6 +147,8 @@ impl<S: QueryStorage + 'static> QueryPipelineManager<S> {
                 plan_us: 0,
                 optimize_us: optimize_start.elapsed().as_micros() as u64,
                 cache_probe_us: 0,
+                snapshot_us: 0,
+                assemble_us: 0,
                 plan_cache_hit: false,
                 compiled_plan_memo_hit: false,
                 dml_plan_memo_hit: false,
@@ -172,10 +179,17 @@ impl<S: QueryStorage + 'static> QueryPipelineManager<S> {
         // scopes statistics sampling so a wide projection does not pay
         // full-row decode. Unknown shapes pass `None` (full sampling).
         let referenced = referenced_property_names(bound);
+        // Table-scoped degree sampling shares the unknown-shape fallback
+        // with column pruning: only a fully introspected statement narrows
+        // the sampled tables. Counts and snapshots still refresh for all.
+        let tables = referenced
+            .as_ref()
+            .and_then(|_| stats_table_allowlist(bound));
         let (optimized, mut times) = self.optimize_execution_plan(
             execution_plan,
             space_name.as_deref(),
             referenced.as_ref(),
+            tables.as_ref(),
         )?;
         times.plan_us = plan_us;
         Ok((optimized, times))
@@ -401,7 +415,10 @@ impl<S: QueryStorage + 'static> QueryPipelineManager<S> {
             }
         }
 
-        let plan = self.build_physical_plan(&optimized_plan, &query_context)?;
+        let (plan, snapshot_us, assemble_us) =
+            self.build_physical_plan(&optimized_plan, &query_context)?;
+        times.snapshot_us = snapshot_us;
+        times.assemble_us = assemble_us;
         // The key is rebuilt after optimization because statistics collection
         // and feedback folding may have advanced their epochs on this compile.
         if optimizer_epochs && plan.partition_spec().is_some() {
@@ -777,12 +794,15 @@ impl<S: QueryStorage + 'static> QueryPipelineManager<S> {
         &self,
         plan: &crate::planning::plan::ExecutionPlan,
         query_context: &QueryContext,
-    ) -> DBResult<Arc<PhysicalPlan>> {
+    ) -> DBResult<(Arc<PhysicalPlan>, u64, u64)> {
         let root_node = plan.root.as_ref().ok_or_else(|| {
             DBError::from(QueryError::execution("Empty execution plan".to_string()))
         })?;
 
+        let snapshot_start = std::time::Instant::now();
         let exec_ctx = self.build_execution_context(query_context);
+        let snapshot_us = snapshot_start.elapsed().as_micros() as u64;
+        let assemble_start = std::time::Instant::now();
         let mut build_ctx = PhysicalPlanBuildContext::from_execution_context(&exec_ctx);
         if let Some(schema) = build_ctx.schema.as_mut() {
             schema.layout_version = self
@@ -799,7 +819,8 @@ impl<S: QueryStorage + 'static> QueryPipelineManager<S> {
         PhysicalPlanValidator::validate(&physical_plan)
             .map_err(|e| DBError::from(QueryError::execution(e.to_string())))?;
 
-        Ok(Arc::new(physical_plan))
+        let assemble_us = assemble_start.elapsed().as_micros() as u64;
+        Ok((Arc::new(physical_plan), snapshot_us, assemble_us))
     }
 
     fn parameter_schema(&self, query_context: &QueryContext) -> ParameterSchema {
@@ -1053,6 +1074,49 @@ fn referenced_property_names(bound: &crate::binder::BoundStatement) -> Option<st
     match collect_stmt(bound, &mut out) {
         None => None,
         Some(_) => Some(out),
+    }
+}
+
+/// Table names referenced by a bound statement, for query-scoped degree sampling.
+///
+/// Returns `None` when the shape cannot be scoped exactly (untyped node
+/// patterns, full-space loads) so the caller samples every table.
+/// Returns `Some(set)` otherwise; an empty set means the query touches no
+/// table and skips all degree sampling. Expression-subquery tables are not
+/// tracked here; unknown shapes are already excluded by the caller through
+/// the column-pruning fallback.
+fn stats_table_allowlist(
+    bound: &crate::binder::BoundStatement,
+) -> Option<std::collections::HashSet<String>> {
+    if bound_has_untyped_node(bound) {
+        return None;
+    }
+    let (tags, edges, full_load) = referenced_schema_objects(bound);
+    if full_load {
+        return None;
+    }
+    let mut out = std::collections::HashSet::new();
+    out.extend(tags);
+    out.extend(edges);
+    Some(out)
+}
+
+/// Whether any match pattern in the statement leaves a node untyped: such
+/// shapes may touch any tag, so table-scoped sampling falls back to full.
+fn bound_has_untyped_node(bound: &crate::binder::BoundStatement) -> bool {
+    use crate::binder::bound::BoundStatement;
+    match bound {
+        BoundStatement::Match(match_stmt) => match_stmt
+            .query_graph
+            .nodes
+            .iter()
+            .any(|node| node.tags.is_empty()),
+        BoundStatement::Pipe(pipe) => pipe.statements.iter().any(bound_has_untyped_node),
+        BoundStatement::SetOperation(set_op) => {
+            bound_has_untyped_node(&set_op.left) || bound_has_untyped_node(&set_op.right)
+        }
+        BoundStatement::Assignment(assignment) => bound_has_untyped_node(&assignment.statement),
+        _ => false,
     }
 }
 

@@ -25,6 +25,10 @@ pub struct QueryMetrics {
     pub execute_time_us: u64,
     /// Statistics collection time (in microseconds)
     pub statistics_time_us: u64,
+    /// Snapshot pin time (in microseconds)
+    pub snapshot_time_us: u64,
+    /// Physical plan assemble time (in microseconds)
+    pub assemble_time_us: u64,
     /// Total time (microseconds)
     pub total_time_us: u64,
     /// Number of planned nodes
@@ -44,6 +48,8 @@ impl Default for QueryMetrics {
             optimize_time_us: 0,
             execute_time_us: 0,
             statistics_time_us: 0,
+            snapshot_time_us: 0,
+            assemble_time_us: 0,
             total_time_us: 0,
             plan_node_count: 0,
             result_row_count: 0,
@@ -81,6 +87,14 @@ impl QueryMetrics {
         self.statistics_time_us = duration.as_micros() as u64;
     }
 
+    pub fn record_snapshot_time(&mut self, duration: Duration) {
+        self.snapshot_time_us = duration.as_micros() as u64;
+    }
+
+    pub fn record_assemble_time(&mut self, duration: Duration) {
+        self.assemble_time_us = duration.as_micros() as u64;
+    }
+
     pub fn record_total_time(&mut self, duration: Duration) {
         self.total_time_us = duration.as_micros() as u64;
     }
@@ -101,6 +115,8 @@ impl QueryMetrics {
         map.insert("optimize_time_us".to_string(), self.optimize_time_us);
         map.insert("execute_time_us".to_string(), self.execute_time_us);
         map.insert("statistics_time_us".to_string(), self.statistics_time_us);
+        map.insert("snapshot_time_us".to_string(), self.snapshot_time_us);
+        map.insert("assemble_time_us".to_string(), self.assemble_time_us);
         map.insert("total_time_us".to_string(), self.total_time_us);
         map.insert("plan_node_count".to_string(), self.plan_node_count as u64);
         map.insert("result_row_count".to_string(), self.result_row_count as u64);

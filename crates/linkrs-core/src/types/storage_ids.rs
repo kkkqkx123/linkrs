@@ -233,6 +233,15 @@ impl fmt::Display for TransactionId {
 /// Supports int64 (8 bytes) and small strings (up to 32 bytes)
 pub const VERTEX_ID_MAX_SIZE: usize = 32;
 
+/// Group granularity for destination key-set segment skipping.
+///
+/// A destination key set records the `internal_id >> INTERNAL_ID_GROUP_BITS`
+/// group of every key; the storage batch read drops far-end neighbors whose
+/// group holds no key before decoding edge properties. The grouping is
+/// coarse by construction: groups never prove a hit, they only skip segments
+/// that cannot contain one, and the exact key check still runs downstream.
+pub const INTERNAL_ID_GROUP_BITS: u32 = 12;
+
 /// Discriminant for the payload carried by a [`VertexId`].
 ///
 /// The kind is the single source of truth for how the stored bytes must be

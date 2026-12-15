@@ -540,6 +540,193 @@ impl EdgeStore {
             .collect()
     }
 
+    /// Drop far-end neighbors whose destination group holds no key.
+    ///
+    /// Group ids are `internal_id >> INTERNAL_ID_GROUP_BITS`; groups only ever
+    /// skip segments that cannot contain a key-set hit. A missing or empty
+    /// allow set disables filtering so unknown shapes keep the full path.
+    fn retain_far_groups(
+        hots: &mut Vec<HotNbr>,
+        groups: Option<&std::collections::HashSet<usize>>,
+    ) {
+        let Some(allow) = groups else {
+            return;
+        };
+        if allow.is_empty() {
+            return;
+        }
+        hots.retain(|hot| {
+            allow.contains(
+                &((hot.endpoint
+                    >> linkrs_core::types::storage_ids::INTERNAL_ID_GROUP_BITS)
+                    as usize),
+            )
+        });
+    }
+
+    /// Multi-seed projected out-edges sharing one property batch decode.
+    ///
+    /// Segment primitive behind the frontier batch path: topology still
+    /// walks one CSR row per seed, but the columnar property decode runs
+    /// once for the union of edge ids instead of once per seed. Output
+    /// order follows the input seed order; each seed keeps its own record
+    /// list. Matches the single-seed contract exactly, including the
+    /// bundled fallback and the empty result for closed tables.
+    ///
+    /// `dst_groups` pre-filters far-end neighbors by destination group
+    /// before decoding: neighbors whose group holds no key can never match
+    /// the downstream key set, so their properties are never decoded. An
+    /// empty or missing set disables the pre-filter. The exact key check
+    /// still runs in the caller.
+    pub fn out_edges_with_gate_projected_multi(
+        &self,
+        srcs: &[u32],
+        ts: Timestamp,
+        gate: &crate::mvcc_visibility::PendingGate<'_>,
+        projection: Option<&[Arc<str>]>,
+        dst_groups: Option<&std::collections::HashSet<usize>>,
+    ) -> Vec<Vec<EdgeRecord>> {
+        if !self.is_open || !self.schema.has_out() {
+            return vec![Vec::new(); srcs.len()];
+        }
+        if self.is_bundled() {
+            return srcs
+                .iter()
+                .map(|&src| {
+                    let mut hots = Vec::new();
+                    self.collect_visible_hots_with_gate(&self.out_csr, src, ts, gate, &mut hots);
+                    Self::retain_far_groups(&mut hots, dst_groups);
+                    self.observe_direction_read(true, hots.len() as u64);
+                    hots.into_iter()
+                        .map(|hot| {
+                            self.edge_record_from_hot_projected_assume_visible(
+                                VertexId::from_u32(src),
+                                VertexId::from_u32(hot.endpoint),
+                                hot.rank,
+                                hot.edge_id,
+                                PropertyQuery {
+                                    query_ts: ts,
+                                    projection,
+                                    outgoing: true,
+                                },
+                            )
+                        })
+                        .collect()
+                })
+                .collect();
+        }
+        let mut per_seed: Vec<Vec<HotNbr>> = Vec::with_capacity(srcs.len());
+        let mut all_ids: Vec<EdgeId> = Vec::new();
+        let mut scratch = Vec::new();
+        for &src in srcs {
+            self.collect_visible_hots_with_gate(&self.out_csr, src, ts, gate, &mut scratch);
+            Self::retain_far_groups(&mut scratch, dst_groups);
+            self.observe_direction_read(true, scratch.len() as u64);
+            all_ids.extend(scratch.iter().map(|hot| hot.edge_id));
+            per_seed.push(std::mem::take(&mut scratch));
+        }
+        let decoded = self.properties_for_edge_projected_columnar_batch_assume_visible(
+            &all_ids, ts, projection,
+        );
+        let mut cursor = decoded.into_iter();
+        per_seed
+            .into_iter()
+            .zip(srcs.iter())
+            .map(|(hots, &src)| {
+                hots.into_iter()
+                    .map(|hot| {
+                        let properties = cursor.next().unwrap_or_default();
+                        EdgeRecord {
+                            src_vid: VertexId::from_u32(src),
+                            dst_vid: VertexId::from_u32(hot.endpoint),
+                            rank: hot.rank,
+                            properties,
+                        }
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// Multi-seed projected in-edges sharing one property batch decode.
+    ///
+    /// In-direction counterpart of
+    /// [`Self::out_edges_with_gate_projected_multi`] with the same ordering
+    /// and visibility contract.
+    ///
+    /// `src_groups` pre-filters far-end neighbors by source group before
+    /// decoding, mirroring the out-direction destination pre-filter.
+    /// An empty or missing set disables the pre-filter.
+    pub fn in_edges_with_gate_projected_multi(
+        &self,
+        dsts: &[u32],
+        ts: Timestamp,
+        gate: &crate::mvcc_visibility::PendingGate<'_>,
+        projection: Option<&[Arc<str>]>,
+        src_groups: Option<&std::collections::HashSet<usize>>,
+    ) -> Vec<Vec<EdgeRecord>> {
+        if !self.is_open || !self.schema.has_in() {
+            return vec![Vec::new(); dsts.len()];
+        }
+        if self.is_bundled() {
+            return dsts
+                .iter()
+                .map(|&dst| {
+                    let mut hots = Vec::new();
+                    self.collect_visible_hots_with_gate(&self.in_csr, dst, ts, gate, &mut hots);
+                    Self::retain_far_groups(&mut hots, src_groups);
+                    self.observe_direction_read(false, hots.len() as u64);
+                    hots.into_iter()
+                        .map(|hot| {
+                            self.edge_record_from_hot_projected_assume_visible(
+                                VertexId::from_u32(hot.endpoint),
+                                VertexId::from_u32(dst),
+                                hot.rank,
+                                hot.edge_id,
+                                PropertyQuery {
+                                    query_ts: ts,
+                                    projection,
+                                    outgoing: false,
+                                },
+                            )
+                        })
+                        .collect()
+                })
+                .collect();
+        }
+        let mut per_seed: Vec<Vec<HotNbr>> = Vec::with_capacity(dsts.len());
+        let mut all_ids: Vec<EdgeId> = Vec::new();
+        let mut scratch = Vec::new();
+        for &dst in dsts {
+            self.collect_visible_hots_with_gate(&self.in_csr, dst, ts, gate, &mut scratch);
+            Self::retain_far_groups(&mut scratch, src_groups);
+            self.observe_direction_read(false, scratch.len() as u64);
+            all_ids.extend(scratch.iter().map(|hot| hot.edge_id));
+            per_seed.push(std::mem::take(&mut scratch));
+        }
+        let decoded = self.properties_for_edge_projected_columnar_batch_assume_visible(
+            &all_ids, ts, projection,
+        );
+        let mut cursor = decoded.into_iter();
+        per_seed
+            .into_iter()
+            .zip(dsts.iter())
+            .map(|(hots, &dst)| {
+                hots.into_iter()
+                    .map(|hot| {
+                        let properties = cursor.next().unwrap_or_default();
+                        EdgeRecord {
+                            src_vid: VertexId::from_u32(hot.endpoint),
+                            dst_vid: VertexId::from_u32(dst),
+                            rank: hot.rank,
+                            properties,
+                        }
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
     pub fn out_edges_with_gate_projected_limit(
         &self,
         src: u32,

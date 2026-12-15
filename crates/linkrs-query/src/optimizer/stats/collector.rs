@@ -131,6 +131,12 @@ impl StatisticsCollector {
     /// Collect (or serve cached) statistics for one space and write them to
     /// the manager.
     ///
+    /// `table_allowlist` scopes degree sampling, sketches and the endpoint
+    /// census to the query's referenced tables (`None` samples everything).
+    /// Counts and snapshots always refresh for every table; unreferenced
+    /// tables keep their previously sampled values instead of zeros so a
+    /// pruned pass never clobbers shared state. Unknown shapes pass `None`.
+    ///
     /// Cache hits require **both** `schema_version` (DDL generation) and
     /// `data_epoch` (MVCC write timestamp) to match the values recorded from
     /// the previous collection, so any committed write or DDL change triggers
@@ -144,6 +150,7 @@ impl StatisticsCollector {
         data_epoch: u64,
         sample_limit: usize,
         property_allowlist: Option<&std::collections::HashSet<String>>,
+        table_allowlist: Option<&std::collections::HashSet<String>>,
     ) -> Result<CollectedSummary, String> {
         let version_known = schema_version != 0 && data_epoch != 0;
         if version_known && manager.space_stamp(space) == Some((schema_version, data_epoch)) {
@@ -162,6 +169,7 @@ impl StatisticsCollector {
             schema_version,
             data_epoch,
             sample_limit,
+            table_allowlist,
         )?;
         let s_tags = t_tags.map(|t| t.elapsed().as_micros()).unwrap_or(0);
         let t_edges = sdiag.then(std::time::Instant::now);
@@ -172,6 +180,7 @@ impl StatisticsCollector {
             schema_version,
             data_epoch,
             sample_limit,
+            table_allowlist,
         )?;
         let s_edges = t_edges.map(|t| t.elapsed().as_micros()).unwrap_or(0);
         let t_props = sdiag.then(std::time::Instant::now);
@@ -211,6 +220,10 @@ impl StatisticsCollector {
     /// plans make no NDV-, degree- or census-driven optimization choice, so
     /// this keeps first-run planning cheap without changing plan quality.
     /// Sets only the counts stamp; detailed plans still run a full pass.
+    ///
+    /// `table_allowlist` scopes the per-tag degree means to the query's
+    /// referenced tags (`None` samples everything). Counts always refresh;
+    /// unreferenced tags keep their previously sampled means.
     pub fn collect_counts_only(
         manager: &StatisticsManager,
         storage: &Arc<RwLock<dyn QueryStorage>>,
@@ -218,6 +231,7 @@ impl StatisticsCollector {
         schema_version: u64,
         data_epoch: u64,
         sample_limit: usize,
+        table_allowlist: Option<&std::collections::HashSet<String>>,
     ) -> Result<CollectedSummary, String> {
         let version_known = schema_version != 0 && data_epoch != 0;
         if version_known && manager.counts_stamp(space) == Some((schema_version, data_epoch)) {
@@ -253,7 +267,11 @@ impl StatisticsCollector {
                 })?;
             let tag_sample_limit =
                 Self::capped_sample_limit(sample_limit, tag_info.properties.len());
-            let (avg_out_degree, avg_in_degree) = if tag_has_edges(&tag_info.tag_name) {
+            let wanted = table_allowlist
+                .as_ref()
+                .is_none_or(|allow| allow.contains(&tag_info.tag_name));
+            let (avg_out_degree, avg_in_degree) =
+                if wanted && tag_has_edges(&tag_info.tag_name) {
                 Self::sample_tag_degrees(
                     &*storage,
                     space,
@@ -266,6 +284,8 @@ impl StatisticsCollector {
                         &tag_info.tag_name,
                     ),
                 )?
+            } else if let Some(existing) = manager.get_tag_stats(space, &tag_info.tag_name) {
+                (existing.avg_out_degree, existing.avg_in_degree)
             } else {
                 (0.0, 0.0)
             };
@@ -346,6 +366,7 @@ impl StatisticsCollector {
         schema_version: u64,
         data_epoch: u64,
         sample_limit: usize,
+        table_allowlist: Option<&std::collections::HashSet<String>>,
     ) -> Result<usize, String> {
         let tag_infos = storage
             .list_tags(space)
@@ -377,7 +398,14 @@ impl StatisticsCollector {
 
             let tag_sample_limit =
                 Self::capped_sample_limit(sample_limit, tag_info.properties.len());
-            let (avg_out_degree, avg_in_degree) = if tag_has_edges(&tag_info.tag_name) {
+            // Query-scoped sampling: unreferenced tags keep counts and
+            // snapshots fresh but reuse their previously sampled degree
+            // means instead of paying a new sample.
+            let wanted = table_allowlist
+                .as_ref()
+                .is_none_or(|allow| allow.contains(&tag_info.tag_name));
+            let sampled = wanted && tag_has_edges(&tag_info.tag_name);
+            let (avg_out_degree, avg_in_degree) = if sampled {
                 Self::sample_tag_degrees(
                     storage,
                     space,
@@ -390,11 +418,13 @@ impl StatisticsCollector {
                         &tag_info.tag_name,
                     ),
                 )?
+            } else if let Some(existing) = manager.get_tag_stats(space, &tag_info.tag_name) {
+                (existing.avg_out_degree, existing.avg_in_degree)
             } else {
                 (0.0, 0.0)
             };
 
-            if tag_has_edges(&tag_info.tag_name) {
+            if sampled {
                 let sketch =
                     Self::sample_degree_sketch(storage, space, &tag_info.tag_name, vertex_count);
                 manager.update_degree_sketch(space, &tag_info.tag_name, sketch);
@@ -592,6 +622,7 @@ impl StatisticsCollector {
         schema_version: u64,
         data_epoch: u64,
         sample_limit: usize,
+        table_allowlist: Option<&std::collections::HashSet<String>>,
     ) -> Result<usize, String> {
         let edge_type_infos = storage
             .list_edge_types(space)
@@ -610,30 +641,14 @@ impl StatisticsCollector {
 
             let edge_sample_limit =
                 Self::capped_sample_limit(sample_limit, info.properties.len());
-            let sample = Self::sample_edge_degrees(
-                storage,
-                space,
-                &info.edge_type_name,
-                edge_sample_limit,
-                Self::edge_type_offset(
-                    edge_count as usize,
-                    edge_sample_limit,
-                    data_epoch,
-                    &info.edge_type_name,
-                ),
-            )?;
-
+            // Query-scoped sampling: unreferenced edge types keep counts
+            // and snapshots fresh but reuse their previously sampled
+            // degree fields and census instead of paying a new survey.
+            let wanted = table_allowlist
+                .as_ref()
+                .is_none_or(|allow| allow.contains(&info.edge_type_name));
             let mut stats = EdgeTypeStatistics::new(info.edge_type_name.clone());
             stats.edge_count = edge_count;
-            stats.avg_out_degree = sample.avg_out;
-            stats.avg_in_degree = sample.avg_in;
-            stats.max_out_degree = sample.max_out;
-            stats.max_in_degree = sample.max_in;
-            stats.unique_src_vertices = sample.distinct_out;
-            stats.out_degree_std_dev = sample.out_std;
-            stats.in_degree_std_dev = sample.in_std;
-            stats.degree_gini_coefficient = sample.gini.max(sample.gini_in);
-            stats.hot_vertices = sample.hot_vertices;
             // Table snapshot carries allocated slots (holes included);
             // missing snapshots leave the field unknown (zero holes).
             stats.apply_table_snapshot(
@@ -641,14 +656,49 @@ impl StatisticsCollector {
                     .edge_table_stats(space, &info.edge_type_name)
                     .as_deref(),
             );
-            stats.endpoint_census = Self::collect_endpoint_census(
-                storage,
-                space,
-                &info.edge_type_name,
-                &info.src_tag_name,
-                &info.dst_tag_name,
-                edge_count,
-            );
+            if wanted {
+                let sample = Self::sample_edge_degrees(
+                    storage,
+                    space,
+                    &info.edge_type_name,
+                    edge_sample_limit,
+                    Self::edge_type_offset(
+                        edge_count as usize,
+                        edge_sample_limit,
+                        data_epoch,
+                        &info.edge_type_name,
+                    ),
+                )?;
+                stats.avg_out_degree = sample.avg_out;
+                stats.avg_in_degree = sample.avg_in;
+                stats.max_out_degree = sample.max_out;
+                stats.max_in_degree = sample.max_in;
+                stats.unique_src_vertices = sample.distinct_out;
+                stats.out_degree_std_dev = sample.out_std;
+                stats.in_degree_std_dev = sample.in_std;
+                stats.degree_gini_coefficient = sample.gini.max(sample.gini_in);
+                stats.hot_vertices = sample.hot_vertices;
+                stats.endpoint_census = Self::collect_endpoint_census(
+                    storage,
+                    space,
+                    &info.edge_type_name,
+                    &info.src_tag_name,
+                    &info.dst_tag_name,
+                    edge_count,
+                );
+            } else if let Some(existing) = manager.get_edge_stats(space, &info.edge_type_name)
+            {
+                stats.avg_out_degree = existing.avg_out_degree;
+                stats.avg_in_degree = existing.avg_in_degree;
+                stats.max_out_degree = existing.max_out_degree;
+                stats.max_in_degree = existing.max_in_degree;
+                stats.unique_src_vertices = existing.unique_src_vertices;
+                stats.out_degree_std_dev = existing.out_degree_std_dev;
+                stats.in_degree_std_dev = existing.in_degree_std_dev;
+                stats.degree_gini_coefficient = existing.degree_gini_coefficient;
+                stats.hot_vertices = existing.hot_vertices;
+                stats.endpoint_census = existing.endpoint_census;
+            }
             manager.update_edge_stats(space, stats.with_version(space.to_string(), schema_version));
             collected += 1;
         }
