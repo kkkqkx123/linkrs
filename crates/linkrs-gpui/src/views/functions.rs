@@ -11,7 +11,8 @@ use gpui_kit::{
 };
 
 use crate::components::{
-    confirm, empty_state, form_row, panel_header, render_json_block, skeleton_rows,
+    confirm, empty_state, form_row, panel_header, render_json_block, selectable_text,
+    skeleton_rows,
 };
 use crate::i18n::{locale, t, tf};
 use crate::services::{connection_service, function_service};
@@ -263,7 +264,7 @@ impl Render for FunctionsPanel {
                                 .flex_1()
                                 .text_xs()
                                 .text_color(theme.danger)
-                                .child(message),
+                                .child(selectable_text(message)),
                         ),
                 )
             })
@@ -273,7 +274,7 @@ impl Render for FunctionsPanel {
                         div()
                             .text_xs()
                             .text_color(theme.muted_foreground)
-                            .child(message),
+                            .child(selectable_text(message)),
                     ),
                 )
             })

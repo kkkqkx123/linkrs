@@ -16,7 +16,8 @@ use gpui_kit::{
 
 use crate::components::{
     card, confirm, empty_state, form_row, new_table_state, on_copy_row, panel_header,
-    render_properties, skeleton_rows, CopyRow, FilterControls, QueryTableData, QueryTableDelegate,
+    render_properties, selectable_text, skeleton_rows, CopyRow, FilterControls,
+    QueryTableData, QueryTableDelegate,
 };
 use crate::i18n::{t, tf};
 use crate::services::{connection_service, data_browser_service, schema_service};
@@ -897,7 +898,7 @@ impl DataBrowserPanel {
                                 .py_1()
                                 .text_xs()
                                 .text_color(cx.theme().danger)
-                                .child(message),
+                                .child(selectable_text(message)),
                         )
                     })
                     .child(div().flex_1().min_h_0().p_1().child(Editor::new(&editor)))

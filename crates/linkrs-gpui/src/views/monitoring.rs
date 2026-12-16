@@ -8,9 +8,10 @@ use gpui_kit::component::alert::Alert;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::chart::AreaChart;
 use gpui_kit::component::input::InputState;
+use gpui_kit::component::notification::Notification;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::Sizable as _;
-use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _};
+use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, WindowExt as _};
 use gpui_kit::{
     div, linear_color_stop, linear_gradient, prelude::FluentBuilder as _, px, App, AppContext as _,
     Context, Entity, EventEmitter, Focusable, Hsla, InteractiveElement as _, IntoElement,
@@ -450,10 +451,39 @@ impl MonitoringPanel {
                 v_flex()
                     .gap_1()
                     .child(
-                        div()
-                            .text_sm()
-                            .text_color(theme.foreground)
-                            .child(SharedString::from(title)),
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(theme.foreground)
+                                    .child(SharedString::from(title)),
+                            )
+                            .child(
+                                Button::new("portrait-copy-trace")
+                                    .label(t(
+                                        "monitoring.copyTrace",
+                                        crate::i18n::locale(cx),
+                                    ))
+                                    .icon(IconName::ClipboardCopy)
+                                    .xsmall()
+                                    .ghost()
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        if let Some(trace) = this.portrait_trace.clone() {
+                                            cx.write_to_clipboard(
+                                                gpui_kit::ClipboardItem::new_string(trace),
+                                            );
+                                            window.push_notification(
+                                                Notification::info(t(
+                                                    "common.copied",
+                                                    crate::i18n::locale(cx),
+                                                )),
+                                                cx,
+                                            );
+                                        }
+                                    })),
+                            ),
                     )
                     .child(if self.portrait_loading {
                         div()

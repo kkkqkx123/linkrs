@@ -7,13 +7,16 @@ use gpui_kit::component::notification::Notification;
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Sizable as _, WindowExt as _};
 use gpui_kit::{
-    div, prelude::FluentBuilder as _, px, App, AppContext as _, ClickEvent, Context, Entity,
+    div, prelude::FluentBuilder as _, px, App, AppContext as _, ClickEvent, Context,
+    ElementId, Entity,
     EventEmitter, Focusable, InteractiveElement as _, IntoElement, ParentElement as _, Render,
     SharedString, StatefulInteractiveElement as _, Styled as _, Window,
 };
 use linkrs_wire::batch::{BatchItem, BatchStatus, BatchStatusResponse, BatchType};
 
-use crate::components::{form_row, panel_header, render_json_block};
+use crate::components::{
+    form_row, panel_header, render_json_block, selectable_text, selectable_text_with_id,
+};
 use crate::services::{batch_service, connection_service};
 
 /// Batch job panel: create a bulk-load task, append JSON items, execute it
@@ -481,11 +484,14 @@ impl BatchPanel {
                         div()
                             .text_sm()
                             .text_color(theme.foreground)
-                            .child(SharedString::from(crate::i18n::tf(
-                                "batch.title",
-                                crate::i18n::locale(cx),
-                                batch_id,
-                            ))),
+                            .child(selectable_text_with_id(
+                                ElementId::Name("batch-status-title".into()),
+                                crate::i18n::tf(
+                                    "batch.title",
+                                    crate::i18n::locale(cx),
+                                    batch_id,
+                                ),
+                            ))
                     )
                     .child(
                         div()
@@ -503,6 +509,31 @@ impl BatchPanel {
             .child(
                 h_flex()
                     .gap_1()
+                    .child(
+                        Button::new("batch-copy-id")
+                            .label(crate::i18n::t(
+                                "batch.copyId",
+                                crate::i18n::locale(cx),
+                            ))
+                            .icon(IconName::ClipboardCopy)
+                            .xsmall()
+                            .ghost()
+                            .disabled(self.batch_id.is_none())
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                if let Some(id) = this.batch_id.clone() {
+                                    cx.write_to_clipboard(
+                                        gpui_kit::ClipboardItem::new_string(id),
+                                    );
+                                    window.push_notification(
+                                        Notification::info(crate::i18n::t(
+                                            "common.copied",
+                                            crate::i18n::locale(cx),
+                                        )),
+                                        cx,
+                                    );
+                                }
+                            })),
+                    )
                     .child(
                         Button::new("batch-poll")
                             .label(crate::i18n::t("batch.refresh", crate::i18n::locale(cx)))
@@ -598,7 +629,7 @@ impl Render for BatchPanel {
                         div()
                             .text_xs()
                             .text_color(theme.muted_foreground)
-                            .child(message),
+                            .child(selectable_text(message)),
                     ),
                 )
             })

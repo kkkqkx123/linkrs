@@ -22,7 +22,8 @@ use gpui_kit::{
 use linkrs_client::{ClientError, QueryErrorInfo};
 
 use crate::components::{
-    empty_state, form_row, new_table_state, on_copy_row, render_json_block, QueryTableData,
+    empty_state, form_row, new_table_state, on_copy_row, render_json_block, selectable_text,
+    QueryTableData,
     QueryTableDelegate,
 };
 use crate::i18n::{t, tf};
@@ -1493,7 +1494,7 @@ impl ConsolePanel {
                 cx,
             ))
             .when_some(params_error, |panel, message| {
-                panel.child(div().text_xs().text_color(cx.theme().danger).child(message))
+                panel.child(div().text_xs().text_color(cx.theme().danger).child(selectable_text(message)))
             })
     }
 
@@ -2251,7 +2252,7 @@ impl Render for ConsolePanel {
                                 .flex_1()
                                 .text_xs()
                                 .text_color(theme.danger)
-                                .child(message),
+                                .child(selectable_text(message)),
                         ),
                 )
             })

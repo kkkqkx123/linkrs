@@ -11,7 +11,8 @@ use gpui_kit::{
 };
 
 use crate::components::{
-    confirm, empty_state, form_row, panel_header, render_json_block, skeleton_rows,
+    confirm, empty_state, form_row, panel_header, render_json_block, selectable_text,
+    skeleton_rows,
 };
 use crate::services::{config_service, connection_service};
 use crate::state::Capability;
@@ -319,7 +320,7 @@ impl Render for ConfigPanel {
                         div()
                             .text_xs()
                             .text_color(theme.muted_foreground)
-                            .child(message),
+                            .child(selectable_text(message)),
                     ),
                 )
             })

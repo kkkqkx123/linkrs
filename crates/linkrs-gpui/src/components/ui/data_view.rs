@@ -1,9 +1,11 @@
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _};
 use gpui_kit::{
-    div, px, AnyElement, App, Div, FontWeight, IntoElement, ParentElement as _, SharedString,
-    Styled as _,
+    div, px, AnyElement, App, Div, ElementId, FontWeight, IntoElement, ParentElement as _,
+    SharedString, Styled as _,
 };
+
+use super::selectable_text_with_id;
 use serde_json::Value;
 
 use super::pill::{pill, Tone};
@@ -26,6 +28,10 @@ pub fn render_json_block(value: &Value, cx: &App) -> AnyElement {
 pub fn render_raw_json(value: &Value, cx: &App) -> AnyElement {
     let theme = cx.theme();
     let pretty = serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string());
+    let id = ElementId::Name(SharedString::from(format!(
+        "json-raw-{:x}",
+        value as *const Value as usize
+    )));
     div()
         .w_full()
         .max_h(px(360.))
@@ -38,7 +44,7 @@ pub fn render_raw_json(value: &Value, cx: &App) -> AnyElement {
         .font_family(theme.mono_font_family.clone())
         .text_size(px(12.))
         .text_color(theme.foreground)
-        .child(SharedString::from(pretty))
+        .child(selectable_text_with_id(id, pretty))
         .into_any_element()
 }
 
@@ -52,7 +58,10 @@ fn block(value: &Value, id: &str, depth: usize, cx: &App) -> AnyElement {
             div()
                 .text_size(px(13.))
                 .text_color(theme.foreground)
-                .child(SharedString::from(scalar(value)))
+                .child(selectable_text_with_id(
+                    ElementId::Name(SharedString::from(format!("{id}-{depth}-scalar"))),
+                    scalar(value),
+                ))
                 .into_any_element()
         }
     }
@@ -70,12 +79,18 @@ fn object_block(
     for (key, value) in map.iter().take(MAX_OBJECT_ROWS) {
         match value {
             Value::Object(inner) if !inner.is_empty() && depth < 1 => {
-                nested.push(section(key, object_block(inner, id, depth + 1, cx), cx));
+                nested.push(section(
+                    key,
+                    object_block(inner, id, depth + 1, cx),
+                    ElementId::Name(SharedString::from(format!("{id}-{depth}-section-{key}"))),
+                    cx,
+                ));
             }
             Value::Array(items) if !items.is_empty() && depth < 2 => {
                 nested.push(section(
                     key,
                     array_block(items, Some(key), id, depth + 1, cx),
+                    ElementId::Name(SharedString::from(format!("{id}-{depth}-section-{key}"))),
                     cx,
                 ));
             }
@@ -89,7 +104,11 @@ fn object_block(
         .children((!rows.is_empty()).then(|| {
             v_flex()
                 .w_full()
-                .children(rows.into_iter().map(|(key, value)| kv_row(key, &value, cx)))
+                .children(
+                    rows.into_iter()
+                        .enumerate()
+                        .map(|(ix, (key, value))| kv_row(key, &value, ix, id, cx)),
+                )
                 .into_any_element()
         }))
         .children(nested)
@@ -125,7 +144,12 @@ fn array_block(items: &[Value], key: Option<&str>, id: &str, depth: usize, cx: &
             .render(cx);
 
             return match key {
-                Some(key) => section(key, table, cx),
+                Some(key) => section(
+                    key,
+                    table,
+                    ElementId::Name(SharedString::from(format!("{id}-{depth}-section-{key}"))),
+                    cx,
+                ),
                 None => table,
             };
         }
@@ -136,7 +160,7 @@ fn array_block(items: &[Value], key: Option<&str>, id: &str, depth: usize, cx: &
         .w_full()
         .flex_wrap()
         .gap_2()
-        .children(items.iter().take(40).map(|item| {
+        .children(items.iter().take(40).enumerate().map(|(ix, item)| {
             div()
                 .px(px(8.))
                 .py(px(2.))
@@ -144,17 +168,25 @@ fn array_block(items: &[Value], key: Option<&str>, id: &str, depth: usize, cx: &
                 .bg(theme.muted)
                 .text_size(px(12.))
                 .text_color(theme.foreground)
-                .child(SharedString::from(scalar(item)))
+                .child(selectable_text_with_id(
+                    ElementId::Name(SharedString::from(format!("{id}-{depth}-chip-{ix}"))),
+                    scalar(item),
+                ))
         }))
         .into_any_element();
 
     match key {
-        Some(key) => section(key, chips, cx),
+        Some(key) => section(
+            key,
+            chips,
+            ElementId::Name(SharedString::from(format!("{id}-{depth}-section-{key}"))),
+            cx,
+        ),
         None => chips,
     }
 }
 
-fn section(title: &str, content: AnyElement, cx: &App) -> AnyElement {
+fn section(title: &str, content: AnyElement, id: ElementId, cx: &App) -> AnyElement {
     let theme = cx.theme();
     v_flex()
         .w_full()
@@ -164,13 +196,13 @@ fn section(title: &str, content: AnyElement, cx: &App) -> AnyElement {
                 .text_size(px(12.))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme.muted_foreground)
-                .child(SharedString::from(title.to_string())),
+                .child(selectable_text_with_id(id, title.to_string())),
         )
         .child(content)
         .into_any_element()
 }
 
-fn kv_row(key: SharedString, value: &Value, cx: &App) -> Div {
+fn kv_row(key: SharedString, value: &Value, ix: usize, prefix: &str, cx: &App) -> Div {
     let theme = cx.theme();
     h_flex()
         .w_full()
@@ -185,7 +217,10 @@ fn kv_row(key: SharedString, value: &Value, cx: &App) -> Div {
                 .flex_shrink_0()
                 .text_size(px(12.))
                 .text_color(theme.muted_foreground)
-                .child(key.clone()),
+                .child(selectable_text_with_id(
+                    ElementId::Name(SharedString::from(format!("{prefix}-kv-{ix}-key"))),
+                    key.clone(),
+                ))
         )
         .child({
             let text = scalar(value);
@@ -202,7 +237,10 @@ fn kv_row(key: SharedString, value: &Value, cx: &App) -> Div {
             if is_status && text.chars().count() <= 24 {
                 cell = cell.child(pill(text.clone(), Tone::from_status(&text), cx));
             } else {
-                cell = cell.child(SharedString::from(text));
+                cell = cell.child(selectable_text_with_id(
+                    ElementId::Name(SharedString::from(format!("{prefix}-kv-{ix}-value"))),
+                    text,
+                ))
             }
             cell
         })

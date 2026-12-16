@@ -12,7 +12,7 @@ use gpui_kit::{
 
 use crate::components::{
     card, card_body, card_head, confirm, empty_state, form_row, panel_header, render_json_block,
-    skeleton_rows,
+    selectable_text, skeleton_rows,
 };
 use crate::i18n::{t, tf};
 use crate::services::{connection_service, sync_service};
@@ -339,7 +339,7 @@ impl Render for SyncPanel {
                         div()
                             .text_xs()
                             .text_color(theme.muted_foreground)
-                            .child(message),
+                            .child(selectable_text(message)),
                     ),
                 )
             })

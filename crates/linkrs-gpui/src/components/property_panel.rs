@@ -1,9 +1,11 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Icon};
 use gpui_kit::{
-    div, prelude::FluentBuilder as _, px, App, IntoElement, ParentElement as _, SharedString,
-    Styled as _,
+    div, prelude::FluentBuilder as _, px, App, ElementId, IntoElement, ParentElement as _,
+    SharedString, Styled as _,
 };
+
+use crate::components::selectable_text_with_id;
 
 /// Flat property row rendered by [`render_properties`].
 pub struct PropertyRow {
@@ -117,7 +119,7 @@ pub fn render_properties(
                     ),
             )
         })
-        .children(rows.into_iter().map(|row| {
+        .children(rows.into_iter().enumerate().map(|(ix, row)| {
             h_flex()
                 .gap_2()
                 .items_start()
@@ -128,7 +130,12 @@ pub fn render_properties(
                         .flex_shrink_0()
                         .text_xs()
                         .text_color(theme.muted_foreground)
-                        .child(SharedString::from(row.key)),
+                        .child(selectable_text_with_id(
+                            ElementId::Name(SharedString::from(format!(
+                                "properties-{title}-{ix}-key"
+                            ))),
+                            row.key,
+                        ))
                 )
                 .child(
                     div()
@@ -136,7 +143,12 @@ pub fn render_properties(
                         .min_w_0()
                         .text_xs()
                         .text_color(theme.foreground)
-                        .child(SharedString::from(row.value)),
+                        .child(selectable_text_with_id(
+                            ElementId::Name(SharedString::from(format!(
+                                "properties-{title}-{ix}-value"
+                            ))),
+                            row.value,
+                        ))
                 )
         }))
 }

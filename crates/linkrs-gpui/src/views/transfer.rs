@@ -11,7 +11,7 @@ use gpui_kit::{
     SharedString, StatefulInteractiveElement as _, Styled as _, Window,
 };
 
-use crate::components::{form_row, panel_header, render_json_block};
+use crate::components::{form_row, panel_header, render_json_block, selectable_text};
 use crate::services::{connection_service, transfer_service};
 
 /// Import/export panel: server-side multipart import with status polling and
@@ -529,7 +529,7 @@ impl Render for TransferPanel {
                             div()
                                 .text_xs()
                                 .text_color(theme.muted_foreground)
-                                .child(message),
+                                .child(selectable_text(message)),
                         ),
                 )
             })

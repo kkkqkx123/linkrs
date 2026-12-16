@@ -6,6 +6,7 @@ use gpui_kit::{
 };
 
 use super::pill::{tone_color, Tone};
+use super::selectable_text_with_id;
 use crate::metrics::{HEADER_ROW_H, ROW_H_COMFORTABLE, ROW_H_DENSE};
 
 /// One body cell.
@@ -118,7 +119,14 @@ impl SimpleTable {
         self
     }
 
-    fn render_cell(&self, cell: &Cell, column: &Column, theme: &gpui_kit::component::Theme) -> Div {
+    fn render_cell(
+        &self,
+        cell: &Cell,
+        column: &Column,
+        theme: &gpui_kit::component::Theme,
+        row_ix: usize,
+        col_ix: usize,
+    ) -> Div {
         let color = cell
             .tone
             .map(|tone| tone_color(theme, tone))
@@ -135,7 +143,13 @@ impl SimpleTable {
             } else {
                 color
             })
-            .child(cell.text.clone());
+            .child(selectable_text_with_id(
+                ElementId::NamedInteger(
+                    self.id.clone(),
+                    (row_ix * self.columns.len().max(1) + col_ix) as u64,
+                ),
+                cell.text.clone(),
+            ));
 
         if let Some(width) = column.width {
             td = td.w(px(width)).flex_shrink_0();
@@ -229,7 +243,7 @@ impl SimpleTable {
                 .hover(|this| this.bg(theme.table_hover));
             for (col_ix, column) in self.columns.iter().enumerate() {
                 if let Some(cell) = cells.get(col_ix) {
-                    row = row.child(self.render_cell(cell, column, theme));
+                    row = row.child(self.render_cell(cell, column, theme, row_ix, col_ix));
                 } else {
                     row = row.child(div().flex_1());
                 }
@@ -261,7 +275,9 @@ pub fn kv_list(rows: Vec<(SharedString, SharedString)>, cx: &App) -> Div {
     let theme = cx.theme();
     v_flex()
         .w_full()
-        .children(rows.into_iter().map(|(key, value)| {
+        .children(rows.into_iter().enumerate().map(|(ix, (key, value))| {
+            let key_id = ElementId::Name(SharedString::from(format!("kv-{ix}-key-{key}")));
+            let value_id = ElementId::Name(SharedString::from(format!("kv-{ix}-value-{key}")));
             h_flex()
                 .w_full()
                 .items_start()
@@ -275,7 +291,7 @@ pub fn kv_list(rows: Vec<(SharedString, SharedString)>, cx: &App) -> Div {
                         .flex_shrink_0()
                         .text_size(px(12.))
                         .text_color(theme.muted_foreground)
-                        .child(key),
+                        .child(selectable_text_with_id(key_id, key)),
                 )
                 .child(
                     div()
@@ -283,7 +299,7 @@ pub fn kv_list(rows: Vec<(SharedString, SharedString)>, cx: &App) -> Div {
                         .min_w_0()
                         .text_size(px(13.))
                         .text_color(theme.foreground)
-                        .child(value),
+                        .child(selectable_text_with_id(value_id, value)),
                 )
         }))
 }

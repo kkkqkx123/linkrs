@@ -13,7 +13,9 @@ use gpui_kit::{
 };
 use linkrs_wire::meta::UserListItem;
 
-use crate::components::{confirm, empty_state, form_row, panel_header, skeleton_rows};
+use crate::components::{
+    confirm, empty_state, form_row, panel_header, selectable_text, skeleton_rows,
+};
 use crate::i18n::{t, tf};
 use crate::services::{connection_service, user_service};
 
@@ -333,7 +335,7 @@ impl Render for UsersPanel {
                         div()
                             .text_xs()
                             .text_color(theme.muted_foreground)
-                            .child(message),
+                            .child(selectable_text(message)),
                     ),
                 )
             })

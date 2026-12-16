@@ -241,11 +241,15 @@ D1 乙口径全量复测（最高优，关闭 B2）：用已修代码重跑乙�
 D1 中期（复测进行中，2026-12-15）：release 重跑 full_clean（10 个中途
 显式 CHECKPOINT），零统计收集（`STATS-DIAG` 全程零行）；COPY 稳定在
 顶点 15~83us/行、边 92~104us/行（12.18M 行口径，forum_hastag 与
-comment_hastag 除外，见下）。慢标签在 chunks 脚本复测中直接转正（两次独立复测一致）：
-`hastype` 68~70us/行（基线 2.9ms/行，42 倍），全表 16~182us/行
-（comment_islocatedin 偏高含退化块；71 行 tagclass 786us/行系固定提交
-成本摊薄所致）。chunks 全量（14.51M 行，零 `STATS-DIAG`）：顶点
-31~107us/行，边 82~182us/行，`hastype` 1.1s/16k 行。
+comment_hastag 除外，见下）。慢标签在 chunks 脚本复测中直接转正。修复后全量一次跑通（2026-12-16，
+release，`--no-checkpoint`）：148 语句 1995s，20.44M 行，零 `STATS-DIAG`、
+零分配失败；全表 14~110us/行，无慢标签：`hastype` 64.9us/行（基线 2.9ms/行，
+45 倍）、`replyof_post` 94.7us/行（基线 527us/行）、`comment_islocatedin`
+104.9us/行（此前 abort）、顶点 16~104us/行。读回验证：20.4M 行库干净打开
+（3.2GB，`repaired=0`），点查 `[Mahinda]` 8ms，`COMMENT_ISLOCATEDIN` 两跳
+聚合 19.5s，结果 276742（头部 Place 行倾斜，与根因分析的数量级吻合）。
+D1 closes：COPY 行均已与 Ladybug 同量级（百 us），剩余总耗时主导项是 ADMIT
+准入（65%）与显式检查点（F1/F2），见下。
 
 检查点斜率（full_clean，6 个完成点）：47s、43s、131s、127s、2752s、
 4786s，合计 7885s（2.2h），COPY 语句合计仅约 2476s。1.9~2.1GB 处
@@ -341,7 +345,9 @@ D6 导入中止（根因已定，修复验证中）：chunks 复测在 `COMMENT_
 浪费恒有界，均摊 O(1)。回归单测 `chunked_fanin_retouch_stays_orphan_bounded`
 （60×3k 提交复触 400 行，2s）：修前 `reserved=6864400 live=180000`（38 倍）失败，
 修后通过；storage 1467、query 2398、api-embedded 74、stats-collector 3 全过。
-崩溃库 fail-closed（crashed import 从 CSV 重跑）保持。
+规模验证（2026-12-16）：修复后 chunks 全量一次跑通，11 个 islocatedin 块扁平
+18~22s，20.44M 行零失败完成，读回正常。崩溃库 fail-closed（crashed import
+从 CSV 重跑）保持。D6 closes。
 
 排除记录（2026-12-16）：同表同内容在小库下 killer 块均成功——仅顶点加 8 块
 （eti-p1）、无 close 检查点加 850MB WAL（eti-p1b）、单进程 100 语句

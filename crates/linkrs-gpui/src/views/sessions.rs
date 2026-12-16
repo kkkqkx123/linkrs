@@ -13,7 +13,8 @@ use gpui_kit::{
 };
 
 use crate::components::{
-    confirm, empty_state, form_row, panel_header, render_json_block, skeleton_rows,
+    confirm, empty_state, form_row, panel_header, render_json_block, selectable_text,
+    skeleton_rows,
 };
 use crate::i18n::{t, tf};
 use crate::services::{connection_service, server_session_service};
@@ -431,7 +432,7 @@ impl Render for SessionsPanel {
                         div()
                             .text_xs()
                             .text_color(theme.muted_foreground)
-                            .child(message),
+                            .child(selectable_text(message)),
                     ),
                 )
             })
@@ -511,9 +512,45 @@ impl Render for SessionsPanel {
                                 v_flex()
                                     .gap_2()
                                     .p_3()
-                                    .child(div().text_sm().text_color(theme.foreground).child(
-                                        SharedString::from(t("sessions.detailHeading", locale)),
-                                    ))
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                div().text_sm().text_color(theme.foreground).child(
+                                                    SharedString::from(t(
+                                                        "sessions.detailHeading",
+                                                        locale,
+                                                    )),
+                                                ),
+                                            )
+                                            .child(
+                                                Button::new("sessions-copy-id")
+                                                    .label(t("sessions.copyId", locale))
+                                                    .icon(IconName::ClipboardCopy)
+                                                    .xsmall()
+                                                    .ghost()
+                                                    .disabled(self.selected.is_none())
+                                                    .on_click(cx.listener(
+                                                        |this, _, window, cx| {
+                                                            if let Some(id) = this.selected {
+                                                                cx.write_to_clipboard(
+                                                                    gpui_kit::ClipboardItem::new_string(
+                                                                        id.to_string(),
+                                                                    ),
+                                                                );
+                                                                window.push_notification(
+                                                                    Notification::info(t(
+                                                                        "common.copied",
+                                                                        crate::i18n::locale(cx),
+                                                                    )),
+                                                                    cx,
+                                                                );
+                                                            }
+                                                        },
+                                                    )),
+                                            ),
+                                    )
                                     .child(render_json_block(&self.detail, cx))
                                     .child(div().text_sm().text_color(theme.foreground).child(
                                         SharedString::from(t("sessions.variablesHeading", locale)),

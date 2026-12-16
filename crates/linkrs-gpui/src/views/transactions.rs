@@ -3,16 +3,20 @@ use gpui_kit::base::dock::PanelEvent;
 use gpui_kit::base::{Disableable as _, Selectable as _};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::InputState;
-use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Icon, Sizable as _};
+use gpui_kit::component::notification::Notification;
+use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Icon, Sizable as _, WindowExt as _};
 use gpui_kit::{
-    div, prelude::FluentBuilder as _, px, App, AppContext as _, Context, Entity, EventEmitter,
+    div, prelude::FluentBuilder as _, px, App, AppContext as _, Context, ElementId, Entity,
+    EventEmitter,
     Focusable, InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
     StatefulInteractiveElement as _, Styled as _, Window,
 };
 use linkrs_client::TransactionOptions;
 
 use crate::components::{
-    confirm, empty_state, form_row, panel_header, render_json_block, skeleton_rows,
+    confirm, empty_state, form_row, panel_header, render_json_block, selectable_text,
+    selectable_text_with_id,
+    skeleton_rows,
 };
 use crate::i18n::{locale, t, tf};
 use crate::services::{connection_service, monitoring_service, transaction_service};
@@ -645,7 +649,7 @@ impl Render for TransactionsPanel {
                         div()
                             .text_xs()
                             .text_color(theme.muted_foreground)
-                            .child(message),
+                            .child(selectable_text(message)),
                     ),
                 )
             })
@@ -677,7 +681,8 @@ impl Render for TransactionsPanel {
                                     .children(
                                         self.transactions
                                             .iter()
-                                            .map(|txn| render_transaction_row(txn, &theme, cx)),
+                                            .enumerate()
+                                            .map(|(ix, txn)| render_transaction_row(txn, ix, &theme, cx)),
                                     )
                                     .when(self.transactions.is_empty(), |list| {
                                         list.child(empty_state(
@@ -700,6 +705,7 @@ impl Render for TransactionsPanel {
 /// One table-like transaction row with kill / outbox-retry actions.
 fn render_transaction_row(
     txn: &serde_json::Value,
+    ix: usize,
     theme: &gpui_kit::component::Theme,
     cx: &mut Context<TransactionsPanel>,
 ) -> impl IntoElement {
@@ -745,7 +751,8 @@ fn render_transaction_row(
         .border_color(theme.border)
         .child(Icon::new(IconName::Repeat).text_color(theme.muted_foreground))
         .child(
-            div().w(px(80.)).text_sm().child(SharedString::from(
+            div().w(px(80.)).text_sm().child(selectable_text_with_id(
+                ElementId::NamedInteger("transactions-row-id".into(), ix as u64),
                 txn_id
                     .map(|id| id.to_string())
                     .unwrap_or_else(|| "?".into()),
@@ -778,6 +785,25 @@ fn render_transaction_row(
         )
         .when_some(txn_id, |row, id| {
             row.child(
+                Button::new(("transactions-copy-id", id))
+                    .label(t("transactions.copyId", locale))
+                    .icon(IconName::ClipboardCopy)
+                    .small()
+                    .ghost()
+                    .on_click(cx.listener(move |_, _, window, cx| {
+                        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(
+                            id.to_string(),
+                        ));
+                        window.push_notification(
+                            Notification::info(t(
+                                "common.copied",
+                                crate::i18n::locale(cx),
+                            )),
+                            cx,
+                        );
+                    })),
+            )
+            .child(
                 Button::new(("transactions-kill", id))
                     .label(t("transactions.kill", locale))
                     .small()
