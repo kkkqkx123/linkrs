@@ -193,6 +193,8 @@
 
 	function onResizeEnd() {
 		window.removeEventListener('pointermove', onResizeMove);
+		window.removeEventListener('pointerup', onResizeEnd);
+		window.removeEventListener('pointercancel', onResizeEnd);
 		document.body.style.userSelect = '';
 	}
 
@@ -204,6 +206,7 @@
 		document.body.style.userSelect = 'none';
 		window.addEventListener('pointermove', onResizeMove);
 		window.addEventListener('pointerup', onResizeEnd, { once: true });
+		window.addEventListener('pointercancel', onResizeEnd, { once: true });
 	}
 
 	/**
@@ -273,6 +276,9 @@
 
 	onDestroy(() => {
 		window.removeEventListener('pointermove', onResizeMove);
+		window.removeEventListener('pointerup', onResizeEnd);
+		window.removeEventListener('pointercancel', onResizeEnd);
+		document.body.style.userSelect = '';
 		completionsDisposable?.dispose();
 		historyDisposable?.dispose();
 		editor?.dispose();

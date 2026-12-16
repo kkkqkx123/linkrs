@@ -108,6 +108,14 @@ impl MutableCsr {
         self.edge_count
     }
 
+    /// Reserved primary slots backing this shard: live entries plus gaps
+    /// plus orphaned blocks superseded by tail moves. Capacity
+    /// observability for the orphan-bounded reserve policy and its
+    /// regression tests.
+    pub(crate) fn reserved_primary_slots(&self) -> usize {
+        self.hot_list.len()
+    }
+
     /// Resize vertex capacity (requires exclusive access)
     pub fn resize(&mut self, new_vertex_capacity: usize) {
         if new_vertex_capacity <= self.vertex_capacity() {

@@ -198,15 +198,18 @@
 	}
 
 	/* Selection policy: interactive chrome never selects (double-clicking a
-	   nav item or button must not highlight its label), while content stays
-	   selectable — table cells, prose, code and inputs. Identifiers that users
-	   copy as a whole opt in through .ui-copyable. */
+	   nav item, link or button must not highlight its label), while content
+	   stays selectable — table headers and cells, prose, code and inputs.
+	   Table headers are plain text unless they contain a button (a sort
+	   control), which stays unselectable through the button rule.
+	   Identifiers that users copy as a whole opt in through .ui-copyable. */
 	button,
 	label,
 	summary,
-	th,
 	nav,
+	a[href],
 	[role='tab'],
+	[role='button'],
 	.ui-kbd {
 		user-select: none;
 	}
@@ -940,6 +943,9 @@
 		border: 1px solid var(--color-border-light);
 		border-radius: var(--radius-sm);
 		cursor: pointer;
+		/* A clickable row, not a text block: selecting its text would fire
+		   the load click on release, so the row never selects. */
+		user-select: none;
 		transition: background-color 0.2s ease;
 	}
 	.ui-list-item:hover {

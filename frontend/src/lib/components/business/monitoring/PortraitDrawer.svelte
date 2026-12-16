@@ -60,7 +60,9 @@
 		<p class="text-sm text-error">{portraitError}</p>
 	{:else if portrait}
 		<div class="space-y-3 text-sm">
-			<div class="ui-pre ui-pre-sm break-all">{portrait.trace_id}</div>
+			<div class="ui-pre ui-pre-sm ui-copyable break-all">
+				{portrait.trace_id}
+			</div>
 			<div class="flex gap-2">
 				<button class="ui-btn ui-btn-soft ui-btn-xs" onclick={copyTrace}>
 					{copied ? t('monitoring.copied') : t('monitoring.copyTrace')}

@@ -241,9 +241,11 @@ D1 乙口径全量复测（最高优，关闭 B2）：用已修代码重跑乙�
 D1 中期（复测进行中，2026-12-15）：release 重跑 full_clean（10 个中途
 显式 CHECKPOINT），零统计收集（`STATS-DIAG` 全程零行）；COPY 稳定在
 顶点 15~83us/行、边 92~104us/行（12.18M 行口径，forum_hastag 与
-comment_hastag 除外，见下）。慢标签在 chunks 脚本复测中直接转正：
-`hastype` 1128ms/16k 行 = 70us/行（基线 2.9ms/行，41 倍），全表无慢标签
-（16~127us/行，71 行表 553us/行系固定提交成本摊薄所致）。
+comment_hastag 除外，见下）。慢标签在 chunks 脚本复测中直接转正（两次独立复测一致）：
+`hastype` 68~70us/行（基线 2.9ms/行，42 倍），全表 16~182us/行
+（comment_islocatedin 偏高含退化块；71 行 tagclass 786us/行系固定提交
+成本摊薄所致）。chunks 全量（14.51M 行，零 `STATS-DIAG`）：顶点
+31~107us/行，边 82~182us/行，`hastype` 1.1s/16k 行。
 
 检查点斜率（full_clean，6 个完成点）：47s、43s、131s、127s、2752s、
 4786s，合计 7885s（2.2h），COPY 语句合计仅约 2476s。1.9~2.1GB 处
@@ -251,11 +253,23 @@ comment_hastag 除外，见下）。慢标签在 chunks 脚本复测中直接转
 之后首个边块（forum_hastag c00）写阶段 379s（22 倍常态），次块回落
 至 26s，机制待定（页缓存驱逐或表重整，JSON 复核）。
 
+准入斜率（chunks 复测，2026-12-16 定量）：COPY 语句合计 1635s 中
+ADMIT（写准入检查，按 10k 行分片）占 1070s = 65%；分片中位数从首部
+0.9s 涨到尾部 1.4s，随库规模增长。bulk 窗口已跳过表字节 walk（`resource_snapshot_inner(false)`），
+残余来自每次全量跑的顶点版本链 walk（`version_chain_memory_bytes`）等地毯式类别。
+即导入总耗时呈 O(n²) 准入分量主导，与检查点无关。修改方向：把版本链 walk 纳入
+`memory_window` 缓存或 bulk 窗口跳过（与表字节同理），预期拿掉大半导入耗时。
+配置根因（`engine/config.rs` 默认值）：`write_admission_large_statement_entities=10_000`
+使每个 10k 行分片都强制全查（`interval=8` 永不生效），`memory_window_cache_statements=0`
+关闭表 walk 缓存，`soft_relief_min_interval=2s` 使 prune 扫缓存每 2s 跑一次且随库增大
+（0.9s→1.4s）。F 方案：bulk 窗口按 COPY 语句准入一次（分片已有 chunk rotation 限界，
+逐分片准入无收益，1147 次→75 次），bulk 窗口跳过软缓解（与导入抢缓存）；预期 ADMIT
+1070s→百秒内，导入总耗时 1635s→650s 量级。
+
 导入中止项（chunks，约第 100 条）：`COMMENT_ISLOCATEDIN` 第 9 块
-（表内已有约 1.6M 边）触发 27GB（27065843712 字节）分配失败，进程
-abort；同表前 8 块耗时逐块递增（21s→21s→23s→60s），表规模相关。
-崩溃库打不开（WAL 回放缺标签，fail-closed 符合预期， crashed import
-从 CSV 重跑）。该 abort 与检查点无关，是独立的新 bug，见 D6。
+27GB 分配失败 abort，详见 D6（已排除检查点/WAL/语句数，锁定他表数据
+在库为必要条件，条件诊断定位中）。运维注记：`numactl --membind` 会把
+12GB 配额绑在单 NUMA 节点致节点 OOM（整机 31GB），bench 测导入只绑 CPU。
 代码侧确认显式 CHECKPOINT 为全量路径：全部顶点/边表全量 flush
 （顶点 `CommitKind::Full`，未走增量通道）、`collect_checkpoint_files`
 逐文件全量重读算 CRC、`sync_tree` 逐文件 fsync。46 分钟里写仅增百 MB、
@@ -315,14 +329,26 @@ D4 已收数（探针库评论→帖→作者两跳，3.5s，42K 采样，2026-1
 无单点可打。修改方案：先做度数尾和中间数组去重（与观测到的逐顶点
 键构造/迭代开销对齐），再评估向量化；跨跳动态键维持暂不做。
 
-D6 导入中止（新增，最高优）：chunks 复测在 `COMMENT_ISLOCATEDIN`
-第 9 块（表内约 1.6M 边）以 27GB 分配失败 abort，位置在 RESOLVE 后、
-GROUPED 前（edge_ops 新表插入路径）。同表块耗时递增指向表规模相关
-的容量计算错误。崩溃库 fail-closed。运维注记：`numactl --membind` 会把 12GB 配额
-绑在单 NUMA 节点致节点 OOM（整机 31GB），bench 测导入只绑 CPU。
-该 abort 与检查点无关，是独立的新 bug，见 D6。修改方案：先拿 backtrace 定函数
-（rerun 已带 `RUST_BACKTRACE=1`，确定性复现约 25 分钟可达），再修容量
-计算并补单测（大表小块追加）；恢复语义不变（crashed import 从 CSV 重跑）。
+D6 导入中止（根因已定，修复验证中）：chunks 复测在 `COMMENT_ISLOCATEDIN`
+第 9 块以 27GB（27065843712 字节）分配失败 abort。带符号 backtrace 定点：
+`MutableCsr::reserve_for_batch` 窄路径尾块搬移 `hot_list.resize`（`HotNbr` 24 字节，
+1.13e9 槽位 = 存量 5.6 亿槽翻倍）。机制：窄路径尾块搬移每次孤立旧块，被反复
+触及的行每分片搬移一次逐块孤立；单分片扇入表（1460 个 Place 同属一组，每分片
+触及大部行）每块约 58 分片 ×8 块累积 5.6 亿孤儿槽（存活 168 万边的 335 倍），
+最终翻倍 resize 撞墙。`want=336k` 系头部 Place 行真实倾斜（26.9 万边），非脏值。
+他表存活系目的分散多分片、每分片触及少，孤儿可忽略。修复（`mutable_csr/write.rs`）：
+预留槽超存活边 4 倍加 1M 裕度时强制走全量拷贝重建（天然丢弃一切未引用区间），
+浪费恒有界，均摊 O(1)。回归单测 `chunked_fanin_retouch_stays_orphan_bounded`
+（60×3k 提交复触 400 行，2s）：修前 `reserved=6864400 live=180000`（38 倍）失败，
+修后通过；storage 1467、query 2398、api-embedded 74、stats-collector 3 全过。
+崩溃库 fail-closed（crashed import 从 CSV 重跑）保持。
+
+排除记录（2026-12-16）：同表同内容在小库下 killer 块均成功——仅顶点加 8 块
+（eti-p1）、无 close 检查点加 850MB WAL（eti-p1b）、单进程 100 语句
+（70  junk DDL 加全量顶点加 8 块，eti-p2）。故触发需他表数据（约 10M 边）
+在库，与检查点/WAL 大小/语句数无关。候选：`reserve_for_batch` 全量拷贝
+`total = sum(new_caps)` 或窄路径单行 `want` 腐败（`live_key_count`/
+`sized_row_capacity`），`HUNT-RESERVE/FULLCOPY/NARROW/COMMIT` 四打印定界。
 
 D5 冷跑首触（可选）：读查询首跑仍付收集（1.4M 顶点约 12s），验收维持
 引用列线性加二次零；可选 ANALYZE 预热流程，不入回归门。崩溃库修好后

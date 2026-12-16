@@ -963,8 +963,10 @@
 								<span class="text-muted block text-xs uppercase tracking-wide"
 									>{key}</span
 								>
-								<span class="text-ink font-mono text-xs break-all"
-									>{String(value)}</span
+								<span
+									class="text-ink font-mono text-xs break-all {key === 'id'
+										? 'ui-copyable'
+										: ''}">{String(value)}</span
 								>
 							</div>
 						{/if}

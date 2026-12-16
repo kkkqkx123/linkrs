@@ -79,7 +79,7 @@
 	>
 		{#snippet header(column)}
 			<button
-				class="cursor-pointer select-none hover:underline"
+				class="cursor-pointer hover:underline"
 				onclick={() => toggleSort(column as SortField)}
 			>
 				{column === 'query'
@@ -92,12 +92,19 @@
 		{/snippet}
 		{#snippet cell(column, row)}
 			{#if column === 'query'}
-				<button
-					class="hover:underline cursor-pointer text-left font-mono"
-					onclick={() => onselect((row.data as SlowRow).trace_id)}
-				>
-					{(row.data as SlowRow).query}
-				</button>
+				<div class="flex items-center gap-2">
+					<span
+						class="min-w-0 truncate font-mono"
+						title={(row.data as SlowRow).query}
+						>{(row.data as SlowRow).query}</span
+					>
+					<button
+						class="ui-link flex-none text-xs"
+						onclick={() => onselect((row.data as SlowRow).trace_id)}
+					>
+						{t('common.detail')}
+					</button>
+				</div>
 			{:else if column === 'duration'}
 				<span class="font-mono"
 					>{formatLatencyMs((row.data as SlowRow).duration_ms)}</span

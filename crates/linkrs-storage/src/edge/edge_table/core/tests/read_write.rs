@@ -667,3 +667,51 @@ fn multi_projected_matches_single_and_prefilters_groups() {
         table.in_edges_with_gate_projected_multi(&[1], 200, &gate, None, Some(&g5));
     assert!(in_dropped[0].is_empty());
 }
+
+// Orphan-bounded reserve: single-shard fan-in retouched every commit must
+// not compound orphaned tail blocks without bound. Mimics the import abort
+// where per-piece narrow moves orphaned a full row block per retouch and
+// drove a 27GB doubling resize. Small scale, same mechanism.
+#[test]
+fn chunked_fanin_retouch_stays_orphan_bounded() {
+    use super::common::EdgeTable;
+    let schema = crate::edge::EdgeSchema {
+        label_id: 999,
+        label_name: "hunt".into(),
+        src_label: 1,
+        dst_label: 2,
+        properties: vec![],
+        oe_strategy: EdgeStrategy::Multiple,
+        ie_strategy: EdgeStrategy::Multiple,
+        schema_version: 1,
+        record_form: crate::edge::RecordForm::default(),
+    };
+    let mut table =
+        EdgeTable::with_config(schema, EdgeTableConfig::default()).unwrap();
+    // Few enough distinct dsts per commit to stay on the narrow path and
+    // retouch the same rows every commit; srcs stay distinct so no commit
+    // ever trips the duplicate guard.
+    const COMMITS: usize = 60;
+    const PER_COMMIT: usize = 3_000;
+    const DSTS: usize = 100;
+    let empty: &[(std::sync::Arc<str>, Value)] = &[];
+    for c in 0..COMMITS {
+        let mut entries: Vec<(u32, u32, i64, _, u64)> = Vec::with_capacity(PER_COMMIT);
+        for i in 0..PER_COMMIT {
+            let g = c * PER_COMMIT + i;
+            entries.push(((g as u32), ((g % DSTS) as u32), 0, empty, 100 + c as u64));
+        }
+        table.insert_edges_batch(&entries).unwrap();
+    }
+    let live = COMMITS * PER_COMMIT;
+    assert_eq!(table.scan(200).len(), live);
+    // Reserved primary slots must stay within the orphan bound (four times
+    // live plus the small-table slack), not compound per retouch.
+    let reserved = table.in_csr.reserved_primary_slots();
+    assert!(
+        reserved <= live * 4 + (1 << 20),
+        "orphan bloat: reserved={} live={}",
+        reserved,
+        live,
+    );
+}

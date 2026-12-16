@@ -370,7 +370,7 @@
 			<section class="ui-card p-6">
 				<h2 class="ui-section-title">{t('batch.statusTitle')}</h2>
 				<p class="text-sm mb-2">
-					<span class="font-mono">{trimmedId}</span>
+					<span class="ui-copyable">{trimmedId}</span>
 					<span class="ml-2 ui-badge">{lastStatus}</span>
 				</p>
 				{#if progress}

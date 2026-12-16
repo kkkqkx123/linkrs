@@ -78,6 +78,19 @@ impl CsrShardSet {
         self.shards.len()
     }
 
+    /// Reserved primary slots across materialized groups. Capacity
+    /// observability for the orphan-bounded reserve policy and its
+    /// regression tests; non-`Multiple` groups hold no primary slots.
+    pub(crate) fn reserved_primary_slots(&self) -> usize {
+        self.shards
+            .values()
+            .filter_map(|shard| match &shard.variant {
+                CsrVariant::Multiple(csr) => Some(csr.reserved_primary_slots()),
+                _ => None,
+            })
+            .sum()
+    }
+
     /// Sorted existing group ids. Sparse holes are absent: they read as
     /// empty, never consume memory and never produce files.
     pub fn existing_group_ids(&self) -> Vec<usize> {

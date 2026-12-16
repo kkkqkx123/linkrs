@@ -109,20 +109,21 @@
 {#snippet planNodeRow(node: PlanTreeNode)}
 	<li>
 		{#if node.children.length > 0}
-			<button
-				class="flex w-full items-center gap-1 text-left"
-				aria-expanded={!collapsed.has(node.id)}
-				onclick={() => toggleNode(node.id)}
-			>
-				<span class="flex-none text-muted">
+			<div class="flex items-center gap-1">
+				<button
+					class="flex flex-none items-center text-muted"
+					aria-expanded={!collapsed.has(node.id)}
+					aria-label={node.name}
+					onclick={() => toggleNode(node.id)}
+				>
 					{#if collapsed.has(node.id)}
 						<ChevronRight size={14} />
 					{:else}
 						<ChevronDown size={14} />
 					{/if}
-				</span>
+				</button>
 				{@render nodeLabel(node)}
-			</button>
+			</div>
 		{:else}
 			<div class="flex items-center gap-1">
 				<span class="inline-block h-[14px] w-[14px] flex-none"></span>

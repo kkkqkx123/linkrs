@@ -153,7 +153,11 @@
 			<ul class="space-y-1 text-xs font-mono">
 				{#each visibleTransactions as tx (tx.transaction_id)}
 					<li class="flex items-center justify-between gap-2">
-						<span>#{tx.transaction_id} {tx.state} {tx.owner}</span>
+						<span
+							>#<span class="ui-copyable">{tx.transaction_id}</span>
+							{tx.state}
+							{tx.owner}</span
+						>
 						<button
 							class="ui-btn ui-btn-danger ui-btn-xs"
 							onclick={() => killTransaction(tx.transaction_id)}

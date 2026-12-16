@@ -402,7 +402,7 @@
 		>
 			{#snippet cell(column, user)}
 				{#if column.key === 'username'}
-					{user.username}
+					<span class="ui-copyable">{user.username}</span>
 				{:else if column.key === 'role'}
 					{user.role ?? '—'}
 				{:else if column.key === 'status'}

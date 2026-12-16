@@ -67,7 +67,7 @@
 	{:else}
 		<div class="flex flex-wrap gap-2">
 			{#each classified.values as value, i (i)}
-				<span class="ui-chip font-mono">{value}</span>
+				<span class="ui-badge font-mono">{value}</span>
 			{/each}
 		</div>
 	{/if}

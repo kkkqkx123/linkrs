@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { onMount } from 'svelte';
+	import { onDestroy, onMount } from 'svelte';
 	import { page } from '$app/state';
 	import { getLocale, t } from '$i18n';
 	import { canManageUsers } from '$stores/connection';
@@ -134,6 +134,8 @@
 		});
 	});
 
+	let endResize: (() => void) | null = null;
+
 	function startResize(e: PointerEvent) {
 		e.preventDefault();
 		resizing = true;
@@ -153,12 +155,20 @@
 			document.body.style.cursor = '';
 			document.body.style.userSelect = '';
 			persist();
+			endResize = null;
 			window.removeEventListener('pointermove', onMove);
 			window.removeEventListener('pointerup', onUp);
+			window.removeEventListener('pointercancel', onUp);
 		}
+		endResize = onUp;
 		window.addEventListener('pointermove', onMove);
 		window.addEventListener('pointerup', onUp);
+		window.addEventListener('pointercancel', onUp);
 	}
+
+	// A drag interrupted by unmount (or pointercancel above) must not leave
+	// the whole page unselectable.
+	onDestroy(() => endResize?.());
 
 	const visibleItems = $derived(
 		MENU_ITEMS.filter((item) => !item.requiresUsers || managesUsers.current),

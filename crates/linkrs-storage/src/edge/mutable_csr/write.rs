@@ -773,11 +773,28 @@ impl MutableCsr {
             return;
         }
         let rows = self.vertex_capacity();
+        // Orphan-bounded path choice. Narrow tail moves orphan the
+        // superseded block, and pieces that retouch the same rows every
+        // commit (single-shard fan-in tables) orphan it once per piece,
+        // compounding per chunk. The full-copy rebuild drops every
+        // unreferenced range, so force it once reserved slots outrun live
+        // edges by the bound below: waste stays proportional and the
+        // doubling wall behind allocation-failure aborts can never be
+        // reached. Untouched rows keep offsets and reuse hints on both
+        // paths, and positions stay row-relative, so the live-key index
+        // needs no rebuild either way.
+        const ORPHAN_REBUILD_LIVE_FACTOR: u64 = 4;
+        const ORPHAN_REBUILD_MIN_SLACK_SLOTS: u64 = 1 << 20;
+        let orphan_bound_exceeded = (self.hot_list.len() as u64)
+            > self
+                .edge_count()
+                .saturating_mul(ORPHAN_REBUILD_LIVE_FACTOR)
+                .saturating_add(ORPHAN_REBUILD_MIN_SLACK_SLOTS);
         // Narrow batches avoid the full-table copy: each touched row moves
         // once to a tail block while untouched rows keep their offsets and
         // reuse hints. Positions are row-relative, so the live-key index
         // needs no rebuild on either path.
-        if aggregated.len().saturating_mul(8) < rows.max(1) {
+        if aggregated.len().saturating_mul(8) < rows.max(1) && !orphan_bound_exceeded {
             for (src_vid, incoming) in &aggregated {
                 let src_idx = *src_vid as usize;
                 let live = self.live_key_count(*src_vid);

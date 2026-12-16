@@ -340,7 +340,7 @@
 		>
 			{#snippet cell(column, txn)}
 				{#if column.key === 'id'}
-					{txn.transaction_id}
+					<span class="ui-copyable">{txn.transaction_id}</span>
 				{:else if column.key === 'state'}
 					{txn.state}
 				{:else if column.key === 'owner'}
