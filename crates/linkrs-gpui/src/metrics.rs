@@ -37,3 +37,6 @@ pub const CONTENT_MAX_W: f32 = 1500.0;
 pub const HEADER_ROW_H: f32 = 54.0;
 /// Gap between stacked cards.
 pub const SECTION_GAP: f32 = 16.0;
+/// Minimum viewport width for the expanded sidebar and full header
+/// controls, matching the web studio layout breakpoint.
+pub const WIDE_LAYOUT_MIN_W: f32 = 1024.0;

@@ -15,9 +15,9 @@ use gpui_kit::{
 };
 
 use crate::components::{
-    card, confirm, empty_state, form_row, new_table_state, on_copy_row, panel_header,
-    render_properties, selectable_text, skeleton_rows, CopyRow, FilterControls,
-    QueryTableData, QueryTableDelegate,
+    can_next_page, can_prev_page, card, confirm, empty_state, form_row, new_table_state,
+    on_copy_row, page_count, pager, panel_header, render_properties, selectable_text,
+    skeleton_rows, CopyRow, FilterControls, QueryTableData, QueryTableDelegate,
 };
 use crate::i18n::{t, tf};
 use crate::services::{connection_service, data_browser_service, schema_service};
@@ -380,12 +380,8 @@ impl DataBrowserPanel {
                 match outcome {
                     Ok(()) => {
                         this.message = Some(
-                            crate::i18n::tf(
-                                "common.finished",
-                                crate::i18n::locale(cx),
-                                label,
-                            )
-                            .into(),
+                            crate::i18n::tf("common.finished", crate::i18n::locale(cx), label)
+                                .into(),
                         );
                         this.close_edit(cx);
                         this.fetch(cx);
@@ -700,14 +696,14 @@ impl DataBrowserPanel {
     }
 
     fn prev_page(&mut self, cx: &mut Context<Self>) {
-        if self.page > 1 {
+        if can_prev_page(self.page) {
             self.page -= 1;
             self.fetch(cx);
         }
     }
 
     fn next_page(&mut self, cx: &mut Context<Self>) {
-        if (self.page * PAGE_SIZE) < self.total.max(0) as usize {
+        if can_next_page(self.page, self.total.max(0) as u64, PAGE_SIZE) {
             self.page += 1;
             self.fetch(cx);
         }
@@ -718,7 +714,7 @@ impl DataBrowserPanel {
     }
 
     fn page_label(&self) -> String {
-        let pages = (self.total.max(0) as usize).div_ceil(PAGE_SIZE).max(1);
+        let pages = page_count(self.total.max(0) as u64, PAGE_SIZE);
         format!(
             "Page {} of {pages} · {} total",
             self.page,
@@ -799,10 +795,7 @@ impl DataBrowserPanel {
                             .min_h_0()
                             .overflow_y_scroll()
                             .child(render_properties(
-                                crate::i18n::t(
-                                    "dataBrowser.recordTitle",
-                                    crate::i18n::locale(cx),
-                                ),
+                                crate::i18n::t("dataBrowser.recordTitle", crate::i18n::locale(cx)),
                                 detail_subtitle,
                                 &detail_value,
                                 cx,
@@ -1152,57 +1145,35 @@ impl DataBrowserPanel {
     }
 
     fn render_pager(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let label = self.page_label();
-        let can_prev = self.page > 1 && !self.loading;
-        let can_next = (self.page * PAGE_SIZE) < self.total.max(0) as usize && !self.loading;
-        h_flex()
-            .flex_shrink_0()
-            .items_center()
-            .gap_2()
-            .px_2()
-            .py_1()
-            .border_t_1()
-            .border_color(cx.theme().border)
-            .child(
-                Button::new("browse-prev")
-                    .icon(IconName::ChevronLeft)
-                    .xsmall()
-                    .ghost()
-                    .disabled(!can_prev)
-                    .on_click(cx.listener(|this, _, _, cx| this.prev_page(cx))),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(SharedString::from(label)),
-            )
-            .child(
-                Button::new("browse-next")
-                    .icon(IconName::ChevronRight)
-                    .xsmall()
-                    .ghost()
-                    .disabled(!can_next)
-                    .on_click(cx.listener(|this, _, _, cx| this.next_page(cx))),
-            )
-            .child(div().flex_1())
-            .child(
-                Button::new("browse-copy-row")
-                    .label(crate::i18n::t(
-                        "dataBrowser.copyRow",
-                        crate::i18n::locale(cx),
-                    ))
-                    .icon(IconName::ClipboardCopy)
-                    .xsmall()
-                    .ghost()
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        on_copy_row(&this.data, cx);
-                        window.push_notification(
-                            Notification::info(t("dataBrowser.rowCopied", crate::i18n::locale(cx))),
-                            cx,
-                        );
-                    })),
-            )
+        let can_prev = can_prev_page(self.page) && !self.loading;
+        let can_next =
+            can_next_page(self.page, self.total.max(0) as u64, PAGE_SIZE) && !self.loading;
+        let trailing = Button::new("browse-copy-row")
+            .label(crate::i18n::t(
+                "dataBrowser.copyRow",
+                crate::i18n::locale(cx),
+            ))
+            .icon(IconName::ClipboardCopy)
+            .xsmall()
+            .ghost()
+            .on_click(cx.listener(|this, _, window, cx| {
+                on_copy_row(&this.data, cx);
+                window.push_notification(
+                    Notification::info(t("dataBrowser.rowCopied", crate::i18n::locale(cx))),
+                    cx,
+                );
+            }))
+            .into_any_element();
+        pager(
+            "browse",
+            self.page_label(),
+            can_prev,
+            can_next,
+            Some(trailing),
+            |this, _, _, cx| this.prev_page(cx),
+            |this, _, _, cx| this.next_page(cx),
+            cx,
+        )
     }
 }
 

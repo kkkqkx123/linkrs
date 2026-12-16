@@ -155,18 +155,22 @@ pub(crate) fn open_main_window(cx: &mut App) {
         ..gpui_kit::component::TitleBar::window_options()
     };
 
-    let (handle, _) = gpui_kit::open_window(options, cx, |window, cx| {
+    let task = gpui_kit::open_window(options, cx, |window, cx| {
         cx.new(|cx| Shell::new(window, cx))
-    })
-    .expect("failed to open main window");
-
-    crate::tray::set_main_window(cx, handle);
-
-    _ = handle.update(cx, |_, window, cx| {
-        window.on_window_should_close(cx, |window, cx| {
-            crate::tray::handle_window_close(window, cx)
-        });
-        window.activate_window();
-        window.set_window_title("Linkrs");
     });
+
+    cx.spawn(async move |cx| {
+        let (handle, _) = task.await.expect("failed to open main window");
+        _ = cx.update(|cx| {
+            crate::tray::set_main_window(cx, handle);
+            _ = handle.update(cx, |_, window, cx| {
+                window.on_window_should_close(cx, |window, cx| {
+                    crate::tray::handle_window_close(window, cx)
+                });
+                window.activate_window();
+                window.set_window_title("Linkrs");
+            });
+        });
+    })
+    .detach();
 }

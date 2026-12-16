@@ -16,17 +16,16 @@ members = [
     "crates/linkrs-server",
     "crates/linkrs-migration",
     "crates/vector-client",
-    # The vector engine used to be a nested workspace root. A path dependency
-    # inside the workspace directory is an implicit member, and cargo refuses
-    # both that and two nested roots, so the engine and its shell are members
-    # here and keep their own literal version numbers.
-    "crates/simvec",
-    "crates/simvec/cli",
     "crates/linkrs-cli",
     "crates/linkrs-client",
     "crates/linkrs-shell",
     "crates/linkrs-migration-cli",
 ]
+# The vector engine submodule is its own published workspace (version
+# declared there), so it is excluded here and consumed from the registry
+# at that version through workspace.dependencies below; the checkout
+# stays in-tree for reference and tooling only.
+exclude = ["crates/simvec"]
 # NOTE: `crates/linkrs-gpui` is intentionally not a member (see its manifest):
 # nested-workspace inheritance plus a tree-sitter `links` conflict make a
 # single-workspace setup unresolvable. It builds as its own workspace from
@@ -101,7 +100,7 @@ regex = "1.11.1"
 rand = "0.10"
 
 # vector engine (vendored submodule; see its manifest for the version note)
-simvec = { version = "0.2.0", path = "crates/simvec" }
+simvec = { version = "0.2.1" }
 
 # compression & encoding
 crc32fast = "1.5"

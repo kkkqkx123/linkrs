@@ -91,7 +91,6 @@ pub struct SimpleTable {
     id: SharedString,
     columns: Vec<Column>,
     rows: Vec<Vec<Cell>>,
-    dense: bool,
     empty_title: SharedString,
     empty_hint: Option<SharedString>,
 }
@@ -102,15 +101,9 @@ impl SimpleTable {
             id: id.into(),
             columns,
             rows,
-            dense: false,
             empty_title: "No rows".into(),
             empty_hint: None,
         }
-    }
-
-    pub fn dense(mut self, dense: bool) -> Self {
-        self.dense = dense;
-        self
     }
 
     pub fn empty(mut self, title: impl Into<SharedString>, hint: Option<SharedString>) -> Self {
@@ -167,12 +160,13 @@ impl SimpleTable {
 
     pub fn render(self, cx: &App) -> AnyElement {
         let theme = cx.theme();
-        let row_h = if self.dense {
+        let dense = crate::settings::global(cx).density.is_dense();
+        let row_h = if dense {
             ROW_H_DENSE
         } else {
             ROW_H_COMFORTABLE
         };
-        let cell_pad = if self.dense { 8. } else { 24. };
+        let cell_pad = if dense { 8. } else { 24. };
 
         if self.rows.is_empty() {
             return v_flex()
@@ -216,7 +210,7 @@ impl SimpleTable {
                 .overflow_hidden()
                 .whitespace_nowrap()
                 .text_ellipsis()
-                .text_size(px(if self.dense { 12. } else { 14. }))
+                .text_size(px(if dense { 12. } else { 14. }))
                 .text_color(theme.table_head_foreground)
                 .child(column.title.clone());
             if let Some(width) = column.width {

@@ -4,12 +4,28 @@ use linkrs_client::ClientError;
 use crate::connection::SessionStore;
 use crate::runtime;
 
-/// List server-side sessions.
-pub fn list(cx: &App) -> Task<Result<Vec<serde_json::Value>, ClientError>> {
+/// List one page of server-side sessions plus the filtered total.
+///
+/// Rows are converted to JSON values so the panel keeps its field-based
+/// label and detail handling; `total` is independent of the page window.
+pub fn list(
+    cx: &App,
+    limit: Option<usize>,
+    offset: Option<usize>,
+    q: Option<String>,
+) -> Task<Result<(Vec<serde_json::Value>, u64), ClientError>> {
     let manager = SessionStore::manager(cx);
     runtime::spawn(cx, async move {
         let client = manager.lock().await.client_clone();
-        client.list_server_sessions().await
+        let response = client
+            .list_server_sessions(limit, offset, q.as_deref())
+            .await?;
+        let rows = response
+            .sessions
+            .iter()
+            .map(|item| serde_json::to_value(item).unwrap_or(serde_json::Value::Null))
+            .collect();
+        Ok((rows, response.total))
     })
 }
 

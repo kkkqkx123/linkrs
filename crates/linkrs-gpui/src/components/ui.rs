@@ -13,6 +13,7 @@ mod kpi;
 mod loading;
 mod overlay;
 mod page;
+mod pagination;
 mod pill;
 mod table;
 
@@ -45,5 +46,6 @@ pub use kpi::*;
 pub use loading::*;
 pub use overlay::*;
 pub use page::*;
+pub use pagination::*;
 pub use pill::*;
 pub use table::*;

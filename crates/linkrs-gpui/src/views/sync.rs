@@ -17,6 +17,20 @@ use crate::components::{
 use crate::i18n::{t, tf};
 use crate::services::{connection_service, sync_service};
 
+/// Default and ceiling for the dead-letter page window, matching the
+/// server-side single-page cap.
+const DEFAULT_LIMIT: usize = 100;
+const MAX_LIMIT: usize = 200;
+
+/// Parse a window size from the limit field, falling back to the default
+/// and clamping into the accepted range.
+fn clamped_limit(raw: &str) -> usize {
+    raw.trim()
+        .parse()
+        .unwrap_or(DEFAULT_LIMIT)
+        .clamp(1, MAX_LIMIT)
+}
+
 /// Sync/outbox management panel: status snapshot, dead-letter table with
 /// requeue, degraded ranges with clearing, and retention controls.
 pub struct SyncPanel {
@@ -40,8 +54,7 @@ impl SyncPanel {
 
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let state = crate::state::AppState::global(cx);
-        cx.observe(&state, |_, _, cx| cx.notify())
-            .detach();
+        cx.observe(&state, |_, _, cx| cx.notify()).detach();
         let locale = crate::i18n::locale(cx);
         let target = cx
             .new(|cx| InputState::new(window, cx).placeholder(t("sync.targetPlaceholder", locale)));
@@ -77,7 +90,7 @@ impl SyncPanel {
         let target = text(&self.target);
         let index_id = text(&self.index_id).parse().ok();
         let generation = text(&self.generation).parse().ok();
-        let limit = text(&self.limit).parse().unwrap_or(100);
+        let limit = clamped_limit(&text(&self.limit));
         (
             if target.is_empty() {
                 None
@@ -533,4 +546,18 @@ fn render_row(
                     })),
             )
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::clamped_limit;
+
+    #[test]
+    fn limit_falls_back_and_clamps() {
+        assert_eq!(clamped_limit(""), 100);
+        assert_eq!(clamped_limit("abc"), 100);
+        assert_eq!(clamped_limit("0"), 1);
+        assert_eq!(clamped_limit(" 42 "), 42);
+        assert_eq!(clamped_limit("100000"), 200);
+    }
 }

@@ -2,7 +2,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::base::dock::PanelEvent;
 use gpui_kit::base::{Disableable as _, Selectable as _};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::InputState;
+use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::list::ListItem;
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Icon, Sizable as _, WindowExt as _};
@@ -13,17 +13,24 @@ use gpui_kit::{
 };
 
 use crate::components::{
-    confirm, empty_state, form_row, panel_header, render_json_block, selectable_text,
-    skeleton_rows,
+    can_next_page, can_prev_page, clamp_page, confirm, empty_state, form_row, page_count, pager,
+    panel_header, render_json_block, selectable_text, skeleton_rows,
 };
 use crate::i18n::{t, tf};
 use crate::services::{connection_service, server_session_service};
 use crate::state::AppState;
 
+/// Rows per sessions page, matching the web studio list default.
+const SESSIONS_PAGE_SIZE: usize = 20;
+
 /// Session management panel (admin): live server sessions, termination,
 /// auto-refresh, per-session detail and variable inspection.
 pub struct SessionsPanel {
     sessions: Vec<serde_json::Value>,
+    total: u64,
+    page: usize,
+    applied_search: String,
+    search: Entity<InputState>,
     selected: Option<i64>,
     detail: serde_json::Value,
     variables: serde_json::Value,
@@ -43,8 +50,7 @@ impl SessionsPanel {
 
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let state = crate::state::AppState::global(cx);
-        cx.observe(&state, |_, _, cx| cx.notify())
-            .detach();
+        cx.observe(&state, |_, _, cx| cx.notify()).detach();
         let var_name = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder(t("sessions.varNamePlaceholder", crate::i18n::locale(cx)))
@@ -53,8 +59,16 @@ impl SessionsPanel {
             InputState::new(window, cx)
                 .placeholder(t("sessions.varValuePlaceholder", crate::i18n::locale(cx)))
         });
+        let search = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(t("sessions.searchPlaceholder", crate::i18n::locale(cx)))
+        });
         let mut panel = Self {
             sessions: Vec::new(),
+            total: 0,
+            page: 1,
+            applied_search: String::new(),
+            search,
             selected: None,
             detail: serde_json::Value::Null,
             variables: serde_json::Value::Null,
@@ -102,23 +116,38 @@ impl SessionsPanel {
         if self.loading {
             return;
         }
+        let query_text = self.search.read(cx).value().trim().to_string();
+        if query_text != self.applied_search {
+            self.applied_search = query_text.clone();
+            self.page = 1;
+        }
+        let query = (!query_text.is_empty()).then_some(query_text);
+        let offset = (self.page - 1) * SESSIONS_PAGE_SIZE;
         self.loading = true;
         cx.notify();
-        let task = server_session_service::list(cx);
+        let task = server_session_service::list(cx, Some(SESSIONS_PAGE_SIZE), Some(offset), query);
         cx.spawn(async move |this, cx| {
             let outcome = task.await;
             this.update(cx, |this, cx| {
                 this.loading = false;
+                let mut refetch = false;
                 match outcome {
-                    Ok(sessions) => {
-                        this.sessions = sessions;
-                        this.error = None;
-                        if this.selected.is_some_and(|id| {
-                            !this.sessions.iter().any(|s| session_id(s) == Some(id))
-                        }) {
-                            this.selected = None;
-                            this.detail = serde_json::Value::Null;
-                            this.variables = serde_json::Value::Null;
+                    Ok((sessions, total)) => {
+                        this.total = total;
+                        let clamped = clamp_page(this.page, total, SESSIONS_PAGE_SIZE);
+                        if clamped != this.page {
+                            this.page = clamped;
+                            refetch = true;
+                        } else {
+                            this.sessions = sessions;
+                            this.error = None;
+                            if this.selected.is_some_and(|id| {
+                                !this.sessions.iter().any(|s| session_id(s) == Some(id))
+                            }) {
+                                this.selected = None;
+                                this.detail = serde_json::Value::Null;
+                                this.variables = serde_json::Value::Null;
+                            }
                         }
                     }
                     Err(error) => {
@@ -128,11 +157,48 @@ impl SessionsPanel {
                         this.error = Some(error.to_string().into());
                     }
                 }
+                if refetch {
+                    this.refresh(cx);
+                }
                 cx.notify();
             })
             .ok();
         })
         .detach();
+    }
+
+    fn prev_page(&mut self, cx: &mut Context<Self>) {
+        if can_prev_page(self.page) {
+            self.page -= 1;
+            self.refresh(cx);
+        }
+    }
+
+    fn next_page(&mut self, cx: &mut Context<Self>) {
+        if can_next_page(self.page, self.total, SESSIONS_PAGE_SIZE) {
+            self.page += 1;
+            self.refresh(cx);
+        }
+    }
+
+    fn render_pager(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let locale = crate::i18n::locale(cx);
+        let pages = page_count(self.total, SESSIONS_PAGE_SIZE);
+        let label = crate::i18n::tf_args(
+            "sessions.pageLabel",
+            locale,
+            &[&self.page, &pages, &self.total],
+        );
+        pager(
+            "sessions",
+            label,
+            can_prev_page(self.page) && !self.loading,
+            can_next_page(self.page, self.total, SESSIONS_PAGE_SIZE) && !self.loading,
+            None,
+            |this, _, _, cx| this.prev_page(cx),
+            |this, _, _, cx| this.next_page(cx),
+            cx,
+        )
     }
 
     /// Refresh the current identity via `me` and mirror user/roles into the
@@ -342,7 +408,7 @@ impl Render for SessionsPanel {
                     "sessions.liveCount",
                     locale,
                     &[
-                        &self.sessions.len(),
+                        &self.total,
                         &t(
                             if self.loading {
                                 "sessions.refreshing"
@@ -446,6 +512,29 @@ impl Render for SessionsPanel {
                             .flex_shrink_0()
                             .border_r_1()
                             .border_color(theme.border)
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .px_2()
+                                    .pt_2()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .child(Input::new(&self.search)),
+                                    )
+                                    .child(
+                                        Button::new("sessions-search")
+                                            .icon(IconName::Search)
+                                            .small()
+                                            .ghost()
+                                            .disabled(self.loading)
+                                            .on_click(
+                                                cx.listener(|this, _, _, cx| this.refresh(cx)),
+                                            ),
+                                    ),
+                            )
                             .when(self.loading && empty, |panel| {
                                 panel.child(skeleton_rows(8, cx))
                             })
@@ -500,7 +589,8 @@ impl Render for SessionsPanel {
                                             })
                                         },
                                     )),
-                            ),
+                            )
+                            .child(self.render_pager(cx)),
                     )
                     .child(
                         div()

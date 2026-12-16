@@ -125,6 +125,7 @@ pub struct UsersPanel {
     own_new: Entity<InputState>,
     own_confirm: Entity<InputState>,
     loading: bool,
+    total: u64,
     message: Option<SharedString>,
     error: Option<SharedString>,
     focus_handle: gpui_kit::FocusHandle,
@@ -135,8 +136,7 @@ impl UsersPanel {
 
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let state = crate::state::AppState::global(cx);
-        cx.observe(&state, |_, _, cx| cx.notify())
-            .detach();
+        cx.observe(&state, |_, _, cx| cx.notify()).detach();
         let data = std::rc::Rc::new(std::cell::RefCell::new(UserTable::default()));
         let table = cx.new(|cx| TableState::new(UserDelegate { data: data.clone() }, window, cx));
         let name = cx.new(|cx| {
@@ -181,6 +181,7 @@ impl UsersPanel {
             own_new,
             own_confirm,
             loading: false,
+            total: 0,
             message: None,
             error: None,
             focus_handle: cx.focus_handle(),
@@ -206,6 +207,7 @@ impl UsersPanel {
                 this.loading = false;
                 match outcome {
                     Ok(response) => {
+                        this.total = response.total;
                         this.data.borrow_mut().users = response.users;
                         this.error = None;
                         this.table.update(cx, |_, cx| cx.notify());
@@ -306,7 +308,7 @@ impl Render for UsersPanel {
                 Some(SharedString::from(tf(
                     "users.accountsCount",
                     crate::i18n::locale(cx),
-                    self.data.borrow().users.len(),
+                    self.total,
                 ))),
                 Some(
                     h_flex()

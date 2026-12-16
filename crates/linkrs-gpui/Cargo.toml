@@ -62,8 +62,8 @@ keyring = { version = "3", features = ["sync-secret-service", "apple-native", "w
 # syntax-aware editing) on top of the lighter syntect fallback used by
 # `.language("sql")` on the query editor.
 gpui-kit = { path = "../gpui-kit/crates/kit", default-features = false, features = ["gpui-pre", "x11", "web-threads", "component", "assets", "syntect", "tree-sitter-sql"] }
-# Native graph rendering (compograph). These crates share the gpui-pre
-# =0.3.15 pin with gpui-kit (see the compograph workspace Cargo.toml);
+# Native graph rendering (compograph). These crates share the official
+# gpui =0.3.0 pin with gpui-kit (see the compograph workspace Cargo.toml);
 # both workspaces resolve one GPUI API baseline, so views and canvases
 # share entity and element types. The compograph submodule must be
 # initialized (`git submodule update --init --recursive crates/gpui-kit`).

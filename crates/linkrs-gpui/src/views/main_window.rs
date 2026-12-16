@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 use crate::app::{Quit, ThemeDark, ThemeLight, ThemeSystem, ToggleDensity, TogglePalette};
 use crate::design_tokens;
 use crate::i18n::{self, t};
-use crate::metrics::{PAGE_PAD_X, SIDEBAR_MAX, SIDEBAR_MIN, SIDEBAR_W};
+use crate::metrics::{PAGE_PAD_X, SIDEBAR_MAX, SIDEBAR_MIN, SIDEBAR_W, WIDE_LAYOUT_MIN_W};
 use crate::services::connection_service;
 use crate::settings::{self, Density, ThemeModeSetting};
 use crate::state::{self, AppState, Capability, ConnectionStatus};
@@ -766,7 +766,7 @@ impl MainWindow {
             .accessibility_label(label.to_string())
     }
 
-    fn render_sidebar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_sidebar(&mut self, collapsed: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let (can_manage, can_batch, locale) = {
             let state = state::AppState::global(cx).read(cx);
             (
@@ -780,7 +780,7 @@ impl MainWindow {
         Sidebar::new("main-sidebar")
             .w(px(self.sidebar_width))
             .collapsible(SidebarCollapsible::Icon)
-            .collapsed(self.sidebar_collapsed)
+            .collapsed(collapsed)
             .header(
                 SidebarHeader::new().child(
                     h_flex()
@@ -1040,7 +1040,7 @@ impl MainWindow {
                         )
                         .child(
                             SidebarToggleButton::new()
-                                .collapsed(self.sidebar_collapsed)
+                                .collapsed(collapsed)
                                 .accessibility_label(t("nav.toggle", locale))
                                 .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx))),
                         ),
@@ -1050,7 +1050,7 @@ impl MainWindow {
 
     /// Workspace header: space context, health, density, language, theme and
     /// the signed-in account. Mirrors the web studio's top bar.
-    fn render_header(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_header(&mut self, narrow: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let (status, space, user, role, locale) = {
             let state = state::AppState::global(cx).read(cx);
@@ -1082,6 +1082,65 @@ impl MainWindow {
             ThemeModeSetting::System => t("status.themeSystem", locale),
             ThemeModeSetting::Light => t("status.themeLight", locale),
             ThemeModeSetting::Dark => t("status.themeDark", locale),
+        };
+        // Narrow windows keep the icons only; the text labels would crowd
+        // the health capsule and the account block out of the header.
+        let density_button = {
+            let button = Button::new("header-density").icon(IconName::Rows3);
+            let button = if narrow {
+                button
+            } else {
+                button.label(density_label)
+            };
+            button
+                .ghost()
+                .small()
+                .accessibility_label(t("header.density", locale))
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_density(cx)))
+        };
+        let language_button = {
+            let button = Button::new("header-language").icon(IconName::Globe);
+            let button = if narrow {
+                button
+            } else {
+                button.label(t(
+                    match locale {
+                        settings::Locale::En => "language.en",
+                        settings::Locale::Zh => "language.zh",
+                    },
+                    locale,
+                ))
+            };
+            button
+                .ghost()
+                .small()
+                .accessibility_label(t("header.language", locale))
+                .on_click(cx.listener(|_, _, _, cx| {
+                    let next = match AppState::global(cx).read(cx).locale {
+                        settings::Locale::En => settings::Locale::Zh,
+                        settings::Locale::Zh => settings::Locale::En,
+                    };
+                    i18n::set_locale(next, cx);
+                    crate::tray::refresh_menu(cx);
+                    cx.notify();
+                }))
+        };
+        let theme_button = {
+            let button = Button::new("header-theme").icon(match self.theme_mode {
+                ThemeModeSetting::System => IconName::Monitor,
+                ThemeModeSetting::Light => IconName::Sun,
+                ThemeModeSetting::Dark => IconName::Moon,
+            });
+            let button = if narrow {
+                button
+            } else {
+                button.label(theme_label)
+            };
+            button.ghost().small().dropdown_menu(move |menu, _, _| {
+                menu.menu(t("status.themeLight", locale), Box::new(ThemeLight))
+                    .menu(t("status.themeDark", locale), Box::new(ThemeDark))
+                    .menu(t("status.themeSystem", locale), Box::new(ThemeSystem))
+            })
         };
 
         h_flex()
@@ -1135,51 +1194,9 @@ impl MainWindow {
                             .child(SharedString::from(latency)),
                     ),
             )
-            .child(
-                Button::new("header-density")
-                    .icon(IconName::Rows3)
-                    .label(density_label)
-                    .ghost()
-                    .small()
-                    .accessibility_label(t("header.density", locale))
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle_density(cx))),
-            )
-            .child(
-                Button::new("header-language")
-                    .icon(IconName::Globe)
-                    .label(match locale {
-                        settings::Locale::En => "EN",
-                        settings::Locale::Zh => "中文",
-                    })
-                    .ghost()
-                    .small()
-                    .accessibility_label(t("header.language", locale))
-                    .on_click(cx.listener(|_, _, _, cx| {
-                        let next = match AppState::global(cx).read(cx).locale {
-                            settings::Locale::En => settings::Locale::Zh,
-                            settings::Locale::Zh => settings::Locale::En,
-                        };
-                        i18n::set_locale(next, cx);
-                        crate::tray::refresh_menu(cx);
-                        cx.notify();
-                    })),
-            )
-            .child(
-                Button::new("header-theme")
-                    .icon(match self.theme_mode {
-                        ThemeModeSetting::System => IconName::Monitor,
-                        ThemeModeSetting::Light => IconName::Sun,
-                        ThemeModeSetting::Dark => IconName::Moon,
-                    })
-                    .label(theme_label)
-                    .ghost()
-                    .small()
-                    .dropdown_menu(move |menu, _, _| {
-                        menu.menu(t("status.themeLight", locale), Box::new(ThemeLight))
-                            .menu(t("status.themeDark", locale), Box::new(ThemeDark))
-                            .menu(t("status.themeSystem", locale), Box::new(ThemeSystem))
-                    }),
-            )
+            .child(density_button)
+            .child(language_button)
+            .child(theme_button)
             .child(div().w(px(1.)).h(px(20.)).bg(theme.border))
             .child(
                 h_flex()
@@ -1196,25 +1213,28 @@ impl MainWindow {
                             .justify_center()
                             .child(Icon::new(IconName::CircleUser).size(px(16.))),
                     )
-                    .child(
-                        v_flex()
-                            .gap_0p5()
-                            .child(
-                                div()
-                                    .text_size(px(12.))
-                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                    .text_color(theme.foreground)
-                                    .child(SharedString::from(
-                                        user.as_deref().unwrap_or(t("status.notSignedIn", locale)),
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(11.))
-                                    .text_color(theme.muted_foreground)
-                                    .child(SharedString::from(role)),
-                            ),
-                    ),
+                    .when(!narrow, |row| {
+                        row.child(
+                            v_flex()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                        .text_color(theme.foreground)
+                                        .child(SharedString::from(
+                                            user.as_deref()
+                                                .unwrap_or(t("status.notSignedIn", locale)),
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(theme.muted_foreground)
+                                        .child(SharedString::from(role)),
+                                ),
+                        )
+                    }),
             )
             .child(
                 Button::new("header-logout")
@@ -1262,7 +1282,9 @@ impl MainWindow {
 }
 
 impl Render for MainWindow {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let narrow = f32::from(window.viewport_size().width) < WIDE_LAYOUT_MIN_W;
+        let collapsed = self.sidebar_collapsed || narrow;
         v_flex()
             .size_full()
             .bg(cx.theme().background)
@@ -1278,21 +1300,21 @@ impl Render for MainWindow {
                     .flex_1()
                     .min_w_0()
                     .min_h_0()
-                    .child(self.render_header(cx))
+                    .child(self.render_header(narrow, cx))
                     .child(div().flex_1().min_h_0().child(self.dock_area.clone()))
                     .child(self.render_status_bar(cx));
-                if self.sidebar_collapsed {
+                if collapsed {
                     h_flex()
                         .flex_1()
                         .min_h_0()
-                        .child(self.render_sidebar(cx))
+                        .child(self.render_sidebar(collapsed, cx))
                         .child(content)
                         .into_any_element()
                 } else {
                     let sidebar_state = self.sidebar_state.clone();
                     let width = self.sidebar_width;
                     let this = cx.entity().downgrade();
-                    let sidebar = self.render_sidebar(cx);
+                    let sidebar = self.render_sidebar(collapsed, cx);
                     div()
                         .flex_1()
                         .min_h_0()

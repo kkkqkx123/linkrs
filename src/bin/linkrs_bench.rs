@@ -112,6 +112,9 @@ struct CompileDetail {
     cache_probe_us: Vec<u64>,
     snapshot_us: Vec<u64>,
     assemble_us: Vec<u64>,
+    binding_us: Vec<u64>,
+    context_us: Vec<u64>,
+    bind_us: Vec<u64>,
     cache_hits: usize,
     compiled_memo_hits: usize,
     dml_memo_hits: usize,
@@ -126,6 +129,9 @@ impl CompileDetail {
         self.cache_probe_us.push(metadata.cache_probe_us);
         self.snapshot_us.push(metadata.snapshot_us);
         self.assemble_us.push(metadata.assemble_us);
+        self.binding_us.push(metadata.binding_us);
+        self.context_us.push(metadata.context_us);
+        self.bind_us.push(metadata.bind_us);
         if metadata.plan_cache_hit {
             self.cache_hits += 1;
         }
@@ -1891,6 +1897,9 @@ fn write_run_result(
         field("cache_probe", &detail.cache_probe_us);
         field("snapshot", &detail.snapshot_us);
         field("assemble", &detail.assemble_us);
+        field("binding", &detail.binding_us);
+        field("context", &detail.context_us);
+        field("bind", &detail.bind_us);
         let _ = writeln!(json, "  \"plan_cache_hits\": {},", detail.cache_hits);
         let _ = writeln!(
             json,

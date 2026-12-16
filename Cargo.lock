@@ -1226,12 +1226,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c34f04666d835ff5d62e058c3995147c06f42fe86ff053337632bca83e42702d"
 
 [[package]]
-name = "endian-type"
-version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "869b0adbda23651a9c5c0c3d270aac9fcb52e8622a8f2b17e57802d7791962f2"
-
-[[package]]
 name = "equivalent"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2774,7 +2768,7 @@ dependencies = [
  "linkrs-wire",
  "reqwest",
  "rpassword",
- "rustyline 14.0.0",
+ "rustyline",
  "serde",
  "serde_json",
  "tabled",
@@ -3123,18 +3117,6 @@ dependencies = [
  "bitflags",
  "cfg-if",
  "cfg_aliases 0.1.1",
- "libc",
-]
-
-[[package]]
-name = "nix"
-version = "0.31.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2bc81ce8148d3b4f3274da811f11cdd824ae661ee4ef732cdb229825cf5be7f7"
-dependencies = [
- "bitflags",
- "cfg-if",
- "cfg_aliases 0.2.2",
  "libc",
 ]
 
@@ -3727,17 +3709,7 @@ version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c069c179fcdc6a2fe24d8d18305cf085fdbd4f922c041943e203685d6a1c58fd"
 dependencies = [
- "endian-type 0.1.2",
- "nibble_vec",
-]
-
-[[package]]
-name = "radix_trie"
-version = "0.3.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "939e849e30184f1d64b4a650b907c04fe25af8ca0f7aaf6b37952d8f7c21aa70"
-dependencies = [
- "endian-type 0.2.0",
+ "endian-type",
  "nibble_vec",
 ]
 
@@ -4155,33 +4127,13 @@ dependencies = [
  "libc",
  "log",
  "memchr",
- "nix 0.28.0",
- "radix_trie 0.2.1",
+ "nix",
+ "radix_trie",
  "rustyline-derive",
  "unicode-segmentation",
  "unicode-width 0.1.14",
  "utf8parse",
  "windows-sys 0.52.0",
-]
-
-[[package]]
-name = "rustyline"
-version = "19.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "56e1d6bd81c2d5feafd2419138df9183c45a10a492c4e873b8b0acb8eb2b549e"
-dependencies = [
- "bitflags",
- "clipboard-win",
- "home",
- "libc",
- "log",
- "memchr",
- "nix 0.31.4",
- "radix_trie 0.3.1",
- "unicode-segmentation",
- "unicode-width 0.2.2",
- "utf8parse",
- "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4431,40 +4383,27 @@ checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
 
 [[package]]
 name = "simvec"
-version = "0.2.0"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "de89a3e30dd8928f5b60c41851c46491792e6477af4c4b66a6c24fdd0fe068e4"
 dependencies = [
  "arc-swap",
  "async-trait",
  "bitvec",
  "chrono",
- "criterion",
  "futures",
  "libc",
  "lz4_flex",
  "memmap2",
  "parking_lot",
  "postcard",
- "rand 0.8.8",
  "rayon",
  "serde",
  "serde_json",
- "tempfile",
  "thiserror",
  "tokio",
  "tracing",
  "utoipa",
- "wasm-bindgen",
-]
-
-[[package]]
-name = "simvec-cli"
-version = "0.2.0"
-dependencies = [
- "rustyline 19.0.0",
- "serde",
- "serde_json",
- "simvec",
- "tempfile",
 ]
 
 [[package]]

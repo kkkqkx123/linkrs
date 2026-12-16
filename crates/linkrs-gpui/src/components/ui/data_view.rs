@@ -220,7 +220,7 @@ fn kv_row(key: SharedString, value: &Value, ix: usize, prefix: &str, cx: &App) -
                 .child(selectable_text_with_id(
                     ElementId::Name(SharedString::from(format!("{prefix}-kv-{ix}-key"))),
                     key.clone(),
-                ))
+                )),
         )
         .child({
             let text = scalar(value);
