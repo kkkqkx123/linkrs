@@ -410,6 +410,17 @@ fn cmd_copy(args: &[String]) {
         .session()
         .unwrap_or_else(|e| die(format!("open session: {e}")));
 
+    // Outer import-script bulk guard: per-COPY sessions nest inside it, so
+    // explicit mid-script CHECKPOINTs observe an active bulk window and take
+    // the incremental path (F1) instead of escalating to full rewrites, while
+    // the inner per-statement finishes only drop their own reference and the
+    // close path below still anchors the single final baseline. Each inner
+    // enter still bumps the session sequence, so per-statement admission
+    // caching is unaffected.
+    let script_bulk = database
+        .storage()
+        .begin_bulk_load()
+        .unwrap_or_else(|e| die(format!("open script bulk guard: {e}")));
     let mut stats: Vec<CopyStats> = Vec::new();
     for stmt in &statements {
         let lowered = stmt.trim_start().to_ascii_lowercase();
@@ -450,12 +461,28 @@ fn cmd_copy(args: &[String]) {
                     error: Some(e.to_string()),
                 });
                 write_copy_log(&sidecar_dir, &dataset, &head, &stats);
+                // Release the script guard before the close checkpoint so the
+                // close path observes the same non-bulk state as before; a
+                // half-written checkpoint would block the next open.
+                script_bulk.abandon();
                 // Flush what was committed before exiting; a half-written
                 // checkpoint would block the next open.
                 database.close();
                 std::process::exit(1);
             }
         }
+    }
+    // Outermost finish: anchors the script with one checkpoint when the
+    // unanchored WAL tail justifies it; normally a no-op, and the close path
+    // below still persists the final baseline either way.
+    match script_bulk.finish() {
+        Ok(Some(stats)) => println!(
+            "[copy] script-guard checkpoint: {} files, {:.1} ms",
+            stats.data_files_created,
+            stats.duration.as_secs_f64() * 1000.0
+        ),
+        Ok(None) => {}
+        Err(e) => eprintln!("[copy] script-guard checkpoint skipped: {e}"),
     }
     // Tag indexes created before COPY do not backfill the initial load.
     // Rebuilding here keeps the prepared dataset self-consistent for the

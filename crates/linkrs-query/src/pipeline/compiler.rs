@@ -24,6 +24,12 @@ pub(crate) struct CompileTimes {
     pub cache_probe_us: u64,
     pub snapshot_us: u64,
     pub assemble_us: u64,
+    /// Operation-storage binding inside request preparation.
+    pub binding_us: u64,
+    /// Query-context assembly inside request preparation.
+    pub context_us: u64,
+    /// Statement binding (binder pass) inside request preparation.
+    pub bind_us: u64,
     pub plan_cache_hit: bool,
     pub compiled_plan_memo_hit: bool,
     pub dml_plan_memo_hit: bool,
@@ -38,6 +44,9 @@ impl CompileTimes {
             cache_probe_us: probe_us,
             snapshot_us: 0,
             assemble_us: 0,
+            binding_us: 0,
+            context_us: 0,
+            bind_us: 0,
             plan_cache_hit: true,
             compiled_plan_memo_hit: false,
             dml_plan_memo_hit: false,
@@ -149,6 +158,9 @@ impl<S: QueryStorage + 'static> QueryPipelineManager<S> {
                 cache_probe_us: 0,
                 snapshot_us: 0,
                 assemble_us: 0,
+                binding_us: 0,
+                context_us: 0,
+                bind_us: 0,
                 plan_cache_hit: false,
                 compiled_plan_memo_hit: false,
                 dml_plan_memo_hit: false,
@@ -174,17 +186,27 @@ impl<S: QueryStorage + 'static> QueryPipelineManager<S> {
         let space_name = query_context
             .space_name()
             .or_else(|| query_context.request_context().space_name.clone());
-        // Column-pruned stats sampling: the bound statement already lists
-        // the referenced properties for metadata pruning; the same set
-        // scopes statistics sampling so a wide projection does not pay
-        // full-row decode. Unknown shapes pass `None` (full sampling).
-        let referenced = referenced_property_names(bound);
+        // Column-pruned stats sampling: the referenced properties scope
+        // statistics sampling so a wide projection does not pay full-row
+        // decode. Unknown shapes pass `None` (full sampling). The stats
+        // variant additionally resolves write shapes (the metadata path
+        // keeps them unknown); write executors ignore pruned metadata.
+        let referenced = referenced_property_names(bound, true);
         // Table-scoped degree sampling shares the unknown-shape fallback
         // with column pruning: only a fully introspected statement narrows
         // the sampled tables. Counts and snapshots still refresh for all.
-        let tables = referenced
-            .as_ref()
-            .and_then(|_| stats_table_allowlist(bound));
+        // Write shapes opt in directly: their targets are exact by
+        // construction (referenced_schema_objects resolves them), and
+        // gating them on property pruning would force write-heavy
+        // workloads (single-row MERGE) through full-space sampling on
+        // every epoch-threshold crossing.
+        let tables = if bound_is_write_shape(bound) {
+            stats_table_allowlist(bound)
+        } else {
+            referenced
+                .as_ref()
+                .and_then(|_| stats_table_allowlist(bound))
+        };
         let (optimized, mut times) = self.optimize_execution_plan(
             execution_plan,
             space_name.as_deref(),
@@ -574,7 +596,7 @@ impl<S: QueryStorage + 'static> QueryPipelineManager<S> {
                     }
                 }
             } else {
-                let pruned_props = referenced_property_names(bound);
+                let pruned_props = referenced_property_names(bound, false);
                 for tag_name in &referenced_tags {
                     if let Ok(Some(tag)) = schema_manager.get_tag(&space_name, tag_name) {
                         let mut tag_metadata = TagMetadata::new(tag.tag_name.clone(), space_id)
@@ -856,110 +878,121 @@ impl<S: QueryStorage + 'static> QueryPipelineManager<S> {
 /// keeps the full property list. Returns `Some(set)` (possibly empty for
 /// pure `COUNT`) when only the listed top-level properties are observed.
 /// Unknown nodes and subqueries fall back to `None` (full load).
-fn referenced_property_names(bound: &crate::binder::BoundStatement) -> Option<std::collections::HashSet<String>> {
+/// Property names referenced by a bound statement, for column pruning.
+///
+/// `include_write_shapes` selects the caller semantics. The metadata path
+/// passes `false`: write shapes stay unknown (`None`) there so execution
+/// metadata keeps its established full-shape behavior. The statistics path
+/// passes `true`: write shapes resolve their touched columns exactly, so
+/// write-heavy workloads skip full-width property sampling on every
+/// epoch-threshold crossing.
+fn referenced_property_names(
+    bound: &crate::binder::BoundStatement,
+    include_write_shapes: bool,
+) -> Option<std::collections::HashSet<String>> {
     use crate::binder::bound::BoundExpression;
     use crate::binder::bound::BoundStatement;
-    fn collect_expr(expr: &BoundExpression, out: &mut std::collections::HashSet<String>, bare_var: &mut bool) {
+    fn collect_expr(expr: &BoundExpression, out: &mut std::collections::HashSet<String>, bare_var: &mut bool, include_write_shapes: bool) {
         match expr {
             BoundExpression::Property { object, property, .. } => {
                 out.insert(property.clone());
-                collect_expr_nobare(object, out, bare_var);
+                collect_expr_nobare(object, out, bare_var, include_write_shapes);
             }
             BoundExpression::TagProperty { property, .. }
             | BoundExpression::EdgeProperty { property, .. } => {
                 out.insert(property.clone());
             }
             BoundExpression::StructField { base, .. } => {
-                collect_expr(base, out, bare_var);
+                collect_expr(base, out, bare_var, include_write_shapes);
             }
             BoundExpression::Variable(_, _) => {
                 *bare_var = true;
             }
             BoundExpression::BinaryOp { left, right, .. } => {
-                collect_expr(left, out, bare_var);
-                collect_expr(right, out, bare_var);
+                collect_expr(left, out, bare_var, include_write_shapes);
+                collect_expr(right, out, bare_var, include_write_shapes);
             }
             BoundExpression::UnaryOp { operand, .. } | BoundExpression::Cast { expr: operand, .. } => {
-                collect_expr(operand, out, bare_var);
+                collect_expr(operand, out, bare_var, include_write_shapes);
             }
             BoundExpression::Function(f) => {
                 for arg in &f.args {
-                    collect_expr(arg, out, bare_var);
+                    collect_expr(arg, out, bare_var, include_write_shapes);
                 }
             }
             BoundExpression::Aggregate(a) => {
                 for arg in &a.arguments {
-                    collect_expr(arg, out, bare_var);
+                    collect_expr(arg, out, bare_var, include_write_shapes);
                 }
                 if let Some(filter) = &a.filter {
-                    collect_expr(filter, out, bare_var);
+                    collect_expr(filter, out, bare_var, include_write_shapes);
                 }
             }
             BoundExpression::List(items, _) => {
                 for item in items {
-                    collect_expr(item, out, bare_var);
+                    collect_expr(item, out, bare_var, include_write_shapes);
                 }
             }
             BoundExpression::Map(entries, _) => {
                 for (_, value) in entries {
-                    collect_expr(value, out, bare_var);
+                    collect_expr(value, out, bare_var, include_write_shapes);
                 }
             }
             BoundExpression::Case { expr, when_then, else_expr, .. } => {
                 if let Some(e) = expr {
-                    collect_expr(e, out, bare_var);
+                    collect_expr(e, out, bare_var, include_write_shapes);
                 }
                 for (when, then) in when_then {
-                    collect_expr(when, out, bare_var);
-                    collect_expr(then, out, bare_var);
+                    collect_expr(when, out, bare_var, include_write_shapes);
+                    collect_expr(then, out, bare_var, include_write_shapes);
                 }
                 if let Some(e) = else_expr {
-                    collect_expr(e, out, bare_var);
+                    collect_expr(e, out, bare_var, include_write_shapes);
                 }
             }
             BoundExpression::Subscript { collection, index, .. } => {
-                collect_expr(collection, out, bare_var);
-                collect_expr(index, out, bare_var);
+                collect_expr(collection, out, bare_var, include_write_shapes);
+                collect_expr(index, out, bare_var, include_write_shapes);
             }
             BoundExpression::WindowFunction { args, over_partition_by, over_order_by, .. } => {
                 for e in args.iter().chain(over_partition_by).chain(over_order_by) {
-                    collect_expr(e, out, bare_var);
+                    collect_expr(e, out, bare_var, include_write_shapes);
                 }
             }
             BoundExpression::Predicate { args, .. } => {
                 for arg in args {
-                    collect_expr(arg, out, bare_var);
+                    collect_expr(arg, out, bare_var, include_write_shapes);
                 }
             }
             BoundExpression::ListComprehension { source, filter, map, .. } => {
-                collect_expr(source, out, bare_var);
+                collect_expr(source, out, bare_var, include_write_shapes);
                 if let Some(f) = filter {
-                    collect_expr(f, out, bare_var);
+                    collect_expr(f, out, bare_var, include_write_shapes);
                 }
                 if let Some(m) = map {
-                    collect_expr(m, out, bare_var);
+                    collect_expr(m, out, bare_var, include_write_shapes);
                 }
             }
             BoundExpression::Reduce { initial, source, mapping, .. } => {
-                collect_expr(initial, out, bare_var);
-                collect_expr(source, out, bare_var);
-                collect_expr(mapping, out, bare_var);
+                collect_expr(initial, out, bare_var, include_write_shapes);
+                collect_expr(source, out, bare_var, include_write_shapes);
+                collect_expr(mapping, out, bare_var, include_write_shapes);
             }
             BoundExpression::Path(items, _) | BoundExpression::PathBuild(items, _) => {
                 for item in items {
-                    collect_expr(item, out, bare_var);
+                    collect_expr(item, out, bare_var, include_write_shapes);
                 }
             }
             BoundExpression::Subquery { query, .. }
             | BoundExpression::Exists { query, .. }
             | BoundExpression::In { subquery: query, .. }
             | BoundExpression::CountSubquery { query, .. } => {
-                if collect_stmt(query, out).is_none() {
+                if collect_stmt(query, out, include_write_shapes).is_none() {
                     *bare_var = true;
                 }
             }
             BoundExpression::Lambda { body, .. } => {
-                collect_expr(body, out, bare_var);
+                collect_expr(body, out, bare_var, include_write_shapes);
             }
             BoundExpression::Literal(..)
             | BoundExpression::Label(_)
@@ -969,13 +1002,13 @@ fn referenced_property_names(bound: &crate::binder::BoundStatement) -> Option<st
             | BoundExpression::Pattern(_) => {}
         }
     }
-    fn collect_expr_nobare(expr: &BoundExpression, out: &mut std::collections::HashSet<String>, bare_var: &mut bool) {
+    fn collect_expr_nobare(expr: &BoundExpression, out: &mut std::collections::HashSet<String>, bare_var: &mut bool, include_write_shapes: bool) {
         match expr {
             BoundExpression::Variable(_, _) => {}
-            _ => collect_expr(expr, out, bare_var),
+            _ => collect_expr(expr, out, bare_var, include_write_shapes),
         }
     }
-    fn collect_projection(items: &[crate::binder::bound::BoundProjectionItem], out: &mut std::collections::HashSet<String>, bare_var: &mut bool, pure_count: &mut bool) {
+    fn collect_projection(items: &[crate::binder::bound::BoundProjectionItem], out: &mut std::collections::HashSet<String>, bare_var: &mut bool, pure_count: &mut bool, include_write_shapes: bool) {
         for item in items {
             match &item.expression {
                 BoundExpression::Aggregate(_) => {}
@@ -983,23 +1016,27 @@ fn referenced_property_names(bound: &crate::binder::BoundStatement) -> Option<st
                     *pure_count = false;
                 }
             }
-            collect_expr(&item.expression, out, bare_var);
+            collect_expr(&item.expression, out, bare_var, include_write_shapes);
         }
     }
-    fn collect_stmt(stmt: &BoundStatement, out: &mut std::collections::HashSet<String>) -> Option<bool> {
+    fn collect_stmt(
+        stmt: &BoundStatement,
+        out: &mut std::collections::HashSet<String>,
+        include_write_shapes: bool,
+    ) -> Option<bool> {
         let mut bare_var = false;
         let mut pure_count = true;
         match stmt {
             BoundStatement::Match(m) => {
                 if let Some(w) = &m.where_clause {
                     pure_count = false;
-                    collect_expr(&w.condition, out, &mut bare_var);
+                    collect_expr(&w.condition, out, &mut bare_var, include_write_shapes);
                 }
                 if let Some(r) = &m.return_clause {
-                    collect_projection(&r.items, out, &mut bare_var, &mut pure_count);
+                    collect_projection(&r.items, out, &mut bare_var, &mut pure_count, include_write_shapes);
                     if let Some(w) = &r.where_clause {
                         pure_count = false;
-                        collect_expr(w, out, &mut bare_var);
+                        collect_expr(w, out, &mut bare_var, include_write_shapes);
                     }
                 } else {
                     pure_count = false;
@@ -1009,59 +1046,234 @@ fn referenced_property_names(bound: &crate::binder::BoundStatement) -> Option<st
                 }
             }
             BoundStatement::Return(r) => {
-                collect_projection(&r.items, out, &mut bare_var, &mut pure_count);
+                collect_projection(&r.items, out, &mut bare_var, &mut pure_count, include_write_shapes);
             }
             BoundStatement::With(w) => {
-                collect_projection(&w.items, out, &mut bare_var, &mut pure_count);
+                collect_projection(&w.items, out, &mut bare_var, &mut pure_count, include_write_shapes);
                 if let Some(c) = &w.condition {
-                    collect_expr(c, out, &mut bare_var);
+                    collect_expr(c, out, &mut bare_var, include_write_shapes);
                     pure_count = false;
                 }
             }
             BoundStatement::Unwind(u) => {
-                collect_expr(&u.expression, out, &mut bare_var);
+                collect_expr(&u.expression, out, &mut bare_var, include_write_shapes);
                 pure_count = false;
             }
             BoundStatement::GroupBy(g) => {
                 for k in &g.keys {
-                    collect_expr(k, out, &mut bare_var);
+                    collect_expr(k, out, &mut bare_var, include_write_shapes);
                 }
                 for a in &g.aggregates {
                     for arg in &a.arguments {
-                        collect_expr(arg, out, &mut bare_var);
+                        collect_expr(arg, out, &mut bare_var, include_write_shapes);
                     }
                 }
                 pure_count = false;
             }
             BoundStatement::Filter(f) => {
-                collect_expr(&f.condition, out, &mut bare_var);
+                collect_expr(&f.condition, out, &mut bare_var, include_write_shapes);
                 pure_count = false;
             }
             BoundStatement::Yield(y) => {
-                collect_projection(&y.items, out, &mut bare_var, &mut pure_count);
+                collect_projection(&y.items, out, &mut bare_var, &mut pure_count, include_write_shapes);
             }
             BoundStatement::Collect(c) => {
-                collect_projection(&c.items, out, &mut bare_var, &mut pure_count);
+                collect_projection(&c.items, out, &mut bare_var, &mut pure_count, include_write_shapes);
             }
             BoundStatement::Pipe(p) => {
                 for s in &p.statements {
-                    if collect_stmt(s, out).is_none() {
+                    if collect_stmt(s, out, include_write_shapes).is_none() {
                         return None;
                     }
                 }
                 return Some(true);
             }
             BoundStatement::SetOperation(s) => {
-                if collect_stmt(&s.left, out).is_none() || collect_stmt(&s.right, out).is_none() {
+                if collect_stmt(&s.left, out, include_write_shapes).is_none()
+                    || collect_stmt(&s.right, out, include_write_shapes).is_none()
+                {
                     return None;
                 }
                 return Some(true);
             }
             BoundStatement::Assignment(a) => {
-                if collect_stmt(&a.statement, out).is_none() {
+                if collect_stmt(&a.statement, out, include_write_shapes).is_none() {
                     return None;
                 }
                 return Some(true);
+            }
+            // Write shapes scope property sampling to the columns they
+            // touch: their targets resolve exactly, and leaving them at
+            // `None` forces write-heavy workloads (single-row MERGE)
+            // through full-width property sampling on every
+            // epoch-threshold crossing. Value expressions still
+            // contribute their referenced properties; shapes with nothing
+            // to name fall through to the shared tail (empty set skips,
+            // bare variables fall back to full).
+            BoundStatement::Merge(m) => {
+                if !include_write_shapes {
+                    return None;
+                }
+                fn collect_pattern_vertex(
+                    vertex: &crate::binder::bound::BoundPatternVertex,
+                    out: &mut std::collections::HashSet<String>,
+                    bare_var: &mut bool,
+                    include_write_shapes: bool,
+                ) {
+                    if let Some(props) = &vertex.properties {
+                        for (name, value) in props {
+                            out.insert(name.clone());
+                            collect_expr(value, out, bare_var, include_write_shapes);
+                        }
+                    }
+                }
+                match &m.pattern {
+                    crate::binder::bound::BoundMergePattern::Node(vertex) => {
+                        collect_pattern_vertex(vertex, out, &mut bare_var, include_write_shapes)
+                    }
+                    crate::binder::bound::BoundMergePattern::Edge { src, edge, dst } => {
+                        collect_pattern_vertex(src, out, &mut bare_var, include_write_shapes);
+                        collect_pattern_vertex(dst, out, &mut bare_var, include_write_shapes);
+                        if let Some(props) = &edge.properties {
+                            for (name, value) in props {
+                                out.insert(name.clone());
+                                collect_expr(value, out, &mut bare_var, include_write_shapes);
+                            }
+                        }
+                    }
+                }
+                for assignment in m.on_create.iter().chain(m.on_match.iter()) {
+                    out.insert(assignment.property.clone());
+                    collect_expr(&assignment.value, out, &mut bare_var, include_write_shapes);
+                    if let Some(target) = &assignment.target {
+                        collect_expr(target, out, &mut bare_var, include_write_shapes);
+                    }
+                    if let Some(object) = &assignment.object {
+                        collect_expr(object, out, &mut bare_var, include_write_shapes);
+                    }
+                }
+                pure_count = false;
+            }
+            BoundStatement::Set(set) => {
+                if !include_write_shapes {
+                    return None;
+                }
+                for assignment in &set.assignments {
+                    out.insert(assignment.property.clone());
+                    collect_expr(&assignment.value, out, &mut bare_var, include_write_shapes);
+                    if let Some(target) = &assignment.target {
+                        collect_expr(target, out, &mut bare_var, include_write_shapes);
+                    }
+                    if let Some(object) = &assignment.object {
+                        collect_expr(object, out, &mut bare_var, include_write_shapes);
+                    }
+                }
+                pure_count = false;
+            }
+            BoundStatement::Remove(remove) => {
+                if !include_write_shapes {
+                    return None;
+                }
+                for item in &remove.items {
+                    collect_expr(item, out, &mut bare_var, include_write_shapes);
+                }
+                pure_count = false;
+            }
+            BoundStatement::Insert(insert) => {
+                if !include_write_shapes {
+                    return None;
+                }
+                match &insert.target {
+                    crate::binder::bound::BoundInsertTarget::Vertices { tag, values } => {
+                        for name in &tag.prop_names {
+                            out.insert(name.clone());
+                        }
+                        for row in values {
+                            collect_expr(&row.vid, out, &mut bare_var, include_write_shapes);
+                            for value in &row.values {
+                                collect_expr(value, out, &mut bare_var, include_write_shapes);
+                            }
+                        }
+                    }
+                    crate::binder::bound::BoundInsertTarget::Edge {
+                        prop_names,
+                        edges,
+                        ..
+                    } => {
+                        for name in prop_names {
+                            out.insert(name.clone());
+                        }
+                        for (src, dst, rank, props) in edges {
+                            collect_expr(src, out, &mut bare_var, include_write_shapes);
+                            collect_expr(dst, out, &mut bare_var, include_write_shapes);
+                            if let Some(rank) = rank {
+                                collect_expr(rank, out, &mut bare_var, include_write_shapes);
+                            }
+                            for prop in props {
+                                collect_expr(prop, out, &mut bare_var, include_write_shapes);
+                            }
+                        }
+                    }
+                }
+                pure_count = false;
+            }
+            BoundStatement::Update(update) => {
+                if !include_write_shapes {
+                    return None;
+                }
+                match &update.target {
+                    crate::binder::bound::BoundUpdateTarget::Vertex(expr) => {
+                        collect_expr(expr, out, &mut bare_var, include_write_shapes);
+                    }
+                    crate::binder::bound::BoundUpdateTarget::Edge(edge_target) => {
+                        collect_expr(&edge_target.src, out, &mut bare_var, include_write_shapes);
+                        collect_expr(&edge_target.dst, out, &mut bare_var, include_write_shapes);
+                        if let Some(rank) = &edge_target.rank {
+                            collect_expr(rank, out, &mut bare_var, include_write_shapes);
+                        }
+                    }
+                    crate::binder::bound::BoundUpdateTarget::TagOnVertex { vid, .. } => {
+                        collect_expr(vid, out, &mut bare_var, include_write_shapes);
+                    }
+                    crate::binder::bound::BoundUpdateTarget::Tag(_) => {}
+                }
+                for assignment in &update.assignments {
+                    out.insert(assignment.property.clone());
+                    collect_expr(&assignment.value, out, &mut bare_var, include_write_shapes);
+                    if let Some(target) = &assignment.target {
+                        collect_expr(target, out, &mut bare_var, include_write_shapes);
+                    }
+                    if let Some(object) = &assignment.object {
+                        collect_expr(object, out, &mut bare_var, include_write_shapes);
+                    }
+                }
+                if let Some(where_clause) = &update.where_clause {
+                    collect_expr(where_clause, out, &mut bare_var, include_write_shapes);
+                }
+                pure_count = false;
+            }
+            BoundStatement::Delete(delete) => {
+                if !include_write_shapes {
+                    return None;
+                }
+                match &delete.target {
+                    crate::binder::bound::BoundDeleteTarget::Vertices { ids, .. } => {
+                        for id in ids {
+                            collect_expr(id, out, &mut bare_var, include_write_shapes);
+                        }
+                    }
+                    crate::binder::bound::BoundDeleteTarget::Edges { edges, .. } => {
+                        for (src, dst, rank) in edges {
+                            collect_expr(src, out, &mut bare_var, include_write_shapes);
+                            collect_expr(dst, out, &mut bare_var, include_write_shapes);
+                            if let Some(rank) = rank {
+                                collect_expr(rank, out, &mut bare_var, include_write_shapes);
+                            }
+                        }
+                    }
+                    crate::binder::bound::BoundDeleteTarget::Index(_) => {}
+                }
+                pure_count = false;
             }
             _ => return None,
         }
@@ -1071,7 +1283,7 @@ fn referenced_property_names(bound: &crate::binder::BoundStatement) -> Option<st
         Some(pure_count)
     }
     let mut out = std::collections::HashSet::new();
-    match collect_stmt(bound, &mut out) {
+    match collect_stmt(bound, &mut out, include_write_shapes) {
         None => None,
         Some(_) => Some(out),
     }
@@ -1104,18 +1316,48 @@ fn stats_table_allowlist(
 /// Whether any match pattern in the statement leaves a node untyped: such
 /// shapes may touch any tag, so table-scoped sampling falls back to full.
 fn bound_has_untyped_node(bound: &crate::binder::BoundStatement) -> bool {
-    use crate::binder::bound::BoundStatement;
+    use crate::binder::bound::{BoundMergePattern, BoundStatement};
     match bound {
         BoundStatement::Match(match_stmt) => match_stmt
             .query_graph
             .nodes
             .iter()
             .any(|node| node.tags.is_empty()),
+        BoundStatement::Merge(merge) => match &merge.pattern {
+            BoundMergePattern::Node(vertex) => vertex.labels.is_empty(),
+            BoundMergePattern::Edge { src, edge, dst } => {
+                src.labels.is_empty() || dst.labels.is_empty() || edge.edge_types.is_empty()
+            }
+        },
         BoundStatement::Pipe(pipe) => pipe.statements.iter().any(bound_has_untyped_node),
         BoundStatement::SetOperation(set_op) => {
             bound_has_untyped_node(&set_op.left) || bound_has_untyped_node(&set_op.right)
         }
         BoundStatement::Assignment(assignment) => bound_has_untyped_node(&assignment.statement),
+        _ => false,
+    }
+}
+
+/// Whether the bound shape writes through exact schema targets
+/// (Insert/Update/Delete/Merge), possibly nested in clause pipes. Such
+/// shapes take the table allowlist without the property-pruning gate:
+/// referenced_schema_objects resolves their targets exactly, and any
+/// untyped pattern inside still falls back to full sampling through
+/// bound_has_untyped_node.
+fn bound_is_write_shape(bound: &crate::binder::BoundStatement) -> bool {
+    use crate::binder::bound::BoundStatement;
+    match bound {
+        BoundStatement::Insert(_)
+        | BoundStatement::Update(_)
+        | BoundStatement::Delete(_)
+        | BoundStatement::Merge(_)
+        | BoundStatement::Set(_)
+        | BoundStatement::Remove(_) => true,
+        BoundStatement::Pipe(pipe) => pipe.statements.iter().any(bound_is_write_shape),
+        BoundStatement::SetOperation(set_op) => {
+            bound_is_write_shape(&set_op.left) || bound_is_write_shape(&set_op.right)
+        }
+        BoundStatement::Assignment(assignment) => bound_is_write_shape(&assignment.statement),
         _ => false,
     }
 }
@@ -1365,6 +1607,64 @@ fn referenced_schema_objects(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::binder::bound::{BoundMerge, BoundMergePattern, BoundPatternVertex};
+
+    fn merge_node(labels: Vec<String>) -> BoundStatement {
+        BoundStatement::Merge(BoundMerge {
+            pattern: BoundMergePattern::Node(BoundPatternVertex {
+                variable: None,
+                labels,
+                properties: None,
+            }),
+            on_create: Vec::new(),
+            on_match: Vec::new(),
+        })
+    }
+
+    #[test]
+    fn merge_shape_scopes_stats_properties_but_not_metadata() {
+        use crate::binder::bound::BoundAssignment;
+        use crate::binder::bound::BoundExpression;
+        use linkrs_core::{DataType, Value};
+        let merge = BoundStatement::Merge(BoundMerge {
+            pattern: BoundMergePattern::Node(BoundPatternVertex {
+                variable: None,
+                labels: vec!["Person".to_string()],
+                properties: Some(vec![(
+                    "id".to_string(),
+                    BoundExpression::Literal(Value::Int(933), DataType::Int),
+                )]),
+            }),
+            on_create: Vec::new(),
+            on_match: vec![BoundAssignment {
+                property: "firstName".to_string(),
+                value: BoundExpression::Literal(
+                    Value::String("ProbeM".into()),
+                    DataType::String,
+                ),
+                target: None,
+                object: None,
+                is_map_overwrite: false,
+            }],
+        });
+        let stats = referenced_property_names(&merge, true).expect("write shape scoped");
+        assert!(stats.contains("id"));
+        assert!(stats.contains("firstName"));
+        assert!(referenced_property_names(&merge, false).is_none());
+    }
+
+    #[test]
+    fn merge_shape_takes_table_allowlist_untyped_falls_back() {
+        let typed = merge_node(vec!["Person".to_string()]);
+        assert!(bound_is_write_shape(&typed));
+        let allowlist = stats_table_allowlist(&typed).expect("typed merge scoped");
+        assert!(allowlist.contains("Person"));
+        assert_eq!(allowlist.len(), 1);
+        // Untyped merge pattern may touch any tag: full sampling fallback.
+        let untyped = merge_node(Vec::new());
+        assert!(bound_has_untyped_node(&untyped));
+        assert!(stats_table_allowlist(&untyped).is_none());
+    }
 
     #[test]
     fn partitioning_config_hash_covers_economic_gate_terms() {

@@ -366,6 +366,7 @@ impl GraphStorageContext {
         let vertex_dir = data_dir.join("vertices");
         fs::create_dir_all(&vertex_dir)?;
 
+        let ckpt_vertex_start = std::time::Instant::now();
         // Shared watermark for the vertex fold below and the edge flush that
         // follows; checkpoints persist current values only.
         let gc = self.gc_coordinator();
@@ -386,6 +387,12 @@ impl GraphStorageContext {
             );
         }
 
+        if std::env::var("LINKRS_COPY_PHASES").is_ok() {
+            eprintln!(
+                "CKPT-FLUSH-DIAG vertex_fold_done={}ms",
+                ckpt_vertex_start.elapsed().as_millis(),
+            );
+        }
         // Compute global dirty ratio to decide incremental vs full flush.
         let (global_dirty_ratio, global_total_dirty, global_total_pages) = {
             let vertex_tables = self.persistent.data_store.with_vertex_tables(|tables| {
@@ -474,8 +481,35 @@ impl GraphStorageContext {
         // dirty pages as deltas is strictly cheaper than a full rewrite at
         // any ratio; the `PAGE_MERGE_RATIO` (0.5) consensus stays as the
         // escalation guard, and a Full table verdict still escalates below.
-        let mut use_incremental = global_dirty_ratio > 0.0 && global_dirty_ratio < 0.5;
-        if verdict_kind == crate::vertex::vertex_table::flush_trigger::FlushKind::Full {
+        // Bulk exception: inside a bulk-load session an explicit checkpoint
+        // is a progress anchor, and the escalations above (ratio band,
+        // baseline age past five minutes) turn every mid-import anchor into
+        // a full-dataset rewrite whose cost grows with the import. Bulk
+        // anchors therefore always write deltas; the deferred full baseline
+        // lands at the close checkpoint, which keeps its existing
+        // full-flush path. Delta chains stay bounded by one import script.
+        // Deltas need a published base: the very first checkpoint of a
+        // database (no base to delta against) keeps the normal policy and
+        // writes the compact full baseline instead of a page-file dump.
+        let has_published_base = self.persistent.persistence.as_ref().is_some_and(|p| {
+            p.read()
+                .manifest_manager
+                .load_latest()
+                .ok()
+                .flatten()
+                .is_some()
+        });
+        let bulk_window = has_published_base
+            && self
+                .persistent
+                .persistence
+                .as_ref()
+                .is_some_and(|coordinator| coordinator.read().bulk_load_active());
+        let mut use_incremental =
+            bulk_window || (global_dirty_ratio > 0.0 && global_dirty_ratio < 0.5);
+        if !bulk_window
+            && verdict_kind == crate::vertex::vertex_table::flush_trigger::FlushKind::Full
+        {
             use_incremental = false;
         }
 
@@ -504,14 +538,29 @@ impl GraphStorageContext {
                     if use_incremental {
                         // A table that flipped to a full verdict after policy
                         // selection must error, never silently upgrade inside a
-                        // globally incremental checkpoint.
+                        // globally incremental checkpoint. Bulk anchors are
+                        // the deliberate exception: their full verdicts
+                        // (baseline age, delta cost) defer to the close
+                        // checkpoint, so the delta write proceeds and the
+                        // deferral is logged with its reason.
                         let plan = table.flush_plan();
-                        crate::vertex::vertex_table::flush_trigger::check_single_table_kind(
-                            table.label_name(),
-                            plan.kind,
-                            crate::vertex::vertex_table::flush_trigger::FlushKind::Incremental,
-                            plan.reason,
-                        )?;
+                        if bulk_window
+                            && plan.kind
+                                == crate::vertex::vertex_table::flush_trigger::FlushKind::Full
+                        {
+                            log::info!(
+                                "bulk checkpoint: vertex table '{}' full verdict ({}) deferred to incremental delta; full baseline lands at close",
+                                table.label_name(),
+                                plan.reason.as_str(),
+                            );
+                        } else {
+                            crate::vertex::vertex_table::flush_trigger::check_single_table_kind(
+                                table.label_name(),
+                                plan.kind,
+                                crate::vertex::vertex_table::flush_trigger::FlushKind::Incremental,
+                                plan.reason,
+                            )?;
+                        }
                         let epoch = self.checkpoint_epoch_hint();
                         let base = self.persistent.persistence.as_ref().and_then(|p| {
                             p.read()
@@ -536,6 +585,14 @@ impl GraphStorageContext {
                 Ok(())
             })?;
 
+        if std::env::var("LINKRS_COPY_PHASES").is_ok() {
+            eprintln!(
+                "CKPT-FLUSH-DIAG vertex_done={}ms incremental={} bulk={}",
+                ckpt_vertex_start.elapsed().as_millis(),
+                use_incremental,
+                bulk_window,
+            );
+        }
         // Persist incremental checkpoint meta if incremental selected.
         // Written via shadow file so a crash cannot leave a half-written
         // meta next to a fully renamed data tree.
@@ -725,6 +782,14 @@ impl GraphStorageContext {
             }
         }
 
+        if std::env::var("LINKRS_COPY_PHASES").is_ok() {
+            eprintln!(
+                "CKPT-FLUSH-DIAG edge_done_total={}ms incremental={} bulk={}",
+                ckpt_vertex_start.elapsed().as_millis(),
+                use_incremental,
+                bulk_window,
+            );
+        }
         let index_dir = data_dir.join("indexes");
         fs::create_dir_all(&index_dir)?;
         self.persistent

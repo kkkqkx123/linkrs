@@ -21,6 +21,12 @@ pub struct StageMetrics {
     pub snapshot_us: u64,
     /// Time spent assembling the physical plan from the optimized plan.
     pub assemble_us: u64,
+    /// Operation-storage binding time inside request preparation.
+    pub binding_us: u64,
+    /// Query-context assembly time inside request preparation.
+    pub context_us: u64,
+    /// Statement binding time inside request preparation.
+    pub bind_us: u64,
     /// Time spent probing the plan cache and checking its layout version.
     pub cache_probe_us: u64,
     /// Whether a compiled physical plan was served from the cache.
@@ -42,6 +48,9 @@ impl StageMetrics {
             statistics_us: metrics.statistics_time_us,
             snapshot_us: metrics.snapshot_time_us,
             assemble_us: metrics.assemble_time_us,
+            binding_us: metrics.binding_time_us,
+            context_us: metrics.context_time_us,
+            bind_us: metrics.bind_time_us,
             cache_probe_us: 0,
             plan_cache_hit: false,
             compiled_plan_memo_hit: false,
@@ -85,6 +94,18 @@ impl StageMetrics {
 
     pub fn assemble_ms(&self) -> f64 {
         micros_to_millis(self.assemble_us)
+    }
+
+    pub fn binding_ms(&self) -> f64 {
+        micros_to_millis(self.binding_us)
+    }
+
+    pub fn context_ms(&self) -> f64 {
+        micros_to_millis(self.context_us)
+    }
+
+    pub fn bind_ms(&self) -> f64 {
+        micros_to_millis(self.bind_us)
     }
 }
 

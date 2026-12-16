@@ -199,7 +199,7 @@ impl<S: QueryStorage + 'static> crate::pipeline::QueryPipelineManager<S> {
         let stream_ddl =
             sink == ResultSink::Stream && request.statement_class == StatementClass::Ddl;
 
-        let (physical_plan, times) = self.compile_or_get_cached(
+        let (physical_plan, mut times) = self.compile_or_get_cached(
             &request.query_text,
             request.query_context.clone(),
             request.bound_statement.as_ref(),
@@ -207,6 +207,13 @@ impl<S: QueryStorage + 'static> crate::pipeline::QueryPipelineManager<S> {
             &request.ast,
             request.dml_shape_cacheable,
         )?;
+        // Preparation segments ride along with compile times so the
+        // warm-compile residual (storage binding, context assembly,
+        // statement binding) is visible per query instead of only in
+        // debug logs. Diagnostic/analyze early paths above keep zero.
+        times.binding_us = request.prepare_binding_us;
+        times.context_us = request.prepare_context_us;
+        times.bind_us = request.prepare_bind_us;
         let scope = if is_transaction(&request.stmt) {
             request.transaction_scope.clone()
         } else {

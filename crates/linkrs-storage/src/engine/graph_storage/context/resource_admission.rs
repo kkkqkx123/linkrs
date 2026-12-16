@@ -199,7 +199,26 @@ impl GraphStorageContext {
             .read()
             .cached_tombstone_count() as usize;
         let tombstone_memory_bytes = (tombstone_count as u64).saturating_mul(64);
-        let version_chain_bytes = self.version_chain_memory_bytes();
+        // The version-chain total walks every vertex table; the bulk
+        // admission variant (include_tables=false) reuses the last exact
+        // total instead of re-walking per check. The public snapshot
+        // always recomputes and refreshes the cache.
+        let version_chain_bytes = if include_tables {
+            let fresh = self.version_chain_memory_bytes();
+            self.version_chain_cached_bytes
+                .store(fresh, Ordering::Relaxed);
+            fresh
+        } else {
+            let cached = self.version_chain_cached_bytes.load(Ordering::Relaxed);
+            if cached > 0 {
+                cached
+            } else {
+                let fresh = self.version_chain_memory_bytes();
+                self.version_chain_cached_bytes
+                    .store(fresh, Ordering::Relaxed);
+                fresh
+            }
+        };
         let mvcc_memory_bytes = tombstone_memory_bytes.saturating_add(version_chain_bytes);
         self.persistent
             .resource_accounting
@@ -536,6 +555,35 @@ impl GraphStorageContext {
                 "Read-only transaction cannot perform writes",
             ));
         }
+        // Bulk pieces of one statement share a single admission verdict:
+        // the bulk session sequence changes once per COPY statement, so
+        // only its first piece runs the full walk and later pieces reuse
+        // the verdict. Bulk heap inside a statement stays bounded by
+        // chunk rotation and staging spill, so the reuse cannot hide a
+        // mid-statement breach; a refused verdict is never cached.
+        let bulk_seq = self
+            .persistent
+            .persistence
+            .as_ref()
+            .map(|coordinator| {
+                let guard = coordinator.read();
+                if guard.bulk_load_active() {
+                    guard.bulk_session_seq()
+                } else {
+                    0
+                }
+            })
+            .unwrap_or(0);
+        if bulk_seq > 0 {
+            if self.bulk_admit_seq.load(Ordering::Relaxed) == bulk_seq {
+                return Ok(());
+            }
+            let verdict = self.check_write_admission_inner();
+            if verdict.is_ok() {
+                self.bulk_admit_seq.store(bulk_seq, Ordering::Relaxed);
+            }
+            return verdict;
+        }
         let resources = &self.persistent.config.resources;
         if resources.write_admission_large_statement_entities > 0
             && entities >= resources.write_admission_large_statement_entities
@@ -610,13 +658,26 @@ impl GraphStorageContext {
             ));
         }
         if snapshot.soft_limit_exceeded() {
-            let relieved = self.relieve_soft_pressure_throttled(&snapshot);
-            log::debug!(
-                "Storage memory is above the soft limit: {} / {} bytes (relieved to {} bytes)",
-                snapshot.total_current_bytes,
-                snapshot.budget.max_memory_bytes,
-                relieved.total_current_bytes,
-            );
+            if bulk_window {
+                // Soft relief walks tables and caches; in a bulk window
+                // that reintroduces the per-piece full scan admission
+                // exists to avoid, and committed-table bytes (mmap/page
+                // cache) are not heap the relief could reclaim. The hard
+                // limit path above still gates bulk writes.
+                log::debug!(
+                    "Storage memory is above the soft limit during bulk load: {} / {} bytes (soft relief skipped in bulk window)",
+                    snapshot.total_current_bytes,
+                    snapshot.budget.max_memory_bytes,
+                );
+            } else {
+                let relieved = self.relieve_soft_pressure_throttled(&snapshot);
+                log::debug!(
+                    "Storage memory is above the soft limit: {} / {} bytes (relieved to {} bytes)",
+                    snapshot.total_current_bytes,
+                    snapshot.budget.max_memory_bytes,
+                    relieved.total_current_bytes,
+                );
+            }
         }
         // Version-chain memory diagnostic and long-transaction backpressure.
         // Long-lived snapshots pin history; we warn and surface

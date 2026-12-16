@@ -82,8 +82,47 @@ impl crate::engine::persistence_coordinator::PersistenceCoordinator {
         snapshot_manager.cleanup_old_snapshots()
     }
 
+    /// Sequences pinned by the latest checkpoint's incremental ancestry.
+    /// Every base on the delta-replay path must survive retention: deleting
+    /// one fails the newest recovery point closed on open. A full
+    /// checkpoint carries no `base_checkpoint_id` line and ends the walk;
+    /// an unreadable meta also ends it (recovery would already fail closed
+    /// there, so retention gains nothing by pinning blindly). A corrupt
+    /// self-cycle ends the walk instead of looping.
+    fn incremental_ancestry(checkpoint_dir: &std::path::Path, latest: u64) -> std::collections::HashSet<u64> {
+        let mut pinned = std::collections::HashSet::new();
+        let mut cursor = latest;
+        loop {
+            let meta = checkpoint_dir
+                .join(format!("checkpoint_{cursor}"))
+                .join("checkpoint.meta");
+            let text = match std::fs::read_to_string(&meta) {
+                Ok(text) => text,
+                Err(_) => break,
+            };
+            let base = text.lines().find_map(|line| {
+                line.strip_prefix("base_checkpoint_id=")
+                    .and_then(|value| value.trim().parse::<u64>().ok())
+            });
+            match base {
+                Some(sequence) => {
+                    if !pinned.insert(sequence) {
+                        break;
+                    }
+                    cursor = sequence;
+                }
+                None => break,
+            }
+        }
+        pinned
+    }
+
     /// Remove published checkpoints older than the retention limit while
-    /// keeping the newest valid recovery points.
+    /// keeping the newest valid recovery points. Checkpoints on the latest
+    /// checkpoint's incremental ancestry are pinned: the retention budget
+    /// only reclaims checkpoints outside the delta-replay path, so a long
+    /// incremental chain survives even when it exceeds the budget (the next
+    /// full baseline releases the whole ancestry at once).
     pub fn cleanup_old_checkpoints(&self, max_checkpoints: usize) -> StorageResult<usize> {
         let keep = max_checkpoints.max(1);
         let current_sequence = self.checkpoint_manager.read().current_seq();
@@ -103,10 +142,13 @@ impl crate::engine::persistence_coordinator::PersistenceCoordinator {
                 })
                 .collect();
         checkpoints.sort_by_key(|(sequence, _)| *sequence);
+        let ancestry = Self::incremental_ancestry(&self.config.checkpoint_dir, current_sequence);
         let remove_count = checkpoints.len().saturating_sub(keep);
         let mut removed = 0;
         for (_sequence, path) in checkpoints.into_iter().filter(|(sequence, _)| {
-            *sequence != current_sequence && !retained_by_snapshot.contains(sequence)
+            *sequence != current_sequence
+                && !retained_by_snapshot.contains(sequence)
+                && !ancestry.contains(sequence)
         }) {
             if removed >= remove_count {
                 break;
@@ -193,5 +235,40 @@ impl crate::engine::persistence_coordinator::PersistenceCoordinator {
             pending_checkpoint,
             last_trigger_age_secs: Some(self.last_checkpoint_time.read().elapsed().as_secs()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::diagnostics::*;
+    use crate::engine::persistence_coordinator::PersistenceCoordinator;
+
+    fn write_meta(dir: &std::path::Path, sequence: u64, base: Option<u64>) {
+        let checkpoint_dir = dir.join(format!("checkpoint_{sequence}"));
+        std::fs::create_dir_all(&checkpoint_dir).expect("checkpoint dir");
+        let mut text = format!("format_version=2\ncheckpoint_id={sequence}\n");
+        if let Some(base) = base {
+            text.push_str(&format!("base_checkpoint_id={base}\n"));
+        }
+        std::fs::write(checkpoint_dir.join("checkpoint.meta"), text).expect("meta");
+    }
+
+    #[test]
+    fn retention_pins_the_incremental_ancestry() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        // Chain 1 (full) <- 2 <- 3 (incremental); an unrelated full 4.
+        write_meta(temp.path(), 1, None);
+        write_meta(temp.path(), 2, Some(1));
+        write_meta(temp.path(), 3, Some(2));
+        write_meta(temp.path(), 4, None);
+        let ancestry = PersistenceCoordinator::incremental_ancestry(temp.path(), 3);
+        assert!(ancestry.contains(&1));
+        assert!(ancestry.contains(&2));
+        assert!(!ancestry.contains(&3));
+        assert!(!ancestry.contains(&4));
+        // A corrupt self-cycle ends the walk instead of looping.
+        write_meta(temp.path(), 5, Some(5));
+        let cyclic = PersistenceCoordinator::incremental_ancestry(temp.path(), 5);
+        assert!(cyclic.contains(&5));
     }
 }

@@ -100,6 +100,12 @@ pub struct ResultMetadata {
     pub cache_probe_us: u64,
     pub snapshot_us: u64,
     pub assemble_us: u64,
+    /// Operation-storage binding time inside request preparation.
+    pub binding_us: u64,
+    /// Query-context assembly time inside request preparation.
+    pub context_us: u64,
+    /// Statement binding time inside request preparation.
+    pub bind_us: u64,
     pub plan_cache_hit: bool,
     pub compiled_plan_memo_hit: bool,
     pub dml_plan_memo_hit: bool,
@@ -132,6 +138,9 @@ impl QueryResult {
                 cache_probe_us: result.metadata.cache_probe_us,
                 snapshot_us: result.metadata.snapshot_us,
                 assemble_us: result.metadata.assemble_us,
+                binding_us: result.metadata.binding_us,
+                context_us: result.metadata.context_us,
+                bind_us: result.metadata.bind_us,
                 plan_cache_hit: result.metadata.plan_cache_hit,
                 compiled_plan_memo_hit: result.metadata.compiled_plan_memo_hit,
                 dml_plan_memo_hit: result.metadata.dml_plan_memo_hit,
@@ -377,6 +386,9 @@ impl Default for ResultMetadata {
             cache_probe_us: 0,
             snapshot_us: 0,
             assemble_us: 0,
+            binding_us: 0,
+            context_us: 0,
+            bind_us: 0,
             plan_cache_hit: false,
             compiled_plan_memo_hit: false,
             dml_plan_memo_hit: false,

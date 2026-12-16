@@ -29,6 +29,12 @@ pub struct QueryMetrics {
     pub snapshot_time_us: u64,
     /// Physical plan assemble time (in microseconds)
     pub assemble_time_us: u64,
+    /// Operation-storage binding time in preparation (microseconds)
+    pub binding_time_us: u64,
+    /// Query-context assembly time in preparation (microseconds)
+    pub context_time_us: u64,
+    /// Statement binding time in preparation (microseconds)
+    pub bind_time_us: u64,
     /// Total time (microseconds)
     pub total_time_us: u64,
     /// Number of planned nodes
@@ -50,6 +56,9 @@ impl Default for QueryMetrics {
             statistics_time_us: 0,
             snapshot_time_us: 0,
             assemble_time_us: 0,
+            binding_time_us: 0,
+            context_time_us: 0,
+            bind_time_us: 0,
             total_time_us: 0,
             plan_node_count: 0,
             result_row_count: 0,
@@ -117,6 +126,9 @@ impl QueryMetrics {
         map.insert("statistics_time_us".to_string(), self.statistics_time_us);
         map.insert("snapshot_time_us".to_string(), self.snapshot_time_us);
         map.insert("assemble_time_us".to_string(), self.assemble_time_us);
+        map.insert("binding_time_us".to_string(), self.binding_time_us);
+        map.insert("context_time_us".to_string(), self.context_time_us);
+        map.insert("bind_time_us".to_string(), self.bind_time_us);
         map.insert("total_time_us".to_string(), self.total_time_us);
         map.insert("plan_node_count".to_string(), self.plan_node_count as u64);
         map.insert("result_row_count".to_string(), self.result_row_count as u64);

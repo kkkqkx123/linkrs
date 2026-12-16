@@ -281,6 +281,12 @@ pub struct ExecutionMetadata {
     pub cache_probe_us: u64,
     pub snapshot_us: u64,
     pub assemble_us: u64,
+    /// Operation-storage binding time inside request preparation.
+    pub binding_us: u64,
+    /// Query-context assembly time inside request preparation.
+    pub context_us: u64,
+    /// Statement binding time inside request preparation.
+    pub bind_us: u64,
     pub plan_cache_hit: bool,
     pub compiled_plan_memo_hit: bool,
     pub dml_plan_memo_hit: bool,

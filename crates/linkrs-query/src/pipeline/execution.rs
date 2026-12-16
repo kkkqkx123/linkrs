@@ -202,6 +202,9 @@ impl<S: QueryStorage + 'static> QueryPipelineManager<S> {
         profile.stages.optimize_us = times.optimize_us;
         profile.stages.snapshot_us = times.snapshot_us;
         profile.stages.assemble_us = times.assemble_us;
+        profile.stages.binding_us = times.binding_us;
+        profile.stages.context_us = times.context_us;
+        profile.stages.bind_us = times.bind_us;
         profile.stages.cache_probe_us = times.cache_probe_us;
         profile.stages.plan_cache_hit = times.plan_cache_hit;
         profile.stages.compiled_plan_memo_hit = times.compiled_plan_memo_hit;
@@ -212,6 +215,9 @@ impl<S: QueryStorage + 'static> QueryPipelineManager<S> {
         metrics.statistics_time_us = times.statistics_us;
         metrics.snapshot_time_us = times.snapshot_us;
         metrics.assemble_time_us = times.assemble_us;
+        metrics.binding_time_us = times.binding_us;
+        metrics.context_time_us = times.context_us;
+        metrics.bind_time_us = times.bind_us;
         metrics.record_plan_time(std::time::Duration::from_micros(times.plan_us));
         metrics.record_optimize_time(std::time::Duration::from_micros(times.optimize_us));
 
@@ -310,6 +316,9 @@ impl<S: QueryStorage + 'static> QueryPipelineManager<S> {
         profile.stages.optimize_us = times.optimize_us;
         profile.stages.snapshot_us = times.snapshot_us;
         profile.stages.assemble_us = times.assemble_us;
+        profile.stages.binding_us = times.binding_us;
+        profile.stages.context_us = times.context_us;
+        profile.stages.bind_us = times.bind_us;
         profile.stages.cache_probe_us = times.cache_probe_us;
         profile.stages.plan_cache_hit = times.plan_cache_hit;
         profile.stages.compiled_plan_memo_hit = times.compiled_plan_memo_hit;
@@ -320,6 +329,9 @@ impl<S: QueryStorage + 'static> QueryPipelineManager<S> {
         metrics.statistics_time_us = times.statistics_us;
         metrics.snapshot_time_us = times.snapshot_us;
         metrics.assemble_time_us = times.assemble_us;
+        metrics.binding_time_us = times.binding_us;
+        metrics.context_time_us = times.context_us;
+        metrics.bind_time_us = times.bind_us;
         metrics.record_plan_time(std::time::Duration::from_micros(times.plan_us));
         metrics.record_optimize_time(std::time::Duration::from_micros(times.optimize_us));
 

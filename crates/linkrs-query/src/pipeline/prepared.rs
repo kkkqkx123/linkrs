@@ -50,6 +50,13 @@ pub struct PreparedRequest {
     /// whether the query text is a shape-normalized DML template that may
     /// reuse a cached physical plan with per-statement parameter values.
     pub dml_shape_cacheable: bool,
+    /// Operation-storage binding time measured during preparation.
+    pub prepare_binding_us: u64,
+    /// Query-context assembly time measured during preparation.
+    pub prepare_context_us: u64,
+    /// Statement binding time measured during preparation; zero when a
+    /// cached plan skipped the binder pass.
+    pub prepare_bind_us: u64,
 }
 
 impl PreparedRequest {
@@ -219,11 +226,10 @@ impl<S: QueryStorage + 'static> crate::pipeline::QueryPipelineManager<S> {
             && effective_rctx.auto_commit
             && (needs_write || is_ddl_statement || is_read_only_statement);
 
-        let binding_start = if timing_enabled {
-            Some(std::time::Instant::now())
-        } else {
-            None
-        };
+        // Segment timers run unconditionally: three clock reads per
+        // statement are negligible against statement work, and the
+        // prepare segments feed query metrics, not only the debug log.
+        let binding_start = Some(std::time::Instant::now());
         let (operation_storage, effective_rctx, owns_operation_storage) =
             if auto_commit_needs_binding {
                 let storage = if needs_write || is_ddl_statement {
@@ -246,11 +252,7 @@ impl<S: QueryStorage + 'static> crate::pipeline::QueryPipelineManager<S> {
                 )
             };
         let binding_us = binding_start.map(|start| start.elapsed().as_micros() as u64);
-        let context_start = if timing_enabled {
-            Some(std::time::Instant::now())
-        } else {
-            None
-        };
+        let context_start = Some(std::time::Instant::now());
         let query_context = self.query_context_for_request(effective_rctx, space_info.as_ref());
         let context_us = context_start.map(|start| start.elapsed().as_micros() as u64);
         let ast = parser_result.ast.clone();
@@ -312,11 +314,7 @@ impl<S: QueryStorage + 'static> crate::pipeline::QueryPipelineManager<S> {
             }
         }
         let probe_us = probe_start.map(|start| start.elapsed().as_micros() as u64);
-        let bind_start = if timing_enabled {
-            Some(std::time::Instant::now())
-        } else {
-            None
-        };
+        let bind_start = Some(std::time::Instant::now());
         let bound = if memo_hit || plain_hit || compiled_memo_hit {
             // Count the bind skip in the namespace that supplied the plan:
             // a DML memo hit must never inflate read metrics, and vice versa.
@@ -329,8 +327,9 @@ impl<S: QueryStorage + 'static> crate::pipeline::QueryPipelineManager<S> {
         } else {
             self.bind_parsed_statement(parser_result.ast, query_context.clone())?
         };
+        let statement_bind_us = bind_start.map(|start| start.elapsed().as_micros() as u64).unwrap_or(0);
         if timing_enabled {
-            let bind_us = bind_start.map(|start| start.elapsed().as_micros() as u64);
+            let bind_us = Some(statement_bind_us);
             log::debug!(
                 "prepare segments us: parse={} binding={} context={} probe={} bind={} memo_hit={} plain_hit={} compiled_memo_hit={}",
                 parse_us.unwrap_or(0),
@@ -351,6 +350,9 @@ impl<S: QueryStorage + 'static> crate::pipeline::QueryPipelineManager<S> {
             owns_operation_storage,
             bound,
             dml_shape_cacheable,
+            binding_us.unwrap_or(0),
+            context_us.unwrap_or(0),
+            statement_bind_us,
         )
     }
 
@@ -374,6 +376,9 @@ impl<S: QueryStorage + 'static> crate::pipeline::QueryPipelineManager<S> {
         owns_operation_storage: bool,
         bound_statement: Option<BoundStatement>,
         dml_shape_cacheable: bool,
+        prepare_binding_us: u64,
+        prepare_context_us: u64,
+        prepare_bind_us: u64,
     ) -> DBResult<PreparedRequest> {
         let stmt = ast.stmt().clone();
         let statement_class = classify_statement(&stmt);
@@ -392,6 +397,9 @@ impl<S: QueryStorage + 'static> crate::pipeline::QueryPipelineManager<S> {
             stmt,
             ast,
             dml_shape_cacheable,
+            prepare_binding_us,
+            prepare_context_us,
+            prepare_bind_us,
         })
     }
 

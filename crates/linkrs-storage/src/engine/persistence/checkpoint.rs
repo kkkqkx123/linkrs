@@ -12,7 +12,7 @@ use linkrs_transaction::wal::Lsn;
 use crate::engine::snapshot_manager::SnapshotOptions;
 use crate::persistence::dirty_page::IncrementalCheckpointMeta;
 
-use super::fs_util::{sync_directory, sync_tree};
+use super::fs_util::{sync_directory, sync_tree_modified_since};
 
 // Keep the codec symbols re-exported under the established `checkpoint::` path.
 pub use super::checkpoint_meta::{
@@ -288,6 +288,7 @@ impl crate::engine::persistence_coordinator::PersistenceCoordinator {
         trigger_reason: CheckpointTriggerReason,
     ) -> StorageResult<CheckpointStats> {
         let start = Instant::now();
+        let start_sys = SystemTime::now();
 
         let wal_lsn = {
             match &self.wal_manager {
@@ -363,11 +364,15 @@ impl crate::engine::persistence_coordinator::PersistenceCoordinator {
         self.fail_if_injected(
             crate::engine::persistence_coordinator::PersistenceFaultPoint::CheckpointRedoBefore,
         )?;
+        let flush_start = Instant::now();
         let data = flush_data(&temporary_dir, timestamp)?;
+        let flush_ms = flush_start.elapsed().as_millis();
         self.fail_if_injected(
             crate::engine::persistence_coordinator::PersistenceFaultPoint::CheckpointIntentMid,
         )?;
-        let files = Self::collect_checkpoint_files(&temporary_dir)?;
+        let collect_start = Instant::now();
+        let files = self.collect_checkpoint_files_for_new_checkpoint(&temporary_dir)?;
+        let collect_ms = collect_start.elapsed().as_millis();
         // Check if incremental checkpoint meta was produced by flush (Shadow Page CoW)
         let incremental_meta_path = temporary_dir.join("incremental.meta");
         if incremental_meta_path.exists() {
@@ -393,7 +398,25 @@ impl crate::engine::persistence_coordinator::PersistenceCoordinator {
         self.fail_if_injected(
             crate::engine::persistence_coordinator::PersistenceFaultPoint::CheckpointCommitMid,
         )?;
-        sync_tree(&temporary_dir)?;
+        let sync_start = Instant::now();
+        // Files written by this flush carry mtimes at or after the
+        // checkpoint start; carried hardlinks keep the previous
+        // checkpoint's mtime and were synced then. Slack covers coarse
+        // timestamp granularity (borderline files sync redundantly).
+        let sync_threshold = start_sys.checked_sub(Duration::from_secs(5)).unwrap_or(SystemTime::UNIX_EPOCH);
+        sync_tree_modified_since(&temporary_dir, sync_threshold)?;
+        let sync_ms = sync_start.elapsed().as_millis();
+        if std::env::var("LINKRS_COPY_PHASES").is_ok() {
+            eprintln!(
+                "CKPT-PHASE seq={} flush={}ms collect={}ms sync={}ms files={} total={}ms",
+                checkpoint.seq,
+                flush_ms,
+                collect_ms,
+                sync_ms,
+                files.len(),
+                start.elapsed().as_millis(),
+            );
+        }
         std::fs::rename(&temporary_dir, &checkpoint_dir)?;
         sync_directory(&self.config.checkpoint_dir)?;
         self.fail_if_injected(

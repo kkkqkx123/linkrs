@@ -144,6 +144,13 @@ pub struct PersistenceCoordinator {
     /// session exits. Entered/exited by
     /// [`crate::engine::graph_storage::bulk_load::BulkLoadSession`].
     bulk_load_sessions: AtomicUsize,
+    /// Monotone sequence bumped on every bulk-session entry. Write
+    /// admission keys its per-statement bulk verdict cache on this value:
+    /// one COPY statement runs inside one session and commits in many
+    /// pieces, so pieces after the first reuse the statement verdict.
+    /// Overlapping sessions bump the sequence again, which only costs an
+    /// extra full check, never a wrong verdict.
+    bulk_session_seq: AtomicU64,
     /// End of the most recent bulk-load session (set when the last
     /// overlapping session exits). The idle maintenance driver suppresses
     /// dispatches for a multiple of its own period after this instant, so
@@ -304,6 +311,7 @@ impl PersistenceCoordinator {
             storage_callbacks: Arc::new(EventSubscriptions::new()),
             checkpoint_watermark: RwLock::new((None, CommitLsn::ZERO)),
             bulk_load_sessions: AtomicUsize::new(0),
+            bulk_session_seq: AtomicU64::new(0),
             last_bulk_exit: RwLock::new(None),
             reclaim_failures: AtomicU64::new(0),
         })
@@ -320,6 +328,14 @@ impl PersistenceCoordinator {
     /// matching [`PersistenceCoordinator::exit_bulk_load`].
     pub(crate) fn enter_bulk_load(&self) {
         self.bulk_load_sessions.fetch_add(1, Ordering::AcqRel);
+        self.bulk_session_seq.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Sequence of the most recently entered bulk session; zero before
+    /// the first session. Admission compares it against its cached
+    /// verdict to tell pieces of one statement from a new statement.
+    pub(crate) fn bulk_session_seq(&self) -> u64 {
+        self.bulk_session_seq.load(Ordering::Acquire)
     }
 
     /// Unregister one bulk-load session: decrements the suspension reference

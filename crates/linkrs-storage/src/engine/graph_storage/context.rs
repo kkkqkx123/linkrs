@@ -393,6 +393,16 @@ pub struct GraphStorageContext {
     /// `soft_relief_min_interval` throttle. Shared across context clones;
     /// races only cause an extra relief pass, never a wrong limit.
     soft_relief_last_ms: Arc<AtomicU64>,
+    /// Bulk-session sequence whose admission verdict is cached. One COPY
+    /// statement commits in many pieces inside one bulk session; pieces
+    /// after the first reuse the cached verdict because bulk heap stays
+    /// bounded by chunk rotation and staging spill within a statement.
+    /// Shared across context clones; zero means no verdict cached.
+    bulk_admit_seq: Arc<AtomicU64>,
+    /// Last exact version-chain byte total. The bulk admission snapshot
+    /// reuses it instead of re-walking every vertex table per check; the
+    /// public snapshot always recomputes and refreshes it.
+    version_chain_cached_bytes: Arc<AtomicU64>,
 }
 
 // ──────────────────────────────────────────────────────────────────────────────
@@ -445,6 +455,8 @@ impl GraphStorageContext {
             memory_window_remaining: Arc::new(AtomicU64::new(0)),
             memory_window_struct: Arc::new(AtomicU64::new(0)),
             soft_relief_last_ms: Arc::new(AtomicU64::new(0)),
+            bulk_admit_seq: Arc::new(AtomicU64::new(0)),
+            version_chain_cached_bytes: Arc::new(AtomicU64::new(0)),
         }
         .with_default_index_gc()
         .with_default_background_freeze()

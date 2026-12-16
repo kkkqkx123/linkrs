@@ -1519,16 +1519,30 @@ impl HttpClient {
     // ── Server session management ──
 
     /// List active server sessions via `GET /v1/sessions` (admin only).
-    pub async fn list_server_sessions(&self) -> Result<Vec<serde_json::Value>> {
+    ///
+    /// `limit`/`offset` select the page window (omitting `limit` returns
+    /// every row); `q` filters on username or space name. The response
+    /// `total` counts rows matching the filter, independent of the window.
+    pub async fn list_server_sessions(
+        &self,
+        limit: Option<usize>,
+        offset: Option<usize>,
+        q: Option<&str>,
+    ) -> Result<linkrs_wire::meta::SessionListResponse> {
         let url = format!("{}/sessions", self.base_url);
-        let response = self.authed(self.inner.get(&url)).send().await?;
+        let mut request = self.authed(self.inner.get(&url));
+        if let Some(limit) = limit {
+            request = request.query(&[("limit", limit.to_string())]);
+        }
+        if let Some(offset) = offset {
+            request = request.query(&[("offset", offset.to_string())]);
+        }
+        if let Some(q) = q.filter(|s| !s.trim().is_empty()) {
+            request = request.query(&[("q", q)]);
+        }
+        let response = request.send().await?;
         let response = Self::check_response(response, "Failed to list sessions").await?;
-        let body: serde_json::Value = response.json().await?;
-        Ok(body
-            .get("sessions")
-            .and_then(|v| v.as_array())
-            .cloned()
-            .unwrap_or_default())
+        Ok(response.json().await?)
     }
 
     /// Get one server session via `GET /v1/sessions/{id}` (admin only).

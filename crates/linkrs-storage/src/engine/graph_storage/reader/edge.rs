@@ -1489,7 +1489,6 @@ pub(crate) fn frontier_degree_batch(
         }
     }
     order.sort_unstable_by_key(|&(endpoint, _)| endpoint);
-    let sorted: Vec<u32> = order.iter().map(|&(endpoint, _)| endpoint).collect();
     let sort_us = sort_start.elapsed().as_micros() as u64;
     let tail_start = std::time::Instant::now();
     // The endpoint-sorted order places repeat visits of one endpoint (one
@@ -1497,12 +1496,15 @@ pub(crate) fn frontier_degree_batch(
     // scatter the same degree to every seed pair: identical sums with fewer
     // CSR head reads, and no extra allocation since adjacency comes free
     // from the sort above.
-    let mut unique: Vec<u32> = Vec::with_capacity(sorted.len());
+    // Distinct endpoints in sorted order come straight from the sorted
+    // order pairs; materializing a separate endpoint-only copy would
+    // duplicate the same sequence for no consumer.
+    let mut unique: Vec<u32> = Vec::with_capacity(order.len());
     let mut last_endpoint: Option<u32> = None;
-    for endpoint in &sorted {
-        if last_endpoint != Some(*endpoint) {
-            unique.push(*endpoint);
-            last_endpoint = Some(*endpoint);
+    for &(endpoint, _) in &order {
+        if last_endpoint != Some(endpoint) {
+            unique.push(endpoint);
+            last_endpoint = Some(endpoint);
         }
     }
     let unique_degrees = if direction == EdgeDirection::Out {

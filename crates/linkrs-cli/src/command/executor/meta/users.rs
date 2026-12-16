@@ -109,9 +109,14 @@ pub async fn execute_sessions(
     let client = session_mgr.client();
     match action {
         SessionsAction::List => {
-            let sessions = client.list_server_sessions().await?;
+            let sessions = client.list_server_sessions(None, None, None).await?;
+            let values: Vec<serde_json::Value> = sessions
+                .sessions
+                .iter()
+                .map(|item| serde_json::to_value(item).unwrap_or(serde_json::Value::Null))
+                .collect();
             executor.write_output(&crate::command::executor::meta::stats::pretty(
-                &serde_json::Value::Array(sessions),
+                &serde_json::Value::Array(values),
             ))?;
         }
         SessionsAction::Show { session_id } => {

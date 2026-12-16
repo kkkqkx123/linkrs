@@ -109,16 +109,86 @@ impl PersistenceCoordinator {
     }
 
     pub(crate) fn collect_checkpoint_files(root: &Path) -> StorageResult<Vec<CheckpointFileEntry>> {
+        Self::collect_checkpoint_files_reusing(root, &std::collections::HashMap::new())
+    }
+
+    /// Collect file entries for a freshly flushed checkpoint tree,
+    /// reusing previous-checkpoint checksums for carried edge tables.
+    /// Carryover hardlinks the previous checkpoint files verbatim, so a
+    /// carried file with the previous entry's size is byte-identical by
+    /// construction and re-reading it to recompute the CRC would only
+    /// re-read the whole database per checkpoint. Touched files and any
+    /// size mismatch fall through to the read-and-hash path.
+    pub(super) fn collect_checkpoint_files_for_new_checkpoint(
+        &self,
+        root: &Path,
+    ) -> StorageResult<Vec<CheckpointFileEntry>> {
+        let reuse = self.previous_carried_file_entries(root);
+        Self::collect_checkpoint_files_reusing(root, &reuse)
+    }
+
+    fn previous_carried_file_entries(
+        &self,
+        root: &Path,
+    ) -> std::collections::HashMap<PathBuf, CheckpointFileEntry> {
+        let mut reuse = std::collections::HashMap::new();
+        // Carried table names come from the shard manifest the flush just
+        // wrote into the new tree; anything unreadable disables reuse.
+        let manifest_path = root
+            .join("data")
+            .join("edges")
+            .join("_shard_manifest.json");
+        let Ok(bytes) = std::fs::read(&manifest_path) else {
+            return reuse;
+        };
+        let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+            return reuse;
+        };
+        let Some(carried) = value.get("carried").and_then(|v| v.as_array()) else {
+            return reuse;
+        };
+        let carried_prefixes: Vec<PathBuf> = carried
+            .iter()
+            .filter_map(|v| v.as_str())
+            .map(|name| PathBuf::from("data").join("edges").join(name))
+            .collect();
+        if carried_prefixes.is_empty() {
+            return reuse;
+        }
+        let previous = match self.manifest_manager.load_latest() {
+            Ok(Some(manifest)) => manifest.checkpoint_id,
+            _ => return reuse,
+        };
+        let previous_dir = self
+            .config
+            .checkpoint_dir
+            .join(format!("checkpoint_{}", previous));
+        let Ok((_, files)) = self.load_checkpoint_metadata(&previous_dir) else {
+            return reuse;
+        };
+        for entry in files {
+            if carried_prefixes.iter().any(|p| entry.path.starts_with(p)) {
+                reuse.insert(entry.path.clone(), entry);
+            }
+        }
+        reuse
+    }
+
+    fn collect_checkpoint_files_reusing(
+        root: &Path,
+        reuse: &std::collections::HashMap<PathBuf, CheckpointFileEntry>,
+    ) -> StorageResult<Vec<CheckpointFileEntry>> {
         fn visit(
             root: &Path,
             directory: &Path,
+            reuse: &std::collections::HashMap<PathBuf, CheckpointFileEntry>,
             entries: &mut Vec<CheckpointFileEntry>,
         ) -> StorageResult<()> {
             for item in std::fs::read_dir(directory)? {
                 let item = item?;
                 let path = item.path();
                 if path.is_dir() {
-                    visit(root, &path, entries)?;
+                    visit(root, &path, reuse, entries)?;
                 } else if path.is_file() {
                     if path.file_name().is_some_and(|name| name == "edge_wal.bin") {
                         continue;
@@ -129,6 +199,13 @@ impl PersistenceCoordinator {
                             error
                         ))
                     })?;
+                    if let Some(previous) = reuse.get(relative) {
+                        if matches!(std::fs::metadata(&path), Ok(m) if m.len() == previous.size)
+                        {
+                            entries.push(previous.clone());
+                            continue;
+                        }
+                    }
                     let bytes = std::fs::read(&path)?;
                     entries.push(CheckpointFileEntry {
                         path: relative.to_path_buf(),
@@ -141,7 +218,7 @@ impl PersistenceCoordinator {
         }
 
         let mut entries = Vec::new();
-        visit(root, root, &mut entries)?;
+        visit(root, root, reuse, &mut entries)?;
         entries.sort_by(|left, right| left.path.cmp(&right.path));
         Ok(entries)
     }
