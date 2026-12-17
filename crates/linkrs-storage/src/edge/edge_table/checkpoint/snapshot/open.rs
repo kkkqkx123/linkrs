@@ -75,16 +75,41 @@ impl MappedFrozen {
                 rows.saturating_mul(4)
             )));
         }
-        let mut offsets = Vec::with_capacity(rows);
+        let offset_bytes = map
+            .get(columns.offsets.start..columns.offsets.end())
+            .ok_or_else(|| {
+                snapshot_error(format!(
+                    "snapshot offset column out of range at byte {}",
+                    columns.offsets.start
+                ))
+            })?;
+        if offset_bytes.len() != rows.saturating_mul(4) {
+            return Err(snapshot_error(format!(
+                "snapshot offset column length mismatch: holds {} bytes, layout needs {}",
+                offset_bytes.len(),
+                rows.saturating_mul(4)
+            )));
+        }
+        // Validate the persisted offsets are exactly the degree prefix
+        // sums and cover the payload once. Reads stay zero-copy after this.
         let mut base: u64 = 0;
-        for chunk in degree_bytes.as_chunks::<4>().0 {
+        for (row, chunk) in degree_bytes.as_chunks::<4>().0.iter().enumerate() {
             let degree = u32::from_le_bytes(*chunk) as u64;
             if base > u32::MAX as u64 {
                 return Err(snapshot_error(format!(
                     "snapshot row offset overflow at entry {base}"
                 )));
             }
-            offsets.push(base as u32);
+            let stored = u32::from_le_bytes(
+                offset_bytes[row * 4..row * 4 + 4]
+                    .try_into()
+                    .expect("offset slice width checked above"),
+            ) as u64;
+            if stored != base {
+                return Err(snapshot_error(format!(
+                    "snapshot offset column diverges at row {row}: stored {stored}, degrees sum {base}"
+                )));
+            }
             base = base.saturating_add(degree);
         }
         if base as usize != entries {
@@ -92,13 +117,20 @@ impl MappedFrozen {
                 "snapshot row window mismatch: degrees cover {base} entries, payload holds {entries}"
             )));
         }
+        let frame_guard = crate::engine::page_frames::register_frame_at(
+            crate::engine::page_frames::FrameKind::EdgeMappedGroup,
+            map.len() as u64,
+            true,
+            map.as_ptr() as usize,
+            map.len() as u64,
+        );
         Ok(Self {
             map,
             columns,
-            offsets: Arc::new(offsets),
             rows,
             entries,
             edge_count,
+            frame_guard,
         })
     }
 

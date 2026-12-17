@@ -22,7 +22,7 @@ impl CsrShardSet {
     /// Observability view of one group.
     pub fn group_stats(&self, gid: usize) -> Option<NodeGroupStats> {
         let shard = self.shards.get(&gid)?;
-        let live = shard.variant.edge_count();
+        let live = self.group_edge_count(gid);
         let capacity = shard
             .variant
             .fragmentation_stats()
@@ -46,10 +46,20 @@ impl CsrShardSet {
 
     /// Live edge count of one group for segment statistics.
     pub fn group_live_count(&self, gid: usize) -> u64 {
-        self.shards
-            .get(&gid)
-            .map(|shard| shard.variant.edge_count())
-            .unwrap_or(0)
+        self.group_edge_count(gid)
+    }
+
+    /// Fragmentation ratio of one group across heap, mapped and shell
+    /// forms. Mapped frozen groups report zero (packed, no gaps);
+    /// mutable shells decode through the read cache.
+    pub(crate) fn group_fragmentation_ratio(&self, gid: usize) -> f32 {
+        if self.group_mapped(gid).is_some() {
+            return 0.0;
+        }
+        if !self.shards.contains_key(&gid) {
+            return 0.0;
+        }
+        self.with_effective_variant(gid, |variant| variant.fragmentation_ratio())
     }
 
     /// Average bytes per edge based on actual memory usage.
@@ -71,6 +81,11 @@ impl CsrShardSet {
         let mut wasted_capacity = 0usize;
         let mut reported = false;
         for shard in self.shards.values() {
+            // Shell placeholders carry no heap fragmentation to report;
+            // their persisted rows are accounted at materialization.
+            if shard.shell.is_some() {
+                continue;
+            }
             if let Some(stats) = shard.variant.fragmentation_stats() {
                 reported = true;
                 total_capacity += stats.total_capacity;
@@ -123,6 +138,11 @@ impl CsrShardSet {
                     + shard.mapped.as_ref().map_or(0, |m| m.used_memory_size())
             })
             .sum::<usize>()
+            + self
+                .shell_cache
+                .read()
+                .as_ref()
+                .map_or(0, |(_, variant)| variant.used_memory_size())
             + std::mem::size_of::<Self>()
     }
 

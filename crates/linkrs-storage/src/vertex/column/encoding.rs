@@ -413,6 +413,16 @@ impl Column {
     /// them would misroute reads and writes. All callers run under the
     /// shard write lock.
     pub fn materialize_chunks(&self) {
+        // Splits redistribute resident chains; segmented chunks load
+        // first so no history hides behind a segment reference.
+        for chunk_idx in 0..self.chunks.read().len() {
+            if let Err(e) = self.ensure_chain_segment_loaded(chunk_idx) {
+                log::warn!(
+                    "chunk split kept unloadable segment in column {} chunk {}: {}",
+                    self.name, chunk_idx, e
+                );
+            }
+        }
         let mut chunks = self.chunks.write();
         while chunks.last().is_some_and(|chunk| chunk.row_count == 0) {
             chunks.pop();
@@ -474,6 +484,7 @@ impl Column {
                         false
                     }
                 });
+                state.chain_segment = None;
                 crate::vertex::column::chunk::ChunkState {
                     raw: right_raw,
                     encoding: ColumnEncoding::None,
@@ -483,6 +494,7 @@ impl Column {
                     encoding_meta: crate::encoding::ChunkEncodingMeta::default(),
                     updates_since_encode: 0,
                     version_chains: right_chains,
+                    chain_segment: None,
                     visibility: right_vis,
                     dirty_pages: right_dirty,
                     overflow_rows: right_overflow,
@@ -587,7 +599,13 @@ impl Column {
         };
         let mut state = chunk.write_state();
         if !state.residency.is_resident() {
-            return false;
+            // Already evicted (decode-time eviction during streaming load
+            // reaches the same state from a spill snapshot): the persisted
+            // window is present, so this is a restore, not a mismatch.
+            return state
+                .residency
+                .evicted_snapshot()
+                .is_some_and(|snapshot| snapshot.rows == record.rows);
         }
         let snapshot = super::chunk_residency::EvictedSnapshot::from_mapped(
             record.rows,

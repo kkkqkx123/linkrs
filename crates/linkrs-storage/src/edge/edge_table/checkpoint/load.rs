@@ -230,15 +230,9 @@ impl EdgeStore {
         let use_out = self.schema.oe_strategy != crate::edge::EdgeStrategy::None;
         for gid in owners {
             let edge_count = if use_out {
-                self.out_csr
-                    .group_variant(gid as usize)
-                    .map(|v| v.edge_count())
-                    .unwrap_or(0)
+                self.out_csr.group_live_count(gid as usize)
             } else {
-                self.in_csr
-                    .group_variant(gid as usize)
-                    .map(|v| v.edge_count())
-                    .unwrap_or(0)
+                self.in_csr.group_live_count(gid as usize)
             };
             if edge_count == 0 {
                 continue;
@@ -246,15 +240,11 @@ impl EdgeStore {
             if !ts_group_path(dir, gid).exists() {
                 self.remove_invalid_group_files(dir, gid);
                 if use_out {
-                    if let Some(v) = self.out_csr.group_variant_mut(gid as usize) {
-                        v.clear();
-                    }
+                    self.out_csr.clear_group_to_empty(gid as usize);
                     self.out_csr.clear_group_dirty(gid as usize);
                     self.out_csr.clear_group_append_log(gid as usize);
                 } else {
-                    if let Some(v) = self.in_csr.group_variant_mut(gid as usize) {
-                        v.clear();
-                    }
+                    self.in_csr.clear_group_to_empty(gid as usize);
                     self.in_csr.clear_group_dirty(gid as usize);
                     self.in_csr.clear_group_append_log(gid as usize);
                 }
@@ -263,15 +253,11 @@ impl EdgeStore {
             if needs_props && !props_group_path(dir, gid).exists() {
                 self.remove_invalid_group_files(dir, gid);
                 if use_out {
-                    if let Some(v) = self.out_csr.group_variant_mut(gid as usize) {
-                        v.clear();
-                    }
+                    self.out_csr.clear_group_to_empty(gid as usize);
                     self.out_csr.clear_group_dirty(gid as usize);
                     self.out_csr.clear_group_append_log(gid as usize);
                 } else {
-                    if let Some(v) = self.in_csr.group_variant_mut(gid as usize) {
-                        v.clear();
-                    }
+                    self.in_csr.clear_group_to_empty(gid as usize);
                     self.in_csr.clear_group_dirty(gid as usize);
                     self.in_csr.clear_group_append_log(gid as usize);
                 }

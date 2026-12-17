@@ -6,9 +6,9 @@ use crate::edge::ImmutableCsr;
 
 /// Snapshot file magic: `b"GCSR"`.
 pub(crate) const SNAPSHOT_MAGIC: u32 = 0x52534347;
-/// Header bytes: magic + rows + entries + edge count + flags + seven
-/// `(offset, length)` descriptors.
-pub(crate) const SNAPSHOT_HEADER_LEN: usize = 4 + 32 + 7 * 16;
+/// Header bytes: magic + rows + entries + edge count + flags + eight
+/// `(offset, length)` descriptors (the trailing one is the offsets column).
+pub(crate) const SNAPSHOT_HEADER_LEN: usize = 4 + 32 + 8 * 16;
 /// Trailing checksum bytes covering the header plus all columns.
 pub(crate) const SNAPSHOT_CRC_LEN: usize = 4;
 /// Flags word bit marking a snapshot that carries bundled inline values.
@@ -48,6 +48,7 @@ pub(crate) struct SnapshotColumns {
     pub(crate) deletes: ColumnRange,
     pub(crate) values: ColumnRange,
     pub(crate) validity: ColumnRange,
+    pub(crate) offsets: ColumnRange,
 }
 
 pub(crate) fn read_u32_le_at(bytes: &[u8], offset: usize) -> StorageResult<u32> {
@@ -103,7 +104,7 @@ pub(crate) fn parse_header(bytes: &[u8]) -> StorageResult<(usize, usize, u64, Sn
     }
     let valued = flags & SNAPSHOT_FLAG_VALUED != 0;
     let mut cursor = 36usize;
-    let mut ranges = [ColumnRange::default(); 7];
+    let mut ranges = [ColumnRange::default(); 8];
     for range in &mut ranges {
         let start = read_u64_le_at(bytes, cursor)? as usize;
         let len = read_u64_le_at(bytes, cursor + 8)? as usize;
@@ -118,6 +119,7 @@ pub(crate) fn parse_header(bytes: &[u8]) -> StorageResult<(usize, usize, u64, Sn
         entries.saturating_mul(8),
         if valued { entries.saturating_mul(8) } else { 0 },
         if valued { entries.div_ceil(8) } else { 0 },
+        rows.saturating_mul(4),
     ];
     let mut poll_end = SNAPSHOT_HEADER_LEN;
     for (range, want) in ranges.iter().zip(expected) {
@@ -149,6 +151,7 @@ pub(crate) fn parse_header(bytes: &[u8]) -> StorageResult<(usize, usize, u64, Sn
         deletes: ranges[4],
         values: ranges[5],
         validity: ranges[6],
+        offsets: ranges[7],
     };
     Ok((rows, entries, edge_count, columns))
 }
@@ -168,7 +171,7 @@ pub fn write_snapshot_file(frozen: &ImmutableCsr, path: &Path) -> StorageResult<
     let entries = hot.len();
     let valued = frozen.has_valued_entries();
     let flags = if valued { SNAPSHOT_FLAG_VALUED } else { 0 };
-    let mut ranges = [ColumnRange::default(); 7];
+    let mut ranges = [ColumnRange::default(); 8];
     let mut cursor = SNAPSHOT_HEADER_LEN;
     let lens = [
         rows.saturating_mul(4),
@@ -178,6 +181,7 @@ pub fn write_snapshot_file(frozen: &ImmutableCsr, path: &Path) -> StorageResult<
         entries.saturating_mul(8),
         if valued { entries.saturating_mul(8) } else { 0 },
         if valued { entries.div_ceil(8) } else { 0 },
+        rows.saturating_mul(4),
     ];
     for (range, len) in ranges.iter_mut().zip(lens) {
         *range = ColumnRange { start: cursor, len };
@@ -213,6 +217,13 @@ pub fn write_snapshot_file(frozen: &ImmutableCsr, path: &Path) -> StorageResult<
             bytes.extend_from_slice(&value.to_le_bytes());
         }
         bytes.extend_from_slice(frozen.packed_valid_bytes());
+    }
+    // Persisted row offsets: prefix sums of the degree column, so readers
+    // address rows straight from the mapping without a heap rebuild.
+    let mut base: u32 = 0;
+    for degree in degrees {
+        bytes.extend_from_slice(&base.to_le_bytes());
+        base = base.saturating_add(*degree);
     }
     debug_assert_eq!(bytes.len(), cursor);
     let crc = crc32fast::hash(&bytes);

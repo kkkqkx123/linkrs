@@ -72,6 +72,20 @@ impl RowVisibility {
     }
 }
 
+/// One chunk's chains exported for segmented sidecar writing.
+#[derive(Debug, Clone)]
+pub struct VersionChainExport {
+    pub chunk_idx: usize,
+    /// Postcard segment body in on-disk shape.
+    pub body: Vec<u8>,
+    /// `(local row, current value start_ts)` per chained row.
+    pub stamps: Vec<(u32, u64)>,
+    pub entry_count: usize,
+    /// True when the body is the untouched on-disk segment, reused
+    /// byte-for-byte instead of decode-and-re-encode.
+    pub reused: bool,
+}
+
 /// Statistics for MVCC version chains of a column.
 #[derive(Debug, Clone, Copy)]
 pub struct VersionChainStats {
@@ -304,6 +318,9 @@ impl Column {
     /// (`VertexTimestamp::is_valid` or the table scan) and never serve this
     /// result directly.
     pub fn get_at_ts(&self, row_idx: usize, query_ts: Timestamp) -> Option<Value> {
+        if self.history_read_needs_chain(row_idx, query_ts) {
+            self.ensure_chain_segment_best_effort(row_idx);
+        }
         let chunks = self.chunks.read();
         let capacity = self.chunk_capacity();
         let chunk = chunks.get(row_idx / capacity.max(1))?;
@@ -348,6 +365,9 @@ impl Column {
         row_idx: usize,
         query_ts: Timestamp,
     ) -> StorageResult<Option<Value>> {
+        if self.history_read_needs_chain(row_idx, query_ts) {
+            self.ensure_chain_segment_loaded_for_row(row_idx)?;
+        }
         let chunks = self.chunks.read();
         let capacity = self.chunk_capacity();
         let Some(chunk) = chunks.get(row_idx / capacity.max(1)) else {
@@ -387,6 +407,9 @@ impl Column {
     /// `start_ts`, else 0 when no version covers it). Callers keep it as a
     /// record cache fence alongside the value.
     pub fn start_ts_at(&self, row_idx: usize, query_ts: Timestamp) -> Timestamp {
+        if self.history_read_needs_chain(row_idx, query_ts) {
+            self.ensure_chain_segment_best_effort(row_idx);
+        }
         let chunks = self.chunks.read();
         let capacity = self.chunk_capacity();
         let chunk = chunks.get(row_idx / capacity.max(1));
@@ -454,6 +477,9 @@ impl Column {
         row_idx: usize,
         query_ts: Timestamp,
     ) -> (Timestamp, Option<Value>) {
+        if self.history_read_needs_chain(row_idx, query_ts) {
+            self.ensure_chain_segment_best_effort(row_idx);
+        }
         let chunks = self.chunks.read();
         let capacity = self.chunk_capacity();
         let Some(chunk) = chunks.get(row_idx / capacity.max(1)) else {
@@ -494,6 +520,9 @@ impl Column {
         row_idx: usize,
         query_ts: Timestamp,
     ) -> linkrs_core::StorageResult<(Timestamp, Option<Value>)> {
+        if self.history_read_needs_chain(row_idx, query_ts) {
+            self.ensure_chain_segment_loaded_for_row(row_idx)?;
+        }
         let chunks = self.chunks.read();
         let capacity = self.chunk_capacity();
         let Some(chunk) = chunks.get(row_idx / capacity.max(1)) else {
@@ -574,9 +603,20 @@ impl Column {
     /// retained chain would otherwise start after the cutoff.
     /// Exclusive-only (GC path): it rewrites every segment's chains.
     pub fn gc_versions(&self, min_active_snapshot_ts: Timestamp) -> usize {
-        let chunks = self.chunks.read();
+        let chunk_total = self.chunks.read().len();
         let mut removed = 0;
-        for chunk in chunks.iter() {
+        for chunk_idx in 0..chunk_total {
+            if let Err(e) = self.ensure_chain_segment_loaded(chunk_idx) {
+                log::warn!(
+                    "version GC skipped segment load failure in column {} chunk {}: {}",
+                    self.name, chunk_idx, e
+                );
+                continue;
+            }
+            let chunks = self.chunks.read();
+            let Some(chunk) = chunks.get(chunk_idx) else {
+                continue;
+            };
             let mut state = chunk.write_state();
             if let Some(chains) = state.version_chains.as_mut() {
                 for chain in chains.values_mut() {
@@ -590,15 +630,12 @@ impl Column {
                     // allocation per chain, which dominated checkpoint
                     // vertex-fold time on tables whose history was already
                     // folded at an equal or higher cutoff.
-                    if !chain
-                        .iter()
-                        .any(|entry| {
-                            crate::mvcc_visibility::Visibility::is_gc_eligible(
-                                entry.end_ts,
-                                min_active_snapshot_ts,
-                            )
-                        })
-                    {
+                    if !chain.iter().any(|entry| {
+                        crate::mvcc_visibility::Visibility::is_gc_eligible(
+                            entry.end_ts,
+                            min_active_snapshot_ts,
+                        )
+                    }) {
                         continue;
                     }
                     let safe = min_active_snapshot_ts;
@@ -655,6 +692,7 @@ impl Column {
     /// Exclusive-only (compaction path): source and destination are both
     /// quiescent, but locking stays per-segment for uniformity.
     pub(crate) fn clone_row_state_from(&self, src: &Column, from: usize, to: usize) {
+        src.ensure_chain_segment_best_effort(from);
         let capacity = src.chunk_capacity();
         let src_chunks = src.chunks.read();
         let Some(src_chunk) = src_chunks.get(from / capacity.max(1)) else {
@@ -711,6 +749,9 @@ impl Column {
     /// exact zone rebuilds. Segment latches are taken one at a time and
     /// released before the caller widens zone state.
     pub(super) fn collect_chained_values(&self) -> Vec<(usize, Option<Value>)> {
+        for chunk_idx in 0..self.chunks.read().len() {
+            let _ = self.ensure_chain_segment_loaded(chunk_idx);
+        }
         let chunks = self.chunks.read();
         let mut out = Vec::new();
         for chunk in chunks.iter() {
@@ -728,6 +769,7 @@ impl Column {
 
     #[cfg(test)]
     pub fn version_chain_len(&self, row_idx: usize) -> usize {
+        self.ensure_chain_segment_best_effort(row_idx);
         let chunks = self.chunks.read();
         let capacity = self.chunk_capacity();
         chunks
@@ -745,6 +787,370 @@ impl Column {
                     .unwrap_or(0)
             })
             .unwrap_or(0)
+    }
+
+    /// Install segmented sidecar references (checkpoint restore): each
+    /// segment's stamp table lands in the owning chunk's visibility
+    /// array, and the segment body stays mapped but unread until a
+    /// history read or covering write loads it. Segments naming missing
+    /// chunks refuse the open path that calls this.
+    pub fn install_version_chain_segments(
+        &self,
+        file: std::sync::Arc<crate::vertex::column::chain_sidecar::ChainSidecarFile>,
+    ) -> linkrs_core::StorageResult<usize> {
+        let chunks = self.chunks.read();
+        let mut installed = 0usize;
+        for (seg_idx, seg) in file.segments().iter().enumerate() {
+            let chunk = chunks.get(seg.chunk_idx as usize).ok_or_else(|| {
+                linkrs_core::StorageError::deserialize_error(format!(
+                    "version-chain segment names missing chunk {} in column {}",
+                    seg.chunk_idx, self.name
+                ))
+            })?;
+            let mut state = chunk.write_state();
+            state.visibility.ensure_len(chunk.row_count);
+            for (local, current_from) in &seg.stamps {
+                if (*local as usize) < chunk.row_count {
+                    state.visibility.mark_created(*local as usize, *current_from);
+                }
+            }
+            let addr = file.mapping_addr() + seg.offset as usize;
+            state.chain_segment = Some(crate::vertex::column::chain_sidecar::ChainSegmentRef {
+                file: std::sync::Arc::clone(&file),
+                seg_idx,
+                frame_guard: Some(crate::engine::page_frames::register_frame_at(
+                    crate::engine::page_frames::FrameKind::VersionChain,
+                    seg.len as u64,
+                    false,
+                    addr,
+                    seg.len as u64,
+                )),
+            });
+            installed += 1;
+        }
+        Ok(installed)
+    }
+
+    /// Load one chunk's chain segment into resident state if it is still
+    /// on disk. CRC-verifies the body before decoding; failures are
+    /// errors, never silent empty chains. Returns whether a load ran.
+    pub fn ensure_chain_segment_loaded(
+        &self,
+        chunk_idx: usize,
+    ) -> linkrs_core::StorageResult<bool> {
+        let seg_ref = {
+            let chunks = self.chunks.read();
+            let Some(chunk) = chunks.get(chunk_idx) else {
+                return Ok(false);
+            };
+            let state = chunk.read_state();
+            if state.version_chains.is_some() {
+                return Ok(false);
+            }
+            match &state.chain_segment {
+                Some(seg) => seg.clone(),
+                None => return Ok(false),
+            }
+        };
+        let decoded = {
+            let body = seg_ref.file.verify_body(seg_ref.seg_idx)?;
+            Self::decode_chain_segment_body(body)?
+        };
+        let chunks = self.chunks.read();
+        let Some(chunk) = chunks.get(chunk_idx) else {
+            return Ok(false);
+        };
+        let mut state = chunk.write_state();
+        if state.version_chains.is_some() {
+            // A racing loader won; keep its resident map.
+            return Ok(false);
+        }
+        state.version_chains = Some(decoded);
+        Ok(true)
+    }
+
+    /// Row-addressed segment load for history-read and covering-write
+    /// entries. Rows outside every chunk need no segment.
+    pub fn ensure_chain_segment_loaded_for_row(
+        &self,
+        row_idx: usize,
+    ) -> linkrs_core::StorageResult<bool> {
+        match self.chunk_index_for_row(row_idx) {
+            Some(chunk_idx) => self.ensure_chain_segment_loaded(chunk_idx),
+            None => Ok(false),
+        }
+    }
+
+    /// Best-effort segment load for `Option`-returning read entries:
+    /// failures log loudly at error level and the read proceeds with no
+    /// resident chain (strict entries propagate instead).
+    fn ensure_chain_segment_best_effort(&self, row_idx: usize) {
+        if let Err(e) = self.ensure_chain_segment_loaded_for_row(row_idx) {
+            log::error!(
+                "version-chain segment load failed for column {} row {}: {}",
+                self.name,
+                row_idx,
+                e
+            );
+        }
+    }
+
+    /// Whether a history read at `query_ts` must consult the chain: the
+    /// current value does not cover it. Cheap visibility probe so
+    /// current-value reads never fault segment bodies in.
+    fn history_read_needs_chain(&self, row_idx: usize, query_ts: Timestamp) -> bool {
+        let chunks = self.chunks.read();
+        let capacity = self.chunk_capacity();
+        let Some(chunk) = chunks.get(row_idx / capacity.max(1)) else {
+            return false;
+        };
+        if row_idx < chunk.row_offset || row_idx >= chunk.row_offset + chunk.row_count {
+            return false;
+        }
+        let local = row_idx - chunk.row_offset;
+        let start_ts = chunk
+            .read_state()
+            .visibility
+            .create_ts()
+            .get(local)
+            .copied()
+            .unwrap_or(0);
+        !crate::mvcc_visibility::Visibility::is_column_visible(query_ts, start_ts)
+    }
+
+    /// Unload one loaded segment back to its on-disk form, releasing the
+    /// resident chain map. Refuses (returns false) when the resident map
+    /// no longer encodes to the segment body — in-memory writes since
+    /// the load are the column's live history and must not vanish.
+    pub fn unload_chain_segment(&self, chunk_idx: usize) -> bool {
+        let chunks = self.chunks.read();
+        let Some(chunk) = chunks.get(chunk_idx) else {
+            return false;
+        };
+        let mut state = chunk.write_state();
+        let (Some(seg), Some(chains)) = (&state.chain_segment, &state.version_chains) else {
+            return false;
+        };
+        let encoded = match Self::encode_chain_rows(chains) {
+            Ok(bytes) => bytes,
+            Err(_) => return false,
+        };
+        let body = match seg.file.body(seg.seg_idx) {
+            Ok(body) => body,
+            Err(_) => return false,
+        };
+        if encoded.as_slice() != body {
+            return false;
+        }
+        state.version_chains = None;
+        crate::engine::page_frames::record_eviction();
+        true
+    }
+
+    /// Drop every chunk's segment reference (sidecar removed or emptied
+    /// at flush). Resident chain maps stay authoritative.
+    pub(crate) fn clear_chain_segments(&self) {
+        let chunks = self.chunks.read();
+        for chunk in chunks.iter() {
+            chunk.write_state().chain_segment = None;
+        }
+    }
+
+    /// Point every chunk's segment reference at a freshly written
+    /// sidecar file (flush refresh): resident maps stay as they are,
+    /// unloaded chunks now reference the new file's segments.
+    pub(crate) fn replace_chain_segments(
+        &self,
+        file: std::sync::Arc<crate::vertex::column::chain_sidecar::ChainSidecarFile>,
+    ) {
+        let chunks = self.chunks.read();
+        for (seg_idx, seg) in file.segments().iter().enumerate() {
+            let Some(chunk) = chunks.get(seg.chunk_idx as usize) else {
+                continue;
+            };
+            let mut state = chunk.write_state();
+            let addr = file.mapping_addr() + seg.offset as usize;
+            state.chain_segment = Some(crate::vertex::column::chain_sidecar::ChainSegmentRef {
+                file: std::sync::Arc::clone(&file),
+                seg_idx,
+                frame_guard: Some(crate::engine::page_frames::register_frame_at(
+                    crate::engine::page_frames::FrameKind::VersionChain,
+                    seg.len as u64,
+                    false,
+                    addr,
+                    seg.len as u64,
+                )),
+            });
+        }
+    }
+
+    /// Export every chunk's chains for segmented sidecar writing.
+    /// Untouched segments (resident map absent) export their original
+    /// body bytes verbatim with `reused` set; resident maps encode fresh.
+    pub fn export_version_chains(
+        &self,
+    ) -> linkrs_core::StorageResult<Vec<VersionChainExport>> {
+        let chunks = self.chunks.read();
+        let mut out = Vec::new();
+        for (chunk_idx, chunk) in chunks.iter().enumerate() {
+            let state = chunk.read_state();
+            if state.version_chains.is_none() {
+                if let Some(seg) = &state.chain_segment {
+                    out.push(VersionChainExport {
+                        chunk_idx,
+                        body: seg.file.body(seg.seg_idx)?.to_vec(),
+                        stamps: seg.stamps().to_vec(),
+                        entry_count: seg.entry_count(),
+                        reused: true,
+                    });
+                }
+                continue;
+            }
+            let chains = state.version_chains.as_ref().expect("checked above");
+            if !chains.values().any(|chain| !chain.is_empty()) {
+                continue;
+            }
+            let body = Self::encode_chain_rows(chains)?;
+            let mut stamps: Vec<(u32, u64)> = chains
+                .iter()
+                .filter(|(_, chain)| !chain.is_empty())
+                .map(|(local, entries)| {
+                    (
+                        *local as u32,
+                        entries.iter().map(|e| e.end_ts).max().unwrap_or(0),
+                    )
+                })
+                .collect();
+            stamps.sort_unstable();
+            let entry_count: usize = chains.values().map(|chain| chain.len()).sum();
+            out.push(VersionChainExport {
+                chunk_idx,
+                body,
+                stamps,
+                entry_count,
+                reused: false,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Encode one chunk's resident chains as a segment body: rows sorted
+    /// by local index, empty chains omitted — the exact shape the
+    /// untouched-segment comparison in [`Self::unload_chain_segment`]
+    /// and the flush re-encode both rely on.
+    fn encode_chain_rows(
+        chains: &std::collections::HashMap<usize, Vec<VersionEntry>>,
+    ) -> linkrs_core::StorageResult<Vec<u8>> {
+        let mut rows: Vec<(u32, Vec<(u64, u64, Option<Value>)>)> = chains
+            .iter()
+            .filter(|(_, chain)| !chain.is_empty())
+            .map(|(local, entries)| {
+                (
+                    *local as u32,
+                    entries
+                        .iter()
+                        .map(|e| (e.start_ts, e.end_ts, e.value.clone()))
+                        .collect(),
+                )
+            })
+            .collect();
+        rows.sort_by_key(|(local, _)| *local);
+        postcard::to_allocvec(&rows)
+            .map_err(|e| linkrs_core::StorageError::serialize_error(e.to_string()))
+    }
+
+    /// Decode one segment body into a resident chain map.
+    fn decode_chain_segment_body(
+        body: &[u8],
+    ) -> linkrs_core::StorageResult<std::collections::HashMap<usize, Vec<VersionEntry>>> {
+        let encoded: Vec<(u32, Vec<(u64, u64, Option<Value>)>)> =
+            postcard::from_bytes(body).map_err(|e| {
+                linkrs_core::StorageError::deserialize_error(format!(
+                    "version-chain segment body corrupt: {}",
+                    e
+                ))
+            })?;
+        Ok(encoded
+            .into_iter()
+            .map(|(local, entries)| {
+                (
+                    local as usize,
+                    entries
+                        .into_iter()
+                        .map(|(start_ts, end_ts, value)| VersionEntry {
+                            start_ts,
+                            end_ts,
+                            value,
+                        })
+                        .collect(),
+                )
+            })
+            .collect())
+    }
+
+    /// Snapshot every non-empty version chain as
+    /// `(chunk index, [(chunk-local row, entries)])` for checkpoint
+    /// persistence. Entries keep their stored order (oldest first).
+    pub fn dump_version_chains(&self) -> Vec<(usize, Vec<(usize, Vec<VersionEntry>)>)> {
+        for chunk_idx in 0..self.chunks.read().len() {
+            if let Err(e) = self.ensure_chain_segment_loaded(chunk_idx) {
+                log::warn!(
+                    "version-chain dump kept unloadable segment in column {} chunk {}: {}",
+                    self.name, chunk_idx, e
+                );
+            }
+        }
+        let chunks = self.chunks.read();
+        let mut out = Vec::new();
+        for (chunk_idx, chunk) in chunks.iter().enumerate() {
+            let state = chunk.read_state();
+            if let Some(chains) = state.version_chains.as_ref() {
+                let rows: Vec<(usize, Vec<VersionEntry>)> = chains
+                    .iter()
+                    .filter(|(_, chain)| !chain.is_empty())
+                    .map(|(local, chain)| (*local, chain.clone()))
+                    .collect();
+                if !rows.is_empty() {
+                    out.push((chunk_idx, rows));
+                }
+            }
+        }
+        out
+    }
+
+    /// Install chains dumped by [`Self::dump_version_chains`] (checkpoint
+    /// restore). Rows absent from the dump keep whatever they had, so a
+    /// restore onto a freshly loaded column is exact.
+    pub fn install_version_chains(&self, dump: &[(usize, Vec<(usize, Vec<VersionEntry>)>)]) {
+        let chunks = self.chunks.read();
+        for (chunk_idx, rows) in dump {
+            let Some(chunk) = chunks.get(*chunk_idx) else {
+                continue;
+            };
+            let mut state = chunk.write_state();
+            state.chain_segment = None;
+            // The current value becomes visible at the newest before-image
+            // end; restore that stamp so reads below it route into the
+            // chain instead of serving current.
+            let stamps: Vec<(usize, Timestamp)> = rows
+                .iter()
+                .filter(|(_, entries)| !entries.is_empty())
+                .map(|(local, entries)| {
+                    (*local, entries.iter().map(|e| e.end_ts).max().unwrap_or(0))
+                })
+                .collect();
+            {
+                let chains = state.version_chains.get_or_insert_with(Default::default);
+                for (local, entries) in rows {
+                    if !entries.is_empty() {
+                        chains.insert(*local, entries.clone());
+                    }
+                }
+            }
+            for (local, current_from) in stamps {
+                state.visibility.mark_created(local, current_from);
+            }
+        }
     }
 
     pub fn version_chain_stats(&self) -> VersionChainStats {
@@ -769,6 +1175,11 @@ impl Column {
                             .unwrap_or(0);
                     }
                 }
+            } else if let Some(seg) = &state.chain_segment {
+                // Unloaded segment: totals come from the index (no body
+                // decode), and no heap chain bytes are charged.
+                total_rows += seg.stamps().len();
+                total_entries += seg.entry_count();
             }
             memory_bytes += state.visibility.memory_usage();
         }

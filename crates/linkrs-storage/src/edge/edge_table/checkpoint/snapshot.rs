@@ -19,8 +19,8 @@
 //! The bundled value columns only occupy bytes when the flags word marks a
 //! valued snapshot; otherwise both descriptors are empty ranges. Column
 //! widths are fixed, so any slot is addressable by index with one
-//! little-endian decode and no full-file decode. Row offsets are rebuilt in
-//! memory on open and never persisted, mirroring the heap frozen form.
+//! little-endian decode and no full-file decode. Row offsets are persisted
+//! as the trailing column, so readers never rebuild them on the heap.
 //!
 //! The snapshot payload carries a trailing CRC32 covering every preceding
 //! byte, using the same checksum pattern as the heap checkpoint dumps. Open
@@ -87,8 +87,8 @@ pub use iter::{MappedFrozenIterator, MappedFrozenRowIter};
 pub struct MappedFrozen {
     map: Arc<memmap2::Mmap>,
     columns: SnapshotColumns,
-    offsets: Arc<Vec<u32>>,
     rows: usize,
     entries: usize,
     edge_count: u64,
+    frame_guard: Arc<crate::engine::page_frames::FrameGuard>,
 }

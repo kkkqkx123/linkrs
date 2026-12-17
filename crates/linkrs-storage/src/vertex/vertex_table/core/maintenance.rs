@@ -151,8 +151,10 @@ impl VertexTable {
     pub fn used_memory_size(&self) -> usize {
         let mut total = 0;
 
-        let active_count = self.id_indexer.len();
-        total += active_count * std::mem::size_of::<(String, u32)>();
+        // Tier-aware breakdown: heap stripes, delta log, hot cache and
+        // tombstone sets. The disk-tier mapping itself is file-backed
+        // and charged by the page-frame ledger, not here.
+        total += self.id_indexer.memory_size();
 
         total += self.columns.used_memory_size();
 

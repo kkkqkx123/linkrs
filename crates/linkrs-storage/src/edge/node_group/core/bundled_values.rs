@@ -25,6 +25,7 @@ impl CsrShardSet {
         value: Option<u64>,
     ) -> StorageResult<()> {
         let gid = self.ensure_group_for(src_vid)?;
+        self.materialize_group(gid)?;
         let local = local_vid(src_vid, self.group_bits);
         self.shards
             .get_mut(&gid)
@@ -49,7 +50,9 @@ impl CsrShardSet {
         if let Some(mapped) = &shard.mapped {
             return mapped.bundled_value_by_edge_id(local, edge_id);
         }
-        shard.variant.bundled_value_by_edge_id(local, edge_id)
+        self.with_effective_variant(gid, |variant| {
+            variant.bundled_value_by_edge_id(local, edge_id)
+        })
     }
 
     /// Read the inline value of the live edge for one endpoint.
@@ -59,7 +62,9 @@ impl CsrShardSet {
         if let Some(mapped) = &shard.mapped {
             return mapped.bundled_value_by_endpoint(local, endpoint);
         }
-        shard.variant.bundled_value_by_endpoint(local, endpoint)
+        self.with_effective_variant(gid, |variant| {
+            variant.bundled_value_by_endpoint(local, endpoint)
+        })
     }
 
     /// Overwrite the inline value of the live edge for one endpoint.
@@ -77,6 +82,9 @@ impl CsrShardSet {
         let Some((gid, local)) = self.route(src_vid) else {
             return false;
         };
+        if !self.materialize_best_effort(gid) {
+            return false;
+        }
         let updated = self
             .shards
             .get_mut(&gid)
@@ -104,6 +112,9 @@ impl CsrShardSet {
         let Some((gid, local)) = self.route(src_vid) else {
             return false;
         };
+        if !self.materialize_best_effort(gid) {
+            return false;
+        }
         let reverted = self
             .shards
             .get_mut(&gid)
@@ -136,7 +147,9 @@ impl CsrShardSet {
                 if let Some(mapped) = &shard.mapped {
                     mapped.visit_physical_with_values(local, f);
                 } else {
-                    shard.variant.visit_physical_with_values(local, f);
+                    self.with_effective_variant(gid, |variant| {
+                        variant.visit_physical_with_values(local, f)
+                    });
                 }
             }
         }
@@ -160,7 +173,9 @@ impl CsrShardSet {
                         true
                     });
                 } else {
-                    shard.variant.fill_physical_with_values_into(local, out);
+                    self.with_effective_variant(gid, |variant| {
+                        variant.fill_physical_with_values_into(local, out)
+                    });
                 }
             }
             None => out.clear(),

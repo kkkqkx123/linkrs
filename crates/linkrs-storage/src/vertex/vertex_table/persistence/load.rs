@@ -89,7 +89,7 @@ impl VertexTable {
         self.load_id_indexer(&id_indexer_path)?;
 
         let columns_path = path.join("columns.bin");
-        self.load_columns(&columns_path)?;
+        let chains_restored = self.load_columns(&columns_path)?;
         // Restore persisted eviction state from mmap sidecars. Derived
         // cache only: failures keep chunks resident without failing load.
         // Corrupt and mismatched sidecars count separately; the manifest
@@ -111,9 +111,15 @@ impl VertexTable {
 
         let timestamps_path = path.join("timestamps.bin");
         self.load_timestamps(&timestamps_path)?;
-        // Dropped version chains start a new history epoch: fence
-        // pre-floor time travel on the strict paths.
-        self.history_floor = self.timestamps.read().max_start_ts();
+        // History floor: without restored version chains, pre-checkpoint
+        // before-images are gone, so strict paths fence reads below the
+        // newest row stamp. When sidecars restored the chains, history
+        // reaches back to each row's creation and no floor applies.
+        self.history_floor = if chains_restored {
+            0
+        } else {
+            self.timestamps.read().max_start_ts()
+        };
 
         self.is_open
             .store(true, std::sync::atomic::Ordering::Release);
@@ -137,10 +143,30 @@ impl VertexTable {
             }
         }
 
+        // Disk-tier fast path: a tier file beside the baseline serves the
+        // whole baseline from its mapping without heap materialization.
+        // The tier is derived from this baseline file; any mismatch falls
+        // back to the heap decode below.
+        let tier_path = path.parent().map(|dir| dir.join("id_indexer.disk"));
+        if let Some(tier_path) = &tier_path {
+            if tier_path.exists() {
+                if let Ok(indexer) =
+                    crate::vertex::IdIndexer::deserialize_disk_tier(tier_path, total_rows as usize)
+                {
+                    self.id_indexer = indexer;
+                    return Ok(());
+                }
+            }
+        }
         // Use the new deserialize method
         let remaining = cursor;
         let indexer = crate::vertex::IdIndexer::deserialize(remaining)?;
         self.id_indexer = indexer;
+        // Large integer baselines tier out after load (and from then on at
+        // every baseline flush) so steady-state residency stays bounded.
+        if let Some(tier_path) = &tier_path {
+            self.id_indexer.spill_baseline_to_disk(tier_path);
+        }
 
         // Verify total_rows
         if total_rows != self.id_indexer.len() as u32 {
@@ -287,9 +313,117 @@ impl VertexTable {
         crate::vertex::id_indexer::IdManager::deserialize_delta(cursor)
     }
 
-    fn load_columns(&mut self, path: &Path) -> StorageResult<()> {
-        let (data, total_rows) = Self::read_pages_from_file(path)?;
-        let mut cursor = &data[..];
+    fn load_columns(&mut self, path: &Path) -> StorageResult<bool> {
+        use crate::compression::PageWindowCursor;
+
+        let (header, mut cursor) = PageWindowCursor::open(path)?;
+        let total_rows = header.total_rows;
+        // Directory pass first: parse record headers and skip payloads
+        // through the bounded window, recording each chunk's logical
+        // start, form and row window. Nothing decoded stays resident.
+        let directory = Self::scan_columns_directory(&mut cursor)?;
+        if cursor.position() != cursor.total_logical() {
+            return Err(StorageError::deserialize_error(format!(
+                "columns directory scan stopped at {} of {} logical bytes",
+                cursor.position(),
+                cursor.total_logical()
+            )));
+        }
+
+        self.columns.clear();
+        let dir = path.parent().map(|p| p.to_path_buf());
+        let mut chains_restored = false;
+        // Decode-time eviction runs only under a seeded page budget:
+        // unlimited opens keep the resident fast path, budgeted opens
+        // externalize each encoded chunk right after its decode so the
+        // open peak is one chunk plus the page window.
+        let evict_on_decode = crate::engine::page_frames::soft_budget() > 0;
+
+        for col_dir in &directory.columns {
+            let name = &col_dir.name;
+            let col = self
+                .columns
+                .get_column(name)
+                .ok_or_else(|| StorageError::column_not_found(name.clone()))?;
+            for entry in &col_dir.chunks {
+                cursor.seek_to(entry.start)?;
+                let chunk_idx = Self::decode_column_chunk(&col, name, &mut cursor, entry)?;
+                if evict_on_decode && entry.form == 1 {
+                    // Version chains install after the column decode and
+                    // overflow sidecars after that, so eligibility here is
+                    // decided by the chunk payload alone; eviction failures
+                    // keep the chunk resident instead of failing the open.
+                    if let Err(e) = col.evict_chunk(chunk_idx) {
+                        log::warn!(
+                            "decode-time eviction skipped for {} chunk {}: {}",
+                            name,
+                            chunk_idx,
+                            e
+                        );
+                    }
+                }
+            }
+            // Trailer: overflow flag plus statistics suffix.
+            cursor.seek_to(col_dir.trailer_start)?;
+            let overflow_present = {
+                let mut flag = [0u8; 1];
+                cursor.read_exact(&mut flag)?;
+                Self::load_stats_suffix(&self.columns, name, &mut cursor)?;
+                flag[0] != 0
+            };
+            // Records carry payloads and overlays, but the derived per-chunk
+            // profiles (zone min/max, sizes) are recomputed from the restored
+            // state so later selection and update checks observe fresh
+            // metadata.
+            col.rebuild_chunk_profiles();
+            // The column guard ends here: overflow restore below takes the
+            // store mutably.
+            drop(col);
+            // Overflow sidecars are per-column files: a missing or corrupt
+            // sidecar marks only that column unavailable instead of refusing
+            // the whole shard. The main column payload stays table-critical
+            // and still fails the decode above.
+            if overflow_present {
+                if let Err(e) =
+                    Self::load_overflow_sidecar(&mut self.columns, dir.as_deref(), name)
+                {
+                    let reason = format!("overflow sidecar failed: {}", e);
+                    log::warn!("column {} unavailable: {}", name, reason);
+                    self.columns.mark_column_unavailable(name, reason);
+                }
+            }
+            // Version-chain sidecars restore pre-checkpoint history. A
+            // missing sidecar means no persisted history (older libraries
+            // or never-versioned columns); a corrupt one refuses the open
+            // rather than silently dropping time-travel reads.
+            if let Some(dir) = dir.as_deref() {
+                let sidecar = dir.join(format!("{name}.versions"));
+                if sidecar.exists() {
+                    Self::load_version_chain_sidecar(&self.columns, &sidecar, name)?;
+                    chains_restored = true;
+                }
+            }
+        }
+
+        if total_rows > 0 && total_rows != self.columns.row_count() as u32 {
+            return Err(StorageError::deserialize_error(format!(
+                "columns total_rows mismatch: header={}, actual={}",
+                total_rows,
+                self.columns.row_count()
+            )));
+        }
+
+        Ok(chains_restored)
+    }
+
+    /// Directory pass over `columns.bin`: walks the logical stream with
+    /// the bounded window, skipping every payload body, and records one
+    /// fixed-size entry per chunk plus each column trailer offset. The
+    /// directory total must consume the logical stream exactly; any
+    /// structural drift fails here before a single chunk is decoded.
+    fn scan_columns_directory(
+        cursor: &mut crate::compression::PageWindowCursor,
+    ) -> StorageResult<ColumnsDirectory> {
         let mut header_buf = [0u8; HEADER_SIZE];
         cursor.read_exact(&mut header_buf)?;
         {
@@ -303,11 +437,7 @@ impl VertexTable {
                 )));
             }
         }
-
-        let mut column_count_bytes = [0u8; 4];
-        cursor.read_exact(&mut column_count_bytes)?;
-        let column_count = u32::from_le_bytes(column_count_bytes) as usize;
-
+        let column_count = read_u32_from(cursor)? as usize;
         let mut ver = [0u8; 1];
         cursor.read_exact(&mut ver)?;
         if ver[0] != COLUMNS_FORMAT_VERSION {
@@ -319,168 +449,217 @@ impl VertexTable {
             )));
         }
 
-        self.columns.clear();
-        let dir = path.parent().map(|p| p.to_path_buf());
-
+        let mut columns = Vec::with_capacity(column_count);
         for _ in 0..column_count {
-            let mut name_len_bytes = [0u8; 4];
-            cursor.read_exact(&mut name_len_bytes)?;
-            let name_len = u32::from_le_bytes(name_len_bytes) as usize;
-
+            let name_len = read_u32_from(cursor)? as usize;
             let mut name_bytes = vec![0u8; name_len];
             cursor.read_exact(&mut name_bytes)?;
             let name = String::from_utf8(name_bytes)
                 .map_err(|e| StorageError::deserialize_error(e.to_string()))?;
-
-            // One unified chunked record per column: each chunk carries
-            // either its raw buffers or its encoding, followed by its
-            // overlay; overflow and stats trail all records.
-            let overflow_present = self.load_column_chunked(&name, &mut cursor)?;
-            // Records carry payloads and overlays, but the derived per-chunk
-            // profiles (zone min/max, sizes) are recomputed from the restored
-            // state so later selection and update checks observe fresh
-            // metadata.
-            if let Some(col) = self.columns.get_column(&name) {
-                col.rebuild_chunk_profiles();
-            }
-            // Overflow sidecars are per-column files: a missing or corrupt
-            // sidecar marks only that column unavailable instead of refusing
-            // the whole shard. The main column payload stays table-critical
-            // and still fails the load above.
-            if overflow_present {
-                if let Err(e) =
-                    Self::load_overflow_sidecar(&mut self.columns, dir.as_deref(), &name)
-                {
-                    let reason = format!("overflow sidecar failed: {}", e);
-                    log::warn!("column {} unavailable: {}", name, reason);
-                    self.columns.mark_column_unavailable(&name, reason);
+            let chunk_count = read_u32_from(cursor)? as usize;
+            let mut chunks = Vec::with_capacity(chunk_count);
+            for chunk_idx in 0..chunk_count {
+                let start = cursor.position();
+                let row_offset = read_u32_from(cursor)? as usize;
+                let row_count = read_u32_from(cursor)? as usize;
+                let mut form = [0u8; 1];
+                cursor.read_exact(&mut form)?;
+                match form[0] {
+                    0 => {
+                        let data_len = read_u32_from(cursor)? as u64;
+                        cursor.skip_exact(data_len)?;
+                        let offsets_count = read_u32_from(cursor)? as u64;
+                        cursor.skip_exact(offsets_count.saturating_mul(4))?;
+                        let mut bitmap_flag = [0u8; 1];
+                        cursor.read_exact(&mut bitmap_flag)?;
+                        if bitmap_flag[0] == 1 {
+                            let _bit_len = read_u32_from(cursor)?;
+                            let bytes_len = read_u32_from(cursor)? as u64;
+                            cursor.skip_exact(bytes_len)?;
+                        } else if bitmap_flag[0] != 0 {
+                            return Err(StorageError::deserialize_error(format!(
+                                "unsupported chunk bitmap flag {}",
+                                bitmap_flag[0]
+                            )));
+                        }
+                    }
+                    1 => {
+                        let meta_len = read_u32_from(cursor)? as u64;
+                        cursor.skip_exact(meta_len)?;
+                        let enc_len = read_u32_from(cursor)? as u64;
+                        cursor.skip_exact(enc_len)?;
+                    }
+                    other => {
+                        return Err(StorageError::deserialize_error(format!(
+                            "unsupported chunk form {}",
+                            other
+                        )));
+                    }
                 }
+                let overlay_len = read_u32_from(cursor)? as u64;
+                cursor.skip_exact(overlay_len)?;
+                chunks.push(ChunkDirEntry {
+                    chunk_idx,
+                    start,
+                    form: form[0],
+                    row_offset,
+                    row_count,
+                });
             }
+            let trailer_start = cursor.position();
+            let mut flag = [0u8; 1];
+            cursor.read_exact(&mut flag)?;
+            let mut has_stats = [0u8; 1];
+            cursor.read_exact(&mut has_stats)?;
+            if has_stats[0] == 1 {
+                let stats_len = read_u32_from(cursor)? as u64;
+                cursor.skip_exact(stats_len)?;
+            } else if has_stats[0] != 0 {
+                return Err(StorageError::deserialize_error(format!(
+                    "unsupported stats flag {}",
+                    has_stats[0]
+                )));
+            }
+            columns.push(ColumnDir {
+                name,
+                chunks,
+                trailer_start,
+            });
         }
+        Ok(ColumnsDirectory { columns })
+    }
 
-        if total_rows > 0 && total_rows != self.columns.row_count() as u32 {
-            return Err(StorageError::deserialize_error(format!(
-                "columns total_rows mismatch: header={}, actual={}",
-                total_rows,
-                self.columns.row_count()
-            )));
-        }
-
+    /// Restore one column's version chains from its segmented
+    /// `.versions` sidecar: parse the index over a mapping and install
+    /// segment references plus visibility stamps. Segment bodies stay
+    /// unread until a history read or covering write touches the chunk.
+    fn load_version_chain_sidecar(
+        columns: &crate::vertex::column::ColumnStore,
+        sidecar: &Path,
+        name: &str,
+    ) -> StorageResult<()> {
+        let file = crate::vertex::column::chain_sidecar::ChainSidecarFile::parse(sidecar)
+            .map_err(|e| {
+                StorageError::deserialize_error(format!(
+                    "version-chain sidecar for {name} corrupt: {e}"
+                ))
+            })?;
+        let col = columns.get_column(name).ok_or_else(|| {
+            StorageError::deserialize_error(format!(
+                "version-chain sidecar for {name} names a missing column"
+            ))
+        })?;
+        col.install_version_chain_segments(std::sync::Arc::new(file))?;
         Ok(())
     }
 
-    /// Load one chunked column record. Returns whether an overflow sidecar
-    /// must be restored afterwards (the caller owns the flush directory).
-    fn load_column_chunked(&mut self, name: &str, cursor: &mut &[u8]) -> StorageResult<bool> {
+    /// Decode one chunk record at its directory start and append it to the
+    /// column. The record header must agree with the directory entry the
+    /// scan recorded; any drift refuses the open instead of decoding a
+    /// shifted window. Returns the installed chunk index.
+    fn decode_column_chunk(
+        col: &crate::vertex::column::Column,
+        name: &str,
+        cursor: &mut crate::compression::PageWindowCursor,
+        entry: &ChunkDirEntry,
+    ) -> StorageResult<usize> {
         use crate::vertex::column::ColumnChunk;
         use linkrs_core::Value;
 
-        let col = self
-            .columns
-            .get_column(name)
-            .ok_or_else(|| StorageError::column_not_found(name.to_string()))?;
         let data_type = col.data_type.clone();
         let nullable = col.nullable;
 
-        let mut u32b = [0u8; 4];
-        cursor.read_exact(&mut u32b)?;
-        let chunk_count = u32::from_le_bytes(u32b) as usize;
-
-        let mut chunks = Vec::with_capacity(chunk_count);
-        for _ in 0..chunk_count {
-            cursor.read_exact(&mut u32b)?;
-            let row_offset = u32::from_le_bytes(u32b) as usize;
-            cursor.read_exact(&mut u32b)?;
-            let row_count = u32::from_le_bytes(u32b) as usize;
-            let mut form = [0u8; 1];
-            cursor.read_exact(&mut form)?;
-
-            let chunk = ColumnChunk::new(row_offset, row_count, &data_type, nullable);
-            let mut state = chunk.write_state();
-            match form[0] {
-                0 => {
-                    cursor.read_exact(&mut u32b)?;
-                    let data_len = u32::from_le_bytes(u32b) as usize;
-                    let data = take_bytes(cursor, data_len as u32, "chunk raw data")?;
-                    cursor.read_exact(&mut u32b)?;
-                    let offsets_count = u32::from_le_bytes(u32b) as usize;
-                    let mut offsets = Vec::with_capacity(offsets_count);
-                    for _ in 0..offsets_count {
-                        let mut off_bytes = [0u8; 4];
-                        cursor.read_exact(&mut off_bytes)?;
-                        offsets.push(u32::from_le_bytes(off_bytes));
-                    }
-                    let mut bitmap_flag = [0u8; 1];
-                    cursor.read_exact(&mut bitmap_flag)?;
-                    let (bitmap_raw, bit_len) = if bitmap_flag[0] == 1 {
-                        cursor.read_exact(&mut u32b)?;
-                        let bit_len = u32::from_le_bytes(u32b) as usize;
-                        cursor.read_exact(&mut u32b)?;
-                        let bytes_len = u32::from_le_bytes(u32b) as usize;
-                        let bytes = take_bytes(cursor, bytes_len as u32, "chunk null bitmap")?;
-                        (Some(bytes), bit_len)
-                    } else {
-                        (None, 0)
-                    };
-                    state
-                        .raw
-                        .as_storage_mut()
-                        .load_data_from_raw(data, offsets, bitmap_raw, bit_len);
-                }
-                1 => {
-                    cursor.read_exact(&mut u32b)?;
-                    let meta_len = u32::from_le_bytes(u32b) as usize;
-                    let meta_bytes = take_bytes(cursor, meta_len as u32, "chunk meta")?;
-                    state.encoding_meta = if meta_bytes.is_empty() {
-                        crate::encoding::ChunkEncodingMeta::default()
-                    } else {
-                        crate::encoding::ChunkEncodingMeta::deserialize(&mut &meta_bytes[..])?
-                    };
-                    cursor.read_exact(&mut u32b)?;
-                    let enc_len = u32::from_le_bytes(u32b) as usize;
-                    let enc_bytes = take_bytes(cursor, enc_len as u32, "chunk encoding")?;
-                    if enc_bytes.is_empty() {
-                        return Err(StorageError::deserialize_error(
-                            "empty chunk encoding".to_string(),
-                        ));
-                    }
-                    let encoding_type = EncodingType::from_u8(enc_bytes[0]);
-                    let mut enc_cursor = &enc_bytes[1..];
-                    state.encoding =
-                        Self::decode_encoding(encoding_type, &mut enc_cursor, &data_type)?;
-                }
-                other => {
-                    return Err(StorageError::deserialize_error(format!(
-                        "unsupported chunk form {}",
-                        other
-                    )));
-                }
-            }
-            cursor.read_exact(&mut u32b)?;
-            let overlay_len = u32::from_le_bytes(u32b) as usize;
-            let overlay_bytes = take_bytes(cursor, overlay_len as u32, "chunk overlay")?;
-            if !overlay_bytes.is_empty() {
-                let overlay: Vec<(u32, Option<Value>)> = postcard::from_bytes(&overlay_bytes)
-                    .map_err(|e| StorageError::deserialize_error(e.to_string()))?;
-                for (local, v) in overlay {
-                    state.overlay.put(local, v);
-                }
-            }
-            state.updates_since_encode = state.overlay.len() as u64;
-            // Restored windows carry no per-row MVCC deltas (checkpoints
-            // persist current values), but the state slices must still span
-            // the window so later splits and truncates stay in bounds.
-            state.visibility.ensure_len(row_count);
-            drop(state);
-            chunks.push(chunk);
+        let row_offset = read_u32_from(cursor)? as usize;
+        let row_count = read_u32_from(cursor)? as usize;
+        let mut form = [0u8; 1];
+        cursor.read_exact(&mut form)?;
+        if row_offset != entry.row_offset || row_count != entry.row_count || form[0] != entry.form
+        {
+            return Err(StorageError::deserialize_error(format!(
+                "columns directory drifts from chunk record in column {} chunk {}: \
+                 directory=({}, {}, form {}), record=({}, {}, form {})",
+                name,
+                entry.chunk_idx,
+                entry.row_offset,
+                entry.row_count,
+                entry.form,
+                row_offset,
+                row_count,
+                form[0]
+            )));
         }
-        col.set_chunks(chunks);
-        // Overflow flag sits between the chunk records and the stats suffix.
-        let mut flag = [0u8; 1];
-        cursor.read_exact(&mut flag)?;
-        let overflow_present = flag[0] != 0;
-        Self::load_stats_suffix(&self.columns, name, cursor)?;
-        Ok(overflow_present)
+
+        let chunk = ColumnChunk::new(row_offset, row_count, &data_type, nullable);
+        let mut state = chunk.write_state();
+        match form[0] {
+            0 => {
+                let data_len = read_u32_from(cursor)?;
+                let data = take_read_bytes(cursor, data_len, "chunk raw data")?;
+                let offsets_count = read_u32_from(cursor)? as usize;
+                let mut offsets = Vec::with_capacity(offsets_count);
+                for _ in 0..offsets_count {
+                    offsets.push(read_u32_from(cursor)?);
+                }
+                let mut bitmap_flag = [0u8; 1];
+                cursor.read_exact(&mut bitmap_flag)?;
+                let (bitmap_raw, bit_len) = if bitmap_flag[0] == 1 {
+                    let bit_len = read_u32_from(cursor)?;
+                    let bytes_len = read_u32_from(cursor)?;
+                    let bytes = take_read_bytes(cursor, bytes_len, "chunk null bitmap")?;
+                    (Some(bytes), bit_len)
+                } else {
+                    (None, 0)
+                };
+                state
+                    .raw
+                    .as_storage_mut()
+                    .load_data_from_raw(data, offsets, bitmap_raw, bit_len as usize);
+            }
+            1 => {
+                let meta_len = read_u32_from(cursor)?;
+                let meta_bytes = take_read_bytes(cursor, meta_len, "chunk meta")?;
+                state.encoding_meta = if meta_bytes.is_empty() {
+                    crate::encoding::ChunkEncodingMeta::default()
+                } else {
+                    crate::encoding::ChunkEncodingMeta::deserialize(&mut &meta_bytes[..])?
+                };
+                let enc_len = read_u32_from(cursor)?;
+                let enc_bytes = take_read_bytes(cursor, enc_len, "chunk encoding")?;
+                if enc_bytes.is_empty() {
+                    return Err(StorageError::deserialize_error(
+                        "empty chunk encoding".to_string(),
+                    ));
+                }
+                let encoding_type = EncodingType::from_u8(enc_bytes[0]);
+                let mut enc_cursor = &enc_bytes[1..];
+                state.encoding =
+                    Self::decode_encoding(encoding_type, &mut enc_cursor, &data_type)?;
+            }
+            other => {
+                return Err(StorageError::deserialize_error(format!(
+                    "unsupported chunk form {}",
+                    other
+                )));
+            }
+        }
+        let overlay_len = read_u32_from(cursor)?;
+        let overlay_bytes = take_read_bytes(cursor, overlay_len, "chunk overlay")?;
+        if !overlay_bytes.is_empty() {
+            let overlay: Vec<(u32, Option<Value>)> = postcard::from_bytes(&overlay_bytes)
+                .map_err(|e| StorageError::deserialize_error(e.to_string()))?;
+            for (local, v) in overlay {
+                state.overlay.put(local, v);
+            }
+        }
+        state.updates_since_encode = state.overlay.len() as u64;
+        // Restored windows carry no per-row MVCC deltas (checkpoints
+        // persist current values), but the state slices must still span
+        // the window so later splits and truncates stay in bounds.
+        state.visibility.ensure_len(row_count);
+        drop(state);
+        let chunk_idx = col.chunk_count();
+        col.append_chunk(chunk);
+        Ok(chunk_idx)
     }
 
     /// Restore of a `<col>.overflow` sidecar flagged present by the column
@@ -525,20 +704,22 @@ impl VertexTable {
     fn load_stats_suffix(
         columns: &crate::vertex::ColumnStore,
         name: &str,
-        cursor: &mut &[u8],
+        cursor: &mut impl std::io::Read,
     ) -> StorageResult<()> {
         let mut has_stats_bytes = [0u8; 1];
         cursor.read_exact(&mut has_stats_bytes)?;
         if has_stats_bytes[0] == 1 {
-            let mut stats_len_bytes = [0u8; 4];
-            cursor.read_exact(&mut stats_len_bytes)?;
-            let stats_len = u32::from_le_bytes(stats_len_bytes) as usize;
-            let mut stats_bytes = vec![0u8; stats_len];
-            cursor.read_exact(&mut stats_bytes)?;
+            let stats_len = read_u32_from(cursor)?;
+            let stats_bytes = take_read_bytes(cursor, stats_len, "column stats")?;
             let stats = crate::column_stats::ColumnStats::deserialize_meta(&mut &stats_bytes[..])?;
             if let Some(col) = columns.get_column(name) {
                 col.set_stats(stats);
             }
+        } else if has_stats_bytes[0] != 0 {
+            return Err(StorageError::deserialize_error(format!(
+                "unsupported stats flag {}",
+                has_stats_bytes[0]
+            )));
         }
         Ok(())
     }
@@ -625,4 +806,56 @@ impl VertexTable {
             .store(true, std::sync::atomic::Ordering::Release);
         Ok(())
     }
+}
+
+/// One chunk record located by the directory pass: logical start offset
+/// in the columns stream, storage form, and row window. Fixed-size and
+/// small enough to stay resident for the whole table.
+struct ChunkDirEntry {
+    chunk_idx: usize,
+    start: u64,
+    form: u8,
+    row_offset: usize,
+    row_count: usize,
+}
+
+/// One column located by the directory pass, with its trailer offset
+/// (overflow flag plus statistics suffix).
+struct ColumnDir {
+    name: String,
+    chunks: Vec<ChunkDirEntry>,
+    trailer_start: u64,
+}
+
+/// Whole-file directory built before any chunk decodes.
+struct ColumnsDirectory {
+    columns: Vec<ColumnDir>,
+}
+
+fn read_u32_from(reader: &mut impl std::io::Read) -> StorageResult<u32> {
+    let mut buf = [0u8; 4];
+    reader.read_exact(&mut buf)?;
+    Ok(u32::from_le_bytes(buf))
+}
+
+/// Read one length-prefixed field through a streaming reader. The length
+/// was already validated against the logical stream during the directory
+/// pass; the hard cap only refuses corrupt lengths before allocation.
+fn take_read_bytes(
+    reader: &mut impl std::io::Read,
+    len: u32,
+    field: &str,
+) -> StorageResult<Vec<u8>> {
+    const MAX_FIELD_BYTES: u32 = 1 << 30;
+    if len > MAX_FIELD_BYTES {
+        return Err(StorageError::deserialize_error(format!(
+            "{} length {} exceeds streaming cap {}",
+            field, len, MAX_FIELD_BYTES
+        )));
+    }
+    let mut buf = vec![0u8; len as usize];
+    reader.read_exact(&mut buf).map_err(|e| {
+        StorageError::deserialize_error(format!("{} truncated: {}", field, e))
+    })?;
+    Ok(buf)
 }

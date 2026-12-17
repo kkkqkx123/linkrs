@@ -28,20 +28,12 @@ impl EdgeStore {
     /// drag clean groups into the rebuild set.
     pub fn has_fragmented_group(&self, threshold: f32) -> bool {
         for gid in self.out_csr.existing_group_ids() {
-            if self
-                .out_csr
-                .group_variant(gid)
-                .is_some_and(|variant| variant.fragmentation_ratio() >= threshold)
-            {
+            if self.out_csr.group_fragmentation_ratio(gid) >= threshold {
                 return true;
             }
         }
         for gid in self.in_csr.existing_group_ids() {
-            if self
-                .in_csr
-                .group_variant(gid)
-                .is_some_and(|variant| variant.fragmentation_ratio() >= threshold)
-            {
+            if self.in_csr.group_fragmentation_ratio(gid) >= threshold {
                 return true;
             }
         }
@@ -428,23 +420,9 @@ impl EdgeStore {
                         None => continue,
                         Some(crate::edge::node_group::RegionMergeScope::Group) => {
                             let ratio = if outgoing {
-                                self.out_csr
-                                    .group_variant(gid)
-                                    .map(|variant| {
-                                        variant
-                                            .fragmentation_stats()
-                                            .map_or(0.0, |stats| stats.fragmentation_ratio())
-                                    })
-                                    .unwrap_or(0.0)
+                                self.out_csr.group_fragmentation_ratio(gid)
                             } else {
-                                self.in_csr
-                                    .group_variant(gid)
-                                    .map(|variant| {
-                                        variant
-                                            .fragmentation_stats()
-                                            .map_or(0.0, |stats| stats.fragmentation_ratio())
-                                    })
-                                    .unwrap_or(0.0)
+                                self.in_csr.group_fragmentation_ratio(gid)
                             };
                             if !group_merge_allowed(ratio) {
                                 let shards = if outgoing {

@@ -66,6 +66,14 @@ impl VertexTable {
         let timestamps_path = path.join("timestamps.bin");
         self.flush_timestamps(&timestamps_path)?;
 
+        // Version-chain sidecars ride along with every incremental commit
+        // so history written since the baseline survives restart too.
+        for col_name in self.columns.column_names() {
+            if let Some(col) = self.columns.get_column(&col_name) {
+                Self::write_version_chain_sidecar(path, &col_name, &col)?;
+            }
+        }
+
         // Primary-key baseline plus delta: the caller broadcasts one table
         // anchor verdict for every shard, so shards never diverge on the
         // baseline-vs-delta choice inside a global incremental. An anchor

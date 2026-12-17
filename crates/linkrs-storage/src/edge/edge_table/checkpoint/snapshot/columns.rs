@@ -11,6 +11,15 @@ impl MappedFrozen {
             .expect("snapshot degree column validated at open")
     }
 
+    /// Persisted row offset, read straight from the mapping (no heap
+    /// rebuild). Validated at open: the offsets column covers every row
+    /// and its prefix sums were checked against the entry count.
+    #[inline]
+    pub(crate) fn offset_at(&self, row: usize) -> u32 {
+        read_u32_le_at(&self.map, self.columns.offsets.start + row * 4)
+            .expect("snapshot offsets column validated at open")
+    }
+
     /// Raw little-endian bytes of one snapshot column.
     ///
     /// Column ranges are validated at open, so the slice always covers the
@@ -184,7 +193,7 @@ impl MappedFrozen {
         if idx >= self.rows {
             return None;
         }
-        let start = self.offsets[idx] as usize;
+        let start = self.offset_at(idx) as usize;
         let degree = self.degree_at(idx) as usize;
         if start.saturating_add(degree) > self.entries {
             return None;

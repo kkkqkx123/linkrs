@@ -1127,7 +1127,7 @@ fn test_partial_compact_preserves_unmoved_rows() {
 }
 
 #[test]
-fn test_history_floor_error_carries_floor_and_query_ts() {
+fn test_history_survives_restart_without_floor() {
     use tempfile::TempDir;
     let schema = create_test_schema();
     let mut table = new_table(0, "person", schema.clone());
@@ -1150,23 +1150,27 @@ fn test_history_floor_error_carries_floor_and_query_ts() {
         .unwrap();
     let mut reloaded = new_table(0, "person", schema);
     reloaded.load(&shard).unwrap();
-    let floor = reloaded.history_floor();
-    assert_eq!(floor, 100);
-    // Row v0 was born at 50, so its state at 75 predates the surviving
-    // checkpoint epoch and must fail instead of returning the new value.
-    let err = reloaded
+    // Version chains now survive the checkpoint (sidecar), so the load
+    // installs no history floor: the strict read at 75 serves the exact
+    // before-image instead of failing.
+    assert_eq!(reloaded.history_floor(), 0);
+    let batch = reloaded
         .try_get_projected_batch(&[0], 75, None)
-        .expect_err("pre-floor history must fail");
-    let message = err.to_string();
-    assert!(message.contains(&floor.to_string()));
-    assert!(message.contains("75"));
-    let single_err = reloaded
+        .expect("restored history serves below the old floor");
+    let record = batch[0].clone().expect("row visible at 75");
+    let name = record
+        .properties
+        .iter()
+        .find(|(n, _)| &**n == "name")
+        .map(|(_, v)| v.clone());
+    assert_eq!(name, Some(Value::string("Alice")));
+    let single = reloaded
         .try_get_projected_by_internal_id(0, 75, None)
-        .expect_err("single strict read must fail the same way");
-    assert!(single_err.to_string().contains(&floor.to_string()));
+        .expect("single strict read serves the same history");
+    assert!(single.is_some());
     let current = reloaded
         .try_get_projected_by_internal_id(0, 250, None)
-        .expect("post-floor read serves");
+        .expect("post-update read serves");
     assert!(current.is_some());
 }
 
@@ -1208,6 +1212,44 @@ fn test_compact_preserves_moved_row_history() {
         table
             .get_by_internal_id_offline(id, ts)
             .unwrap_or_else(|| panic!("no record for v0 at {}", ts))
+            .properties
+            .iter()
+            .find(|(n, _)| &**n == "name")
+            .map(|(_, v)| v.clone())
+    };
+    assert_eq!(name_at(150), Some(Value::string("Alice")));
+    assert_eq!(name_at(300), Some(Value::string("Alice2")));
+}
+
+#[test]
+fn test_version_chains_survive_checkpoint_restart() {
+    // Before-images persisted by the checkpoint sidecar must still answer
+    // historical reads after a full flush + reopen cycle.
+    use tempfile::TempDir;
+    let schema = create_test_schema();
+    let mut table = new_table(0, "person", schema.clone());
+    table
+        .insert("v1", &[("name".into(), Value::string("Alice"))], 100)
+        .unwrap();
+    let id = lookup_visible(&table, "v1", 100).expect("v1 exists");
+    table
+        .update_property(id, "name", &Value::string("Alice2"), 200)
+        .unwrap();
+    let tmp = TempDir::new().unwrap();
+    let shard = tmp.path().join("shard");
+    table
+        .flush(
+            &shard,
+            crate::compression::CompressionType::Zstd { level: 3 },
+        )
+        .unwrap();
+    let mut reloaded = new_table(0, "person", schema);
+    reloaded.load(&shard).unwrap();
+    let id = lookup_visible(&reloaded, "v1", 300).expect("v1 survives restart");
+    let name_at = |ts: Timestamp| {
+        reloaded
+            .get_by_internal_id_offline(id, ts)
+            .unwrap_or_else(|| panic!("no record at {ts}"))
             .properties
             .iter()
             .find(|(n, _)| &**n == "name")

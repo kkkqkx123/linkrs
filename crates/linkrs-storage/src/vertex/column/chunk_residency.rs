@@ -174,6 +174,9 @@ pub struct EvictedSnapshot {
     pages: Arc<SnapshotPages>,
     /// Uncompressed envelope bytes (for memory accounting).
     pub uncompressed_bytes: usize,
+    /// Page-frame ledger registration for this snapshot's resident bytes.
+    /// Shared by clones; released when the last snapshot reference drops.
+    pub frame_guard: Option<Arc<crate::engine::page_frames::FrameGuard>>,
 }
 
 /// Read-only mapping backing one or more evicted snapshots.
@@ -302,17 +305,29 @@ impl EvictedSnapshot {
             Ok((map, frames))
         });
         match written {
-            Ok((map, frames)) => Ok(Self {
-                rows,
-                encoding,
-                meta,
-                pages: Arc::new(SnapshotPages {
-                    map,
-                    frames,
-                    owned: Some(path),
-                }),
-                uncompressed_bytes,
-            }),
+            Ok((map, frames)) => {
+                crate::engine::page_frames::record_eviction();
+                crate::engine::page_frames::record_writeback();
+                let (map_addr, map_len) = (map.as_ptr() as usize, map.len() as u64);
+                Ok(Self {
+                    rows,
+                    encoding,
+                    meta,
+                    pages: Arc::new(SnapshotPages {
+                        map,
+                        frames,
+                        owned: Some(path),
+                    }),
+                    uncompressed_bytes,
+                    frame_guard: Some(crate::engine::page_frames::register_frame_at(
+                        crate::engine::page_frames::FrameKind::ColumnChunk,
+                        uncompressed_bytes as u64,
+                        false,
+                        map_addr,
+                        map_len,
+                    )),
+                })
+            }
             Err(e) => {
                 let _ = std::fs::remove_file(&path);
                 Err(e)
@@ -393,6 +408,23 @@ impl EvictedSnapshot {
         map: Arc<memmap2::Mmap>,
         frames: Vec<MappedFrame>,
     ) -> Self {
+        // Sampled range is this chunk's frame span inside the shared
+        // sidecar mapping; sibling chunks register their own spans, so
+        // ranges stay disjoint apart from page-boundary sharing.
+        let (range_start, range_end) = frames.iter().fold((u64::MAX, 0u64), |(lo, hi), f| {
+            (
+                lo.min(f.offset),
+                hi.max(f.offset.saturating_add(4).saturating_add(f.len as u64)),
+            )
+        });
+        let (addr, sampled_len) = if range_end > range_start {
+            (
+                map.as_ptr() as usize + range_start as usize,
+                range_end - range_start,
+            )
+        } else {
+            (0, 0)
+        };
         Self {
             rows,
             encoding,
@@ -403,6 +435,13 @@ impl EvictedSnapshot {
                 owned: None,
             }),
             uncompressed_bytes,
+            frame_guard: Some(crate::engine::page_frames::register_frame_at(
+                crate::engine::page_frames::FrameKind::ColumnChunk,
+                uncompressed_bytes as u64,
+                false,
+                addr,
+                sampled_len,
+            )),
         }
     }
 

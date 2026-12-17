@@ -206,6 +206,9 @@ impl CsrShardSet {
         cutoff: Timestamp,
         on_edge_removed: &mut dyn FnMut(EdgeId, Timestamp),
     ) -> usize {
+        if !self.materialize_best_effort(gid) {
+            return 0;
+        }
         if self.is_frozen(gid) {
             return self.compact_group_with_reporting(gid, cutoff, 0.0, on_edge_removed);
         }
@@ -250,6 +253,9 @@ impl CsrShardSet {
         cutoff: Timestamp,
         on_edge_removed: &mut dyn FnMut(EdgeId, Timestamp),
     ) -> usize {
+        if !self.materialize_best_effort(gid) {
+            return 0;
+        }
         let removed = match self.shards.get_mut(&gid) {
             Some(shard) => {
                 let removed =
@@ -279,6 +285,9 @@ impl CsrShardSet {
         reserve_ratio: f32,
         on_edge_removed: &mut dyn FnMut(EdgeId, Timestamp),
     ) -> usize {
+        if !self.materialize_best_effort(gid) {
+            return 0;
+        }
         let removed = match self.shards.get_mut(&gid) {
             Some(shard) => {
                 let removed =
@@ -308,6 +317,12 @@ impl CsrShardSet {
         reserve_ratio: f32,
         on_edge_removed: &mut dyn FnMut(EdgeId, Timestamp),
     ) -> usize {
+        if self.shards.values().any(|shard| shard.shell.is_some()) {
+            if let Err(e) = self.materialize_all_shells() {
+                log::warn!("group compaction materialize failed: {}", e);
+                return 0;
+            }
+        }
         let mut removed = 0usize;
         for shard in self.shards.values_mut() {
             let before = removed;

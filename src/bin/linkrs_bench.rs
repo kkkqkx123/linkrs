@@ -38,7 +38,7 @@ fn main() {
                  [--checkpoint-threshold-bytes N]\n  \
                  linkrs-bench run --db <path> --space <name> --benchmark-dir <dir> \
                  [--warmup N] [--run N] [--out <dir>] [--threads N]
-                 [--max-memory-mb N]
+                 [--max-memory-mb N] [--over-memory]
                  [--parallel-workers N] [--min-rows-per-partition N] [--max-partitions N]
                  [--count-frontier on|off] [--ordered-parallel-expand on|off]
                  [--require-parallel-explain name,name] [--explain-dir <dir>]
@@ -353,9 +353,9 @@ fn cmd_copy(args: &[String]) {
     // Parsed before any IO so an invalid threshold fails fast.
     let checkpoint_threshold_bytes = opt_value(args, "--checkpoint-threshold-bytes")
         .map(|value| {
-            value.parse::<u64>().unwrap_or_else(|_| {
-                die(format!("invalid --checkpoint-threshold-bytes {value}"))
-            })
+            value
+                .parse::<u64>()
+                .unwrap_or_else(|_| die(format!("invalid --checkpoint-threshold-bytes {value}")))
         })
         .unwrap_or(u64::MAX);
 
@@ -1128,14 +1128,20 @@ fn cmd_run(args: &[String]) {
     // Startup budget check: the database directory approximates the lower
     // bound of resident memory (mmap plus page cache follow the data).
     // Refusing here turns a mid-run OOM-kill into a startup message with
-    // the fix attached.
+    // the fix attached. `--over-memory` switches the budget to a resident
+    // page budget: the library may exceed it on disk freely and only the
+    // resident working set is bounded, so the physical size check is
+    // skipped and reported as an observation instead of a refusal.
+    let over_memory = args.iter().any(|a| a == "--over-memory");
     if let Some(budget_mb) = opt_memory_budget_mb(args) {
         let dir_size = directory_size_bytes(&db);
         println!(
-            "[run] budget: db_size_bytes={dir_size} budget_mb={budget_mb}"
+            "[run] budget: db_size_bytes={dir_size} budget_mb={budget_mb} over_memory={over_memory}"
         );
-        if let Err(hint) = check_run_budget(dir_size, budget_mb) {
-            die(hint);
+        if !over_memory {
+            if let Err(hint) = check_run_budget(dir_size, budget_mb) {
+                die(hint);
+            }
         }
     }
     let mut db_config = DatabaseConfig::file(&db)
@@ -2072,10 +2078,7 @@ mod tests {
         let live = base.join("live");
         fs::create_dir_all(&live).unwrap();
         fs::write(live.join("pid"), std::process::id().to_string()).unwrap();
-        assert_eq!(
-            acquire_copy_lock_in(&live).unwrap_err(),
-            std::process::id()
-        );
+        assert_eq!(acquire_copy_lock_in(&live).unwrap_err(), std::process::id());
         let _ = fs::remove_dir_all(&base);
     }
 

@@ -391,3 +391,63 @@ fn reshard_drill_syncs_routes_manifest_and_snapshot() {
     assert_eq!(loaded.edge_count(), 2);
     assert!(loaded.audit_copy_drift().is_empty());
 }
+
+#[test]
+fn mutable_groups_open_as_shells_and_materialize_on_write() {
+    let mut table = make_table();
+    table
+        .insert_edge(0, 1, 0, &[("weight".into(), Value::Double(1.0))], 100)
+        .unwrap();
+    table
+        .insert_edge(0, 2, 0, &[("weight".into(), Value::Double(2.0))], 100)
+        .unwrap();
+    let before: Vec<_> = table
+        .out_edges(0, 200)
+        .into_iter()
+        .map(|e| e.dst_vid)
+        .collect();
+    let dir = tempfile::tempdir().expect("temporary edge table directory");
+    table
+        .flush(
+            dir.path(),
+            crate::compression::CompressionType::Zstd { level: 3 },
+        )
+        .expect("flush should succeed");
+
+    let mut loaded = make_table();
+    loaded.load(dir.path()).expect("load should succeed");
+    // Mutable groups open as shells: no heap decode at open.
+    assert!(loaded.out_csr.group_is_shell(0), "out group 0 is a shell");
+    assert!(loaded.in_csr.group_is_shell(0), "in group 0 is a shell");
+    // Reads decode through the shell cache and serve persisted rows.
+    let after: Vec<_> = loaded
+        .out_edges(0, 200)
+        .into_iter()
+        .map(|e| e.dst_vid)
+        .collect();
+    assert_eq!(after, before);
+    assert_eq!(loaded.edge_count(), 2);
+    // A write touch materializes the group, then persists on flush.
+    loaded
+        .insert_edge(0, 3, 0, &[("weight".into(), Value::Double(3.0))], 300)
+        .unwrap();
+    assert!(!loaded.out_csr.group_is_shell(0), "write materialized");
+    let dir2 = tempfile::tempdir().expect("second directory");
+    loaded
+        .flush(
+            dir2.path(),
+            crate::compression::CompressionType::Zstd { level: 3 },
+        )
+        .expect("second flush should succeed");
+    let mut reloaded = make_table();
+    reloaded.load(dir2.path()).expect("reload should succeed");
+    let final_edges: Vec<_> = reloaded
+        .out_edges(0, 400)
+        .into_iter()
+        .map(|e| e.dst_vid)
+        .collect();
+    assert_eq!(&final_edges[..2], &before[..]);
+    assert_eq!(final_edges.len(), 3);
+    assert!(reloaded.has_edge(0, 3, 0, 400));
+    assert_eq!(reloaded.edge_count(), 3);
+}

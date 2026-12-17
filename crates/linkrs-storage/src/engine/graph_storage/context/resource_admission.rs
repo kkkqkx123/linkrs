@@ -281,6 +281,15 @@ impl GraphStorageContext {
         self.persistent
             .resource_accounting
             .report_usage(MemoryCategory::Background, staging_bytes);
+        // Locked-mapping pricing: sampled resident pages of registered
+        // mappings join the admission total as their own category. Heap
+        // categories exclude mapping payloads, so cold pages (sampled
+        // zero) never refuse a write and hot pages price honestly.
+        let frames = crate::engine::page_frames::snapshot();
+        self.persistent.resource_accounting.report_usage(
+            MemoryCategory::PinnedMapped,
+            frames.sampled_resident_bytes,
+        );
         let _ = self.persistent.cache_manager.refresh_memory_usage();
         // Periodic export point: push collected bloom pre-check counters to
         // the StatsManager alongside the other resource metrics.
@@ -300,6 +309,14 @@ impl GraphStorageContext {
             .snapshot_tracker()
             .cleanup_threshold();
         snapshot.resident_estimate_bytes = resident_estimate_bytes;
+        snapshot.mapped_sampled_bytes = frames.sampled_resident_bytes;
+        snapshot.page_frame_resident_bytes = frames.resident_bytes;
+        snapshot.page_frame_count = frames.frame_count;
+        snapshot.page_frame_pinned = frames.pinned_frames;
+        snapshot.page_frame_pinned_bytes = frames.pinned_bytes;
+        snapshot.page_frame_evictions = frames.evictions;
+        snapshot.page_frame_writebacks = frames.writebacks;
+        snapshot.page_frame_pin_failures = frames.pin_failures;
         snapshot.tombstone_count = tombstone_count;
         snapshot.tombstone_memory_bytes = tombstone_memory_bytes;
         snapshot.vertex_shard_count = self
@@ -352,23 +369,32 @@ impl GraphStorageContext {
         if !current.hard_limit_exceeded() {
             return current;
         }
-        // Step 2: index cold-chunk eviction toward the low-water target.
+        // Step 2: vertex column cold-chunk eviction to disk snapshots.
+        current = self.relief_step_column_evict(current);
+        if !current.hard_limit_exceeded() {
+            return current;
+        }
+        // Step 2b: drop clean pages of registered read-only mappings;
+        // sampled locked residency falls immediately, cold pages free
+        // nothing and cost one madvise walk.
+        current = self.relief_step_clean_discard(current);
+        // Step 3: index cold-chunk eviction toward the low-water target.
         current = self.relief_step_index_evict(current);
         if !current.hard_limit_exceeded() {
             return current;
         }
-        // Step 3: cache shrink via the spiller.
+        // Step 4: cache shrink via the spiller.
         current = self.relief_step_cache_shrink(current);
         if !current.hard_limit_exceeded() {
             return current;
         }
-        // Step 4: compaction and generation retirement.
+        // Step 5: compaction and generation retirement.
         current = self.relief_step_compaction(current);
         current
     }
 
     /// Proactive relief for the soft band. Runs the evictable-only steps
-    /// (expired trim, index cold-chunk eviction, cache shrink) and stops
+    /// (expired trim, column and index cold-chunk eviction, cache shrink) and stops
     /// as soon as usage falls back below the soft limit. Compaction and
     /// write rejection stay on the hard path. Each step reports freed
     /// bytes under its existing identity, so soft-triggered work never
@@ -382,11 +408,19 @@ impl GraphStorageContext {
         if !current.soft_limit_exceeded() {
             return current;
         }
+        current = self.relief_step_column_evict(current);
+        if !current.soft_limit_exceeded() {
+            return current;
+        }
         current = self.relief_step_index_evict(current);
         if !current.soft_limit_exceeded() {
             return current;
         }
         current = self.relief_step_cache_shrink(current);
+        if !current.soft_limit_exceeded() {
+            return current;
+        }
+        current = self.relief_step_clean_discard_soft(current);
         current
     }
 
@@ -453,6 +487,36 @@ impl GraphStorageContext {
         self.merge_relief_counters(after)
     }
 
+    /// Evict resident vertex column chunks oldest-first until usage
+    /// falls back to the soft limit. Only chunks without overlay writes
+    /// or live version chains are externalized, so readers keep serving
+    /// from snapshots after the pass.
+    fn relief_step_column_evict(&self, before: ResourceSnapshot) -> ResourceSnapshot {
+        let overage = before
+            .total_current_bytes
+            .saturating_sub(before.budget.soft_limit_bytes);
+        if overage > 0 {
+            let mut remaining = overage;
+            self.persistent.data_store.with_vertex_tables(|tables| {
+                for table in tables.values() {
+                    if remaining == 0 {
+                        break;
+                    }
+                    let (_, freed) = table.evict_cold_chunks(remaining);
+                    remaining = remaining.saturating_sub(freed);
+                }
+            });
+        }
+        let after = self.refresh_snapshot_totals();
+        let freed = before
+            .total_current_bytes
+            .saturating_sub(after.total_current_bytes);
+        self.persistent
+            .resource_accounting
+            .record_relief(ReliefStep::ColumnEvict, freed);
+        self.merge_relief_counters(after)
+    }
+
     fn relief_step_index_evict(&self, before: ResourceSnapshot) -> ResourceSnapshot {
         let resources = &self.persistent.config.resources;
         let limit = resources.index_memory_bytes;
@@ -515,6 +579,25 @@ impl GraphStorageContext {
         self.merge_relief_counters(after)
     }
 
+    /// Clean-page discard step (hard chain): advise the kernel to drop
+    /// resident pages of registered read-only mappings, then re-sample
+    /// so the `PinnedMapped` category falls before any write refusal.
+    fn relief_step_clean_discard(&self, before: ResourceSnapshot) -> ResourceSnapshot {
+        crate::engine::page_frames::discard_clean_pages();
+        let after = self.refresh_snapshot_totals();
+        let freed = before
+            .total_current_bytes
+            .saturating_sub(after.total_current_bytes);
+        self.persistent
+            .resource_accounting
+            .record_relief(ReliefStep::CleanDiscard, freed);
+        self.merge_relief_counters(after)
+    }
+
+    fn relief_step_clean_discard_soft(&self, before: ResourceSnapshot) -> ResourceSnapshot {
+        self.relief_step_clean_discard(before)
+    }
+
     fn refresh_snapshot_totals(&self) -> ResourceSnapshot {
         self.persistent
             .resource_accounting
@@ -544,8 +627,22 @@ impl GraphStorageContext {
         self.persistent
             .resource_accounting
             .report_usage(MemoryCategory::Background, staging_bytes);
+        let frames = crate::engine::page_frames::snapshot();
+        self.persistent.resource_accounting.report_usage(
+            MemoryCategory::PinnedMapped,
+            frames.sampled_resident_bytes,
+        );
         let _ = self.persistent.cache_manager.refresh_memory_usage();
-        self.persistent.resource_accounting.snapshot()
+        let mut snapshot = self.persistent.resource_accounting.snapshot();
+        snapshot.mapped_sampled_bytes = frames.sampled_resident_bytes;
+        snapshot.page_frame_resident_bytes = frames.resident_bytes;
+        snapshot.page_frame_count = frames.frame_count;
+        snapshot.page_frame_pinned = frames.pinned_frames;
+        snapshot.page_frame_pinned_bytes = frames.pinned_bytes;
+        snapshot.page_frame_evictions = frames.evictions;
+        snapshot.page_frame_writebacks = frames.writebacks;
+        snapshot.page_frame_pin_failures = frames.pin_failures;
+        snapshot
     }
 
     fn merge_relief_counters(&self, mut snapshot: ResourceSnapshot) -> ResourceSnapshot {
@@ -558,6 +655,12 @@ impl GraphStorageContext {
         snapshot.cache_relief_triggers = live.cache_relief_triggers;
         snapshot.compaction_relief_bytes = live.compaction_relief_bytes;
         snapshot.compaction_relief_triggers = live.compaction_relief_triggers;
+        snapshot.column_relief_bytes = live.column_relief_bytes;
+        snapshot.column_relief_triggers = live.column_relief_triggers;
+        snapshot.clean_relief_bytes = live.clean_relief_bytes;
+        snapshot.clean_relief_triggers = live.clean_relief_triggers;
+        snapshot.mapped_sampled_bytes = live.mapped_sampled_bytes
+            .max(snapshot.mapped_sampled_bytes);
         let total = live.total_current_bytes;
         snapshot.pressure_level = if total >= snapshot.budget.hard_limit_bytes {
             MemoryPressureLevel::Critical
@@ -679,14 +782,28 @@ impl GraphStorageContext {
                     relieved.categories[MemoryCategory::Data as usize].current_bytes,
                 );
                 if !bulk_window || non_table >= relieved.budget.hard_limit_bytes {
+                    let category_summary: Vec<String> = MemoryCategory::all()
+                        .iter()
+                        .map(|category| {
+                            format!(
+                                "{}={}",
+                                category.name(),
+                                relieved.categories[*category as usize].current_bytes
+                            )
+                        })
+                        .collect();
                     return Err(linkrs_core::StorageError::new(
                         linkrs_core::error::storage::StorageErrorKind::CapacityExceeded,
                         format!(
-                            "write admission refused: total {} bytes (non-table {} bytes) over hard limit {} bytes; bulk window {}",
+                            "write admission refused: total {} bytes (non-table {} bytes) over hard limit {} bytes; bulk window {}; categories=[{}]; mapped_sampled={} bytes; page_frames={} pinned_frames={}",
                             relieved.total_current_bytes,
                             non_table,
                             relieved.budget.hard_limit_bytes,
                             bulk_window,
+                            category_summary.join(", "),
+                            relieved.mapped_sampled_bytes,
+                            relieved.page_frame_count,
+                            relieved.page_frame_pinned,
                         ),
                     ));
                 }
@@ -935,7 +1052,7 @@ mod tests {
         use crate::engine::resource_budget::{MemoryBudget, ResourceSnapshot};
         use linkrs_core::types::Timestamp;
         ResourceSnapshot {
-            budget: MemoryBudget::new(100, 20, 0.8, 0.95).expect("valid budget"),
+            budget: MemoryBudget::new(100_000_000, 20_000_000, 0.8, 0.95).expect("valid budget"),
             categories: Default::default(),
             total_current_bytes,
             total_peak_bytes: total_current_bytes,
@@ -955,7 +1072,19 @@ mod tests {
             cache_relief_triggers: 0,
             compaction_relief_bytes: 0,
             compaction_relief_triggers: 0,
+            column_relief_bytes: 0,
+            column_relief_triggers: 0,
             resident_estimate_bytes: 0,
+            page_frame_resident_bytes: 0,
+            page_frame_count: 0,
+            page_frame_pinned: 0,
+            page_frame_pinned_bytes: 0,
+            page_frame_evictions: 0,
+            page_frame_writebacks: 0,
+            page_frame_pin_failures: 0,
+            mapped_sampled_bytes: 0,
+            clean_relief_bytes: 0,
+            clean_relief_triggers: 0,
         }
     }
 
@@ -963,9 +1092,9 @@ mod tests {
     fn soft_relief_below_soft_returns_input_unchanged() {
         let ctx = GraphStorageContext::new_with_config(PropertyGraphConfig::test())
             .expect("storage context");
-        let calm = soft_relief_snapshot(10);
+        let calm = soft_relief_snapshot(10_000_000);
         let relieved = ctx.relieve_soft_pressure(&calm);
-        assert_eq!(relieved.total_current_bytes, 10);
+        assert_eq!(relieved.total_current_bytes, 10_000_000);
         assert_eq!(relieved.spill_relief_triggers, 0);
         assert_eq!(relieved.index_relief_triggers, 0);
         assert_eq!(relieved.cache_relief_triggers, 0);
@@ -977,10 +1106,10 @@ mod tests {
             .expect("storage context");
         // 85 sits between soft (80) and hard (95); empty storage holds
         // nothing evictable, so the pass can only refresh totals downward.
-        let pressured = soft_relief_snapshot(85);
+        let pressured = soft_relief_snapshot(85_000_000);
         let relieved = ctx.relieve_soft_pressure(&pressured);
         assert!(
-            relieved.total_current_bytes < 80,
+            relieved.total_current_bytes < 80_000_000,
             "empty storage must refresh below the soft limit, got {}",
             relieved.total_current_bytes
         );
@@ -992,16 +1121,16 @@ mod tests {
         let mut config = PropertyGraphConfig::test();
         config.resources.soft_relief_min_interval = Duration::from_secs(3600);
         let ctx = GraphStorageContext::new_with_config(config).expect("storage context");
-        let pressured = soft_relief_snapshot(85);
+        let pressured = soft_relief_snapshot(85_000_000);
         let first = ctx.relieve_soft_pressure_throttled(&pressured);
         assert!(
-            first.total_current_bytes < 80,
+            first.total_current_bytes < 80_000_000,
             "first pass must run and refresh below soft, got {}",
             first.total_current_bytes
         );
         let second = ctx.relieve_soft_pressure_throttled(&pressured);
         assert_eq!(
-            second.total_current_bytes, 85,
+            second.total_current_bytes, 85_000_000,
             "throttled pass must return the input unchanged"
         );
     }
@@ -1012,11 +1141,11 @@ mod tests {
         let mut config = PropertyGraphConfig::test();
         config.resources.soft_relief_min_interval = Duration::ZERO;
         let ctx = GraphStorageContext::new_with_config(config).expect("storage context");
-        let pressured = soft_relief_snapshot(85);
+        let pressured = soft_relief_snapshot(85_000_000);
         for _ in 0..2 {
             let relieved = ctx.relieve_soft_pressure_throttled(&pressured);
             assert!(
-                relieved.total_current_bytes < 80,
+                relieved.total_current_bytes < 80_000_000,
                 "unthrottled pass must run, got {}",
                 relieved.total_current_bytes
             );
@@ -1026,12 +1155,11 @@ mod tests {
     #[test]
     fn resident_estimate_sums_data_dir_files_and_snapshot_carries_it() {
         let work = tempfile::TempDir::new().expect("test work dir");
-        let ctx = GraphStorageContext::new_with_path(work.path().to_path_buf())
-            .expect("storage context");
+        let ctx =
+            GraphStorageContext::new_with_path(work.path().to_path_buf()).expect("storage context");
         let data_dir = work.path().join("data");
         std::fs::create_dir_all(data_dir.join("edges")).expect("data dir");
-        std::fs::write(data_dir.join("edges").join("a.bin"), vec![0u8; 100])
-            .expect("write file");
+        std::fs::write(data_dir.join("edges").join("a.bin"), vec![0u8; 100]).expect("write file");
         std::fs::write(data_dir.join("b.bin"), vec![0u8; 23]).expect("write file");
         assert_eq!(ctx.mapped_resident_estimate_bytes(), 123);
         let snapshot = ctx.resource_snapshot();
@@ -1044,11 +1172,55 @@ mod tests {
         let mut config = PropertyGraphConfig::test();
         config.resources.soft_relief_min_interval = Duration::ZERO;
         let ctx = GraphStorageContext::new_with_config(config).expect("storage context");
-        let critical = soft_relief_snapshot(96);
+        let critical = soft_relief_snapshot(96_000_000);
         let passed = ctx.relieve_soft_pressure_throttled(&critical);
         assert_eq!(
-            passed.total_current_bytes, 96,
+            passed.total_current_bytes, 96_000_000,
             "hard pressure must pass through to the hard path untouched"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn snapshot_prices_sampled_locked_residency_without_double_counting() {
+        use crate::engine::resource_budget::MemoryCategory;
+        let ctx = GraphStorageContext::new_with_config(PropertyGraphConfig::test())
+            .expect("storage context");
+        // Register a touched mapping and force a fresh sample so the
+        // snapshot cadence cache already carries it.
+        let work = tempfile::TempDir::new().expect("test work dir");
+        let path = work.path().join("locked.bin");
+        std::fs::write(&path, vec![3u8; 16 * 1024]).expect("write");
+        let file = std::fs::File::open(&path).expect("open");
+        let map = unsafe { memmap2::Mmap::map(&file) }.expect("map");
+        assert_eq!(map[0], 3);
+        let _guard = crate::engine::page_frames::register_frame_at(
+            crate::engine::page_frames::FrameKind::PkDiskBucket,
+            map.len() as u64,
+            true,
+            map.as_ptr() as usize,
+            map.len() as u64,
+        );
+        crate::engine::page_frames::refresh_sampled_resident_bytes();
+        assert_eq!(map[0], 3);
+        let snapshot = ctx.resource_snapshot();
+        let pinned = snapshot.usage(MemoryCategory::PinnedMapped).current_bytes;
+        assert_eq!(
+            pinned, snapshot.mapped_sampled_bytes,
+            "snapshot sampled total and priced category must agree"
+        );
+        assert!(
+            pinned >= 4096,
+            "touched locked mapping must price into admission, got {pinned}"
+        );
+        let category_total: u64 = snapshot
+            .categories
+            .iter()
+            .map(|usage| usage.current_bytes)
+            .sum();
+        assert_eq!(
+            category_total, snapshot.total_current_bytes,
+            "category ledger and total must reconcile exactly (no double count)"
         );
     }
 }

@@ -208,20 +208,26 @@ impl IdIndexer {
                         }
                         continue;
                     }
-                    while core.keys.len() <= *id as usize {
-                        core.keys.push(None);
+                    if self.manager.disk_tier_probe(key) == Some(*id) {
+                        continue;
                     }
-                    core.keys[*id as usize] = Some(key.clone());
+                    if *id >= core.next_id {
+                        core.next_id = *id + 1;
+                    }
+                    core.key_by_id.insert(*id, key.clone());
                     guards[stripe].insert(key.clone(), *id);
                     core.live_ids.insert(*id);
                 }
                 1 => {
                     let stripe = stripe_index(key);
                     if let Some(idx) = guards[stripe].remove(key) {
-                        if (idx as usize) < core.keys.len() {
-                            core.keys[idx as usize] = None;
-                        }
+                        core.key_by_id.remove(&idx);
                         core.live_ids.remove(&idx);
+                        core.push_free(idx);
+                    } else if let Some(idx) = self.manager.disk_tombstone(key) {
+                        // Tiered baseline key: tombstone under the tier lock
+                        // (all stripes held, so no concurrent insert can be
+                        // inside the tier critical section) and recycle.
                         core.push_free(idx);
                     }
                 }
@@ -259,6 +265,9 @@ impl IdIndexer {
     pub fn compact(
         &self,
     ) -> linkrs_core::error::StorageResult<std::collections::HashMap<u32, u32>> {
+        // Compaction rewrites every mapping; materialize the tier first so
+        // the heap rebuild below covers the whole key space.
+        self.manager.materialize_disk_tier();
         let mapping = self.compute_compact_mapping();
         if mapping.is_empty() {
             // Already dense; still clear free list if it had stale entries.
@@ -291,10 +300,50 @@ impl IdIndexer {
         self.manager.compute_compact_mapping()
     }
 
-    /// Serialize the index to bytes for persistence.
+    /// Serialize the index to bytes for persistence (heap plus disk tier).
     pub fn serialize(&self) -> Vec<u8> {
-        let core = self.manager.core.lock();
-        codec::serialize(&core)
+        self.manager.serialize_baseline()
+    }
+
+    /// Whether the disk tier is installed for this index.
+    pub fn disk_tier_active(&self) -> bool {
+        self.manager.disk_tier_active()
+    }
+
+    /// Install a disk tier from file onto this (fresh) index. See
+    /// [`IdManager::install_disk_tier_file`].
+    pub fn install_disk_tier_file(
+        &self,
+        path: &std::path::Path,
+    ) -> linkrs_core::error::StorageResult<bool> {
+        self.manager.install_disk_tier_file(path)
+    }
+
+    /// Tier the current heap baseline out to `path`. See
+    /// [`IdManager::spill_baseline_to_disk`].
+    pub fn spill_baseline_to_disk(&self, path: &std::path::Path) -> bool {
+        self.manager.spill_baseline_to_disk(path)
+    }
+
+    /// Build an index whose baseline comes straight from a disk-tier file
+    /// without materializing it on the heap. Fails when the file is
+    /// corrupt or its live count differs from `expected_count`.
+    pub fn deserialize_disk_tier(
+        path: &std::path::Path,
+        expected_count: usize,
+    ) -> linkrs_core::error::StorageResult<Self> {
+        let indexer = Self::new();
+        indexer.manager.install_disk_tier_file(path)?;
+        if indexer.len() != expected_count {
+            return Err(linkrs_core::error::StorageError::deserialize_error(
+                format!(
+                    "pk disk tier holds {} bindings for declared count {}",
+                    indexer.len(),
+                    expected_count
+                ),
+            ));
+        }
+        Ok(indexer)
     }
 
     /// Byte snapshot for compaction journaling: captured before any remap
@@ -316,6 +365,9 @@ impl IdIndexer {
             **dst = (**src).clone();
         }
         core.clone_from_fresh(&fresh_core);
+        drop(core);
+        drop(guards);
+        self.manager.clear_disk_tier();
         Ok(())
     }
 
@@ -339,9 +391,9 @@ fn rebuild_with_mapping_locked(
     guards: &mut [parking_lot::MutexGuard<'_, std::collections::HashMap<IdKey, u32>>],
     entries: &[(u32, IdKey)],
 ) -> linkrs_core::error::StorageResult<()> {
-    let mut new_keys = vec![None; entries.len()];
+    let mut new_keys = std::collections::HashMap::new();
     for (new_id, (_, key)) in entries.iter().enumerate() {
-        new_keys[new_id] = Some(key.clone());
+        new_keys.insert(new_id as u32, key.clone());
     }
     for map in guards.iter_mut() {
         map.clear();
@@ -350,7 +402,8 @@ fn rebuild_with_mapping_locked(
         let stripe = stripe_index(key);
         guards[stripe].insert(key.clone(), new_id as u32);
     }
-    core.keys = new_keys;
+    core.key_by_id = new_keys;
+    core.next_id = entries.len() as u32;
     core.live_ids = (0..entries.len() as u32).collect();
     core.clear_free();
     Ok(())

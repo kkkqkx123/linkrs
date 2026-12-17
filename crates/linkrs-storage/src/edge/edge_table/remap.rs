@@ -120,15 +120,9 @@ fn remap_direction(
     // never visited.
     for gid in old.existing_group_ids() {
         let entries: Vec<(u32, Nbr)> = old
-            .group_variant(gid)
-            .map(|variant| {
-                variant
-                    .iter_all()
-                    .map(|(src, nbr)| {
-                        let base = crate::edge::node_group::group_base(gid, old.group_bits());
-                        let global = src.as_internal_u32().unwrap_or(0).saturating_add(base);
-                        (global, nbr)
-                    })
+            .iter_group(gid)
+            .map(|iter| {
+                iter.map(|(src, nbr)| (src.as_internal_u32().unwrap_or(0), nbr))
                     .collect()
             })
             .unwrap_or_default();
@@ -162,9 +156,14 @@ fn remap_direction(
             let inline_value = if form == RecordForm::Bundled {
                 let base = crate::edge::node_group::group_base(gid, old.group_bits());
                 let old_local = src.saturating_sub(base);
-                old.group_variant(gid)
-                    .and_then(|variant| variant.bundled_value_by_edge_id(old_local, nbr.edge_id))
-                    .and_then(|(raw, valid)| valid.then_some(raw))
+                let bundled = if let Some(mapped) = old.group_mapped(gid) {
+                    mapped.bundled_value_by_edge_id(old_local, nbr.edge_id)
+                } else {
+                    old.with_effective_variant(gid, |variant| {
+                        variant.bundled_value_by_edge_id(old_local, nbr.edge_id)
+                    })
+                };
+                bundled.and_then(|(raw, valid)| valid.then_some(raw))
             } else {
                 None
             };

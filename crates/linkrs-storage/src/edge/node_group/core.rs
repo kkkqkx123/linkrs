@@ -40,6 +40,7 @@ impl CsrShardSet {
             record_form,
             tombstone_reuse_cutoff: Timestamp::MAX,
             shards: BTreeMap::new(),
+            shell_cache: parking_lot::RwLock::new(None),
         };
         if strategy != EdgeStrategy::None {
             set.shards.insert(
@@ -47,6 +48,7 @@ impl CsrShardSet {
                 Shard {
                     variant: set.fresh_variant()?,
                     mapped: None,
+                    shell: None,
                     dirty: GroupDirty::default(),
                     regions: vec![RegionDirty::default(); regions_per_group(set.group_size())],
                     append: ShardAppendLog::default(),
@@ -203,6 +205,7 @@ impl CsrShardSet {
                 Shard {
                     variant: self.fresh_variant()?,
                     mapped: None,
+                    shell: None,
                     dirty: GroupDirty::default(),
                     regions: vec![RegionDirty::default(); regions_per_group(self.group_size())],
                     append: ShardAppendLog::default(),
@@ -229,6 +232,7 @@ impl CsrShardSet {
                 Shard {
                     variant: self.fresh_variant()?,
                     mapped: None,
+                    shell: None,
                     dirty: GroupDirty::default(),
                     regions: vec![RegionDirty::default(); regions_per_group(self.group_size())],
                     append: ShardAppendLog::default(),
@@ -362,6 +366,7 @@ impl CsrShardSet {
                 Shard {
                     variant: self.fresh_variant()?,
                     mapped: None,
+                    shell: None,
                     dirty: GroupDirty::default(),
                     regions: vec![RegionDirty::default(); regions_per_group(self.group_size())],
                     append: ShardAppendLog::default(),
@@ -376,6 +381,7 @@ impl CsrShardSet {
                 Shard {
                     variant: self.fresh_variant()?,
                     mapped: None,
+                    shell: None,
                     dirty: GroupDirty::default(),
                     regions: vec![RegionDirty::default(); regions_per_group(self.group_size())],
                     append: ShardAppendLog::default(),
@@ -399,6 +405,10 @@ impl CsrShardSet {
         })?;
         shard.variant.load(data)?;
         shard.mapped = None;
+        shard.shell = None;
+        if self.shell_cache.read().as_ref().is_some_and(|(cached_gid, _)| *cached_gid == gid) {
+            *self.shell_cache.write() = None;
+        }
         shard.dirty = GroupDirty::default();
         for region in shard.regions.iter_mut() {
             *region = RegionDirty::default();
@@ -425,7 +435,13 @@ impl CsrShardSet {
         let empty: Vec<usize> = self
             .shards
             .iter()
-            .filter_map(|(gid, shard)| shard.variant.iter_all().next().is_none().then_some(*gid))
+            .filter_map(|(gid, shard)| {
+                // Shells hold no heap rows to judge emptiness by; their
+                // persisted form decides, and dropping one would orphan
+                // committed edges.
+                (shard.shell.is_none() && shard.variant.iter_all().next().is_none())
+                    .then_some(*gid)
+            })
             .collect();
         let mut removed: Vec<usize> = Vec::new();
         for gid in empty {
@@ -442,6 +458,7 @@ impl CsrShardSet {
                     Shard {
                         variant,
                         mapped: None,
+                        shell: None,
                         dirty: GroupDirty::default(),
                         regions: vec![RegionDirty::default(); regions_per_group(self.group_size())],
                         append: ShardAppendLog::default(),
@@ -461,9 +478,11 @@ impl CsrShardSet {
     /// to heap serving. Missing-group reads stay empty and no group is
     /// dropped here.
     pub fn clear(&mut self) {
+        *self.shell_cache.write() = None;
         for shard in self.shards.values_mut() {
             shard.variant.clear();
             shard.mapped = None;
+            shard.shell = None;
             shard.dirty = GroupDirty {
                 inserted: false,
                 deleted: true,

@@ -151,6 +151,10 @@ impl GraphStoragePersistent {
     pub(crate) fn from_validated_config(config: PropertyGraphConfig) -> Self {
         // Seed the edge-table creation template so tables built through
         // `EdgeStore::new` inherit the configured write backpressure.
+        crate::engine::page_frames::set_soft_budget(
+            (config.resources.max_memory_bytes as f64 * config.resources.memory_soft_ratio).round()
+                as u64,
+        );
         crate::edge::edge_table::config::set_default_template(
             crate::edge::edge_table::config::EdgeTableConfig {
                 max_mutable_csr_bytes: config.edge_max_mutable_csr_bytes,

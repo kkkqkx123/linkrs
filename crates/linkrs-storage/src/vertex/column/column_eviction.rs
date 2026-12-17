@@ -10,9 +10,10 @@ use super::{BufferLedger, Column, EVICTION_SEGMENT_BYTES};
 
 impl Column {
     /// Whether the chunk may be evicted: resident, encoded, with no
-    /// unmerged overlay writes and no live version-chain entries. Version
-    /// chains live in the segment state itself, so the chunk check is
-    /// complete; callers recheck inside [`Self::evict_chunk`].
+    /// unmerged overlay writes and no overflow mappings. Version chains
+    /// live in segment state outside the payload and survive eviction,
+    /// so they do not gate it; callers recheck inside
+    /// [`Self::evict_chunk`].
     pub fn chunk_evictable(&self, chunk_idx: usize) -> bool {
         let chunks = self.chunks.read();
         chunks
@@ -207,10 +208,7 @@ impl Column {
         if state.residency.is_evicted()
             || !state.encoding.is_encoded()
             || state.overlay.len() != 0
-            || state
-                .version_chains
-                .as_ref()
-                .is_some_and(|chains| chains.values().any(|chain| !chain.is_empty()))
+            || !state.overflow_rows.is_empty()
         {
             return Ok(0);
         }

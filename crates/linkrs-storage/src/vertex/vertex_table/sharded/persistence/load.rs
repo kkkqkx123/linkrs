@@ -159,6 +159,30 @@ impl ShardedVertexTable {
                         ))
                     })?;
                 }
+                // Open-time convergence: when the process page budget
+                // is seeded and this table's resident column heap
+                // exceeds its quarter share, externalize the coldest
+                // evictable chunks now instead of waiting for the idle
+                // relief pass. Chunks with overlay writes or live
+                // version chains stay resident by construction.
+                let budget = crate::engine::page_frames::soft_budget();
+                if budget > 0 {
+                    let target = budget / 4;
+                    let resident = self.eviction_stats().3 as u64;
+                    if resident > target {
+                        let (evicted, freed) = self.evict_cold_chunks(resident - target);
+                        if evicted > 0 {
+                            log::debug!(
+                                "vertex table '{}' open eviction: {} chunks, {} bytes released (resident {} -> target {})",
+                                self.label_name,
+                                evicted,
+                                freed,
+                                resident,
+                                target,
+                            );
+                        }
+                    }
+                }
                 Ok(())
             }
             None => Err(linkrs_core::StorageError::deserialize_error(format!(

@@ -1572,4 +1572,94 @@ mod tests {
         assert_eq!(col.get(8), None);
         assert_eq!(col.get(15), Some(Value::Double(16.0)));
     }
+
+    #[test]
+    fn segmented_sidecar_roundtrips_history_without_eager_load() {
+        use crate::vertex::column::chain_sidecar::{
+            encode_chain_sidecar, ChainSegmentData, ChainSidecarFile,
+        };
+        let col = Column::new("name".into(), 0, DataType::String, true);
+        col.set_versioned(0, Some(&Value::string("a")), 1).unwrap();
+        col.set_versioned(0, Some(&Value::string("b")), 10).unwrap();
+        col.set_versioned(0, Some(&Value::string("c")), 20).unwrap();
+        col.set_versioned(5, Some(&Value::string("x")), 2).unwrap();
+        col.set_versioned(5, Some(&Value::string("y")), 12).unwrap();
+
+        let exports = col.export_version_chains().expect("export");
+        assert_eq!(exports.len(), 1);
+        assert!(!exports[0].reused);
+        assert_eq!(exports[0].stamps, vec![(0, 20), (5, 12)]);
+        assert_eq!(exports[0].entry_count, 3);
+        let segments: Vec<ChainSegmentData> = exports
+            .iter()
+            .map(|e| ChainSegmentData {
+                chunk_idx: e.chunk_idx as u32,
+                body: e.body.clone(),
+                entry_count: e.entry_count as u32,
+                stamps: e.stamps.clone(),
+            })
+            .collect();
+        let bytes = encode_chain_sidecar(&segments);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("name.versions");
+        std::fs::write(&path, &bytes).expect("write sidecar");
+        let file = ChainSidecarFile::parse(&path).expect("parse sidecar");
+
+        // Fresh column with the same values and visibility, chains only
+        // segmented on disk.
+        let restored = Column::new("name".into(), 0, DataType::String, true);
+        restored.set(0, Some(&Value::string("c"))).unwrap();
+        restored.set(5, Some(&Value::string("y"))).unwrap();
+        assert!(restored
+            .install_version_chain_segments(std::sync::Arc::new(file))
+            .expect("install")
+            >= 1);
+        // Stats read the index without decoding bodies.
+        let stats = restored.version_chain_stats();
+        assert_eq!((stats.total_rows, stats.total_entries), (2, 3));
+        // Untouched segment exports byte-for-byte.
+        let re_exports = restored.export_version_chains().expect("re-export");
+        assert_eq!(re_exports.len(), 1);
+        assert!(re_exports[0].reused);
+        assert_eq!(re_exports[0].body, exports[0].body);
+        // History loads on demand and answers every era.
+        assert_eq!(
+            restored.try_get_at_ts(0, 5).unwrap(),
+            Some(Value::string("a"))
+        );
+        assert_eq!(
+            restored.try_get_at_ts(0, 15).unwrap(),
+            Some(Value::string("b"))
+        );
+        assert_eq!(
+            restored.try_get_at_ts(0, 25).unwrap(),
+            Some(Value::string("c"))
+        );
+        assert_eq!(
+            restored.try_get_at_ts(5, 5).unwrap(),
+            Some(Value::string("x"))
+        );
+        assert_eq!(
+            restored.try_get_at_ts(5, 15).unwrap(),
+            Some(Value::string("y"))
+        );
+        // Reads did not modify the segment: unload succeeds and the
+        // next history read reloads the same answers.
+        assert!(restored.unload_chain_segment(0));
+        assert_eq!(
+            restored.try_get_at_ts(0, 15).unwrap(),
+            Some(Value::string("b"))
+        );
+        // A covering write extends the chain from the loaded segment.
+        restored
+            .set_versioned(0, Some(&Value::string("d")), 30)
+            .unwrap();
+        assert_eq!(
+            restored.try_get_at_ts(0, 25).unwrap(),
+            Some(Value::string("c"))
+        );
+        assert_eq!(restored.get(0), Some(Value::string("d")));
+        // Modified resident chains refuse unload (would lose the write).
+        assert!(!restored.unload_chain_segment(0));
+    }
 }

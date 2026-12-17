@@ -107,6 +107,7 @@ impl CsrShardSet {
         reserve_ratio: f32,
         on_edge_removed: &mut dyn FnMut(EdgeId, Timestamp),
     ) -> StorageResult<u64> {
+        self.materialize_group(gid)?;
         if let Err(reason) = self.check_freeze_gate(gid) {
             return Err(StorageError::invalid_operation(reason.message(gid)));
         }
@@ -192,6 +193,7 @@ impl CsrShardSet {
     /// rebuilt shape follows the set strategy. Only frozen groups unfreeze;
     /// anything else is rejected.
     pub fn unfreeze_group(&mut self, gid: usize) -> StorageResult<u64> {
+        self.materialize_group(gid)?;
         let frozen = match self.shards.get(&gid) {
             Some(shard) => match &shard.variant {
                 CsrVariant::Frozen(csr) => csr.clone(),

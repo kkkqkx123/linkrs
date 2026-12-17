@@ -8,6 +8,149 @@ use super::{
 };
 
 #[test]
+fn test_disk_tier_spill_lookup_delete_and_reuse() {
+    let indexer = IdIndexer::new();
+    let n = super::manager::DISK_TIER_MIN_ENTRIES + 5;
+    for i in 0..n as i64 {
+        indexer.insert(IdKey::Int(1000 + i)).unwrap();
+    }
+    let dir = std::env::temp_dir().join(format!(
+        "pk-disk-tier-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let tier_path = dir.join("id_indexer.disk");
+    assert!(indexer.spill_baseline_to_disk(&tier_path));
+    assert!(indexer.disk_tier_active());
+    assert_eq!(indexer.len(), n);
+    // Forward and reverse lookups serve from the tier.
+    assert_eq!(indexer.get_index(&IdKey::Int(1000)), Some(0));
+    assert_eq!(
+        indexer.get_index(&IdKey::Int(1000 + n as i64 - 1)),
+        Some((n - 1) as u32)
+    );
+    assert_eq!(indexer.get_key(12345), Some(IdKey::Int(1000 + 12345)));
+    let mut keys = Vec::new();
+    indexer.get_keys(&[0, 54321, 999999], &mut keys);
+    assert_eq!(keys[0], Some(IdKey::Int(1000)));
+    assert_eq!(keys[1], Some(IdKey::Int(1000 + 54321)));
+    assert_eq!(keys[2], None);
+    // Duplicate insert of a tiered key is still rejected.
+    assert!(indexer.insert(IdKey::Int(2000)).is_err());
+    // Delete a tiered key: tombstone hides it everywhere.
+    let removed = indexer.remove(&IdKey::Int(2000)).expect("tiered remove");
+    assert_eq!(removed, 1000);
+    assert_eq!(indexer.get_index(&IdKey::Int(2000)), None);
+    assert_eq!(indexer.get_key(1000), None);
+    assert_eq!(indexer.len(), n - 1);
+    // The freed id is recycled for a new key, which shadows the tier.
+    let reused = indexer.insert(IdKey::Int(777_000)).unwrap();
+    assert_eq!(reused, 1000);
+    assert_eq!(indexer.get_key(1000), Some(IdKey::Int(777_000)));
+    assert_eq!(indexer.get_index(&IdKey::Int(777_000)), Some(1000));
+    // Baseline serialization merges tier and heap.
+    let restored = IdIndexer::deserialize(&indexer.serialize()).unwrap();
+    assert_eq!(restored.len(), indexer.len());
+    assert_eq!(restored.get_index(&IdKey::Int(2000)), None);
+    assert_eq!(restored.get_index(&IdKey::Int(777_000)), Some(1000));
+    // A fresh index installed straight from the tier file resolves the
+    // same baseline (tombstones are runtime state, rebuilt from delta).
+    let fresh = IdIndexer::deserialize_disk_tier(&tier_path, n).unwrap();
+    assert_eq!(fresh.get_index(&IdKey::Int(2000)), Some(1000));
+    assert_eq!(fresh.get_key(1000), Some(IdKey::Int(2000)));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_text_disk_tier_spill_lookup_delete_and_reuse() {
+    let indexer = IdIndexer::new();
+    let n = super::manager::DISK_TIER_MIN_ENTRIES + 5;
+    for i in 0..n {
+        indexer.insert(IdKey::Text(format!("key-{i:08}"))).unwrap();
+    }
+    let dir = std::env::temp_dir().join(format!(
+        "pk-text-disk-tier-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let tier_path = dir.join("id_indexer.disk");
+    assert!(indexer.spill_baseline_to_disk(&tier_path));
+    assert!(indexer.disk_tier_active());
+    assert_eq!(indexer.len(), n);
+    // Forward and reverse lookups serve from the tier.
+    assert_eq!(
+        indexer.get_index(&IdKey::Text("key-00000000".into())),
+        Some(0)
+    );
+    assert_eq!(
+        indexer.get_index(&IdKey::Text(format!("key-{:08}", n - 1))),
+        Some((n - 1) as u32)
+    );
+    assert_eq!(
+        indexer.get_key(12345),
+        Some(IdKey::Text("key-00012345".into()))
+    );
+    assert_eq!(indexer.get_index(&IdKey::Text("key-99999999".into())), None);
+    assert_eq!(indexer.get_key(999999), None);
+    // Duplicate insert of a tiered key is still rejected.
+    assert!(indexer.insert(IdKey::Text("key-00002000".into())).is_err());
+    // Delete a tiered key: tombstone hides it everywhere.
+    let removed = indexer
+        .remove(&IdKey::Text("key-00002000".into()))
+        .expect("tiered remove");
+    assert_eq!(removed, 2000);
+    assert_eq!(indexer.get_index(&IdKey::Text("key-00002000".into())), None);
+    assert_eq!(indexer.get_key(2000), None);
+    assert_eq!(indexer.len(), n - 1);
+    // The freed id is recycled for a new key, which shadows the tier.
+    let reused = indexer.insert(IdKey::Text("zz-new-key".into())).unwrap();
+    assert_eq!(reused, 2000);
+    assert_eq!(
+        indexer.get_key(2000),
+        Some(IdKey::Text("zz-new-key".into()))
+    );
+    assert_eq!(
+        indexer.get_index(&IdKey::Text("zz-new-key".into())),
+        Some(2000)
+    );
+    // Baseline serialization merges tier and heap.
+    let restored = IdIndexer::deserialize(&indexer.serialize()).unwrap();
+    assert_eq!(restored.len(), indexer.len());
+    assert_eq!(
+        restored.get_index(&IdKey::Text("key-00002000".into())),
+        None
+    );
+    assert_eq!(
+        restored.get_index(&IdKey::Text("zz-new-key".into())),
+        Some(2000)
+    );
+    // A fresh index installed straight from the tier file resolves the
+    // same baseline; delta replay then tombstones a tiered text key.
+    let fresh = IdIndexer::deserialize_disk_tier(&tier_path, n).unwrap();
+    assert_eq!(
+        fresh.get_index(&IdKey::Text("key-00002000".into())),
+        Some(2000)
+    );
+    fresh
+        .apply_delta_entries(&[(1, 0, IdKey::Text("key-00002000".into()))])
+        .unwrap();
+    assert_eq!(fresh.get_index(&IdKey::Text("key-00002000".into())), None);
+    assert_eq!(fresh.len(), n - 1);
+    // Tiered heap accounting stays far below the key count: the mapping
+    // is file-backed and only hot/tombstone state is charged.
+    assert!(indexer.memory_size() < n * 16);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn test_basic_operations() {
     let indexer = IdIndexer::new();
 
@@ -634,10 +777,8 @@ fn test_memory_breakdown_reports_hole_count() {
     assert_eq!(breakdown.slot_count, 4);
     assert_eq!(breakdown.live_count, 3);
     assert_eq!(breakdown.hole_count, 1);
-    assert_eq!(
-        breakdown.hole_bytes,
-        breakdown.hole_count * std::mem::size_of::<Option<IdKey>>()
-    );
+    // Sparse reverse map: holes carry no slot allocation.
+    assert_eq!(breakdown.hole_bytes, 0);
     assert_eq!(breakdown.free_depth, 1);
 }
 

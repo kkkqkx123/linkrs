@@ -24,7 +24,9 @@ impl CsrShardSet {
             if let Some(mapped) = &shard.mapped {
                 return mapped.primary_contains(local, edge_id);
             }
-            shard.variant.primary_contains(local, edge_id)
+            self.with_effective_variant(gid, |variant| {
+                variant.primary_contains(local, edge_id)
+            })
         })
     }
 
@@ -54,7 +56,9 @@ impl CsrShardSet {
             if let Some(mapped) = &shard.mapped {
                 mapped.visit_physical(local, wrapped);
             } else {
-                shard.variant.visit_physical(local, wrapped);
+                self.with_effective_variant(gid, |variant| {
+                    variant.visit_physical(local, wrapped)
+                });
             }
             if visited > super::super::mutable_csr::row::HIGH_DEGREE_LIVE_THRESHOLD {
                 log::warn!(
@@ -84,7 +88,7 @@ impl CsrShardSet {
             if let Some(mapped) = &shard.mapped {
                 mapped.visit_hot(local, f);
             } else {
-                shard.variant.visit_hot(local, f);
+                self.with_effective_variant(gid, |variant| variant.visit_hot(local, f));
             }
         }
     }
@@ -103,7 +107,9 @@ impl CsrShardSet {
                 if let Some(mapped) = &shard.mapped {
                     mapped.fill_physical_into(local, out);
                 } else {
-                    shard.variant.fill_physical_into(local, out);
+                    self.with_effective_variant(gid, |variant| {
+                        variant.fill_physical_into(local, out)
+                    });
                 }
             }
             None => out.clear(),
@@ -153,7 +159,6 @@ impl CsrShardSet {
                 idx = run_end;
                 continue;
             };
-            let variant = &shard.variant;
             let mapped = shard.mapped.clone();
             for vid in &vids[idx..run_end] {
                 offsets.push(out.len());
@@ -164,9 +169,11 @@ impl CsrShardSet {
                         true
                     });
                 } else {
-                    variant.visit_physical(local, |nbr| {
-                        out.push(nbr);
-                        true
+                    self.with_effective_variant(gid, |variant| {
+                        variant.visit_physical(local, |nbr| {
+                            out.push(nbr);
+                            true
+                        })
                     });
                 }
             }
@@ -213,7 +220,6 @@ impl CsrShardSet {
                 idx = run_end;
                 continue;
             };
-            let variant = &shard.variant;
             let mapped = shard.mapped.clone();
             for vid in &vids[idx..run_end] {
                 offsets.push(out.len());
@@ -224,9 +230,11 @@ impl CsrShardSet {
                         true
                     });
                 } else {
-                    variant.visit_physical_with_values(local, |nbr, value| {
-                        out.push((nbr, value));
-                        true
+                    self.with_effective_variant(gid, |variant| {
+                        variant.visit_physical_with_values(local, |nbr, value| {
+                            out.push((nbr, value));
+                            true
+                        })
                     });
                 }
             }
@@ -247,9 +255,10 @@ impl CsrShardSet {
         let Some((gid, local)) = self.route(src_vid) else {
             return true;
         };
-        self.shards
-            .get(&gid)
-            .is_some_and(|shard| shard.variant.is_row_sorted(local))
+        if self.group_mapped(gid).is_some() {
+            return true;
+        }
+        self.with_effective_variant(gid, |variant| variant.is_row_sorted(local))
     }
 
     /// Whether a range scan should bisect this row.
@@ -261,9 +270,10 @@ impl CsrShardSet {
         let Some((gid, local)) = self.route(src_vid) else {
             return true;
         };
-        self.shards
-            .get(&gid)
-            .is_some_and(|shard| shard.variant.should_use_bisection(local))
+        if self.group_mapped(gid).is_some() {
+            return true;
+        }
+        self.with_effective_variant(gid, |variant| variant.should_use_bisection(local))
     }
 
     /// Sort one row on the maintenance path. Positions for the row go stale.
@@ -271,6 +281,9 @@ impl CsrShardSet {
         let Some((gid, local)) = self.route(src_vid) else {
             return false;
         };
+        if !self.materialize_best_effort(gid) {
+            return false;
+        }
         self.shards
             .get_mut(&gid)
             .is_some_and(|shard| shard.variant.sort_row(local))
@@ -296,7 +309,9 @@ impl CsrShardSet {
             if let Some(mapped) = &shard.mapped {
                 mapped.visit_threshold(local, lower, upper, f);
             } else {
-                shard.variant.visit_threshold(local, lower, upper, f);
+                self.with_effective_variant(gid, |variant| {
+                    variant.visit_threshold(local, lower, upper, f)
+                });
             }
         }
     }

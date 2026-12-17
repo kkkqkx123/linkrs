@@ -23,10 +23,7 @@ impl CsrBase for CsrShardSet {
     }
 
     fn edge_count(&self) -> u64 {
-        self.shards
-            .values()
-            .map(|shard| shard.variant.edge_count())
-            .sum()
+        self.shards.keys().map(|gid| self.group_edge_count(*gid)).sum()
     }
 
     /// Whole-direction dump is rejected by design: persistence moves through
@@ -64,6 +61,7 @@ impl MutableCsrTrait for CsrShardSet {
         ts: Timestamp,
     ) -> StorageResult<()> {
         let gid = self.ensure_group_for(src_vid)?;
+        self.materialize_group(gid)?;
         let local = local_vid(src_vid, self.group_bits);
         self.shards
             .get_mut(&gid)
@@ -91,6 +89,7 @@ impl MutableCsrTrait for CsrShardSet {
             }
             return Ok(false);
         };
+        self.materialize_group(gid)?;
         let deleted = self
             .shards
             .get_mut(&gid)
@@ -131,6 +130,9 @@ impl MutableCsrTrait for CsrShardSet {
         // through the callback. Ids are parked locally so the append log is
         // fed after the shard borrow ends, with no separate collection scan
         // over the row first.
+        if !self.materialize_best_effort(gid) {
+            return 0;
+        }
         let mut doomed: Vec<EdgeId> = Vec::new();
         let deleted = self
             .shards
@@ -170,6 +172,9 @@ impl MutableCsrTrait for CsrShardSet {
         let Some((gid, local)) = self.route(src_vid) else {
             return 0;
         };
+        if !self.materialize_best_effort(gid) {
+            return 0;
+        }
         let mut doomed: Vec<(EdgeId, Option<EdgePosition>)> = Vec::new();
         let deleted = self
             .shards
@@ -205,7 +210,7 @@ impl MutableCsrTrait for CsrShardSet {
         if let Some(mapped) = &shard.mapped {
             return mapped.locate_edge(local, edge_id);
         }
-        shard.variant.locate_edge(local, edge_id)
+        self.with_effective_variant(gid, |variant| variant.locate_edge(local, edge_id))
     }
 
     fn delete_edge_at_position(
@@ -223,6 +228,7 @@ impl MutableCsrTrait for CsrShardSet {
             }
             return Ok(false);
         };
+        self.materialize_group(gid)?;
         let deleted = self
             .shards
             .get_mut(&gid)
@@ -250,6 +256,9 @@ impl MutableCsrTrait for CsrShardSet {
         let Some((gid, local)) = self.route(src_vid) else {
             return false;
         };
+        if !self.materialize_best_effort(gid) {
+            return false;
+        }
         let reverted = self
             .shards
             .get_mut(&gid)
@@ -288,6 +297,7 @@ impl MutableCsrTrait for CsrShardSet {
             .shards
             .get(&gid)
             .and_then(|shard| shard.variant.nbr_at_offset(local, offset));
+        self.materialize_group(gid)?;
         let deleted = self
             .shards
             .get_mut(&gid)
@@ -313,7 +323,7 @@ impl MutableCsrTrait for CsrShardSet {
         if let Some(mapped) = &shard.mapped {
             return mapped.nbr_at_offset(local, offset);
         }
-        shard.variant.nbr_at_offset(local, offset)
+        self.with_effective_variant(gid, |variant| variant.nbr_at_offset(local, offset))
     }
 
     fn get_edge_physical(&self, src_vid: u32, dst: VertexId) -> Option<Nbr> {
@@ -322,7 +332,7 @@ impl MutableCsrTrait for CsrShardSet {
         if let Some(mapped) = &shard.mapped {
             return mapped.get_edge_physical(local, dst);
         }
-        shard.variant.get_edge_physical(local, dst)
+        self.with_effective_variant(gid, |variant| variant.get_edge_physical(local, dst))
     }
 
     fn physical_edges_of(&self, src_vid: u32) -> Vec<Nbr> {
@@ -335,7 +345,9 @@ impl MutableCsrTrait for CsrShardSet {
                 if let Some(mapped) = &shard.mapped {
                     return mapped.physical_edges_of(local);
                 }
-                shard.variant.physical_edges_of(local)
+                return self.with_effective_variant(gid, |variant| {
+                    variant.physical_edges_of(local)
+                });
             })
             .unwrap_or_default()
     }
@@ -372,6 +384,9 @@ impl MutableCsrTrait for CsrShardSet {
         let Some((gid, local)) = self.route(src_vid) else {
             return false;
         };
+        if !self.materialize_best_effort(gid) {
+            return false;
+        }
         let reverted = self
             .shards
             .get_mut(&gid)
@@ -393,6 +408,9 @@ impl MutableCsrTrait for CsrShardSet {
         let Some((gid, local)) = self.route(src_vid) else {
             return false;
         };
+        if !self.materialize_best_effort(gid) {
+            return false;
+        }
         let removed = self
             .shards
             .get_mut(&gid)
@@ -408,6 +426,9 @@ impl MutableCsrTrait for CsrShardSet {
         let Some((gid, local)) = self.route(src_vid) else {
             return false;
         };
+        if !self.materialize_best_effort(gid) {
+            return false;
+        }
         let reverted = self
             .shards
             .get_mut(&gid)
@@ -431,7 +452,7 @@ impl MutableCsrTrait for CsrShardSet {
         if let Some(mapped) = &shard.mapped {
             return mapped.get_edge(local, dst, ts);
         }
-        shard.variant.get_edge(local, dst, ts)
+        self.with_effective_variant(gid, |variant| variant.get_edge(local, dst, ts))
     }
 
     fn edges_of(&self, src_vid: u32, ts: Timestamp) -> Vec<Nbr> {
@@ -444,7 +465,9 @@ impl MutableCsrTrait for CsrShardSet {
                 if let Some(mapped) = &shard.mapped {
                     return mapped.edges_of(local, ts);
                 }
-                shard.variant.edges_of(local, ts)
+                return self.with_effective_variant(gid, |variant| {
+                    variant.edges_of(local, ts)
+                });
             })
             .unwrap_or_default()
     }
@@ -458,6 +481,9 @@ impl MutableCsrTrait for CsrShardSet {
         let Some((gid, local)) = self.route(vid) else {
             return 0;
         };
+        if !self.materialize_best_effort(gid) {
+            return 0;
+        }
         let removed = self
             .shards
             .get_mut(&gid)
@@ -483,65 +509,69 @@ impl MutableCsrTrait for CsrShardSet {
         let Some((gid, local)) = self.route(vid) else {
             return 0;
         };
-        self.shards
-            .get(&gid)
-            .map(|shard| shard.variant.reclaimable_count(local, cutoff))
-            .unwrap_or(0)
+        if let Some(mapped) = self.group_mapped(gid) {
+            return mapped.reclaimable_count(local, cutoff);
+        }
+        self.with_effective_variant(gid, |variant| variant.reclaimable_count(local, cutoff))
     }
 
     fn vertex_needs_compact(&self, vid: u32, cutoff: Timestamp) -> bool {
         let Some((gid, local)) = self.route(vid) else {
             return false;
         };
-        self.shards
-            .get(&gid)
-            .is_some_and(|shard| shard.variant.vertex_needs_compact(local, cutoff))
+        if let Some(mapped) = self.group_mapped(gid) {
+            return mapped.vertex_needs_compact(local, cutoff);
+        }
+        self.with_effective_variant(gid, |variant| variant.vertex_needs_compact(local, cutoff))
     }
 
     fn vertex_census(&self, vid: u32) -> (usize, usize, usize) {
         let Some((gid, local)) = self.route(vid) else {
             return (0, 0, 0);
         };
-        self.shards
-            .get(&gid)
-            .map(|shard| shard.variant.vertex_census(local))
-            .unwrap_or((0, 0, 0))
+        if let Some(mapped) = self.group_mapped(gid) {
+            return mapped.vertex_census(local);
+        }
+        self.with_effective_variant(gid, |variant| variant.vertex_census(local))
     }
 
     fn vertex_reclaim_probe(&self, vid: u32, cutoff: Timestamp) -> (usize, usize) {
         let Some((gid, local)) = self.route(vid) else {
             return (0, 0);
         };
-        self.shards
-            .get(&gid)
-            .map(|shard| shard.variant.vertex_reclaim_probe(local, cutoff))
-            .unwrap_or((0, 0))
+        if let Some(mapped) = self.group_mapped(gid) {
+            return mapped.vertex_reclaim_probe(local, cutoff);
+        }
+        self.with_effective_variant(gid, |variant| variant.vertex_reclaim_probe(local, cutoff))
     }
 
     fn row_gap(&self, vid: u32) -> usize {
         let Some((gid, local)) = self.route(vid) else {
             return 0;
         };
-        self.shards
-            .get(&gid)
-            .map(|shard| shard.variant.row_gap(local))
-            .unwrap_or(0)
+        if let Some(mapped) = self.group_mapped(gid) {
+            return mapped.row_gap(local);
+        }
+        self.with_effective_variant(gid, |variant| variant.row_gap(local))
     }
 
     fn row_density(&self, vid: u32) -> f32 {
         let Some((gid, local)) = self.route(vid) else {
             return 1.0;
         };
-        self.shards
-            .get(&gid)
-            .map(|shard| shard.variant.row_density(local))
-            .unwrap_or(1.0)
+        if let Some(mapped) = self.group_mapped(gid) {
+            return mapped.row_density(local);
+        }
+        self.with_effective_variant(gid, |variant| variant.row_density(local))
     }
 
     fn rebalance_row(&mut self, vid: u32) -> bool {
         let Some((gid, local)) = self.route(vid) else {
             return true;
         };
+        if !self.materialize_best_effort(gid) {
+            return false;
+        }
         self.shards
             .get_mut(&gid)
             .map(|shard| shard.variant.rebalance_row(local))

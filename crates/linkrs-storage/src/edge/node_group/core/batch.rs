@@ -63,6 +63,7 @@ impl CsrShardSet {
         for (gid, group_edges) in by_group {
             let group_bits = self.group_bits;
             self.ensure_group_id(gid)?;
+            self.materialize_group(gid)?;
             let is_multiple = matches!(
                 self.shards.get(&gid).map(|shard| &shard.variant),
                 Some(CsrVariant::Multiple(_))
@@ -156,6 +157,7 @@ impl CsrShardSet {
         }
         for (gid, group_counts) in by_group {
             self.ensure_group_id(gid)?;
+            self.materialize_group(gid)?;
             let Some(shard) = self.shards.get_mut(&gid) else {
                 continue;
             };

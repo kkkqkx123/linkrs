@@ -19,6 +19,7 @@
 //!   statistics apply on top of the base layout.
 //! - `Column`: Public wrapper that selects the appropriate variant at construction time
 
+pub mod chain_sidecar;
 pub mod chunk;
 pub mod chunk_encoding;
 pub mod chunk_residency;

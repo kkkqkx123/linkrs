@@ -458,11 +458,10 @@ impl EdgeStore {
         let mut live = Vec::new();
         let mut dropped = Vec::new();
         for gid in shards.existing_group_ids() {
-            let base = crate::edge::node_group::group_base(gid, shards.group_bits());
-            let Some(variant) = shards.group_variant(gid) else {
+            let Some(entries) = shards.iter_group(gid) else {
                 continue;
             };
-            for (local_vid, nbr) in variant.iter_all() {
+            for (global_vid, nbr) in entries {
                 if crate::edge::csr_shared::is_gap_nbr(&nbr) {
                     continue;
                 }
@@ -491,10 +490,9 @@ impl EdgeStore {
                         crate::edge::BUNDLED_RANK_REQUIRES_COLUMNAR_MSG
                     )));
                 }
-                let Some(local) = local_vid.as_internal_u32() else {
+                let Some(row) = global_vid.as_internal_u32() else {
                     continue;
                 };
-                let row = base + local;
                 let props = self.extract_edge_props(shards, row, nbr.edge_id, current, target)?;
                 live.push(LiveEdge {
                     row,

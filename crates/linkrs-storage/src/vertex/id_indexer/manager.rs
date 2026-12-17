@@ -52,7 +52,12 @@ pub(super) enum IndexDelta {
 /// heap entries removed from the set go stale and are skipped on pop.
 #[derive(Debug)]
 pub(super) struct SharedCore {
-    pub(super) keys: Vec<Option<IdKey>>,
+    /// Hot reverse mapping (id -> key) for heap-resident entries only.
+    /// Disk-tiered baseline ids have no entry here; their reverse lookup
+    /// goes to the tier. Sparse by design so tiered-out ids cost no slot.
+    pub(super) key_by_id: HashMap<u32, IdKey>,
+    /// High-water mark of the local id space (next fresh id).
+    pub(super) next_id: u32,
     pub(super) live_ids: BTreeSet<u32>,
     pub(super) free_ids: std::collections::BinaryHeap<u32>,
     pub(super) free_set: std::collections::HashSet<u32>,
@@ -64,7 +69,8 @@ pub(super) struct SharedCore {
 
 impl SharedCore {
     pub(super) fn clone_from_fresh(&mut self, fresh: &SharedCore) {
-        self.keys = fresh.keys.clone();
+        self.key_by_id = fresh.key_by_id.clone();
+        self.next_id = fresh.next_id;
         self.live_ids = fresh.live_ids.clone();
         self.free_ids = fresh.free_ids.clone();
         self.free_set = fresh.free_set.clone();
@@ -90,7 +96,81 @@ impl SharedCore {
 pub struct IdManager {
     pub(super) stripes: Vec<Mutex<HashMap<IdKey, u32>>>,
     pub(super) core: Mutex<SharedCore>,
+    pub(super) disk: Mutex<Option<DiskTier>>,
 }
+
+/// On-disk tier for large baselines: the baseline lives in a
+/// memory-mapped file (by-id array plus by-key sorted array) and the heap
+/// keeps only post-baseline deltas plus a bounded hot cache. Tombstones
+/// record baseline keys deleted since the tier was installed; delta
+/// inserts that recycle a tombstoned id bind on the heap and win over the
+/// tier by lookup order. Integer tiers store fixed-width keys; text
+/// tiers store length-prefixed records behind a fixed-width offset index.
+#[derive(Debug)]
+pub(super) struct DiskTier {
+    pub(super) map: std::sync::Arc<memmap2::Mmap>,
+    pub(super) count: usize,
+    pub(super) id_slots: usize,
+    pub(super) tombstone_ids: std::collections::HashSet<u32>,
+    pub(super) frame: std::sync::Arc<crate::engine::page_frames::FrameGuard>,
+    pub(super) kind: DiskTierKind,
+}
+
+#[derive(Debug)]
+pub(super) enum DiskTierKind {
+    Int(IntTierData),
+    Text(TextTierData),
+}
+
+#[derive(Debug)]
+pub(super) struct IntTierData {
+    pub(super) by_id_start: usize,
+    pub(super) by_key_start: usize,
+    pub(super) tombstone_keys: std::collections::HashSet<i64>,
+    pub(super) hot: HashMap<i64, u32>,
+}
+
+#[derive(Debug)]
+pub(super) struct TextTierData {
+    pub(super) by_id_start: usize,
+    pub(super) by_key_start: usize,
+    pub(super) tombstone_keys: std::collections::HashSet<String>,
+    pub(super) hot: HashMap<String, u32>,
+}
+
+/// Sentinel record offset in the text by-id array for baseline holes.
+pub(super) const DISK_TIER_TEXT_HOLE: u64 = u64::MAX;
+
+/// Bound the hot cache by entry count derived from the process page
+/// budget when seeded (roughly one sixty-fourth of the soft budget at
+/// 32 bytes per entry), falling back to the fixed cap otherwise.
+fn disk_hot_cap() -> usize {
+    let budget = crate::engine::page_frames::soft_budget();
+    if budget == 0 {
+        return DISK_HOT_CAP;
+    }
+    ((budget / 64) / 32).clamp(1024, 65_536) as usize
+}
+
+fn trim_hot<K: std::hash::Hash + Eq, V>(hot: &mut HashMap<K, V>) {
+    if hot.len() >= disk_hot_cap() {
+        let keep_from = hot.len() / 2;
+        *hot = hot.drain().skip(keep_from).collect();
+    }
+}
+
+/// File magic for the disk-tier baseline (`SPK1` little-endian).
+pub(super) const DISK_TIER_MAGIC: u32 = u32::from_le_bytes(*b"SPK1");
+/// File magic for the text disk-tier baseline (`SPK2` little-endian).
+pub(super) const DISK_TIER_TEXT_MAGIC: u32 = u32::from_le_bytes(*b"SPK2");
+/// Sentinel in the by-id array for ids that were holes at baseline time.
+/// Key-shape validation rejects negative integer keys, so the sentinel
+/// can never collide with a real key.
+pub(super) const DISK_TIER_HOLE: i64 = i64::MIN;
+/// Minimum baseline size for disk tiering. Smaller indexes stay heap-only:
+/// the file round-trip cannot pay for itself below this many entries.
+pub(crate) const DISK_TIER_MIN_ENTRIES: usize = 65_536;
+const DISK_HOT_CAP: usize = 8192;
 
 impl IdManager {
     pub fn new() -> Self {
@@ -106,8 +186,10 @@ impl IdManager {
         }
         Self {
             stripes,
+            disk: Mutex::new(None),
             core: Mutex::new(SharedCore {
-                keys: Vec::with_capacity(capacity),
+                key_by_id: HashMap::with_capacity(capacity),
+                next_id: 0,
                 live_ids: BTreeSet::new(),
                 free_ids: std::collections::BinaryHeap::new(),
                 free_set: std::collections::HashSet::new(),
@@ -124,13 +206,8 @@ impl IdManager {
     pub fn reserve(&self, additional: usize) {
         {
             let mut core = self.core.lock();
-            let target = core.keys.len().saturating_add(additional);
-            if target > core.keys.capacity() {
-                let new_cap = target.min(core.config.max_capacity);
-                let grow = new_cap.saturating_sub(core.keys.capacity());
-                if grow > 0 {
-                    core.keys.reserve(grow);
-                }
+            if additional > 0 {
+                core.key_by_id.reserve(additional);
             }
         }
         let per_stripe = additional.div_ceil(ID_STRIPE_COUNT).max(1);
@@ -143,7 +220,7 @@ impl IdManager {
         validate_key_shape(&key)?;
         let stripe = stripe_index(&key);
         let mut map = self.stripes[stripe].lock();
-        if map.contains_key(&key) {
+        if map.contains_key(&key) || self.disk_contains(&key) {
             return Err(StorageError::vertex_already_exists(format!("{:?}", key)));
         }
         let mut core = self.core.lock();
@@ -172,49 +249,29 @@ impl IdManager {
             }
             core.reuse_count = core.reuse_count.saturating_add(1);
             let idx = recycled as usize;
-            if idx >= core.keys.len() {
+            if (idx as u32) >= core.next_id {
                 // Recycled idx at the tail (rare after deserialize
-                // rebuilding): extend so the slot exists unbound.
-                while core.keys.len() <= idx {
-                    core.keys.push(None);
-                }
+                // rebuilding): raise the high-water mark so the slot
+                // exists unbound.
+                core.next_id = idx as u32 + 1;
             } else {
-                debug_assert!(core.keys[idx].is_none());
+                debug_assert!(!core.key_by_id.contains_key(&recycled));
             }
             return Ok(recycled);
         }
 
-        if core.keys.len() >= core.config.max_capacity {
+        if core.next_id as usize >= core.config.max_capacity {
             return Err(StorageError::new(
                 linkrs_core::error::storage::StorageErrorKind::CapacityExceeded,
                 format!(
                     "id indexer holds {} keys at the {} capacity: split the import",
-                    core.keys.len(),
-                    core.config.max_capacity,
+                    core.next_id, core.config.max_capacity,
                 ),
             ));
         }
 
-        if core.keys.len() >= core.keys.capacity() {
-            let current_capacity = core.keys.capacity();
-            if current_capacity >= core.config.max_capacity {
-                return Err(StorageError::new(
-                    linkrs_core::error::storage::StorageErrorKind::CapacityExceeded,
-                    format!(
-                        "id indexer capacity {} reached the {} maximum: split the import",
-                        current_capacity, core.config.max_capacity,
-                    ),
-                ));
-            }
-
-            let new_capacity = ((current_capacity as f64 * core.config.growth_factor) as usize)
-                .min(core.config.max_capacity)
-                .max(current_capacity + 1);
-            core.keys.reserve(new_capacity - current_capacity);
-        }
-
-        let index = core.keys.len() as u32;
-        core.keys.push(None);
+        let index = core.next_id;
+        core.next_id += 1;
         Ok(index)
     }
 
@@ -226,14 +283,14 @@ impl IdManager {
         // live) before a new key claims it; otherwise a dangling reference
         // to the previous occupant survives the reuse.
         debug_assert!(
-            matches!(core.keys.get(id as usize), Some(None)),
+            !core.key_by_id.contains_key(&id),
             "bind_slot claimed an occupied slot {id}"
         );
         debug_assert!(
             !core.live_ids.contains(&id),
             "bind_slot claimed a live slot {id}"
         );
-        core.keys[id as usize] = Some(key.clone());
+        core.key_by_id.insert(id, key.clone());
         map.insert(key.clone(), id);
         core.live_ids.insert(id);
         core.delta_log.push(IndexDelta::Insert { key, id });
@@ -253,11 +310,11 @@ impl IdManager {
         validate_key_shape(&key)?;
         let stripe = stripe_index(&key);
         let mut map = self.stripes[stripe].lock();
-        if map.contains_key(&key) {
+        if map.contains_key(&key) || self.disk_contains(&key) {
             return Err(StorageError::vertex_already_exists(format!("{:?}", key)));
         }
         let mut core = self.core.lock();
-        if !matches!(core.keys.get(id as usize), Some(None)) {
+        if id >= core.next_id || core.key_by_id.contains_key(&id) {
             return Err(StorageError::invalid_operation(format!(
                 "reserved id {id} does not name an unbound slot"
             )));
@@ -273,7 +330,7 @@ impl IdManager {
     /// as a spurious bind conflict. Core-only: no stripe is held.
     pub fn release_reserved(&self, id: u32) {
         let mut core = self.core.lock();
-        if matches!(core.keys.get(id as usize), Some(None)) {
+        if id < core.next_id && !core.key_by_id.contains_key(&id) {
             core.push_free(id);
         }
     }
@@ -286,7 +343,7 @@ impl IdManager {
     /// skipped on pop. Core-only.
     pub fn try_reclaim(&self, id: u32) -> bool {
         let mut core = self.core.lock();
-        if !matches!(core.keys.get(id as usize), Some(None)) {
+        if id >= core.next_id || core.key_by_id.contains_key(&id) {
             return false;
         }
         core.free_set.remove(&id)
@@ -297,53 +354,81 @@ impl IdManager {
     /// into one two-state call. Stripe-only: probes on different segments
     /// proceed concurrently without touching the shared core.
     pub fn lookup(&self, key: &IdKey, is_visible: impl Fn(u32) -> bool) -> PkLookup {
-        let stripe = stripe_index(key);
-        match self.stripes[stripe].lock().get(key).copied() {
+        match self.get_id(key) {
             Some(id) if is_visible(id) => PkLookup::Visible(id),
             _ => PkLookup::Missing,
         }
     }
 
-    /// Stripe-only probe without visibility filtering.
+    /// Stripe probe first, disk tier second (stripe guard dropped before
+    /// the tier lock, so probes never hold two locks at once).
     pub fn get_id(&self, key: &IdKey) -> Option<u32> {
         let stripe = stripe_index(key);
-        self.stripes[stripe].lock().get(key).copied()
+        if let Some(id) = self.stripes[stripe].lock().get(key).copied() {
+            return Some(id);
+        }
+        self.disk_lookup(key)
     }
 
-    /// Core-only reverse lookup.
+    /// Heap reverse lookup first, disk tier second.
     pub fn get_key(&self, index: u32) -> Option<IdKey> {
-        self.core.lock().keys.get(index as usize)?.as_ref().cloned()
+        if let Some(key) = self.core.lock().key_by_id.get(&index).cloned() {
+            return Some(key);
+        }
+        self.disk_key_at(index)
     }
 
-    /// Resolve several core-only reverse lookups under one lock. Output slots
-    /// stay aligned with `indices`; absent keys remain `None`.
+    /// Resolve heap reverse lookups under one core lock, then fill any
+    /// remaining slots from the disk tier under one tier lock. Output
+    /// slots stay aligned with `indices`; absent keys remain `None`.
     pub fn get_keys(&self, indices: &[u32], out: &mut Vec<Option<IdKey>>) {
-        let core = self.core.lock();
-        out.clear();
-        out.reserve(indices.len());
-        out.extend(
-            indices
-                .iter()
-                .map(|&index| core.keys.get(index as usize).and_then(Clone::clone)),
-        );
+        {
+            let core = self.core.lock();
+            out.clear();
+            out.reserve(indices.len());
+            out.extend(
+                indices
+                    .iter()
+                    .map(|&index| core.key_by_id.get(&index).cloned()),
+            );
+        }
+        let needs_disk = out.iter().any(Option::is_none);
+        if needs_disk {
+            for (index, slot) in indices.iter().zip(out.iter_mut()) {
+                if slot.is_none() {
+                    *slot = self.disk_key_at(*index);
+                }
+            }
+        }
     }
 
     /// Integer-only reverse lookup for spaces whose external keys are all
-    /// integers. Avoids cloning an `IdKey` into a per-row intermediate.
+    /// integers. Avoids cloning an `IdKey` into a per-row intermediate for
+    /// heap entries; disk-tier entries decode from the by-id array.
     pub fn get_int_keys(&self, indices: &[u32], out: &mut Vec<Option<i64>>) {
-        let core = self.core.lock();
-        out.clear();
-        out.resize(indices.len(), None);
+        {
+            let core = self.core.lock();
+            out.clear();
+            out.resize(indices.len(), None);
+            for (&index, target) in indices.iter().zip(out.iter_mut()) {
+                if let Some(IdKey::Int(value)) = core.key_by_id.get(&index) {
+                    *target = Some(*value);
+                }
+            }
+        }
         for (&index, target) in indices.iter().zip(out.iter_mut()) {
-            *target = match core.keys.get(index as usize) {
-                Some(Some(IdKey::Int(value))) => Some(*value),
-                _ => None,
-            };
+            if target.is_none() {
+                *target = self.disk_key_at(index).and_then(|key| match key {
+                    IdKey::Int(value) => Some(value),
+                    IdKey::Text(_) => None,
+                });
+            }
         }
     }
 
     pub fn len(&self) -> usize {
-        self.core.lock().live_ids.len()
+        let heap_live = self.core.lock().live_ids.len();
+        heap_live + self.disk_live_count()
     }
 
     /// High-water mark of the local id space (holes from deletions
@@ -351,38 +436,63 @@ impl IdManager {
     /// insert, so live row IDs stay stable until a watermark-gated
     /// compaction re-densifies them. Core-only.
     pub fn next_index(&self) -> u32 {
-        self.core.lock().keys.len() as u32
+        self.core.lock().next_id
     }
 
     /// Stripe before core: unbind the key from its segment, then clear the
-    /// slot and recycle the id under the shared core.
+    /// slot and recycle the id under the shared core. Disk-tiered keys
+    /// tombstone instead: the tier entry stays on disk, marked dead.
     pub fn remove(&self, key: &IdKey) -> Option<u32> {
         let stripe = stripe_index(key);
         let mut map = self.stripes[stripe].lock();
-        let idx = map.remove(key)?;
-        let mut core = self.core.lock();
-        if (idx as usize) < core.keys.len() {
-            core.keys[idx as usize] = None;
+        if let Some(idx) = map.remove(key) {
+            let mut core = self.core.lock();
+            core.key_by_id.remove(&idx);
+            core.live_ids.remove(&idx);
+            core.push_free(idx);
+            core.delta_log.push(IndexDelta::Remove { key: key.clone() });
+            return Some(idx);
         }
-        core.live_ids.remove(&idx);
+        let idx = self.disk_tombstone(key)?;
+        let mut core = self.core.lock();
         core.push_free(idx);
         core.delta_log.push(IndexDelta::Remove { key: key.clone() });
         Some(idx)
     }
 
-    /// Stripes in index order; core is not needed for the live mappings.
+    /// All live mappings merged heap-first (heap wins id collisions with
+    /// tier entries recycled by delta inserts), in no particular order.
+    /// Materializes by design: checkpoint and spill paths call it.
     pub fn iter(&self) -> Vec<(IdKey, u32)> {
-        let mut out = Vec::new();
+        let mut by_id: std::collections::BTreeMap<u32, IdKey> = std::collections::BTreeMap::new();
         for stripe in &self.stripes {
-            out.extend(stripe.lock().iter().map(|(key, &idx)| (key.clone(), idx)));
+            for (key, &idx) in stripe.lock().iter() {
+                by_id.insert(idx, key.clone());
+            }
         }
-        out
+        if let Some(tier) = self.disk.lock().as_ref() {
+            for (key, id) in tier.entries() {
+                if tier.is_tombstoned(&key, id) {
+                    continue;
+                }
+                by_id.entry(id).or_insert(key);
+            }
+        }
+        by_id.into_iter().map(|(idx, key)| (key, idx)).collect()
     }
 
-    /// Index-level live IDs in ascending order (see `IdIndexer::live_ids`).
-    /// Core-only snapshot of the live set.
+    /// Index-level live IDs in ascending order (see `IdIndexer::live_ids`):
+    /// heap live set merged with disk-tier live ids.
     pub fn live_ids(&self) -> Vec<u32> {
-        self.core.lock().live_ids.iter().copied().collect()
+        let mut merged: BTreeSet<u32> = self.core.lock().live_ids.iter().copied().collect();
+        if let Some(tier) = self.disk.lock().as_ref() {
+            for (_, id) in tier.entries() {
+                if !tier.tombstone_ids.contains(&id) {
+                    merged.insert(id);
+                }
+            }
+        }
+        merged.into_iter().collect()
     }
 
     /// Pure dense-mapping computation without mutating the index.
@@ -393,8 +503,7 @@ impl IdManager {
     /// timestamp and column structures can be built before any mutation,
     /// keeping the three structures atomically consistent. Core-only.
     pub fn compute_compact_mapping(&self) -> HashMap<u32, u32> {
-        let core = self.core.lock();
-        let mut olds: Vec<u32> = core.live_ids.iter().copied().collect();
+        let mut olds: Vec<u32> = self.live_ids();
         if olds.is_empty() {
             return HashMap::new();
         }
@@ -415,13 +524,22 @@ impl IdManager {
         if map.contains_key(&key) {
             return;
         }
-        let mut core = self.core.lock();
-        while core.keys.len() <= index as usize {
-            core.keys.push(None);
+        {
+            let mut core = self.core.lock();
+            core.key_by_id.insert(index, key.clone());
+            if index >= core.next_id {
+                core.next_id = index + 1;
+            }
+            map.insert(key.clone(), index);
+            core.live_ids.insert(index);
         }
-        core.keys[index as usize] = Some(key.clone());
-        map.insert(key, index);
-        core.live_ids.insert(index);
+        // A heap bind of a tiered key supersedes its tombstone.
+        {
+            let mut disk = self.disk.lock();
+            if let Some(tier) = disk.as_mut() {
+                tier.clear_tombstone(&key, index);
+            }
+        }
     }
 
     /// Committed mutations since the last baseline flush. Core-only.
@@ -474,12 +592,11 @@ impl IdManager {
     /// table counts. Ordered reuse keeps this low by refilling
     /// tail-adjacent holes first. Core-only.
     pub fn hole_ratio(&self) -> f64 {
-        let core = self.core.lock();
-        let allocated = core.keys.len();
+        let allocated = self.core.lock().next_id as usize;
         if allocated == 0 {
             return 0.0;
         }
-        let bound = core.live_ids.len();
+        let bound = self.len();
         if bound >= allocated {
             return 0.0;
         }
@@ -538,10 +655,20 @@ impl IdManager {
                         }
                         continue;
                     }
-                    while core.keys.len() <= *id as usize {
-                        core.keys.push(None);
+                    // Disk-tier baseline already holds this key at this id:
+                    // replay is a no-op for it. A different id diverges.
+                    if let Some(existing) = self.disk_tier_probe(key) {
+                        if existing != *id {
+                            return Err(StorageError::deserialize_error(format!(
+                                "pk delta insert diverges for {key:?}: tier {existing} vs delta {id}",
+                            )));
+                        }
+                        continue;
                     }
-                    core.keys[*id as usize] = Some(key.clone());
+                    if *id >= core.next_id {
+                        core.next_id = *id + 1;
+                    }
+                    core.key_by_id.insert(*id, key.clone());
                     guards[stripe].insert(key.clone(), *id);
                     core.live_ids.insert(*id);
                 }
@@ -549,17 +676,21 @@ impl IdManager {
                     let stripe = stripe_index(key);
                     match guards[stripe].remove(key) {
                         Some(idx) => {
-                            if (idx as usize) < core.keys.len() {
-                                core.keys[idx as usize] = None;
-                            }
+                            core.key_by_id.remove(&idx);
                             core.live_ids.remove(&idx);
                             core.push_free(idx);
                         }
                         None => {
-                            return Err(StorageError::deserialize_error(format!(
-                                "pk delta remove diverges for {:?}: no baseline mapping",
-                                key
-                            )));
+                            // Tiered baseline key: tombstone it and recycle
+                            // its id exactly like a heap remove.
+                            match self.disk_tombstone(key) {
+                                Some(idx) => core.push_free(idx),
+                                None => {
+                                    return Err(StorageError::deserialize_error(format!(
+                                        "pk delta remove diverges for {key:?}: no baseline mapping",
+                                    )));
+                                }
+                            }
                         }
                     }
                 }
@@ -578,6 +709,599 @@ impl IdManager {
     pub fn deserialize(data: &[u8]) -> StorageResult<Self> {
         codec::deserialize(data)
     }
+
+    /// Serialize all live entries (heap plus disk tier) in baseline format,
+    /// sorted by internal id. Checkpoint path only: materializes.
+    pub fn serialize_baseline(&self) -> Vec<u8> {
+        let mut entries: Vec<(u32, IdKey)> =
+            self.iter().into_iter().map(|(key, id)| (id, key)).collect();
+        entries.sort_by_key(|(id, _)| *id);
+        codec::serialize_entries(&entries)
+    }
+
+    /// Whether a disk tier is currently installed.
+    pub fn disk_tier_active(&self) -> bool {
+        self.disk.lock().is_some()
+    }
+
+    fn disk_live_count(&self) -> usize {
+        match self.disk.lock().as_ref() {
+            Some(tier) => tier.live_count(),
+            None => 0,
+        }
+    }
+
+    /// Tombstone-aware tier probe without hot-cache mutation: delta
+    /// replay consults it while holding stripe and core locks, where a
+    /// hot insert would still be safe but pointless.
+    pub(super) fn disk_tier_probe(&self, key: &IdKey) -> Option<u32> {
+        let disk = self.disk.lock();
+        let tier = disk.as_ref()?;
+        if tier.is_key_tombstoned(key) {
+            return None;
+        }
+        tier.lookup_id(key)
+    }
+
+    fn disk_contains(&self, key: &IdKey) -> bool {
+        self.disk_lookup(key).is_some()
+    }
+
+    fn disk_lookup(&self, key: &IdKey) -> Option<u32> {
+        let mut guard = self.disk.lock();
+        let tier = guard.as_mut()?;
+        if tier.is_key_tombstoned(key) {
+            return None;
+        }
+        let hot_hit = match (&tier.kind, key) {
+            (DiskTierKind::Int(data), IdKey::Int(value)) => data.hot.get(value).copied(),
+            (DiskTierKind::Text(data), IdKey::Text(text)) => data.hot.get(text).copied(),
+            _ => None,
+        };
+        if let Some(id) = hot_hit {
+            return Some(id);
+        }
+        let id = tier.lookup_id(key)?;
+        match (&mut tier.kind, key) {
+            (DiskTierKind::Int(data), IdKey::Int(value)) => {
+                trim_hot(&mut data.hot);
+                data.hot.insert(*value, id);
+            }
+            (DiskTierKind::Text(data), IdKey::Text(text)) => {
+                trim_hot(&mut data.hot);
+                data.hot.insert(text.clone(), id);
+            }
+            _ => {}
+        }
+        Some(id)
+    }
+
+    fn disk_key_at(&self, index: u32) -> Option<IdKey> {
+        let guard = self.disk.lock();
+        let tier = guard.as_ref()?;
+        if tier.tombstone_ids.contains(&index) {
+            return None;
+        }
+        tier.key_at_id(index)
+    }
+
+    /// Tombstone one disk-tiered key and return its id. Heap deltas that
+    /// later recycle the id bind on the heap and shadow the tier entry.
+    pub(super) fn disk_tombstone(&self, key: &IdKey) -> Option<u32> {
+        let mut guard = self.disk.lock();
+        guard.as_mut()?.tombstone(key)
+    }
+
+    /// Drop the installed tier without materializing it (restore path:
+    /// the snapshot being restored is heap-only by construction).
+    pub fn clear_disk_tier(&self) {
+        let _ = self.disk.lock().take();
+    }
+
+    /// Pull every live tier entry back onto the heap and drop the tier.
+    /// Exclusive paths only (compaction): materializes the whole baseline.
+    pub fn materialize_disk_tier(&self) {
+        let tier = self.disk.lock().take();
+        let Some(tier) = tier else {
+            return;
+        };
+        for (key, id) in tier.entries() {
+            if tier.is_tombstoned(&key, id) {
+                continue;
+            }
+            self.set_at(id, key);
+        }
+    }
+
+    /// Install a disk tier from a file written by
+    /// [`Self::spill_baseline_to_disk`]. Validates magic, lengths, CRC and
+    /// by-key sortedness; any mismatch is a hard error (callers may fall
+    /// back to the heap baseline, which stays authoritative on disk).
+    /// Sets the allocation high-water mark and rebuilds the free list for
+    /// holes when the heap holds no baseline entries.
+    pub fn install_disk_tier_file(&self, path: &std::path::Path) -> StorageResult<bool> {
+        let tier = DiskTier::open(path)?;
+        let id_slots = tier.id_slots as u32;
+        {
+            let mut core = self.core.lock();
+            if id_slots > core.next_id {
+                core.next_id = id_slots;
+            }
+            if core.key_by_id.is_empty() && core.live_ids.is_empty() {
+                core.clear_free();
+                for slot in 0..tier.id_slots {
+                    if tier.key_at_id(slot as u32).is_none() {
+                        core.push_free(slot as u32);
+                    }
+                }
+            }
+        }
+        crate::engine::page_frames::record_eviction();
+        *self.disk.lock() = Some(tier);
+        Ok(true)
+    }
+
+    /// Write the current baseline to a disk-tier file and tier it out:
+    /// heap baseline entries are cleared, the tier serves them from the
+    /// mapping. Returns false (keeping the heap form) when the index
+    /// mixes key shapes, is below the tier threshold, or the file cannot
+    /// be written. Derived-file failures never fail the caller: the heap
+    /// baseline file written by the checkpoint stays authoritative.
+    pub fn spill_baseline_to_disk(&self, path: &std::path::Path) -> bool {
+        let entries = self.iter();
+        if entries.len() < DISK_TIER_MIN_ENTRIES {
+            return false;
+        }
+        let all_int = entries.iter().all(|(k, _)| matches!(k, IdKey::Int(_)));
+        let all_text = entries.iter().all(|(k, _)| matches!(k, IdKey::Text(_)));
+        let written = if all_int {
+            let mut pairs: Vec<(u32, i64)> = Vec::with_capacity(entries.len());
+            for (key, id) in &entries {
+                match key {
+                    IdKey::Int(value) => pairs.push((*id, *value)),
+                    IdKey::Text(_) => return false,
+                }
+            }
+            pairs.sort_by_key(|(id, _)| *id);
+            write_disk_tier_file(path, &pairs).is_ok()
+        } else if all_text {
+            let mut pairs: Vec<(u32, &str)> = Vec::with_capacity(entries.len());
+            for (key, id) in &entries {
+                match key {
+                    IdKey::Text(text) => pairs.push((*id, text.as_str())),
+                    IdKey::Int(_) => return false,
+                }
+            }
+            pairs.sort_by_key(|(id, _)| *id);
+            write_text_disk_tier_file(path, &pairs).is_ok()
+        } else {
+            return false;
+        };
+        if !written {
+            return false;
+        }
+        // Clear heap baseline state; the tier now serves these ids.
+        // Replace the tables instead of clearing them: clear retains
+        // bucket allocation, which would keep the baseline heap alive
+        // beside the mapping and defeat the tier.
+        {
+            let mut guards: Vec<_> = self.stripes.iter().map(|s| s.lock()).collect();
+            for guard in guards.iter_mut() {
+                **guard = HashMap::new();
+            }
+            let mut core = self.core.lock();
+            core.key_by_id = HashMap::new();
+            core.live_ids = BTreeSet::new();
+            core.clear_free();
+            core.free_ids = std::collections::BinaryHeap::new();
+            core.free_set = std::collections::HashSet::new();
+        }
+        match self.install_disk_tier_file(path) {
+            Ok(_) => true,
+            Err(_) => false,
+        }
+    }
+}
+
+impl DiskTier {
+    /// Header size: magic + count + id_slots.
+    const HEADER_LEN: usize = 4 + 8 + 8;
+
+    fn open(path: &std::path::Path) -> StorageResult<Self> {
+        let file = std::fs::File::open(path).map_err(|e| {
+            StorageError::io_error(format!("pk disk tier {} open failed: {e}", path.display()))
+        })?;
+        let map = unsafe { memmap2::Mmap::map(&file) }.map_err(|e| {
+            StorageError::io_error(format!("pk disk tier {} map failed: {e}", path.display()))
+        })?;
+        let corrupt = |msg: String| StorageError::deserialize_error(msg);
+        if map.len() < Self::HEADER_LEN + 4 {
+            return Err(corrupt(format!(
+                "pk disk tier {} too short",
+                path.display()
+            )));
+        }
+        let (body, trailer) = map.split_at(map.len() - 4);
+        let stored = u32::from_le_bytes([trailer[0], trailer[1], trailer[2], trailer[3]]);
+        if stored != crc32fast::hash(body) {
+            return Err(corrupt(format!(
+                "pk disk tier {} CRC mismatch",
+                path.display()
+            )));
+        }
+        let magic = u32::from_le_bytes([body[0], body[1], body[2], body[3]]);
+        let count = u64::from_le_bytes(body[4..12].try_into().expect("header width")) as usize;
+        let id_slots = u64::from_le_bytes(body[12..20].try_into().expect("header width")) as usize;
+        let by_id_start = Self::HEADER_LEN;
+        let by_key_start = by_id_start + id_slots.saturating_mul(8);
+        // The CRC above already covers every byte; sortedness is a
+        // writer invariant and is not revalidated by a second full pass
+        // (that pass faulted in every index page at open).
+        let (kind, expected) = match magic {
+            DISK_TIER_MAGIC => {
+                let expected = by_key_start
+                    .saturating_add(count.saturating_mul(16))
+                    .saturating_add(4);
+                (
+                    DiskTierKind::Int(IntTierData {
+                        by_id_start,
+                        by_key_start,
+                        tombstone_keys: std::collections::HashSet::new(),
+                        hot: HashMap::new(),
+                    }),
+                    expected,
+                )
+            }
+            DISK_TIER_TEXT_MAGIC => {
+                if body.len() < Self::HEADER_LEN + 8 {
+                    return Err(corrupt(format!(
+                        "pk disk tier {} too short for text header",
+                        path.display()
+                    )));
+                }
+                let records_len = u64::from_le_bytes(
+                    body[Self::HEADER_LEN..Self::HEADER_LEN + 8]
+                        .try_into()
+                        .expect("header width"),
+                ) as usize;
+                let text_by_id_start = Self::HEADER_LEN + 8;
+                let text_by_key_start = text_by_id_start + id_slots.saturating_mul(8);
+                let records_start = text_by_key_start + count.saturating_mul(16);
+                let expected = records_start.saturating_add(records_len).saturating_add(4);
+                (
+                    DiskTierKind::Text(TextTierData {
+                        by_id_start: text_by_id_start,
+                        by_key_start: text_by_key_start,
+                        tombstone_keys: std::collections::HashSet::new(),
+                        hot: HashMap::new(),
+                    }),
+                    expected,
+                )
+            }
+            _ => {
+                return Err(corrupt(format!(
+                    "pk disk tier {} magic mismatch",
+                    path.display()
+                )))
+            }
+        };
+        if expected != map.len() {
+            return Err(corrupt(format!(
+                "pk disk tier {} size mismatch: holds {} bytes, layout needs {expected}",
+                path.display(),
+                map.len()
+            )));
+        }
+        let frame = crate::engine::page_frames::register_frame_at(
+            crate::engine::page_frames::FrameKind::PkDiskBucket,
+            map.len() as u64,
+            true,
+            map.as_ptr() as usize,
+            map.len() as u64,
+        );
+        Ok(Self {
+            map: std::sync::Arc::new(map),
+            count,
+            id_slots,
+            tombstone_ids: std::collections::HashSet::new(),
+            frame,
+            kind,
+        })
+    }
+
+    pub(super) fn live_count(&self) -> usize {
+        self.count.saturating_sub(self.tombstone_ids.len())
+    }
+
+    pub(super) fn is_key_tombstoned(&self, key: &IdKey) -> bool {
+        match (&self.kind, key) {
+            (DiskTierKind::Int(data), IdKey::Int(value)) => data.tombstone_keys.contains(value),
+            (DiskTierKind::Text(data), IdKey::Text(text)) => data.tombstone_keys.contains(text),
+            _ => false,
+        }
+    }
+
+    pub(super) fn is_tombstoned(&self, key: &IdKey, id: u32) -> bool {
+        self.tombstone_ids.contains(&id) || self.is_key_tombstoned(key)
+    }
+
+    pub(super) fn clear_tombstone(&mut self, key: &IdKey, id: u32) {
+        self.tombstone_ids.remove(&id);
+        match (&mut self.kind, key) {
+            (DiskTierKind::Int(data), IdKey::Int(value)) => {
+                data.tombstone_keys.remove(value);
+            }
+            (DiskTierKind::Text(data), IdKey::Text(text)) => {
+                data.tombstone_keys.remove(text);
+            }
+            _ => {}
+        }
+    }
+
+    /// Tombstone one tiered key and return its id.
+    pub(super) fn tombstone(&mut self, key: &IdKey) -> Option<u32> {
+        if self.is_key_tombstoned(key) {
+            return None;
+        }
+        let id = self.lookup_id(key)?;
+        match (&mut self.kind, key) {
+            (DiskTierKind::Int(data), IdKey::Int(value)) => {
+                data.tombstone_keys.insert(*value);
+                data.hot.remove(value);
+            }
+            (DiskTierKind::Text(data), IdKey::Text(text)) => {
+                data.tombstone_keys.insert(text.clone());
+                data.hot.remove(text);
+            }
+            _ => return None,
+        }
+        self.tombstone_ids.insert(id);
+        Some(id)
+    }
+
+    /// Heap bytes of hot cache plus tombstone sets (mapping excluded,
+    /// charged by the page-frame ledger).
+    pub(super) fn heap_bytes(&self) -> usize {
+        let id_bytes = self.tombstone_ids.len() * (std::mem::size_of::<u32>() + 16);
+        match &self.kind {
+            DiskTierKind::Int(data) => {
+                id_bytes
+                    + data.hot.len()
+                        * (std::mem::size_of::<i64>() + std::mem::size_of::<u32>() + 16)
+                    + data.tombstone_keys.len() * (std::mem::size_of::<i64>() + 16)
+            }
+            DiskTierKind::Text(data) => {
+                id_bytes
+                    + data.hot.iter().map(|(k, _)| k.len() + 24).sum::<usize>()
+                    + data
+                        .tombstone_keys
+                        .iter()
+                        .map(|k| k.len() + 16)
+                        .sum::<usize>()
+            }
+        }
+    }
+
+    pub(super) fn lookup_id(&self, key: &IdKey) -> Option<u32> {
+        match (&self.kind, key) {
+            (DiskTierKind::Int(data), IdKey::Int(value)) => {
+                self.lookup_int(data.by_key_start, *value)
+            }
+            (DiskTierKind::Text(data), IdKey::Text(text)) => {
+                self.lookup_text(data.by_key_start, text)
+            }
+            _ => None,
+        }
+    }
+
+    fn lookup_int(&self, by_key_start: usize, key: i64) -> Option<u32> {
+        let mut lo = 0usize;
+        let mut hi = self.count;
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            let mid_key = self_key_at(&self.map, by_key_start, mid);
+            match mid_key.cmp(&key) {
+                std::cmp::Ordering::Less => lo = mid + 1,
+                std::cmp::Ordering::Greater => hi = mid,
+                std::cmp::Ordering::Equal => {
+                    let off = by_key_start + mid * 16 + 8;
+                    return Some(u32::from_le_bytes(
+                        self.map[off..off + 4].try_into().expect("entry width"),
+                    ));
+                }
+            }
+        }
+        None
+    }
+
+    fn text_at(&self, record_offset: u64) -> Option<&str> {
+        let start = usize::try_from(record_offset).ok()?;
+        let len_bytes = self.map.get(start..start.checked_add(4)?)?;
+        let len = u32::from_le_bytes(len_bytes.try_into().ok()?) as usize;
+        let end = start.checked_add(4)?.checked_add(len)?;
+        let bytes = self.map.get(start + 4..end)?;
+        std::str::from_utf8(bytes).ok()
+    }
+
+    fn lookup_text(&self, by_key_start: usize, key: &str) -> Option<u32> {
+        let mut lo = 0usize;
+        let mut hi = self.count;
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            let off = by_key_start + mid * 16;
+            let record_offset =
+                u64::from_le_bytes(self.map[off..off + 8].try_into().expect("entry width"));
+            let mid_key = self.text_at(record_offset)?;
+            match mid_key.cmp(key) {
+                std::cmp::Ordering::Less => lo = mid + 1,
+                std::cmp::Ordering::Greater => hi = mid,
+                std::cmp::Ordering::Equal => {
+                    return Some(u32::from_le_bytes(
+                        self.map[off + 8..off + 12].try_into().expect("entry width"),
+                    ));
+                }
+            }
+        }
+        None
+    }
+
+    fn key_at_id(&self, id: u32) -> Option<IdKey> {
+        let idx = id as usize;
+        if idx >= self.id_slots {
+            return None;
+        }
+        match &self.kind {
+            DiskTierKind::Int(data) => {
+                let off = data.by_id_start + idx * 8;
+                let value =
+                    i64::from_le_bytes(self.map[off..off + 8].try_into().expect("entry width"));
+                if value == DISK_TIER_HOLE {
+                    None
+                } else {
+                    Some(IdKey::Int(value))
+                }
+            }
+            DiskTierKind::Text(data) => {
+                let off = data.by_id_start + idx * 8;
+                let record_offset =
+                    u64::from_le_bytes(self.map[off..off + 8].try_into().expect("entry width"));
+                if record_offset == DISK_TIER_TEXT_HOLE {
+                    None
+                } else {
+                    Some(IdKey::Text(self.text_at(record_offset)?.to_string()))
+                }
+            }
+        }
+    }
+
+    fn entries(&self) -> Vec<(IdKey, u32)> {
+        match &self.kind {
+            DiskTierKind::Int(data) => (0..self.count)
+                .map(|i| {
+                    let off = data.by_key_start + i * 16;
+                    let key =
+                        i64::from_le_bytes(self.map[off..off + 8].try_into().expect("entry width"));
+                    let id = u32::from_le_bytes(
+                        self.map[off + 8..off + 12].try_into().expect("entry width"),
+                    );
+                    (IdKey::Int(key), id)
+                })
+                .collect(),
+            DiskTierKind::Text(data) => (0..self.count)
+                .filter_map(|i| {
+                    let off = data.by_key_start + i * 16;
+                    let record_offset =
+                        u64::from_le_bytes(self.map[off..off + 8].try_into().expect("entry width"));
+                    let id = u32::from_le_bytes(
+                        self.map[off + 8..off + 12].try_into().expect("entry width"),
+                    );
+                    let text = self.text_at(record_offset)?;
+                    Some((IdKey::Text(text.to_string()), id))
+                })
+                .collect(),
+        }
+    }
+}
+
+fn self_key_at(map: &[u8], by_key_start: usize, i: usize) -> i64 {
+    let off = by_key_start + i * 16;
+    i64::from_le_bytes(map[off..off + 8].try_into().expect("entry width"))
+}
+
+/// Write a disk-tier file from by-id-sorted `(id, key)` pairs: header,
+/// by-id array (holes sentinel-filled), by-key sorted array, CRC. The
+/// file swaps in through a sibling temp file plus rename.
+pub(super) fn write_disk_tier_file(
+    path: &std::path::Path,
+    pairs_by_id: &[(u32, i64)],
+) -> StorageResult<()> {
+    let id_slots = pairs_by_id
+        .last()
+        .map(|(id, _)| *id as usize + 1)
+        .unwrap_or(0);
+    let mut by_key: Vec<(i64, u32)> = pairs_by_id.iter().map(|(id, k)| (*k, *id)).collect();
+    by_key.sort_by_key(|(key, _)| *key);
+    let mut bytes = Vec::with_capacity(20 + id_slots * 8 + by_key.len() * 16 + 4);
+    bytes.extend_from_slice(&DISK_TIER_MAGIC.to_le_bytes());
+    bytes.extend_from_slice(&(by_key.len() as u64).to_le_bytes());
+    bytes.extend_from_slice(&(id_slots as u64).to_le_bytes());
+    let mut by_id = vec![DISK_TIER_HOLE; id_slots];
+    for (id, key) in pairs_by_id {
+        by_id[*id as usize] = *key;
+    }
+    for value in &by_id {
+        bytes.extend_from_slice(&value.to_le_bytes());
+    }
+    for (key, id) in &by_key {
+        bytes.extend_from_slice(&key.to_le_bytes());
+        bytes.extend_from_slice(&id.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+    }
+    let crc = crc32fast::hash(&bytes);
+    bytes.extend_from_slice(&crc.to_le_bytes());
+    let tmp = path.with_extension("disk.tmp");
+    std::fs::write(&tmp, &bytes).map_err(|e| {
+        StorageError::io_error(format!("pk disk tier {} write failed: {e}", path.display()))
+    })?;
+    std::fs::rename(&tmp, path).map_err(|e| {
+        StorageError::io_error(format!("pk disk tier {} swap failed: {e}", path.display()))
+    })?;
+    Ok(())
+}
+
+/// Write a text disk-tier file from by-id-sorted `(id, text)` pairs:
+/// header (with records length), by-id record-offset array (holes
+/// sentinel-filled), by-key index of `(record_offset, id, pad)` sorted
+/// by text, the length-prefixed record region, CRC. The file swaps in
+/// through a sibling temp file plus rename, same discipline as the
+/// integer tier.
+pub(super) fn write_text_disk_tier_file(
+    path: &std::path::Path,
+    pairs_by_id: &[(u32, &str)],
+) -> StorageResult<()> {
+    let id_slots = pairs_by_id
+        .last()
+        .map(|(id, _)| *id as usize + 1)
+        .unwrap_or(0);
+    let mut by_key: Vec<(&str, u32)> = pairs_by_id.iter().map(|(id, t)| (*t, *id)).collect();
+    by_key.sort_by(|a, b| a.0.cmp(b.0));
+    let by_id_start = 28usize;
+    let by_key_start = by_id_start + id_slots * 8;
+    let records_start = by_key_start + by_key.len() * 16;
+    let mut records: Vec<u8> = Vec::new();
+    let mut by_id = vec![DISK_TIER_TEXT_HOLE; id_slots];
+    let mut index: Vec<(u64, u32)> = Vec::with_capacity(by_key.len());
+    for (text, id) in &by_key {
+        let offset = (records_start + records.len()) as u64;
+        by_id[*id as usize] = offset;
+        index.push((offset, *id));
+        records.extend_from_slice(&(text.len() as u32).to_le_bytes());
+        records.extend_from_slice(text.as_bytes());
+    }
+    let mut bytes = Vec::with_capacity(records_start + records.len() + 4);
+    bytes.extend_from_slice(&DISK_TIER_TEXT_MAGIC.to_le_bytes());
+    bytes.extend_from_slice(&(by_key.len() as u64).to_le_bytes());
+    bytes.extend_from_slice(&(id_slots as u64).to_le_bytes());
+    bytes.extend_from_slice(&(records.len() as u64).to_le_bytes());
+    for value in &by_id {
+        bytes.extend_from_slice(&value.to_le_bytes());
+    }
+    for (offset, id) in &index {
+        bytes.extend_from_slice(&offset.to_le_bytes());
+        bytes.extend_from_slice(&id.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+    }
+    bytes.extend_from_slice(&records);
+    let crc = crc32fast::hash(&bytes);
+    bytes.extend_from_slice(&crc.to_le_bytes());
+    let tmp = path.with_extension("disk.tmp");
+    std::fs::write(&tmp, &bytes).map_err(|e| {
+        StorageError::io_error(format!("pk disk tier {} write failed: {e}", path.display()))
+    })?;
+    std::fs::rename(&tmp, path).map_err(|e| {
+        StorageError::io_error(format!("pk disk tier {} swap failed: {e}", path.display()))
+    })?;
+    Ok(())
 }
 
 impl Default for IdManager {

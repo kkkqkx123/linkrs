@@ -8,12 +8,10 @@ use linkrs_core::StorageResult;
 
 impl MappedFrozen {
     /// Approximate owned memory: the mapping itself lives in the page cache
-    /// and is shared, so only the rebuilt offsets and the handle count.
+    /// and is shared, offsets are persisted in the mapping, so only the
+    /// handle count is owned.
     pub fn used_memory_size(&self) -> usize {
-        self.offsets
-            .len()
-            .saturating_mul(std::mem::size_of::<u32>())
-            .saturating_add(std::mem::size_of::<Self>())
+        std::mem::size_of::<Self>()
     }
 
     /// Encoding report for the persisted neighbor columns, same shape as the

@@ -292,12 +292,9 @@ impl EdgeStore {
             };
             let owned = by_owner.get(&group);
             let mut endpoints: Vec<u32> = Vec::new();
-            if let Some(variant) = if use_out {
-                self.out_csr.group_variant(gid)
-            } else {
-                self.in_csr.group_variant(gid)
-            } {
-                for (_, nbr) in variant.iter_all() {
+            let shards = if use_out { &self.out_csr } else { &self.in_csr };
+            if let Some(entries) = shards.iter_group(gid) {
+                for (_, nbr) in entries {
                     endpoints.push(nbr.endpoint);
                 }
             }
@@ -353,7 +350,18 @@ impl EdgeStore {
     )> {
         let mut report = Vec::new();
         for gid in self.out_csr.existing_group_ids() {
-            if let Some(variant) = self.out_csr.group_variant(gid) {
+            if let Some(mapped) = self.out_csr.group_mapped(gid) {
+                for (name, encoding, plain, encoded) in mapped.topology_encoding_report() {
+                    report.push((
+                        format!("out_g{}:{}", gid, name),
+                        encoding,
+                        plain,
+                        encoded,
+                    ));
+                }
+                continue;
+            }
+            self.out_csr.with_effective_variant(gid, |variant| {
                 match variant {
                     super::super::super::CsrVariant::Multiple(csr) => {
                         for (name, encoding, plain, encoded) in csr.topology_encoding_report() {
@@ -377,10 +385,21 @@ impl EdgeStore {
                     }
                     _ => {}
                 }
-            }
+            });
         }
         for gid in self.in_csr.existing_group_ids() {
-            if let Some(variant) = self.in_csr.group_variant(gid) {
+            if let Some(mapped) = self.in_csr.group_mapped(gid) {
+                for (name, encoding, plain, encoded) in mapped.topology_encoding_report() {
+                    report.push((
+                        format!("in_g{}:{}", gid, name),
+                        encoding,
+                        plain,
+                        encoded,
+                    ));
+                }
+                continue;
+            }
+            self.in_csr.with_effective_variant(gid, |variant| {
                 match variant {
                     super::super::super::CsrVariant::Multiple(csr) => {
                         for (name, encoding, plain, encoded) in csr.topology_encoding_report() {
@@ -404,7 +423,7 @@ impl EdgeStore {
                     }
                     _ => {}
                 }
-            }
+            });
         }
         report
     }

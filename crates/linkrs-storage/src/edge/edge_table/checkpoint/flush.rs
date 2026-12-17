@@ -73,6 +73,8 @@ impl EdgeStore {
                 .into_iter()
                 .map(|gid| gid as u32)
                 .collect(),
+            out_dirs: self.out_csr.group_dir_entries(),
+            in_dirs: self.in_csr.group_dir_entries(),
         };
         let dirty_groups =
             self.out_csr.dirty_group_ids().len() + self.in_csr.dirty_group_ids().len();

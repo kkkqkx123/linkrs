@@ -593,6 +593,11 @@ impl Column {
         if self.chunk_index_for_row(row_idx).is_some() {
             self.ensure_resident(chunk_idx)?;
         }
+        // Covering writes decide from the resident chain (before-image
+        // capture, out-of-order checks), so a segmented chunk loads its
+        // segment before the write latch is taken. Loads never run while
+        // a segment latch is held.
+        self.ensure_chain_segment_loaded(chunk_idx)?;
         let chunks = self.chunks.read();
         let Some(chunk) = chunks.get(chunk_idx) else {
             return Err(StorageError::invalid_input(format!(
@@ -967,15 +972,27 @@ impl Column {
         self.memory_usage() + std::mem::size_of::<Self>()
     }
 
+    /// Resident heap bytes chargeable to the Data category: decoded
+    /// chunk payloads, overlays and the overflow side store.
+    /// Version-chain and visibility bytes are excluded because
+    /// admission charges them under the Mvcc category, and evicted chunks
+    /// contribute only retained metadata (their compressed snapshot
+    /// pages are file-backed and tracked by the page-frame ledger), so
+    /// cold logical size never masquerades as resident heap.
     pub fn used_memory_size(&self) -> usize {
-        let elem_size = super::element_size(&self.data_type);
-        if elem_size == 0 {
-            // Variable-length encodings have no fixed element size; fall back
-            // to allocated bytes instead of reporting zero live bytes.
-            return self.memory_usage() + std::mem::size_of::<Self>();
+        let chunks = self.chunks.read();
+        let mut resident = std::mem::size_of::<Self>();
+        for chunk in chunks.iter() {
+            let state = chunk.read_state();
+            resident += state.overlay.memory_usage()
+                + state.encoding_meta.memory_usage()
+                + state.raw.as_storage().memory_usage()
+                + state.encoding.memory_usage()
+                + state.overflow_rows.len() * std::mem::size_of::<(u32, OverflowHandle)>();
         }
-        let non_null_count = self.len() - self.null_count();
-        non_null_count * elem_size + std::mem::size_of::<Self>()
+        resident
+            + self.hll.lock().as_ref().map(|_| 64usize).unwrap_or(0)
+            + self.overflow_store.lock().memory_usage()
     }
 
     /// Reset the column to empty. Exclusive-only: it replaces windows and
@@ -1061,6 +1078,11 @@ impl Column {
             // capacity-aligned and gap rows read back as null.
             self.ensure_coverage(new_count - 1);
         } else if new_count < current {
+            // History in the cut range may still be segmented on disk;
+            // materialize before the history probe reads resident maps.
+            for chunk_idx in 0..self.chunk_count() {
+                let _ = self.ensure_chain_segment_loaded(chunk_idx);
+            }
             if self.shrink_blocked_by_history(new_count, current) {
                 log::warn!(
                     "column {} refuses shrink to {} rows: version history still references truncated range",
@@ -1362,6 +1384,14 @@ impl Column {
     pub(crate) fn set_chunks(&self, chunks: Vec<ColumnChunk>) {
         *self.chunks.write() = chunks;
     }
+
+    /// Append one decoded chunk (streaming load path): the chunk lands in
+    /// window order so decode-then-evict per chunk keeps exactly one
+    /// decoded chunk transiently resident.
+    pub(crate) fn append_chunk(&self, chunk: ColumnChunk) {
+        self.chunks.write().push(chunk);
+    }
+
 
     /// Overflow-store accessors (large-string tier).
     pub fn set_overflow_threshold(&self, threshold: usize) {

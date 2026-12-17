@@ -16,10 +16,14 @@ pub enum MemoryCategory {
     Mvcc = 2,
     Cache = 3,
     Background = 4,
+    /// Sampled resident pages of locked file mappings (page-frame
+    /// ledger). Cold mapped pages sample zero; heap categories exclude
+    /// mapping payloads by construction, so this never double-counts.
+    PinnedMapped = 5,
 }
 
 impl MemoryCategory {
-    const COUNT: usize = 5;
+    const COUNT: usize = 6;
 
     /// Return all categories in a stable order for diagnostics.
     pub const fn all() -> [Self; Self::COUNT] {
@@ -29,6 +33,7 @@ impl MemoryCategory {
             Self::Mvcc,
             Self::Cache,
             Self::Background,
+            Self::PinnedMapped,
         ]
     }
 
@@ -40,6 +45,7 @@ impl MemoryCategory {
             Self::Mvcc => "mvcc",
             Self::Cache => "cache",
             Self::Background => "background",
+            Self::PinnedMapped => "pinned_mapped",
         }
     }
 }
@@ -176,12 +182,30 @@ pub struct ResourceSnapshot {
     pub cache_relief_triggers: u64,
     pub compaction_relief_bytes: u64,
     pub compaction_relief_triggers: u64,
+    pub column_relief_bytes: u64,
+    pub column_relief_triggers: u64,
     /// Upper-bound estimate of mapped resident bytes (live data files
     /// behind mmap containers and frozen snapshots). Filled by the
     /// storage context snapshot; the accounting-level snapshot reports
     /// zero because it owns no mappings. Observability only: admission
     /// continues to gate on heap categories, never on this estimate.
     pub resident_estimate_bytes: u64,
+    /// Page-frame ledger reading: file-backed resident bytes, live frame
+    /// count, pinned frames (leak signal), and monotonic eviction,
+    /// writeback and pin-failure counters.
+    pub page_frame_resident_bytes: u64,
+    pub page_frame_count: usize,
+    pub page_frame_pinned: usize,
+    pub page_frame_pinned_bytes: u64,
+    pub page_frame_evictions: u64,
+    pub page_frame_writebacks: u64,
+    pub page_frame_pin_failures: u64,
+    /// Sampled resident bytes of registered mappings at snapshot time;
+    /// the same reading charges the `PinnedMapped` category.
+    pub mapped_sampled_bytes: u64,
+    /// Clean-page discard relief (page-frame `DontNeed` step).
+    pub clean_relief_bytes: u64,
+    pub clean_relief_triggers: u64,
 }
 
 impl ResourceSnapshot {
@@ -208,17 +232,22 @@ impl ResourceSnapshot {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReliefStep {
     ExpiredTrim,
+    ColumnEvict,
     IndexEvict,
     CacheShrink,
     Compaction,
+    /// Drop clean pages of registered read-only mappings.
+    CleanDiscard,
 }
 
 impl ReliefStep {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 6] = [
         Self::ExpiredTrim,
+        Self::ColumnEvict,
         Self::IndexEvict,
         Self::CacheShrink,
         Self::Compaction,
+        Self::CleanDiscard,
     ];
 }
 
@@ -239,6 +268,10 @@ pub struct MemoryAccounting {
     cache_relief_triggers: AtomicU64,
     compaction_relief_bytes: AtomicU64,
     compaction_relief_triggers: AtomicU64,
+    column_relief_bytes: AtomicU64,
+    column_relief_triggers: AtomicU64,
+    clean_relief_bytes: AtomicU64,
+    clean_relief_triggers: AtomicU64,
 }
 
 impl std::fmt::Debug for MemoryAccounting {
@@ -267,6 +300,10 @@ impl MemoryAccounting {
             cache_relief_triggers: AtomicU64::new(0),
             compaction_relief_bytes: AtomicU64::new(0),
             compaction_relief_triggers: AtomicU64::new(0),
+            column_relief_bytes: AtomicU64::new(0),
+            column_relief_triggers: AtomicU64::new(0),
+            clean_relief_bytes: AtomicU64::new(0),
+            clean_relief_triggers: AtomicU64::new(0),
         }
     }
 
@@ -428,6 +465,16 @@ impl MemoryAccounting {
                 self.compaction_relief_triggers
                     .fetch_add(1, Ordering::Relaxed);
             }
+            ReliefStep::ColumnEvict => {
+                self.column_relief_bytes
+                    .fetch_add(freed_bytes, Ordering::Relaxed);
+                self.column_relief_triggers.fetch_add(1, Ordering::Relaxed);
+            }
+            ReliefStep::CleanDiscard => {
+                self.clean_relief_bytes
+                    .fetch_add(freed_bytes, Ordering::Relaxed);
+                self.clean_relief_triggers.fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
 
@@ -475,6 +522,18 @@ impl MemoryAccounting {
             cache_relief_triggers: self.cache_relief_triggers.load(Ordering::Relaxed),
             compaction_relief_bytes: self.compaction_relief_bytes.load(Ordering::Relaxed),
             resident_estimate_bytes: 0,
+            page_frame_resident_bytes: 0,
+            page_frame_count: 0,
+            page_frame_pinned: 0,
+            page_frame_pinned_bytes: 0,
+            column_relief_bytes: self.column_relief_bytes.load(Ordering::Relaxed),
+            column_relief_triggers: self.column_relief_triggers.load(Ordering::Relaxed),
+            mapped_sampled_bytes: 0,
+            clean_relief_bytes: self.clean_relief_bytes.load(Ordering::Relaxed),
+            clean_relief_triggers: self.clean_relief_triggers.load(Ordering::Relaxed),
+            page_frame_evictions: 0,
+            page_frame_writebacks: 0,
+            page_frame_pin_failures: 0,
             compaction_relief_triggers: self.compaction_relief_triggers.load(Ordering::Relaxed),
         }
     }

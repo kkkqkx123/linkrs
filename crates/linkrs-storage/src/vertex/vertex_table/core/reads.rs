@@ -104,10 +104,10 @@ impl VertexTable {
 
     /// Strict fenced batch read with explicit decode errors.
     ///
-    /// Corrupt payloads fail instead of reading as missing. Attribute time travel ends at
-    /// the last load: version chains do not survive checkpoints, so a
-    /// query below the history floor for a row created at or below
-    /// the query timestamp may need dropped before-images and fails
+    /// Corrupt payloads fail instead of reading as missing. When a load
+    /// restored no version-chain sidecars, attribute time travel ends at
+    /// the history floor: a query below the floor for a row created at or
+    /// below the query timestamp may need dropped before-images and fails
     /// instead of returning the current value. Rows created after the
     /// query timestamp still read as missing.
     pub fn try_get_projected_batch(

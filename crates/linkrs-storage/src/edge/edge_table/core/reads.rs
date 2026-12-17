@@ -878,15 +878,11 @@ impl EdgeStore {
             return Vec::new();
         }
         for gid in self.out_csr.existing_group_ids() {
-            let base = crate::edge::node_group::group_base(gid, self.out_csr.group_bits());
             let mut hit: Option<u32> = None;
-            if let Some(variant) = self.out_csr.group_variant(gid) {
-                for (local_vid, nbr) in variant.iter_all() {
+            if let Some(entries) = self.out_csr.iter_group(gid) {
+                for (global_vid, nbr) in entries {
                     if nbr.edge_id == edge_id {
-                        let Some(local) = local_vid.as_internal_u32() else {
-                            continue;
-                        };
-                        hit = Some(base + local);
+                        hit = global_vid.as_internal_u32();
                         break;
                     }
                 }
@@ -998,15 +994,11 @@ impl EdgeStore {
         projection: Option<&[Arc<str>]>,
     ) -> Vec<(Arc<str>, Value)> {
         for gid in self.out_csr.existing_group_ids() {
-            let base = crate::edge::node_group::group_base(gid, self.out_csr.group_bits());
             let mut hit: Option<u32> = None;
-            if let Some(variant) = self.out_csr.group_variant(gid) {
-                for (local_vid, nbr) in variant.iter_all() {
+            if let Some(entries) = self.out_csr.iter_group(gid) {
+                for (global_vid, nbr) in entries {
                     if nbr.edge_id == edge_id {
-                        let Some(local) = local_vid.as_internal_u32() else {
-                            continue;
-                        };
-                        hit = Some(base + local);
+                        hit = global_vid.as_internal_u32();
                         break;
                     }
                 }

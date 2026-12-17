@@ -169,8 +169,8 @@ impl EdgeStore {
         let mut mapped = 0usize;
         let mut topology_ids = HashSet::new();
         for gid in &existing {
-            if let Some(variant) = owner.group_variant(*gid) {
-                for (_, nbr) in variant.iter_all() {
+            if let Some(entries) = owner.iter_group(*gid) {
+                for (_, nbr) in entries {
                     self.edge_owner.insert(nbr.edge_id, *gid as u32);
                     topology_ids.insert(nbr.edge_id);
                     mapped += 1;

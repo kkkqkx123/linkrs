@@ -24,6 +24,10 @@ pub struct IdIndexMemoryBreakdown {
     pub map_bytes: usize,
     pub set_bytes: usize,
     pub free_bytes: usize,
+    /// Heap bytes of disk-tier hot cache and tombstone sets (the tier
+    /// mapping itself is file-backed and counted by the page-frame ledger,
+    /// not here).
+    pub disk_tier_heap_bytes: usize,
     pub total_bytes: usize,
 }
 
@@ -36,8 +40,8 @@ pub(super) fn memory_breakdown(manager: &IdManager) -> IdIndexMemoryBreakdown {
     }
     let core = manager.core.lock();
     let mut keys_heap_bytes = 0usize;
-    for key_opt in &core.keys {
-        if let Some(IdKey::Text(text)) = key_opt {
+    for key in core.key_by_id.values() {
+        if let IdKey::Text(text) = key {
             keys_heap_bytes += text.len();
         }
     }
@@ -52,15 +56,22 @@ pub(super) fn memory_breakdown(manager: &IdManager) -> IdIndexMemoryBreakdown {
             }
         }
     }
-    let live: usize = guards.iter().map(|m| m.len()).sum();
-    let slot_bytes = core.keys.capacity() * std::mem::size_of::<Option<IdKey>>();
-    let map_bytes = live * (std::mem::size_of::<IdKey>() + std::mem::size_of::<u32>());
+    let heap_live: usize = guards.iter().map(|m| m.len()).sum();
+    let disk_guard = manager.disk.lock();
+    let (disk_live, disk_tier_heap_bytes) = match disk_guard.as_ref() {
+        Some(tier) => (tier.live_count(), tier.heap_bytes()),
+        None => (0, 0),
+    };
+    let live = heap_live + disk_live;
+    let slot_bytes = core.key_by_id.capacity()
+        * (std::mem::size_of::<u32>() + std::mem::size_of::<IdKey>() + 16);
+    let map_bytes = heap_live * (std::mem::size_of::<IdKey>() + std::mem::size_of::<u32>());
     let set_bytes = core.live_ids.len() * (std::mem::size_of::<u32>() + 32);
     let free_bytes = core.free_ids.capacity() * std::mem::size_of::<u32>()
         + core.free_set.capacity() * (std::mem::size_of::<u32>() + 8);
-    let slot_count = core.keys.len();
+    let slot_count = core.next_id as usize;
     let hole_count = slot_count.saturating_sub(live);
-    let hole_bytes = hole_count.saturating_mul(std::mem::size_of::<Option<IdKey>>());
+    let hole_bytes = 0usize;
     IdIndexMemoryBreakdown {
         slot_count,
         live_count: live,
@@ -73,11 +84,13 @@ pub(super) fn memory_breakdown(manager: &IdManager) -> IdIndexMemoryBreakdown {
         map_bytes,
         set_bytes,
         free_bytes,
+        disk_tier_heap_bytes,
         total_bytes: slot_bytes
             + keys_heap_bytes
             + delta_heap_bytes
             + map_bytes
             + set_bytes
-            + free_bytes,
+            + free_bytes
+            + disk_tier_heap_bytes,
     }
 }

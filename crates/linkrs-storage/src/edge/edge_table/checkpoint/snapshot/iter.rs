@@ -71,7 +71,11 @@ pub struct MappedFrozenIterator {
 
 impl MappedFrozenIterator {
     fn filtered(view: MappedFrozen, ts: Timestamp) -> Self {
-        let start = view.offsets.first().copied().unwrap_or(0) as usize;
+        let start = if view.rows > 0 {
+            view.offset_at(0) as usize
+        } else {
+            0
+        };
         Self {
             view,
             ts,
@@ -93,7 +97,8 @@ impl Iterator for MappedFrozenIterator {
 
     fn next(&mut self) -> Option<Self::Item> {
         while self.row < self.view.rows {
-            let end = self.view.offsets[self.row] as usize + self.view.degree_at(self.row) as usize;
+            let end =
+                self.view.offset_at(self.row) as usize + self.view.degree_at(self.row) as usize;
             while self.idx < end {
                 let nbr = self.view.slot_at(self.idx)?;
                 self.idx += 1;
@@ -103,7 +108,7 @@ impl Iterator for MappedFrozenIterator {
             }
             self.row += 1;
             if self.row < self.view.rows {
-                self.idx = self.view.offsets[self.row] as usize;
+                self.idx = self.view.offset_at(self.row) as usize;
             }
         }
         None

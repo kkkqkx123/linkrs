@@ -126,21 +126,16 @@ pub fn deserialize_delta(data: &[u8]) -> StorageResult<Vec<(u8, u32, IdKey)>> {
 ///   - internal_id: u32
 ///   - key_len: u32
 ///   - key_bytes: [u8; key_len]
-pub(super) fn serialize(core: &SharedCore) -> Vec<u8> {
+pub(super) fn serialize_entries(entries: &[(u32, IdKey)]) -> Vec<u8> {
     let mut buf = Vec::new();
-    let count = core.live_ids.len() as u32;
-    buf.extend_from_slice(&count.to_le_bytes());
-
+    buf.extend_from_slice(&(entries.len() as u32).to_le_bytes());
     let mut key_buf = Vec::new();
-    for (idx, key_opt) in core.keys.iter().enumerate() {
-        if let Some(key) = key_opt {
-            buf.extend_from_slice(&(idx as u32).to_le_bytes());
-            key.write_to(&mut key_buf);
-            buf.extend_from_slice(&(key_buf.len() as u32).to_le_bytes());
-            buf.extend_from_slice(&key_buf);
-        }
+    for (idx, key) in entries {
+        buf.extend_from_slice(&idx.to_le_bytes());
+        key.write_to(&mut key_buf);
+        buf.extend_from_slice(&(key_buf.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&key_buf);
     }
-
     buf
 }
 
@@ -202,11 +197,8 @@ pub fn deserialize(data: &[u8]) -> StorageResult<IdManager> {
     {
         let mut core = manager.core.lock();
         core.clear_free();
-        let holes: Vec<u32> = core
-            .keys
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, k)| if k.is_none() { Some(idx as u32) } else { None })
+        let holes: Vec<u32> = (0..core.next_id)
+            .filter(|idx| !core.live_ids.contains(idx))
             .collect();
         for hole in holes {
             core.push_free(hole);

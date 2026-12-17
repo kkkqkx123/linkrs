@@ -1051,7 +1051,7 @@ fn walk_mutable_entries(
             state.skip_in_group = 0;
             continue;
         }
-        let Some(variant) = store.out_csr.group_variant(gid) else {
+        let Some(entries) = store.out_csr.iter_group(gid) else {
             // Listed as existing but unreadable: metadata inconsistency,
             // counted instead of silently dropped.
             *malformed += 1;
@@ -1059,7 +1059,7 @@ fn walk_mutable_entries(
             state.skip_in_group = 0;
             continue;
         };
-        let mut iter = variant.iter_all();
+        let mut iter = entries;
         if gid == state.resume_group {
             let skip = state.skip_in_group;
             for _ in 0..skip {
@@ -1073,7 +1073,7 @@ fn walk_mutable_entries(
             state.resume_group = gid;
             state.skip_in_group = 0;
         }
-        for (local_vid, nbr) in iter.by_ref() {
+        for (global_vid, nbr) in iter.by_ref() {
             state.skip_in_group += 1;
             if pre_stop() {
                 return false;
@@ -1081,9 +1081,13 @@ fn walk_mutable_entries(
             if !store.is_visible_with_gate(nbr.edge_id, *ts, &gate) {
                 continue;
             }
-            let Some(local) = local_vid.as_internal_u32() else {
+            let Some(global_raw) = global_vid.as_internal_u32() else {
                 // A stored group row that is not an internal id indicates
                 // corruption; count it instead of silently dropping it.
+                *malformed += 1;
+                continue;
+            };
+            let Some(local) = global_raw.checked_sub(base) else {
                 *malformed += 1;
                 continue;
             };

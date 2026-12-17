@@ -2666,6 +2666,7 @@ dependencies = [
  "criterion",
  "dashmap",
  "dec",
+ "libc",
  "linkrs-config",
  "linkrs-core",
  "linkrs-fulltext",

@@ -78,6 +78,11 @@ pub struct ChunkState {
     /// chunk-local row. Rows without overwrite history allocate nothing;
     /// only rows that suffered a covering write own a history vector.
     pub version_chains: Option<HashMap<usize, Vec<VersionEntry>>>,
+    /// On-disk segment backing this chunk's chains, when restored from a
+    /// segmented sidecar. Present while chains may be unloaded: the
+    /// resident map above materializes on first time-travel read or
+    /// covering write that touches the chunk.
+    pub chain_segment: Option<super::chain_sidecar::ChainSegmentRef>,
     /// Row-level visibility metadata for this chunk, chunk-local indexed.
     pub visibility: RowVisibility,
     /// Global dirty page ids touched through this chunk.
@@ -142,6 +147,7 @@ impl ColumnChunk {
                 encoding_meta: ChunkEncodingMeta::default(),
                 updates_since_encode: 0,
                 version_chains: None,
+                chain_segment: None,
                 visibility: RowVisibility::new(),
                 dirty_pages: BTreeSet::new(),
                 overflow_rows: HashMap::new(),
@@ -187,23 +193,22 @@ impl ColumnChunk {
     }
 
     /// Whether this chunk may be evicted: resident, encoded, with no
-    /// unmerged overlay writes, no live version-chain entries and no
-    /// overflow mappings. Overflow rows live in the column-level side store
-    /// which snapshots do not capture, so an overflow-mapped chunk stays
-    /// resident until flush rebuilds the side store. Raw chunks stay
-    /// resident until the flush encoding pass decides their scheme, so
-    /// eviction never preempts encoding and promotion restores the encoded
-    /// form directly.
+    /// unmerged overlay writes and no overflow mappings. Overflow rows
+    /// live in the column-level side store which snapshots do not
+    /// capture, so an overflow-mapped chunk stays resident until flush
+    /// rebuilds the side store. Raw chunks stay resident until the flush
+    /// encoding pass decides their scheme, so eviction never preempts
+    /// encoding and promotion restores the encoded form directly.
+    /// Version chains do not block eviction: segmented chains live
+    /// outside the payload (on disk, or in the segment state that
+    /// eviction preserves verbatim), so releasing the payload never
+    /// strands history.
     pub fn is_evictable(&self) -> bool {
         let state = self.read_state();
         matches!(state.residency, ChunkResidency::Resident)
             && state.encoding.is_encoded()
             && state.overlay.len() == 0
             && state.overflow_rows.is_empty()
-            && state
-                .version_chains
-                .as_ref()
-                .is_none_or(|chains| chains.values().all(|chain| chain.is_empty()))
     }
 
     /// Write one row: in-place when the encoding absorbs it, otherwise into
@@ -323,6 +328,7 @@ impl Clone for ColumnChunk {
                 encoding_meta: state.encoding_meta.clone(),
                 updates_since_encode: state.updates_since_encode,
                 version_chains: state.version_chains.clone(),
+                chain_segment: state.chain_segment.clone(),
                 visibility: state.visibility.clone(),
                 dirty_pages: state.dirty_pages.clone(),
                 overflow_rows: state.overflow_rows.clone(),

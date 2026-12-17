@@ -70,6 +70,7 @@ pub(crate) mod freeze;
 pub(crate) mod iter;
 pub(crate) mod manifest;
 pub(crate) mod read;
+pub(crate) mod shell;
 pub(crate) mod stats;
 pub(crate) mod trait_impl;
 
@@ -81,8 +82,8 @@ pub use address::{
 pub use compaction::{RegionMergeScope, GROUP_MERGE_MIN_DENSITY, REGION_MERGE_MIN_DENSITY};
 pub use dirt::{EdgeCheckpointKind, GroupDirty, RegionDirty};
 pub use freeze::{FreezeBlockReason, FreezeFeasibility};
-pub use iter::ShardCsrIterator;
-pub use manifest::TableShardManifest;
+pub use iter::{GroupPhysicalIter, ShardCsrIterator};
+pub use manifest::{GroupDirEntry, TableShardManifest};
 pub use stats::NodeGroupStats;
 
 pub(crate) use append_log::{decode_append_ops, encode_append_ops, ShardAppendLog};
@@ -95,6 +96,12 @@ struct Shard {
     /// every mutation of the variant (freeze, unfreeze, clear, load). It is
     /// only ever populated for frozen groups by the checkpoint load path.
     mapped: Option<MappedFrozen>,
+    /// Persisted-but-unmaterialized group locator. While present, the
+    /// heap variant holds no authority rows: frozen shells serve reads
+    /// from `mapped`, mutable shells load through the locator on first
+    /// touch. Declared after `mapped` so drop order releases the
+    /// mapping handle before the locator clones.
+    shell: Option<shell::GroupShell>,
     dirty: GroupDirty,
     regions: Vec<RegionDirty>,
     append: ShardAppendLog,
@@ -128,6 +135,11 @@ pub struct CsrShardSet {
     /// maintenance pass and seeded into every freshly created group.
     tombstone_reuse_cutoff: Timestamp,
     shards: BTreeMap<usize, Shard>,
+    /// Single-entry decoded cache for mutable shells: read touches load
+    /// one group at a time and drop the previous group's heap form, so
+    /// sorted batch scans stay resident per group while cold groups
+    /// never fault in.
+    shell_cache: parking_lot::RwLock<Option<(usize, CsrVariant)>>,
 }
 
 impl Clone for CsrShardSet {
@@ -139,6 +151,7 @@ impl Clone for CsrShardSet {
             record_form: self.record_form,
             tombstone_reuse_cutoff: self.tombstone_reuse_cutoff,
             shards: self.shards.clone(),
+            shell_cache: parking_lot::RwLock::new(None),
         }
     }
 }

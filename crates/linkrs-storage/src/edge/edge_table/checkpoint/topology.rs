@@ -63,6 +63,23 @@ impl EdgeStore {
             } else {
                 in_append_path(dir, gid)
             };
+            // Shells flush through their heap form: a group whose base
+            // is missing in this directory or whose dirt must persist
+            // materializes first, so the empty placeholder never writes.
+            let needs_materialize = {
+                let gate = if outgoing { &self.out_csr } else { &self.in_csr };
+                gate.group_is_shell(gid)
+                    && (gate.needs_checkpoint(gid)
+                        || gate.group_has_append_log(gid)
+                        || !base_path.exists())
+            };
+            if needs_materialize {
+                if outgoing {
+                    self.out_csr.materialize_group(gid)?;
+                } else {
+                    self.in_csr.materialize_group(gid)?;
+                }
+            }
             let shards = if outgoing {
                 &self.out_csr
             } else {
@@ -72,6 +89,20 @@ impl EdgeStore {
                 && !shards.group_has_append_log(gid)
                 && base_path.exists()
             {
+                if shards.group_is_shell(gid) {
+                    // Clean shell with its base already in this
+                    // directory: re-point the locator at this copy and
+                    // skip the snapshot backfill a placeholder would
+                    // corrupt.
+                    if outgoing {
+                        self.out_csr
+                            .refresh_shell_locator(gid, base_path.clone(), append_path.clone());
+                    } else {
+                        self.in_csr
+                            .refresh_shell_locator(gid, base_path.clone(), append_path.clone());
+                    }
+                    continue;
+                }
                 backfill_snapshot_file(
                     &base_path,
                     shards.group_variant(gid).ok_or_else(|| {
@@ -253,19 +284,43 @@ impl EdgeStore {
             } else {
                 crate::persistence::section::EDGE_IN_CSR
             };
+            let dir_entry = (if outgoing {
+                manifest.out_dir(*gid_u32)
+            } else {
+                manifest.in_dir(*gid_u32)
+            })
+            .copied()
+            .ok_or_else(|| {
+                StorageError::deserialize_error(format!(
+                    "group directory missing entry for {} group {}: refusing open on a directory that does not mirror the group list",
+                    if outgoing { "out" } else { "in" },
+                    gid
+                ))
+            })?;
+            let shell = crate::edge::node_group::shell::GroupShell {
+                base_path: path.clone(),
+                append_path: append_path.clone(),
+                expected_section: expected,
+                append_section,
+                manifest: manifest.clone(),
+                frozen: dir_entry.frozen,
+                dir_edge_count: dir_entry.edge_count,
+            };
             let shards = if outgoing {
                 &mut self.out_csr
             } else {
                 &mut self.in_csr
             };
-            // The base file holds the authoritative heap bytes and always
-            // decodes first. The snapshot file is a derived serving cache:
-            // a validated mapping attaches as group residency for hot reads
-            // while the heap stays authoritative for writes, reclaim and the
-            // next flush. Anything else serves from the heap alone.
-            // Pending append deltas rule the cache out, since a read-only
-            // view cannot absorb the write-through delta. A regenerated
-            // snapshot file is a cache: rebuilding it must never fail the load.
+            // Shell-first opening: the group directory decides the
+            // persisted form, and neither form decodes its base file at
+            // open. Frozen groups attach their mapped snapshot (pages
+            // fault in on first read); mutable groups keep only the
+            // locator until a read or write touches them. Pending
+            // append deltas keep the heap path below, since shell loads
+            // replay appends only on materialization and the owner-map
+            // rebuild at the end of load reads through the shell cache
+            // regardless — but the delta's write-through log must land
+            // in the heap base before any of that, exactly as before.
             // A missing base file means a torn epoch for this group only: the
             // manifest is the sole validity bit, so the group is rebuilt
             // empty and its residuals are cleaned instead of stitching
@@ -277,66 +332,99 @@ impl EdgeStore {
                 } else {
                     &mut self.in_csr
                 };
-                if let Some(variant) = shards.group_variant_mut(gid) {
-                    variant.clear();
-                }
+                shards.clear_group_to_empty(gid);
                 shards.clear_group_dirty(gid);
                 shards.clear_group_append_log(gid);
                 continue;
             }
             let snapshot = snapshot_path_for(&path);
             let has_append_delta = append_path.exists();
-            let loaded_frozen = {
-                let variant = shards.group_variant_mut(gid).ok_or_else(|| {
-                    StorageError::deserialize_error(format!("group {} missing on load", gid))
-                })?;
-                super::super::persistence::load_csr(&path, variant, expected)?;
-                if let CsrVariant::Frozen(csr) = &*variant {
-                    if let Err(error) = write_snapshot_file(csr, &snapshot) {
-                        log::warn!("snapshot cache rebuild failed for group {}: {}", gid, error,);
-                        if let Some(stats) = &self.stats_manager {
-                            stats.add_value(linkrs_metrics::MetricType::SnapshotFallbackCount);
-                        }
-                    }
-                    true
-                } else {
-                    false
-                }
-            };
-            if has_append_delta {
-                log::debug!(
-                    "snapshot cache bypassed for group {} with pending append delta",
-                    gid,
-                );
-                if let Some(stats) = &self.stats_manager {
-                    stats.add_value(linkrs_metrics::MetricType::SnapshotFallbackCount);
-                }
-            } else if loaded_frozen {
+            if !has_append_delta && !dir_entry.frozen {
+                shards.install_mutable_shell(gid, shell)?;
+                shards.clear_group_dirty(gid);
+                continue;
+            }
+            if !has_append_delta && dir_entry.frozen {
                 match MappedFrozen::open_with_intent(&snapshot, self.config.memory_intent) {
                     Ok(mapped) => {
-                        shards.set_group_mapped(gid, mapped).map_err(|e| {
-                            StorageError::deserialize_error(format!(
-                                "mapped cache attach failed for group {}: {}",
-                                gid, e
-                            ))
-                        })?;
+                        shards.install_frozen_shell(gid, mapped, shell)?;
+                        shards.clear_group_dirty(gid);
+                        continue;
                     }
                     Err(error) => {
                         log::debug!(
-                            "snapshot cache miss for group {} ({}), falling back to authority: {}",
+                            "snapshot cache miss for frozen group {} ({}), transcoding single group: {}",
                             gid,
                             snapshot.display(),
                             error,
                         );
-                        if let Some(stats) = &self.stats_manager {
-                            stats.add_value(linkrs_metrics::MetricType::SnapshotFallbackCount);
-                        }
                     }
                 }
+                // Transcode this one group: decode the authoritative
+                // base, (re)write its snapshot file, then drop the heap
+                // form for the mapping. The transient is one group.
+                let loaded_frozen = {
+                    let variant = shards.group_variant_mut(gid).ok_or_else(|| {
+                        StorageError::deserialize_error(format!("group {} missing on load", gid))
+                    })?;
+                    super::super::persistence::load_csr(&path, variant, expected)?;
+                    if let CsrVariant::Frozen(csr) = &*variant {
+                        if let Err(error) = write_snapshot_file(csr, &snapshot) {
+                            log::warn!(
+                                "snapshot cache rebuild failed for group {}: {}",
+                                gid,
+                                error,
+                            );
+                            if let Some(stats) = &self.stats_manager {
+                                stats.add_value(linkrs_metrics::MetricType::SnapshotFallbackCount);
+                            }
+                            false
+                        } else {
+                            true
+                        }
+                    } else {
+                        false
+                    }
+                };
+                if loaded_frozen {
+                    match MappedFrozen::open_with_intent(&snapshot, self.config.memory_intent) {
+                        Ok(mapped) => {
+                            shards.install_frozen_shell(gid, mapped, shell)?;
+                            shards.clear_group_dirty(gid);
+                            continue;
+                        }
+                        Err(error) => {
+                            log::debug!(
+                                "snapshot cache miss for group {} ({}), falling back to authority: {}",
+                                gid,
+                                snapshot.display(),
+                                error,
+                            );
+                            if let Some(stats) = &self.stats_manager {
+                                stats.add_value(linkrs_metrics::MetricType::SnapshotFallbackCount);
+                            }
+                        }
+                    }
+                } else {
+                    log::warn!(
+                        "group {} frozen shell transcode unavailable; serving from heap authority",
+                        gid
+                    );
+                }
+                shards.clear_group_dirty(gid);
+                continue;
             }
-            // Sidecars replay the write-through delta on top of the base;
-            // the memory row index stays empty because the base now carries
-            // the merged state.
+            // Heap path: pending append delta present. The base file
+            // holds the authoritative heap bytes and decodes first, then
+            // the append sidecar replays on top. Snapshot caches never
+            // attach here, since a read-only view cannot absorb the
+            // write-through delta.
+            {
+                let variant = shards.group_variant_mut(gid).ok_or_else(|| {
+                    StorageError::deserialize_error(format!("group {} missing on load", gid))
+                })?;
+                super::super::persistence::load_csr(&path, variant, expected)?;
+            }
             if append_path.exists() {
                 let (raw, _) = super::super::persistence::read_pages_from_file(&append_path)?;
                 let carried = Self::unwrap_append_sidecar(&raw, append_section)?;
