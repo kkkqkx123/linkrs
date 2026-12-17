@@ -584,6 +584,23 @@ impl Column {
                     if chain.is_empty() {
                         continue;
                     }
+                    // Fast path: a chain with no GC-eligible entry is left
+                    // untouched. Repeated watermark folds therefore cost one
+                    // scan of chain metadata instead of a drain-and-rebuild
+                    // allocation per chain, which dominated checkpoint
+                    // vertex-fold time on tables whose history was already
+                    // folded at an equal or higher cutoff.
+                    if !chain
+                        .iter()
+                        .any(|entry| {
+                            crate::mvcc_visibility::Visibility::is_gc_eligible(
+                                entry.end_ts,
+                                min_active_snapshot_ts,
+                            )
+                        })
+                    {
+                        continue;
+                    }
                     let safe = min_active_snapshot_ts;
                     let mut after: Vec<VersionEntry> = Vec::new();
                     let mut last_before: Option<VersionEntry> = None;

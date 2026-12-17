@@ -9,13 +9,17 @@
 //!
 //! The mask is a conjunction of edge-property comparisons against constant
 //! literals (`e.weight > 5 AND e.kind = 'x'`), extracted from the top-level
-//! `AND` chain of the expand filter. Only comparisons on the plan edge
-//! variable (the second plan column, e.g. `e` in `[src, e, dst]`) enter the
-//! mask; every other conjunct shape (destination predicates, `OR`, `NOT`,
-//! functions, subqueries, parameters, non-deterministic calls) is ignored
-//! by the mask and left to the row filter. Extraction therefore never fails
-//! loudly: no supported conjunct means no mask (`None`) and the caller keeps
-//! the row-after-assembly path unchanged.
+//! `AND` chain of the expand filter. Parameters and session variables
+//! resolve against the statement environment captured at operator open
+//! and enter the mask exactly like literals; the resolved values are
+//! recompiled per operator instance and never enter the plan cache.
+//! Only comparisons on the plan edge variable (the second plan column,
+//! e.g. `e` in `[src, e, dst]`) enter the mask; every other conjunct
+//! shape (destination predicates, `OR`, `NOT`, functions, subqueries,
+//! non-deterministic calls) is ignored by the mask and left to the row
+//! filter. Extraction therefore never fails loudly: no supported
+//! conjunct means no mask (`None`) and the caller keeps the
+//! row-after-assembly path unchanged.
 //!
 //! Soundness: the mask holds a subset of the filter's top-level `AND`
 //! conjuncts, evaluated with the same [`Value`] operators the expression
@@ -27,6 +31,27 @@
 use linkrs_core::types::expr::Expression;
 use linkrs_core::types::operators::BinaryOperator;
 use linkrs_core::{Edge, Value};
+
+use crate::executor::streaming::subquery::EvalEnv;
+
+/// Resolve a compile-time constant operand: a literal, or a parameter /
+/// session variable present in the statement environment snapshot.
+/// Anything else (property reads, functions, subqueries, missing names)
+/// declines, and the conjunct stays with the row filter.
+fn resolve_constant(expr: &Expression, env: Option<&EvalEnv>) -> Option<Value> {
+    match expr {
+        Expression::Literal(value) => Some(value.clone()),
+        Expression::Parameter(name) => env
+            .and_then(|env| env.params.as_ref())
+            .and_then(|params| params.get(name))
+            .cloned(),
+        Expression::SessionVariable(name) => env
+            .and_then(|env| env.session_variables.as_ref())
+            .and_then(|vars| vars.get(name))
+            .cloned(),
+        _ => None,
+    }
+}
 
 /// One edge-property comparison against a constant literal.
 #[derive(Debug, Clone)]
@@ -138,7 +163,11 @@ fn flatten_conjunctions<'e>(expr: &'e Expression, out: &mut Vec<&'e Expression>)
 /// Returns the condition on success, `None` for every other shape: the
 /// caller ignores unsupported conjuncts and keeps the row filter as the
 /// correctness gate.
-fn conjunct_as_condition(expr: &Expression, edge_var: &str) -> Option<MaskCondition> {
+fn conjunct_as_condition(
+    expr: &Expression,
+    edge_var: &str,
+    env: Option<&EvalEnv>,
+) -> Option<MaskCondition> {
     let Expression::Binary { left, op, right } = expr else {
         return None;
     };
@@ -151,16 +180,14 @@ fn conjunct_as_condition(expr: &Expression, edge_var: &str) -> Option<MaskCondit
             _ => None,
         }
     };
-    let as_literal = |operand: &Expression| -> Option<Value> {
-        match operand {
-            Expression::Literal(value) => Some(value.clone()),
-            _ => None,
-        }
-    };
-    if let (Some(prop), Some(literal)) = (as_property_of_edge(left), as_literal(right)) {
+    if let (Some(prop), Some(literal)) =
+        (as_property_of_edge(left), resolve_constant(right, env))
+    {
         return MaskOp::from_binary(op, false).map(|op| MaskCondition { prop, op, literal });
     }
-    if let (Some(literal), Some(prop)) = (as_literal(left), as_property_of_edge(right)) {
+    if let (Some(literal), Some(prop)) =
+        (resolve_constant(left, env), as_property_of_edge(right))
+    {
         return MaskOp::from_binary(op, true).map(|op| MaskCondition { prop, op, literal });
     }
     None
@@ -176,6 +203,7 @@ fn conjunct_as_condition(expr: &Expression, edge_var: &str) -> Option<MaskCondit
 pub(super) fn compile_edge_mask(
     filter: &Option<Expression>,
     col_names_template: &[String],
+    env: Option<&EvalEnv>,
 ) -> Option<EdgeMask> {
     let expr = filter.as_ref()?;
     let edge_var = col_names_template.get(1)?;
@@ -183,7 +211,7 @@ pub(super) fn compile_edge_mask(
     flatten_conjunctions(expr, &mut conjuncts);
     let conditions: Vec<MaskCondition> = conjuncts
         .iter()
-        .filter_map(|conjunct| conjunct_as_condition(conjunct, edge_var))
+        .filter_map(|conjunct| conjunct_as_condition(conjunct, edge_var, env))
         .collect();
     if conditions.is_empty() {
         return None;
@@ -249,12 +277,15 @@ impl BuildKeySet {
     }
 }
 
-/// Extract a static destination key set from `dst.id IN [...]` or
-/// `dst.id = literal` conjuncts.
+/// Extract a destination key set from `dst.id IN [...]` or
+/// `dst.id = <constant>` conjuncts, where a constant is a literal or a
+/// parameter/session variable resolved against the statement env.
 ///
-/// Only pure literal lists on the plan destination variable enter the set;
-/// `OR`, functions, parameters, subqueries, or unknown shapes return `None`
-/// so the caller keeps the full scan path.
+/// Only constant lists on the plan destination variable enter the set;
+/// `OR`, functions, subqueries, or unknown shapes return `None` so the
+/// caller keeps the full scan path. A parameter resolving to a list
+/// enters item by item; any item that does not convert to a vertex id
+/// declines the whole conjunct, mirroring the literal-list rule.
 ///
 /// Expression detail: `dst.id` parses as `Property { object: Variable(dst),
 /// property: "id" }`; some planners emit the attribute form
@@ -263,6 +294,7 @@ impl BuildKeySet {
 pub(super) fn compile_dst_key_set(
     filter: &Option<Expression>,
     col_names_template: &[String],
+    env: Option<&EvalEnv>,
 ) -> Option<BuildKeySet> {
     let expr = filter.as_ref()?;
     let dst_var = col_names_template.get(2)?;
@@ -273,7 +305,7 @@ pub(super) fn compile_dst_key_set(
     flatten_conjunctions(expr, &mut conjuncts);
     let mut ids: Vec<linkrs_core::types::storage_ids::VertexId> = Vec::new();
     for conjunct in conjuncts {
-        if let Some(mut found) = dst_key_conjunct(conjunct, dst_var) {
+        if let Some(mut found) = dst_key_conjunct(conjunct, dst_var, env) {
             ids.append(&mut found);
         }
     }
@@ -288,13 +320,14 @@ pub(super) fn compile_dst_key_set(
 fn dst_key_conjunct(
     expr: &Expression,
     dst_var: &str,
+    env: Option<&EvalEnv>,
 ) -> Option<Vec<linkrs_core::types::storage_ids::VertexId>> {
     match expr {
         Expression::Binary { left, op, right } if *op == BinaryOperator::Equal => {
             let id = dst_key_side(left, dst_var)
-                .and_then(|_| literal_to_vid(right))
+                .and_then(|_| constant_to_vid(right, env))
                 .or_else(|| {
-                    dst_key_side(right, dst_var).and_then(|_| literal_to_vid(left))
+                    dst_key_side(right, dst_var).and_then(|_| constant_to_vid(left, env))
                 })?;
             Some(vec![id])
         }
@@ -306,14 +339,26 @@ fn dst_key_conjunct(
                 Expression::List(items) => {
                     let mut out = Vec::with_capacity(items.len());
                     for item in items {
-                        out.push(literal_to_vid(item)?);
+                        out.push(constant_to_vid(item, env)?);
                     }
                     if out.is_empty() {
                         return None;
                     }
                     Some(out)
                 }
-                Expression::Parameter(_) | Expression::SessionVariable(_) => None,
+                Expression::Parameter(_) | Expression::SessionVariable(_) => {
+                    let Value::List(items) = resolve_constant(right, env)? else {
+                        return None;
+                    };
+                    if items.is_empty() {
+                        return None;
+                    }
+                    let mut out = Vec::with_capacity(items.len());
+                    for item in items.iter() {
+                        out.push(linkrs_core::types::storage_ids::VertexId::try_from(item).ok()?);
+                    }
+                    Some(out)
+                }
                 _ => None,
             }
         }
@@ -347,13 +392,12 @@ fn is_dst_id_expr(expr: &Expression, dst_var: &str) -> bool {
     }
 }
 
-fn literal_to_vid(expr: &Expression) -> Option<linkrs_core::types::storage_ids::VertexId> {
-    match expr {
-        Expression::Literal(value) => {
-            linkrs_core::types::storage_ids::VertexId::try_from(value).ok()
-        }
-        _ => None,
-    }
+fn constant_to_vid(
+    expr: &Expression,
+    env: Option<&EvalEnv>,
+) -> Option<linkrs_core::types::storage_ids::VertexId> {
+    let value = resolve_constant(expr, env)?;
+    linkrs_core::types::storage_ids::VertexId::try_from(&value).ok()
 }
 
 #[cfg(test)]
@@ -410,7 +454,7 @@ mod tests {
             BinaryOperator::GreaterThan,
             Value::Int(5),
         ));
-        let mask = compile_edge_mask(&filter, &template()).expect("mask compiles");
+        let mask = compile_edge_mask(&filter, &template(), None).expect("mask compiles");
         assert!(mask.matches(&edge_with(&[("weight", Value::Int(7))])));
         assert!(!mask.matches(&edge_with(&[("weight", Value::Int(3))])));
     }
@@ -432,7 +476,7 @@ mod tests {
                 Value::Int(30),
             )),
         });
-        let mask = compile_edge_mask(&filter, &template()).expect("mask compiles");
+        let mask = compile_edge_mask(&filter, &template(), None).expect("mask compiles");
         assert_eq!(mask.conditions.len(), 1);
         assert!(mask.matches(&edge_with(&[("weight", Value::Int(7))])));
         assert!(!mask.matches(&edge_with(&[("weight", Value::Int(3))])));
@@ -448,7 +492,7 @@ mod tests {
                 property: "weight".to_string(),
             }),
         });
-        let mask = compile_edge_mask(&filter, &template()).expect("mask compiles");
+        let mask = compile_edge_mask(&filter, &template(), None).expect("mask compiles");
         assert!(mask.matches(&edge_with(&[("weight", Value::Int(7))])));
         assert!(!mask.matches(&edge_with(&[("weight", Value::Int(3))])));
     }
@@ -461,7 +505,7 @@ mod tests {
             BinaryOperator::GreaterThan,
             Value::Int(5),
         ));
-        let mask = compile_edge_mask(&filter, &template()).expect("mask compiles");
+        let mask = compile_edge_mask(&filter, &template(), None).expect("mask compiles");
         assert!(!mask.matches(&edge_with(&[])));
     }
 
@@ -482,13 +526,13 @@ mod tests {
                 Value::String("x".into()),
             )),
         });
-        assert!(compile_edge_mask(&or_filter, &template()).is_none());
+        assert!(compile_edge_mask(&or_filter, &template(), None).is_none());
 
         let func_filter = Some(Expression::Function {
             name: "rand".to_string(),
             args: Vec::new(),
         });
-        assert!(compile_edge_mask(&func_filter, &template()).is_none());
+        assert!(compile_edge_mask(&func_filter, &template(), None).is_none());
 
         let dst_only = Some(edge_prop_cmp(
             "b",
@@ -496,9 +540,9 @@ mod tests {
             BinaryOperator::LessThan,
             Value::Int(30),
         ));
-        assert!(compile_edge_mask(&dst_only, &template()).is_none());
+        assert!(compile_edge_mask(&dst_only, &template(), None).is_none());
 
-        assert!(compile_edge_mask(&None, &template()).is_none());
+        assert!(compile_edge_mask(&None, &template(), None).is_none());
         let short: Vec<String> = vec!["a".to_string()];
         let filter = Some(edge_prop_cmp(
             "r",
@@ -506,7 +550,7 @@ mod tests {
             BinaryOperator::GreaterThan,
             Value::Int(5),
         ));
-        assert!(compile_edge_mask(&filter, &short).is_none());
+        assert!(compile_edge_mask(&filter, &short, None).is_none());
     }
 
     #[test]
@@ -514,7 +558,7 @@ mod tests {
         // `Variable Attribute Variable` is not a property read; it must not
         // compile even though it mentions the edge variable.
         let filter = Some(prop_eq("r", "weight", Value::Int(5)));
-        assert!(compile_edge_mask(&filter, &template()).is_none());
+        assert!(compile_edge_mask(&filter, &template(), None).is_none());
     }
 
     #[test]
@@ -530,6 +574,92 @@ mod tests {
         let g0 = (1u32 >> linkrs_core::types::storage_ids::INTERNAL_ID_GROUP_BITS) as usize;
         assert!(!set.should_skip_group(g0));
         assert!(BuildKeySet::from_vids(&[]).is_none());
-        assert!(compile_dst_key_set(&None, &template()).is_none());
+        assert!(compile_dst_key_set(&None, &template(), None).is_none());
+    }
+
+    fn env_with(params: &[(&str, Value)], vars: &[(&str, Value)]) -> EvalEnv {
+        EvalEnv {
+            params: (!params.is_empty()).then(|| {
+                std::sync::Arc::new(
+                    params
+                        .iter()
+                        .map(|(k, v)| (k.to_string(), v.clone()))
+                        .collect(),
+                )
+            }),
+            session_variables: (!vars.is_empty()).then(|| {
+                std::sync::Arc::new(
+                    vars.iter()
+                        .map(|(k, v)| (k.to_string(), v.clone()))
+                        .collect(),
+                )
+            }),
+            ..EvalEnv::default()
+        }
+    }
+
+    #[test]
+    fn parameter_conjunct_resolves_against_env_and_recompiles_per_env() {
+        let filter = Some(Expression::Binary {
+            left: Box::new(Expression::Property {
+                object: Box::new(Expression::Variable("r".to_string())),
+                property: "weight".to_string(),
+            }),
+            op: BinaryOperator::GreaterThan,
+            right: Box::new(Expression::Parameter("min_w".to_string())),
+        });
+        // Without the env snapshot the conjunct declines to the row filter.
+        assert!(compile_edge_mask(&filter, &template(), None).is_none());
+        let env = env_with(&[("min_w", Value::Int(5))], &[]);
+        let mask =
+            compile_edge_mask(&filter, &template(), Some(&env)).expect("parameter mask compiles");
+        assert!(mask.matches(&edge_with(&[("weight", Value::Int(7))])));
+        assert!(!mask.matches(&edge_with(&[("weight", Value::Int(3))])));
+        // Same filter, different statement env: recompilation tracks the
+        // new snapshot, proving resolved values stay out of any cache.
+        let env = env_with(&[("min_w", Value::Int(10))], &[]);
+        let mask =
+            compile_edge_mask(&filter, &template(), Some(&env)).expect("parameter mask compiles");
+        assert!(!mask.matches(&edge_with(&[("weight", Value::Int(7))])));
+        // Missing name declines instead of guessing.
+        let env = env_with(&[("other", Value::Int(5))], &[]);
+        assert!(compile_edge_mask(&filter, &template(), Some(&env)).is_none());
+    }
+
+    #[test]
+    fn session_variable_dst_key_and_parameter_list_enter_key_set() {
+        let eq_filter = Some(Expression::Binary {
+            left: Box::new(Expression::Property {
+                object: Box::new(Expression::Variable("b".to_string())),
+                property: "id".to_string(),
+            }),
+            op: BinaryOperator::Equal,
+            right: Box::new(Expression::SessionVariable("target".to_string())),
+        });
+        let env = env_with(&[], &[("target", Value::Int(42))]);
+        let set = compile_dst_key_set(&eq_filter, &template(), Some(&env))
+            .expect("session key set compiles");
+        assert!(set.contains(&VertexId::try_from(&Value::Int(42)).expect("vid")));
+        assert!(compile_dst_key_set(&eq_filter, &template(), None).is_none());
+
+        let in_filter = Some(Expression::Binary {
+            left: Box::new(Expression::Property {
+                object: Box::new(Expression::Variable("b".to_string())),
+                property: "id".to_string(),
+            }),
+            op: BinaryOperator::In,
+            right: Box::new(Expression::Parameter("ids".to_string())),
+        });
+        let env = env_with(
+            &[("ids", Value::List(Box::new(linkrs_core::value::list::List {
+                values: vec![Value::Int(1), Value::Int(2)],
+            })))],
+            &[],
+        );
+        let set = compile_dst_key_set(&in_filter, &template(), Some(&env))
+            .expect("parameter list compiles");
+        assert_eq!(set.len(), 2);
+        assert!(set.contains(&VertexId::try_from(&Value::Int(1)).expect("vid")));
+        assert!(!set.contains(&VertexId::try_from(&Value::Int(9)).expect("vid")));
     }
 }

@@ -163,7 +163,9 @@ pub(super) fn expand_single_step(
         edge_types,
         None,
     )?;
-    for ((seed_idx, vid), edges) in seed_vids.iter().enumerate().zip(edge_batches.iter()) {
+    // Move edges out of the owned batch into pending; the batch has no
+    // other consumer, so surviving edges pay no clone here.
+    for ((seed_idx, vid), edges) in seed_vids.iter().enumerate().zip(edge_batches) {
         for edge in edges {
             let dst_vid = match direction {
                 EdgeDirection::Out => *edge.dst(),
@@ -179,7 +181,7 @@ pub(super) fn expand_single_step(
             let Some(neighbor_tag) = crate::executor::traversal::graph_reader::resolve_neighbor_tag(
                 reader,
                 space_name,
-                edge,
+                &edge,
                 &dst_vid,
                 ctx.dst_tag,
             ) else {
@@ -191,7 +193,7 @@ pub(super) fn expand_single_step(
                 .push(dst_vid);
             pending.push(PendingExpand {
                 seed_idx,
-                edge: edge.clone(),
+                edge,
                 dst: dst_vid,
                 tag: neighbor_tag,
             });
@@ -209,21 +211,12 @@ pub(super) fn expand_single_step(
         }
     }
 
-    for req in &pending {
-        if let Some(dst_vertex) = vertex_map.get(&(req.tag.clone(), req.dst)) {
-            buf.push_row(
-                &seed_rows[req.seed_idx],
-                Value::Edge(Box::new(req.edge.clone())),
-                dst_vertex.clone(),
-            );
-            successful_seeds.insert(req.seed_idx);
-        }
-    }
-
-    let mut out_rows = buf.finish();
     // Legacy row fallback also honors the bypass layout: demanded properties
     // ride the same flat suffix so the evaluator's compound-slot reads hit
-    // whether the hop ran columnar or fell back here.
+    // whether the hop ran columnar or fell back here. Bypass values are
+    // read while each pending edge is still owned, then the edge moves
+    // into its row, so assembly pays no second clone and no re-scan of
+    // pending against the vertex map.
     let (edge_bypass_opt, dst_bypass_opt) = hop_bypass(
         &ctx.col_names_template,
         ctx.edge_required_props.as_ref(),
@@ -232,32 +225,42 @@ pub(super) fn expand_single_step(
     );
     let edge_bypass = edge_bypass_opt.unwrap_or_default();
     let dst_bypass = dst_bypass_opt.unwrap_or_default();
-    if !edge_bypass.is_empty() || !dst_bypass.is_empty() {
-        let mut kept: Vec<&PendingExpand> = Vec::with_capacity(out_rows.len());
-        for req in &pending {
-            if vertex_map.contains_key(&(req.tag.clone(), req.dst)) {
-                kept.push(req);
-            }
+    let mut bypass_rows: Vec<(Vec<Value>, Vec<Value>)> = Vec::new();
+    for req in pending {
+        if let Some(dst_vertex) = vertex_map.get(&(req.tag.clone(), req.dst)) {
+            let edge_values: Vec<Value> = edge_bypass
+                .iter()
+                .map(|prop| edge_bypass_value(&req.edge, prop))
+                .collect();
+            let dst_values: Vec<Value> = dst_bypass
+                .iter()
+                .map(|prop| match dst_vertex {
+                    Value::Vertex(vertex) => dst_bypass_value(Some(vertex), prop),
+                    _ => dst_bypass_value(None, prop),
+                })
+                .collect();
+            buf.push_row(
+                &seed_rows[req.seed_idx],
+                Value::Edge(Box::new(req.edge)),
+                dst_vertex.clone(),
+            );
+            successful_seeds.insert(req.seed_idx);
+            bypass_rows.push((edge_values, dst_values));
         }
-        if out_rows.len() != kept.len() {
+    }
+
+    let mut out_rows = buf.finish();
+    if !edge_bypass.is_empty() || !dst_bypass.is_empty() {
+        if out_rows.len() != bypass_rows.len() {
             return Err(QueryError::execution(format!(
                 "legacy expand rows {} do not match kept destinations {}",
                 out_rows.len(),
-                kept.len()
+                bypass_rows.len()
             )));
         }
-        for (row, req) in out_rows.iter_mut().zip(kept.iter()) {
-            for prop in &edge_bypass {
-                row.push(edge_bypass_value(&req.edge, prop));
-            }
-            let dst_vertex = vertex_map.get(&(req.tag.clone(), req.dst));
-            for prop in &dst_bypass {
-                let value = match dst_vertex {
-                    Some(Value::Vertex(vertex)) => dst_bypass_value(Some(vertex), prop),
-                    _ => dst_bypass_value(None, prop),
-                };
-                row.push(value);
-            }
+        for (row, (edge_values, dst_values)) in out_rows.iter_mut().zip(bypass_rows) {
+            row.extend(edge_values);
+            row.extend(dst_values);
         }
         check_output_layout(
             &output_layout,

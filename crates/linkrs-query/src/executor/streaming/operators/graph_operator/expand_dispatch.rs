@@ -317,7 +317,7 @@ pub(super) fn expand_on_chunk(
     // chain. Edges that fail a maskable conjunct can never pass the row
     // filter, so they skip row assembly below. A mask hit still runs the
     // full row filter; no mask keeps the prior path byte-identical.
-    let edge_mask = compile_edge_mask(filter_expr, &ctx.col_names_template);
+    let edge_mask = compile_edge_mask(filter_expr, &ctx.col_names_template, Some(&ctx.eval_env));
 
     // Build the list of seed vertex IDs: from the chunk rows, or from explicit src_vids.
     // Seeds prefer full vertex values (preserving tags); bare ids without
@@ -642,7 +642,11 @@ fn expand_single_layer_batched(
     if seed_vids.is_empty() {
         return Ok(Some(Vec::new()));
     }
-    let dst_keys = super::expand_mask::compile_dst_key_set(ctx.filter_expr, &ctx.col_names_template);
+    let dst_keys = super::expand_mask::compile_dst_key_set(
+        ctx.filter_expr,
+        &ctx.col_names_template,
+        Some(&ctx.eval_env),
+    );
     // Push the key-set groups into the storage read so far-end neighbors
     // outside every key group skip property decoding. The exact key check
     // below still runs per edge; an empty group set keeps the full read.
@@ -670,7 +674,9 @@ fn expand_single_layer_batched(
         dst: VertexId,
     }
     let mut kept: Vec<KeptEdge> = Vec::new();
-    for (seed_idx, (seed_vid, edges)) in seed_vids.iter().zip(batches.iter()).enumerate() {
+    // Move edges out of the batch instead of cloning survivors: the batch
+    // is owned here and KeptEdge is its only consumer after filtering.
+    for (seed_idx, (seed_vid, edges)) in seed_vids.iter().zip(batches).enumerate() {
         if let Some(token) = ctx.cancel_token.clone() {
             if token.is_cancelled() {
                 return Err(QueryError::execution(
@@ -680,7 +686,7 @@ fn expand_single_layer_batched(
         }
         for edge in edges {
             if let Some(mask) = edge_mask {
-                if !mask.matches(edge) {
+                if !mask.matches(&edge) {
                     continue;
                 }
             }
@@ -700,11 +706,7 @@ fn expand_single_layer_batched(
                     continue;
                 }
             }
-            kept.push(KeptEdge {
-                seed_idx,
-                edge: edge.clone(),
-                dst,
-            });
+            kept.push(KeptEdge { seed_idx, edge, dst });
         }
         let _ = seed_vertices.get(seed_idx);
     }
@@ -713,8 +715,10 @@ fn expand_single_layer_batched(
             return Ok(Some(Vec::new()));
         }
         let mut out_rows = Vec::new();
-        for (seed_idx, row) in seed_rows.iter().enumerate() {
-            let _ = seed_idx;
+        let mut out_col_names = ctx.col_names_template.clone();
+        out_col_names.push("_expand_edge".to_string());
+        out_col_names.push("_expand_dst".to_string());
+        for row in seed_rows.iter() {
             let mut out_row = row.clone();
             out_row.push(Value::Null(linkrs_core::NullType::Null));
             out_row.push(Value::Null(linkrs_core::NullType::Null));
@@ -724,9 +728,6 @@ fn expand_single_layer_batched(
             for _ in dst_bypass {
                 out_row.push(Value::Null(linkrs_core::NullType::Null));
             }
-            let mut out_col_names = ctx.col_names_template.clone();
-            out_col_names.push("_expand_edge".to_string());
-            out_col_names.push("_expand_dst".to_string());
             if row_passes_filter(&out_row, &out_col_names, ctx.filter_expr) {
                 out_rows.push(out_row);
             }
@@ -763,50 +764,48 @@ fn expand_single_layer_batched(
         }
         resolved
     };
+    // Consume kept edges and destinations by value: assembly moves each
+    // edge into its row instead of cloning it per emitted row, and the
+    // output column names (identical for every row) are built once.
+    // The include-empty branch groups rows per seed in this same single
+    // pass instead of re-assembling the whole frontier a second time.
+    let mut out_col_names = ctx.col_names_template.clone();
+    out_col_names.push("_expand_edge".to_string());
+    out_col_names.push("_expand_dst".to_string());
     let mut out_rows: Vec<Vec<Value>> = Vec::new();
     let mut emitted_per_seed: Vec<bool> = vec![false; seed_rows.len()];
-    for (kept_edge, dst_vertex) in kept.iter().zip(destinations.iter()) {
+    let mut by_seed: Vec<Vec<Vec<Value>>> = ctx
+        .include_empty_paths
+        .then(|| vec![Vec::new(); seed_rows.len()])
+        .unwrap_or_default();
+    for (kept_edge, dst_vertex) in kept.into_iter().zip(destinations) {
         let Some(vertex) = dst_vertex else { continue };
-        let row = &seed_rows[kept_edge.seed_idx];
-        let mut out_row = row.clone();
-        out_row.push(Value::Edge(Box::new(kept_edge.edge.clone())));
-        out_row.push(Value::Vertex(Box::new(vertex.clone())));
-        for prop in edge_bypass {
-            out_row.push(edge_bypass_value(&kept_edge.edge, prop));
-        }
-        for prop in dst_bypass {
-            out_row.push(dst_bypass_value(Some(vertex), prop));
-        }
-        let mut out_col_names = ctx.col_names_template.clone();
-        out_col_names.push("_expand_edge".to_string());
-        out_col_names.push("_expand_dst".to_string());
+        let seed_idx = kept_edge.seed_idx;
+        let mut out_row = seed_rows[seed_idx].clone();
+        let edge_bypass_values: Vec<Value> = edge_bypass
+            .iter()
+            .map(|prop| edge_bypass_value(&kept_edge.edge, prop))
+            .collect();
+        let dst_bypass_values: Vec<Value> = dst_bypass
+            .iter()
+            .map(|prop| dst_bypass_value(Some(&vertex), prop))
+            .collect();
+        out_row.push(Value::Edge(Box::new(kept_edge.edge)));
+        out_row.push(Value::Vertex(Box::new(vertex)));
+        out_row.extend(edge_bypass_values);
+        out_row.extend(dst_bypass_values);
         if row_passes_filter(&out_row, &out_col_names, ctx.filter_expr) {
-            emitted_per_seed[kept_edge.seed_idx] = true;
-            out_rows.push(out_row);
+            emitted_per_seed[seed_idx] = true;
+            if ctx.include_empty_paths {
+                by_seed[seed_idx].push(out_row);
+            } else {
+                out_rows.push(out_row);
+            }
         }
     }
     if ctx.include_empty_paths {
-        let mut with_empty = Vec::with_capacity(out_rows.len() + seed_rows.len());
-        let mut by_seed: Vec<Vec<Vec<Value>>> = vec![Vec::new(); seed_rows.len()];
-        for (kept_edge, dst_vertex) in kept.iter().zip(destinations.iter()) {
-            let Some(vertex) = dst_vertex else { continue };
-            let row = &seed_rows[kept_edge.seed_idx];
-            let mut out_row = row.clone();
-            out_row.push(Value::Edge(Box::new(kept_edge.edge.clone())));
-            out_row.push(Value::Vertex(Box::new(vertex.clone())));
-            for prop in edge_bypass {
-                out_row.push(edge_bypass_value(&kept_edge.edge, prop));
-            }
-            for prop in dst_bypass {
-                out_row.push(dst_bypass_value(Some(vertex), prop));
-            }
-            let mut out_col_names = ctx.col_names_template.clone();
-            out_col_names.push("_expand_edge".to_string());
-            out_col_names.push("_expand_dst".to_string());
-            if row_passes_filter(&out_row, &out_col_names, ctx.filter_expr) {
-                by_seed[kept_edge.seed_idx].push(out_row);
-            }
-        }
+        let kept_count: usize = by_seed.iter().map(Vec::len).sum();
+        let mut with_empty = Vec::with_capacity(kept_count + seed_rows.len());
         for (seed_idx, row) in seed_rows.iter().enumerate() {
             if by_seed[seed_idx].is_empty() && !emitted_per_seed[seed_idx] {
                 let mut out_row = row.clone();
@@ -818,11 +817,7 @@ fn expand_single_layer_batched(
                 for _ in dst_bypass {
                     out_row.push(Value::Null(linkrs_core::NullType::Null));
                 }
-                let mut out_col_names = ctx.col_names_template.clone();
-                out_col_names.push("_expand_edge".to_string());
-                out_col_names.push("_expand_dst".to_string());
-                if row_passes_filter(&out_row, &out_col_names, ctx.filter_expr)
-                {
+                if row_passes_filter(&out_row, &out_col_names, ctx.filter_expr) {
                     with_empty.push(out_row);
                 }
             } else {

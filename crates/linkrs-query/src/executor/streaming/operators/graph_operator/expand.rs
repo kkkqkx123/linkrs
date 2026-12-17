@@ -10,6 +10,26 @@ use super::{
     expand_buffer, expand_columnar, expand_dispatch, expand_frontier, expand_row_path, expand_seeds,
 };
 use super::{ExpandCtx, GraphOperator, GraphOperatorKind};
+use crate::executor::streaming::subquery::EvalEnv;
+
+/// Snapshot the statement parameters and session variables from the
+/// execution runtime, mirroring the env injection the unary filter
+/// operator performs at open. Only the two value bundles travel into
+/// the graph operator; subquery execution stays with the filter, so
+/// mask compilation can resolve parameter conjuncts but never subquery
+/// conjuncts.
+fn eval_env_from_runtime(
+    runtime: Option<&crate::executor::streaming::runtime::ExecutionRuntime>,
+) -> EvalEnv {
+    match runtime {
+        Some(rt) => EvalEnv {
+            params: rt.parameter_values(),
+            session_variables: rt.session_variable_values(),
+            ..EvalEnv::default()
+        },
+        None => EvalEnv::default(),
+    }
+}
 
 pub(super) fn handle(
     op: &mut GraphOperator,
@@ -66,6 +86,7 @@ pub(super) fn handle(
         topology_schema: None,
         handle_count_binding: None,
         runtime: count_runtime.clone(),
+        eval_env: eval_env_from_runtime(count_runtime.as_deref()),
     };
     while let Some(chunk) = input.advance()? {
         if let Some(reader) = reader_guard.as_deref() {
@@ -220,6 +241,7 @@ pub(super) fn handle_all(
         topology_schema: None,
         handle_count_binding: None,
         runtime: count_runtime.clone(),
+        eval_env: eval_env_from_runtime(count_runtime.as_deref()),
     };
     let mut count_total: i64 = 0;
     while let Some(chunk) = input.advance()? {

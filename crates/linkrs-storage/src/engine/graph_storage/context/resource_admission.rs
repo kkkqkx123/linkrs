@@ -37,6 +37,39 @@ impl GraphStorageContext {
         })
     }
 
+    /// Upper-bound mapped-resident estimate: total bytes of regular files
+    /// under the live data directory (mmap container files and frozen
+    /// snapshots the read path maps). The estimate only ever overstates
+    /// resident bytes (untouched mapped pages are included), matching the
+    /// ledger discipline that errors must inflate, never hide. A missing
+    /// directory or persistence coordinator reads as zero.
+    pub(crate) fn mapped_resident_estimate_bytes(&self) -> u64 {
+        let Some(coordinator) = self.persistent.persistence.as_ref() else {
+            return 0;
+        };
+        let data_dir = coordinator.read().config.data_dir.clone();
+        let mut total: u64 = 0;
+        let mut stack = vec![data_dir];
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let Ok(file_type) = entry.file_type() else {
+                    continue;
+                };
+                if file_type.is_dir() {
+                    stack.push(entry.path());
+                } else if file_type.is_file() {
+                    if let Ok(metadata) = entry.metadata() {
+                        total = total.saturating_add(metadata.len());
+                    }
+                }
+            }
+        }
+        total
+    }
+
     pub(crate) fn used_storage_size(&self) -> usize {
         let vertices = self.persistent.data_store.with_vertex_tables(|tables| {
             tables
@@ -219,6 +252,22 @@ impl GraphStorageContext {
                 fresh
             }
         };
+        // Resident estimate follows the version-chain caching discipline:
+        // the public snapshot recomputes and refreshes, admission reuses.
+        let resident_estimate_bytes = if include_tables {
+            let fresh = self.mapped_resident_estimate_bytes();
+            self.resident_cached_bytes.store(fresh, Ordering::Relaxed);
+            fresh
+        } else {
+            let cached = self.resident_cached_bytes.load(Ordering::Relaxed);
+            if cached > 0 {
+                cached
+            } else {
+                let fresh = self.mapped_resident_estimate_bytes();
+                self.resident_cached_bytes.store(fresh, Ordering::Relaxed);
+                fresh
+            }
+        };
         let mvcc_memory_bytes = tombstone_memory_bytes.saturating_add(version_chain_bytes);
         self.persistent
             .resource_accounting
@@ -250,6 +299,7 @@ impl GraphStorageContext {
             .version_manager
             .snapshot_tracker()
             .cleanup_threshold();
+        snapshot.resident_estimate_bytes = resident_estimate_bytes;
         snapshot.tombstone_count = tombstone_count;
         snapshot.tombstone_memory_bytes = tombstone_memory_bytes;
         snapshot.vertex_shard_count = self
@@ -905,6 +955,7 @@ mod tests {
             cache_relief_triggers: 0,
             compaction_relief_bytes: 0,
             compaction_relief_triggers: 0,
+            resident_estimate_bytes: 0,
         }
     }
 
@@ -970,6 +1021,21 @@ mod tests {
                 relieved.total_current_bytes
             );
         }
+    }
+
+    #[test]
+    fn resident_estimate_sums_data_dir_files_and_snapshot_carries_it() {
+        let work = tempfile::TempDir::new().expect("test work dir");
+        let ctx = GraphStorageContext::new_with_path(work.path().to_path_buf())
+            .expect("storage context");
+        let data_dir = work.path().join("data");
+        std::fs::create_dir_all(data_dir.join("edges")).expect("data dir");
+        std::fs::write(data_dir.join("edges").join("a.bin"), vec![0u8; 100])
+            .expect("write file");
+        std::fs::write(data_dir.join("b.bin"), vec![0u8; 23]).expect("write file");
+        assert_eq!(ctx.mapped_resident_estimate_bytes(), 123);
+        let snapshot = ctx.resource_snapshot();
+        assert_eq!(snapshot.resident_estimate_bytes, 123);
     }
 
     #[test]

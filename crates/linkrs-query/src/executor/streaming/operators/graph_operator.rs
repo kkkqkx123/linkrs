@@ -67,6 +67,13 @@ pub(super) struct ExpandCtx<'a> {
     pub(super) handle_count_binding: Option<Option<Arc<crate::storage::HandleCountBinding>>>,
     /// Runtime used to report count-frontier fallbacks in EXPLAIN ANALYZE.
     pub(super) runtime: Option<Arc<ExecutionRuntime>>,
+    /// Per-statement evaluation environment (parameters and session
+    /// variables) captured once at operator open, mirroring the env the
+    /// filter operator evaluates with. The expand mask compiler resolves
+    /// parameter/session conjuncts against this snapshot at compile time;
+    /// the resolved values live only in this context and never enter the
+    /// physical plan cache. Subquery execution stays with the filter.
+    pub(super) eval_env: crate::executor::streaming::subquery::EvalEnv,
 }
 
 impl ExpandCtx<'_> {

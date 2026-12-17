@@ -261,7 +261,10 @@ fn test_batch_accessors_match_get_node_edges() {
     for i in 1..=5i64 {
         insert_test_vertex(&mut storage, i, &format!("v{i}"));
     }
-    for (src, dst) in [(1i64, 2), (1, 3), (2, 3), (3, 1), (4, 1)] {
+    // Self-loops (2,2) and (5,5) pin the both-direction distinct-count
+    // rule: each counts once even though it appears in both the out and
+    // in adjacency of its seed.
+    for (src, dst) in [(1i64, 2), (1, 3), (2, 3), (3, 1), (4, 1), (2, 2), (5, 5)] {
         let edge = Edge::new(
             VertexId::try_from_int64(src).expect("test vertex id"),
             VertexId::try_from_int64(dst).expect("test vertex id"),

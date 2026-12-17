@@ -34,6 +34,7 @@ impl GraphStorageContext {
             soft_relief_last_ms: Arc::new(AtomicU64::new(0)),
             bulk_admit_seq: Arc::new(AtomicU64::new(0)),
             version_chain_cached_bytes: Arc::new(AtomicU64::new(0)),
+            resident_cached_bytes: Arc::new(AtomicU64::new(0)),
         }
         .with_default_index_gc()
         .with_default_background_freeze()
@@ -75,6 +76,7 @@ impl GraphStorageContext {
                 soft_relief_last_ms: Arc::new(AtomicU64::new(0)),
                 bulk_admit_seq: Arc::new(AtomicU64::new(0)),
                 version_chain_cached_bytes: Arc::new(AtomicU64::new(0)),
+            resident_cached_bytes: Arc::new(AtomicU64::new(0)),
             }
             .with_default_index_gc()
             .with_default_background_freeze()
@@ -187,6 +189,7 @@ impl GraphStorageContext {
             soft_relief_last_ms: self.soft_relief_last_ms.clone(),
             bulk_admit_seq: self.bulk_admit_seq.clone(),
             version_chain_cached_bytes: self.version_chain_cached_bytes.clone(),
+            resident_cached_bytes: self.resident_cached_bytes.clone(),
         }
     }
 

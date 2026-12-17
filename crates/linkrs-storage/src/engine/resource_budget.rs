@@ -176,6 +176,12 @@ pub struct ResourceSnapshot {
     pub cache_relief_triggers: u64,
     pub compaction_relief_bytes: u64,
     pub compaction_relief_triggers: u64,
+    /// Upper-bound estimate of mapped resident bytes (live data files
+    /// behind mmap containers and frozen snapshots). Filled by the
+    /// storage context snapshot; the accounting-level snapshot reports
+    /// zero because it owns no mappings. Observability only: admission
+    /// continues to gate on heap categories, never on this estimate.
+    pub resident_estimate_bytes: u64,
 }
 
 impl ResourceSnapshot {
@@ -468,6 +474,7 @@ impl MemoryAccounting {
             cache_relief_bytes: self.cache_relief_bytes.load(Ordering::Relaxed),
             cache_relief_triggers: self.cache_relief_triggers.load(Ordering::Relaxed),
             compaction_relief_bytes: self.compaction_relief_bytes.load(Ordering::Relaxed),
+            resident_estimate_bytes: 0,
             compaction_relief_triggers: self.compaction_relief_triggers.load(Ordering::Relaxed),
         }
     }

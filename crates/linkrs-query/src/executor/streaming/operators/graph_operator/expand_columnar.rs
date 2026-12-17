@@ -950,9 +950,11 @@ pub(super) fn expand_single_step_columnar(
             stats.record_expand_phases(read_us, 0, 0, 0, 0);
         }
         let edge_batches = read?;
-        for (seed_idx, (vid, edges)) in seed_vids.iter().zip(edge_batches.iter()).enumerate() {
+        // Move each edge into pending instead of cloning it: the batch is
+        // owned here and pending is its only consumer after this loop.
+        for (seed_idx, (vid, edges)) in seed_vids.iter().zip(edge_batches).enumerate() {
             for edge in edges {
-                let dst = edge_neighbor(edge, vid, direction);
+                let dst = edge_neighbor(&edge, vid, direction);
                 pending.push(PendingEdge {
                     seed_idx,
                     topology: EdgeTopology {
@@ -961,7 +963,7 @@ pub(super) fn expand_single_step_columnar(
                         edge_type: Arc::from(edge.edge_type()),
                         ranking: edge.ranking(),
                     },
-                    edge: Some(edge.clone()),
+                    edge: Some(edge),
                 });
                 parent_of_child.push(seed_idx);
                 all_dst.push(dst);

@@ -1303,15 +1303,19 @@ pub(crate) fn out_degree_batch(
     }
 
     record_vertex_reads(ctx, src_ids);
-    // Single-partition single-direction batches visit each edge exactly
-    // once, so per-seed dedup sets only add allocation overhead. Count the
-    // gated adjacency callbacks directly; multi-partition or both-direction
-    // batches keep the dedup path since self-loops and cross-partition
-    // duplicates genuinely repeat there.
-    if resolved.len() == 1 && !matches!(direction, EdgeDirection::Both) {
+    // Single-partition batches visit each edge exactly once per direction,
+    // so per-seed dedup sets only add allocation overhead. Count the gated
+    // adjacency callbacks directly; multi-partition batches keep the dedup
+    // path since cross-partition duplicates genuinely repeat there. The
+    // both-direction single-partition case needs only the self-loop
+    // correction: a self-loop is the one edge that appears in both the out
+    // and in adjacency of the same seed, so the in-side visit skips it and
+    // the out-side visit has already counted it once — the same distinct
+    // total the dedup set computes, without per-seed hash sets.
+    if resolved.len() == 1 {
         let (edge_label_id, src_label_id, dst_label_id) = resolved[0];
         let mut counts = vec![0usize; src_ids.len()];
-        if matches!(direction, EdgeDirection::Out) {
+        if matches!(direction, EdgeDirection::Out | EdgeDirection::Both) {
             ctx.visit_out_nbrs_batched(
                 edge_label_id,
                 src_label_id,
@@ -1322,7 +1326,8 @@ pub(crate) fn out_degree_batch(
                     counts[index] += 1;
                 },
             );
-        } else {
+        }
+        if matches!(direction, EdgeDirection::In) {
             ctx.visit_in_nbrs_batched(
                 edge_label_id,
                 src_label_id,
@@ -1331,6 +1336,20 @@ pub(crate) fn out_degree_batch(
                 ts,
                 |index, _, _, _| {
                     counts[index] += 1;
+                },
+            );
+        }
+        if matches!(direction, EdgeDirection::Both) {
+            ctx.visit_in_nbrs_batched(
+                edge_label_id,
+                src_label_id,
+                dst_label_id,
+                src_ids,
+                ts,
+                |index, dst_internal, _, nbr| {
+                    if nbr.endpoint != dst_internal {
+                        counts[index] += 1;
+                    }
                 },
             );
         }
