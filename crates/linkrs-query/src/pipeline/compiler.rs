@@ -104,6 +104,7 @@ impl<S: QueryStorage + 'static> QueryPipelineManager<S> {
         space_name: Option<&str>,
         property_allowlist: Option<&std::collections::HashSet<String>>,
         table_allowlist: Option<&std::collections::HashSet<String>>,
+        min_epoch_delta: u64,
     ) -> DBResult<(crate::planning::plan::ExecutionPlan, CompileTimes)> {
         // Statistics freshness gate: missing or stale stamps trigger one
         // best-effort collection, never blocking the query on failure.
@@ -113,7 +114,13 @@ impl<S: QueryStorage + 'static> QueryPipelineManager<S> {
         // The elapsed time belongs to this query only; cache hits that
         // never reach this gate report zero through the caller.
         let statistics_us = if let Some(space) = space_name {
-            self.ensure_statistics_for_plan(space, &plan, property_allowlist, table_allowlist)
+            self.ensure_statistics_for_plan(
+                space,
+                &plan,
+                property_allowlist,
+                table_allowlist,
+                min_epoch_delta,
+            )
         } else {
             0
         };
@@ -207,11 +214,20 @@ impl<S: QueryStorage + 'static> QueryPipelineManager<S> {
                 .as_ref()
                 .and_then(|_| stats_table_allowlist(bound))
         };
+        // Pure writes reuse a scoped collection across far more epochs
+        // than reads tolerate; any read-bearing shape keeps the
+        // configured read delta against the same stamp.
+        let min_epoch_delta = if bound_is_pure_write_shape(bound) {
+            self.write_min_epoch_delta()
+        } else {
+            self.statistics_min_epoch_delta
+        };
         let (optimized, mut times) = self.optimize_execution_plan(
             execution_plan,
             space_name.as_deref(),
             referenced.as_ref(),
             tables.as_ref(),
+            min_epoch_delta,
         )?;
         times.plan_us = plan_us;
         Ok((optimized, times))
@@ -886,7 +902,7 @@ impl<S: QueryStorage + 'static> QueryPipelineManager<S> {
 /// passes `true`: write shapes resolve their touched columns exactly, so
 /// write-heavy workloads skip full-width property sampling on every
 /// epoch-threshold crossing.
-fn referenced_property_names(
+pub(crate) fn referenced_property_names(
     bound: &crate::binder::BoundStatement,
     include_write_shapes: bool,
 ) -> Option<std::collections::HashSet<String>> {
@@ -1297,7 +1313,7 @@ fn referenced_property_names(
 /// table and skips all degree sampling. Expression-subquery tables are not
 /// tracked here; unknown shapes are already excluded by the caller through
 /// the column-pruning fallback.
-fn stats_table_allowlist(
+pub(crate) fn stats_table_allowlist(
     bound: &crate::binder::BoundStatement,
 ) -> Option<std::collections::HashSet<String>> {
     if bound_has_untyped_node(bound) {
@@ -1344,6 +1360,27 @@ fn bound_has_untyped_node(bound: &crate::binder::BoundStatement) -> bool {
 /// referenced_schema_objects resolves their targets exactly, and any
 /// untyped pattern inside still falls back to full sampling through
 /// bound_has_untyped_node.
+/// Whether every clause of the bound shape writes and none reads:
+/// the write delta applies only here, because a single read clause
+/// (a pipe sibling, a set-operation arm) must keep read freshness.
+fn bound_is_pure_write_shape(bound: &crate::binder::BoundStatement) -> bool {
+    use crate::binder::bound::BoundStatement;
+    match bound {
+        BoundStatement::Insert(_)
+        | BoundStatement::Update(_)
+        | BoundStatement::Delete(_)
+        | BoundStatement::Merge(_)
+        | BoundStatement::Set(_)
+        | BoundStatement::Remove(_) => true,
+        BoundStatement::Pipe(pipe) => {
+            !pipe.statements.is_empty()
+                && pipe.statements.iter().all(bound_is_pure_write_shape)
+        }
+        BoundStatement::Assignment(assignment) => bound_is_pure_write_shape(&assignment.statement),
+        _ => false,
+    }
+}
+
 fn bound_is_write_shape(bound: &crate::binder::BoundStatement) -> bool {
     use crate::binder::bound::BoundStatement;
     match bound {
@@ -1664,6 +1701,40 @@ mod tests {
         let untyped = merge_node(Vec::new());
         assert!(bound_has_untyped_node(&untyped));
         assert!(stats_table_allowlist(&untyped).is_none());
+    }
+
+    #[test]
+    fn pure_write_shape_requires_every_clause_writing() {
+        use crate::binder::bound::{
+            BoundPipeStatement, BoundReturnStatement, BoundSet, BoundSetOperationStatement,
+            SetOperationKind,
+        };
+        let merge = merge_node(vec!["Person".to_string()]);
+        assert!(bound_is_pure_write_shape(&merge));
+        assert!(bound_is_write_shape(&merge));
+        let set = BoundStatement::Set(BoundSet {
+            assignments: Vec::new(),
+        });
+        assert!(bound_is_pure_write_shape(&BoundStatement::Pipe(BoundPipeStatement {
+            statements: vec![merge.clone(), set],
+        })));
+        let ret = BoundStatement::Return(BoundReturnStatement {
+            items: Vec::new(),
+            distinct: false,
+            order_by: None,
+            skip: None,
+            limit: None,
+        });
+        assert!(!bound_is_pure_write_shape(&BoundStatement::Pipe(BoundPipeStatement {
+            statements: vec![merge.clone(), ret],
+        })));
+        assert!(!bound_is_pure_write_shape(
+            &BoundStatement::SetOperation(BoundSetOperationStatement {
+                left: Box::new(merge.clone()),
+                right: Box::new(merge),
+                operation: SetOperationKind::Union,
+            })
+        ));
     }
 
     #[test]

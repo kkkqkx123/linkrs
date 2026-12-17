@@ -165,6 +165,18 @@ impl<S: QueryStorage + 'static> QueryPipelineManager<S> {
                 "Conditional merge requires a storage binding".to_string(),
             ))
         })?;
+        // Branch plans run through the statistics gate below; pass the
+        // outer bound statement's scopes instead of `None`, or every
+        // epoch-threshold crossing in a conditional MERGE pays full-space
+        // sampling for all tags and columns. The scopes are exact: this
+        // orchestration only accepts typed node merges on one tag.
+        let bound = request.bound_statement.as_ref().ok_or_else(|| {
+            DBError::from(QueryError::execution(
+                "Conditional merge requires a bound MERGE statement".to_string(),
+            ))
+        })?;
+        let property_allowlist = super::compiler::referenced_property_names(bound, true);
+        let table_allowlist = super::compiler::stats_table_allowlist(bound);
         let probe_start = std::time::Instant::now();
         let matched = {
             let reader = storage.read();
@@ -210,7 +222,14 @@ impl<S: QueryStorage + 'static> QueryPipelineManager<S> {
                         &branch_ctx,
                     )
                     .map_err(|e| DBError::from(QueryError::execution(e.to_string())))?;
-                    self.execute_merge_branch(root, &query_context, &space_name, scope)?;
+                    self.execute_merge_branch(
+                        root,
+                        &query_context,
+                        &space_name,
+                        scope,
+                        property_allowlist.as_ref(),
+                        table_allowlist.as_ref(),
+                    )?;
                     1
                 }
             }
@@ -219,7 +238,14 @@ impl<S: QueryStorage + 'static> QueryPipelineManager<S> {
                 let (insert_root, vid_expr) = planner
                     .build_node_insert_parts(&vertex, space_name.clone(), &branch_ctx)
                     .map_err(|e| DBError::from(QueryError::execution(e.to_string())))?;
-                self.execute_merge_branch(insert_root, &query_context, &space_name, scope.clone())?;
+                self.execute_merge_branch(
+                    insert_root,
+                    &query_context,
+                    &space_name,
+                    scope.clone(),
+                    property_allowlist.as_ref(),
+                    table_allowlist.as_ref(),
+                )?;
                 if !merge.on_create.is_empty() {
                     let vid = eval_merge_vid(&vid_expr, &parameters, &session_variables)?;
                     let update_ctx = Arc::new(ExpressionAnalysisContext::new());
@@ -231,7 +257,14 @@ impl<S: QueryStorage + 'static> QueryPipelineManager<S> {
                         &update_ctx,
                     )
                     .map_err(|e| DBError::from(QueryError::execution(e.to_string())))?;
-                    self.execute_merge_branch(root, &query_context, &space_name, scope)?;
+                    self.execute_merge_branch(
+                        root,
+                        &query_context,
+                        &space_name,
+                        scope,
+                        property_allowlist.as_ref(),
+                        table_allowlist.as_ref(),
+                    )?;
                 }
                 1
             }
@@ -256,6 +289,8 @@ impl<S: QueryStorage + 'static> QueryPipelineManager<S> {
         query_context: &Arc<crate::QueryContext>,
         space_name: &str,
         scope: crate::executor::streaming::transaction_scope::TransactionScope,
+        property_allowlist: Option<&std::collections::HashSet<String>>,
+        table_allowlist: Option<&std::collections::HashSet<String>>,
     ) -> DBResult<()> {
         log::debug!(
             "Merge branch bypasses plan cache: probe-dependent branch in space '{space_name}'"
@@ -266,8 +301,15 @@ impl<S: QueryStorage + 'static> QueryPipelineManager<S> {
         if let Some(logical_root) = sub_plan.logical_root().cloned() {
             execution_plan.set_logical_plan(LogicalPlan::new(logical_root));
         }
-        let (optimized, _) =
-            self.optimize_execution_plan(execution_plan, Some(space_name), None, None)?;
+        // Branch roots are pure writes under the outer MERGE bound, so
+        // they judge the stamp by the write delta, not the read delta.
+        let (optimized, _) = self.optimize_execution_plan(
+            execution_plan,
+            Some(space_name),
+            property_allowlist,
+            table_allowlist,
+            self.write_min_epoch_delta(),
+        )?;
         let (physical, _, _) = self.build_physical_plan(&optimized, query_context)?;
         let result = self.execute_compiled_with_scope(
             physical,

@@ -170,6 +170,13 @@ impl<S: QueryStorage + 'static> QueryPipelineManager<S> {
     /// Fallback epoch delta used when the server assembly did not pass an
     /// explicit `statistics_min_epoch_delta` (mirrors the config default).
     pub const DEFAULT_STATISTICS_MIN_EPOCH_DELTA: u64 = 100;
+    /// Floor for the statistics freshness delta on pure-write shapes.
+    /// Write executors are fixed-shape and do not consume fresh
+    /// statistics, so write-heavy workloads reuse a scoped collection
+    /// across far more epochs than the read default allows. A following
+    /// read still judges the same stamp by the configured read delta,
+    /// so read-side staleness is unchanged.
+    pub const WRITE_STATISTICS_MIN_EPOCH_DELTA: u64 = 10_000;
 
     pub fn with_optimizer(
         storage: Arc<RwLock<S>>,
@@ -423,6 +430,7 @@ impl<S: QueryStorage + 'static> QueryPipelineManager<S> {
         plan: &crate::planning::plan::ExecutionPlan,
         property_allowlist: Option<&std::collections::HashSet<String>>,
         table_allowlist: Option<&std::collections::HashSet<String>>,
+        min_epoch_delta: u64,
     ) -> u64 {
         if crate::optimizer::stats::plan_skips_statistics(plan) {
             return 0;
@@ -432,20 +440,29 @@ impl<S: QueryStorage + 'static> QueryPipelineManager<S> {
             crate::optimizer::stats::plan_is_counts_only(plan),
             property_allowlist,
             table_allowlist,
+            min_epoch_delta,
         )
     }
 
+    /// Effective freshness delta for pure-write shapes: the configured
+    /// read delta raised to the write floor, never lowered by config.
+    pub(crate) fn write_min_epoch_delta(&self) -> u64 {
+        self.statistics_min_epoch_delta
+            .max(Self::WRITE_STATISTICS_MIN_EPOCH_DELTA)
+    }
+
     /// Shared freshness gate: missing stamps trigger one best-effort
-    /// collection; small data-epoch advances below
-    /// `statistics_min_epoch_delta` reuse the last collection so
-    /// write-heavy workloads do not re-sample on every commit. Failures
-    /// degrade to no-statistics fallbacks and never block the query.
+    /// collection; small data-epoch advances below `min_epoch_delta`
+    /// reuse the last collection so write-heavy workloads do not
+    /// re-sample on every commit. Failures degrade to no-statistics
+    /// fallbacks and never block the query.
     fn ensure_statistics_inner(
         &self,
         space: &str,
         counts_only: bool,
         property_allowlist: Option<&std::collections::HashSet<String>>,
         table_allowlist: Option<&std::collections::HashSet<String>>,
+        min_epoch_delta: u64,
     ) -> u64 {
         let stats_manager = self.optimizer_engine.stats_manager();
         let schema_version = self
@@ -471,7 +488,7 @@ impl<S: QueryStorage + 'static> QueryPipelineManager<S> {
                 Some((stamped_schema, stamped_epoch))
                     if stamped_schema == schema_version
                         && data_epoch > stamped_epoch
-                        && data_epoch - stamped_epoch < self.statistics_min_epoch_delta =>
+                        && data_epoch - stamped_epoch < min_epoch_delta =>
                 {
                     return 0;
                 }

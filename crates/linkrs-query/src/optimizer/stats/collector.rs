@@ -131,8 +131,9 @@ impl StatisticsCollector {
     /// Collect (or serve cached) statistics for one space and write them to
     /// the manager.
     ///
-    /// `table_allowlist` scopes degree sampling, sketches and the endpoint
-    /// census to the query's referenced tables (`None` samples everything).
+    /// `table_allowlist` scopes degree sampling, sketches, the endpoint
+    /// census and property sampling to the query's referenced tables
+    /// (`None` samples everything).
     /// Counts and snapshots always refresh for every table; unreferenced
     /// tables keep their previously sampled values instead of zeros so a
     /// pruned pass never clobbers shared state. Unknown shapes pass `None`.
@@ -159,7 +160,7 @@ impl StatisticsCollector {
 
         let storage = storage.read();
 
-        // TEMP-DIAG: collection phase timing; remove after the stats tax is fixed.
+        // Env-gated phase timing for statistics-collection attribution.
         let sdiag = std::env::var("LINKRS_STATS_PHASES").is_ok();
         let t_tags = sdiag.then(std::time::Instant::now);
         let tags = Self::collect_tags(
@@ -191,6 +192,7 @@ impl StatisticsCollector {
             data_epoch,
             sample_limit,
             property_allowlist,
+            table_allowlist,
         )?;
         let s_props = t_props.map(|t| t.elapsed().as_micros()).unwrap_or(0);
         if sdiag {
@@ -239,8 +241,7 @@ impl StatisticsCollector {
         }
 
         let storage = storage.read();
-        // TEMP-DIAG: counts-only timing; remove together with the phased
-        // diag in `collect_space` after the stats tax is fixed.
+        // Env-gated timing for counts-only collection attribution.
         let cdiag = std::env::var("LINKRS_STATS_PHASES").is_ok();
         let t_counts = cdiag.then(std::time::Instant::now);
         let tag_infos = storage
@@ -1015,6 +1016,8 @@ impl StatisticsCollector {
     /// the unpruned pass. Pruned passes only narrow cost inputs; missing
     /// property stats degrade to planner defaults, so correctness is
     /// unaffected and a repeated query still reports a zero-cost hit.
+    /// `table_allowlist` additionally skips unreferenced tables outright,
+    /// mirroring degree sampling; their previously sampled values remain.
     fn collect_property_stats(
         manager: &StatisticsManager,
         storage: &dyn QueryStorage,
@@ -1022,6 +1025,7 @@ impl StatisticsCollector {
         data_epoch: u64,
         sample_limit: usize,
         property_allowlist: Option<&std::collections::HashSet<String>>,
+        table_allowlist: Option<&std::collections::HashSet<String>>,
     ) -> Result<usize, String> {
         // Stable distinct-count key for a value: type-tagged canonical form.
         fn ndv_key(v: &linkrs_core::Value) -> String {
@@ -1052,6 +1056,16 @@ impl StatisticsCollector {
             if tag_info.properties.is_empty() {
                 continue;
             }
+            // Table scope mirrors degree sampling: a tag the query does
+            // not reference keeps its previously sampled property stats
+            // instead of paying a fresh sample. Column names alone are
+            // not a table scope (nearly every table shares `id`), so
+            // without this a single-tag write samples every wide table.
+            if let Some(allow) = table_allowlist {
+                if !allow.contains(tag_name) {
+                    continue;
+                }
+            }
             // Column prune: tags with no referenced property contribute no
             // cost input to this query, so skip their sampling entirely.
             let kept_props: Vec<&linkrs_core::types::PropertyDef> = match property_allowlist {
@@ -1074,7 +1088,7 @@ impl StatisticsCollector {
                 kept_props.iter().map(|prop| prop.name.clone()).collect();
 
             // Sample a window of vertices for this tag (no full materialization).
-            // TEMP-DIAG: sample timing; remove after the stats tax is fixed.
+            // Env-gated sample timing for statistics-collection attribution.
             let pdiag = std::env::var("LINKRS_STATS_PHASES").is_ok();
             let t_sample = pdiag.then(std::time::Instant::now);
             let vertices = Self::sample_vertices_by_tag(
@@ -1204,6 +1218,11 @@ impl StatisticsCollector {
             let edge_type = &edge_info.edge_type_name;
             if edge_info.properties.is_empty() {
                 continue;
+            }
+            if let Some(allow) = table_allowlist {
+                if !allow.contains(edge_type) {
+                    continue;
+                }
             }
             // Same column prune as the vertex path: edge types with no
             // referenced property skip sampling; the row scan itself has
