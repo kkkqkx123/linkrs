@@ -221,7 +221,7 @@
 				{collapsed ? 'L' : 'Linkrs'}
 			</p>
 			{#if !collapsed}
-				<p class="text-xs mt-1.5 text-nav-muted">
+				<p class="text-xs mt-2 text-nav-muted">
 					{t('app.title')}
 				</p>
 			{/if}

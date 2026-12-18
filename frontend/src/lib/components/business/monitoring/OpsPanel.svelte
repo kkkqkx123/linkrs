@@ -161,7 +161,7 @@
 						open={section === 'monitoring'}
 					>
 						<summary
-							class="px-3 py-1.5 text-xs font-medium bg-secondary cursor-pointer text-ink"
+							class="px-3 py-2 text-xs font-medium bg-secondary cursor-pointer text-ink"
 						>
 							{section}
 						</summary>

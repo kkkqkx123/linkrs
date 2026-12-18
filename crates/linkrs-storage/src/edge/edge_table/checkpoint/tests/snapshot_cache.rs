@@ -451,3 +451,98 @@ fn mutable_groups_open_as_shells_and_materialize_on_write() {
     assert!(reloaded.has_edge(0, 3, 0, 400));
     assert_eq!(reloaded.edge_count(), 3);
 }
+
+#[test]
+fn flush_demotes_rewritten_groups_to_shells() {
+    // A group whose base was just rewritten by flush releases its heap
+    // variant into a shell locator in the flushing checkpoint
+    // directory: reads still serve the flushed rows, and a later write
+    // materializes the group again through the shell path.
+    let mut table = make_table();
+    table
+        .insert_edge(0, 1, 0, &[("weight".into(), Value::Double(1.0))], 100)
+        .unwrap();
+    table
+        .insert_edge(0, 2, 0, &[("weight".into(), Value::Double(2.0))], 100)
+        .unwrap();
+    let before: Vec<_> = table
+        .out_edges(0, 200)
+        .into_iter()
+        .map(|e| e.dst_vid)
+        .collect();
+    assert!(!table.out_csr.group_is_shell(0));
+    let dir = tempfile::tempdir().expect("temporary edge table directory");
+    table
+        .flush(
+            dir.path(),
+            crate::compression::CompressionType::Zstd { level: 3 },
+        )
+        .expect("flush should succeed");
+    assert!(
+        table.out_csr.group_is_shell(0),
+        "out group demoted to shell after flush rewrite"
+    );
+    assert!(
+        table.in_csr.group_is_shell(0),
+        "in group demoted to shell after flush rewrite"
+    );
+    let after: Vec<_> = table
+        .out_edges(0, 200)
+        .into_iter()
+        .map(|e| e.dst_vid)
+        .collect();
+    assert_eq!(after, before);
+    assert_eq!(table.edge_count(), 2);
+    table
+        .insert_edge(0, 3, 0, &[("weight".into(), Value::Double(3.0))], 300)
+        .unwrap();
+    assert!(!table.out_csr.group_is_shell(0), "write rematerializes");
+    let dir2 = tempfile::tempdir().expect("second directory");
+    table
+        .flush(
+            dir2.path(),
+            crate::compression::CompressionType::Zstd { level: 3 },
+        )
+        .expect("second flush should succeed");
+    let mut reloaded = make_table();
+    reloaded.load(dir2.path()).expect("reload should succeed");
+    assert_eq!(reloaded.edge_count(), 3);
+    assert!(reloaded.has_edge(0, 3, 0, 400));
+}
+
+#[test]
+fn incremental_generation_opens_as_shell_with_append_delta() {
+    // A second flush into the same directory persists new writes as an
+    // append sidecar over the existing base. Reopening must still
+    // build a shell (the locator carries the append delta and replays
+    // it on touch), not decode the group into the heap at open.
+    let mut table = make_table();
+    table
+        .insert_edge(0, 1, 0, &[("weight".into(), Value::Double(1.0))], 100)
+        .unwrap();
+    let dir = tempfile::tempdir().expect("temporary edge table directory");
+    table
+        .flush(
+            dir.path(),
+            crate::compression::CompressionType::Zstd { level: 3 },
+        )
+        .expect("first flush should succeed");
+    table
+        .insert_edge(0, 2, 0, &[("weight".into(), Value::Double(2.0))], 200)
+        .unwrap();
+    table
+        .flush(
+            dir.path(),
+            crate::compression::CompressionType::Zstd { level: 3 },
+        )
+        .expect("incremental flush should succeed");
+    let mut loaded = make_table();
+    loaded.load(dir.path()).expect("load should succeed");
+    assert!(
+        loaded.out_csr.group_is_shell(0),
+        "append-carrying group opens as shell"
+    );
+    assert_eq!(loaded.edge_count(), 2);
+    assert!(loaded.has_edge(0, 1, 0, 300));
+    assert!(loaded.has_edge(0, 2, 0, 300));
+}

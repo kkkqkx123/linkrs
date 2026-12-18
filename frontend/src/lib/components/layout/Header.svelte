@@ -119,7 +119,7 @@
 				</span>
 			{/if}
 			<span
-				class="hidden lg:flex items-center gap-1.5 text-sm text-muted whitespace-nowrap"
+				class="hidden lg:flex items-center gap-2 text-sm text-muted whitespace-nowrap"
 			>
 				<User size={16} />
 				{store.current.connectionInfo.username}

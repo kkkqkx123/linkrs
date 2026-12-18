@@ -91,6 +91,14 @@ const OVERLAY_OWNERS = new Set([
 	'lib/components/common/CommandPalette.svelte',
 ]);
 
+// xl marks the canvas split point (two-pane layouts) and is owned by the
+// data-browser page plus its side statistics panel; see the breakpoint
+// semantics in docs/plan/frontend-breakpoint-semantics.md.
+const CANVAS_SPLIT_FILES = new Set([
+	'routes/(app)/data-browser/+page.svelte',
+	'lib/components/business/dataBrowser/StatisticsPanel.svelte',
+]);
+
 const HEX = /#[0-9a-fA-F]{3,8}\b/;
 const ALLOWED_CSS_COLOURS = new Set(['#fff', '#ffffff']);
 // Shimmer highlights are a white sheen over any surface, not a theme colour.
@@ -161,6 +169,36 @@ for (const file of files) {
 			);
 		}
 
+		// Spacing follows the 4px Tailwind step; half steps (gap-1.5, py-2.5,
+		// ...) fall between the tiers of the --size ladder and fork a second one.
+		for (const match of classes.matchAll(
+			/\b(gap|m|mt|mb|mx|my|p|pt|pb|px|py)-\d+\.5\b/g,
+		)) {
+			problems.push(
+				`${where}: half-step spacing "${match[0]}" — snap to the 4px tier (1.5→2, 2.5→2, 0.5→1)`,
+			);
+		}
+
+		// Breakpoint semantics: grid column upgrades happen at md only; xl is
+		// reserved for the canvas split of the data browser (side statistics
+		// panel and the sticky first column in app.css).
+		for (const match of classes.matchAll(/\b(sm|lg):grid-cols-\d+/g)) {
+			problems.push(
+				`${where}: "${match[0]}" — grid column upgrades use md: only`,
+			);
+		}
+		for (const match of classes.matchAll(/\bxl:grid-cols-\d+/g)) {
+			if (!CANVAS_SPLIT_FILES.has(rel))
+				problems.push(
+					`${where}: "${match[0]}" — xl grid changes are reserved for the data-browser canvas split`,
+				);
+		}
+		if (/\bxl:/.test(classes) && !CANVAS_SPLIT_FILES.has(rel)) {
+			problems.push(
+				`${where}: xl: is reserved for the data-browser canvas split (md=grid/density, lg=header chrome, xl=canvas)`,
+			);
+		}
+
 		// Overlay stacking is owned by the z ladder; arbitrary values drift
 		// above (or below) dialogs and toasts without anyone noticing.
 		for (const match of classes.matchAll(/\bz-\[[^\]]+\]/g)) {
@@ -226,14 +264,48 @@ for (const file of walkSources(srcDir)) {
 // title row, vertical rhythm and scroll container differ from screen to screen.
 const PAGE_FRAMES = /\bui-page(-doc)?\b/;
 
+// The frame a route picks must agree with the layout mode in the navigation
+// config: canvas routes render .ui-page, doc routes .ui-page-doc.
+const navigationSource = readFileSync(
+	join(srcDir, 'lib', 'config', 'navigation.ts'),
+	'utf8',
+);
+const keyMatches = [...navigationSource.matchAll(/key:\s*'(\/[^']*)'/g)];
+const canvasRoutes = new Set();
+keyMatches.forEach((match, index) => {
+	const end =
+		index + 1 < keyMatches.length
+			? keyMatches[index + 1].index
+			: navigationSource.length;
+	if (navigationSource.slice(match.index, end).includes("layout: 'canvas'"))
+		canvasRoutes.add(match[1]);
+});
+
 for (const file of files) {
 	const rel = relative(srcDir, file).replace(/\\/g, '/');
 	if (!rel.startsWith('routes/(app)/') || !rel.endsWith('+page.svelte'))
 		continue;
-	if (!PAGE_FRAMES.test(readFileSync(file, 'utf8')))
+	const frame = readFileSync(file, 'utf8').match(PAGE_FRAMES);
+	if (!frame) {
 		problems.push(
 			`${rel}: no page frame — wrap the content in ui-page or ui-page-doc`,
 		);
+		continue;
+	}
+	const isCanvas = frame[0] === 'ui-page';
+	if (rel === 'routes/(app)/+page.svelte') continue;
+	const routePath =
+		'/' + rel.slice('routes/(app)/'.length).split('/')[0];
+	if (!canvasRoutes.has(routePath) && isCanvas) {
+		problems.push(
+			`${rel}: ui-page frame but route "${routePath}" is not layout: 'canvas' in navigation.ts`,
+		);
+	}
+	if (canvasRoutes.has(routePath) && !isCanvas) {
+		problems.push(
+			`${rel}: ui-page-doc frame but route "${routePath}" is layout: 'canvas' in navigation.ts`,
+		);
+	}
 }
 
 /* ----------------------------------------------------------------- tables -- */

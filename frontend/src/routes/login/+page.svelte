@@ -62,7 +62,7 @@
 </script>
 
 <div
-	class="min-h-screen flex items-center justify-center bg-page transition-colors duration-300"
+	class="min-h-dvh flex items-center justify-center bg-page transition-colors duration-300"
 >
 	<div class="ui-card p-8 w-full max-w-[380px] transition-colors duration-300">
 		<h1 class="ui-section-title text-center">
@@ -76,7 +76,7 @@
 				</div>
 			{/if}
 			<div class="mb-5">
-				<label class="block text-sm font-medium text-ink mb-1.5" for="username"
+				<label class="block text-sm font-medium text-ink mb-2" for="username"
 					>{t('common.username')}</label
 				>
 				<input
@@ -89,7 +89,7 @@
 				/>
 			</div>
 			<div class="mb-5">
-				<label class="block text-sm font-medium text-ink mb-1.5" for="password"
+				<label class="block text-sm font-medium text-ink mb-2" for="password"
 					>{t('common.password')}</label
 				>
 				<input

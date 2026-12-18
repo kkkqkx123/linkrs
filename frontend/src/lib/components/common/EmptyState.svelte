@@ -17,7 +17,7 @@
 	} = $props();
 </script>
 
-<div class="ui-empty flex-col gap-1.5 {klass}">
+<div class="ui-empty flex-col gap-2 {klass}">
 	{#if icon}
 		{@const Icon = icon}
 		<Icon size={28} class="text-faint" />

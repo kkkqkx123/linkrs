@@ -196,6 +196,79 @@ fn test_recover_from_wal_persists_checkpoint_baseline() {
 }
 
 #[test]
+fn auto_commit_ddl_and_insert_survive_reopen_without_checkpoint() {
+    // Regression: single-statement auto-commit finalize used to discard
+    // staged WAL redo instead of flushing it, so a kill before the first
+    // checkpoint left a WAL whose inserts referenced labels that were
+    // never replayed and the database failed to open. DDL and insert go
+    // through bound auto-commit statements exactly like the query layer.
+    use crate::engine::graph_storage::schema_writer::{create_space, create_tag};
+    use crate::engine::transaction::TransactionOps;
+    use linkrs_core::types::{PropertyDef, SpaceInfo, TagInfo};
+
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let ctx1 = create_context(&temp_dir).expect("Failed to create storage context");
+    let window = ctx1
+        .begin_auto_commit_batch()
+        .expect("auto-commit window should bind");
+
+    let bound = window.bind_statement().expect("statement should bind");
+    let mut space = SpaceInfo::new("test_space".to_string()).with_vid_type(DataType::BigInt);
+    create_space(&bound, &mut space).expect("create space should succeed");
+    bound.finalize_operation(true).expect("space commit");
+
+    let bound = window.bind_statement().expect("statement should bind");
+    let tag = TagInfo::new("Person".to_string()).with_properties(vec![PropertyDef::new(
+        "id".into(),
+        DataType::BigInt,
+    )]);
+    let tag_id = create_tag(&bound, "test_space", &tag).expect("create tag should succeed");
+    bound.finalize_operation(true).expect("tag commit");
+
+    let bound = window.bind_statement().expect("statement should bind");
+    let vid = VertexId::try_from_int64(1001).expect("test vertex id");
+    let properties: Vec<(std::sync::Arc<str>, Value)> =
+        vec![("id".into(), Value::BigInt(1001))];
+    bound
+        .data_store()
+        .with_vertex_tables_mut(|tables| {
+            TransactionOps::add_vertex(tables, tag_id, vid, &properties, 10)
+                .map(|_| ())
+                .map_err(|e| StorageError::db_error(e.to_string()))
+        })
+        .expect("stage insert should succeed");
+    bound
+        .append_wal_redo(
+            WalOpType::InsertVertex,
+            10,
+            &InsertVertexRedo {
+                label: tag_id,
+                vid,
+                properties: properties.clone(),
+            },
+        )
+        .expect("insert redo should stage");
+    bound.finalize_operation(true).expect("insert commit");
+    drop(window);
+    drop(ctx1);
+
+    // Reopen with no checkpoint ever taken: schema and row must come
+    // back from WAL replay alone.
+    let ctx2 = create_context(&temp_dir).expect("reopen should succeed");
+    super::initialize_with_recovery(&ctx2).expect("recovery initialization should succeed");
+    let tag = ctx2
+        .schema_manager()
+        .get_tag("test_space", "Person")
+        .expect("schema lookup should succeed")
+        .expect("tag should survive reopen via WAL replay");
+    assert_eq!(tag.tag_id, tag_id);
+    let vertex = ctx2
+        .get_vertex_by_i64(tag_id, 1001, 100)
+        .expect("inserted vertex should survive reopen via WAL replay");
+    assert_eq!(vertex.vid, vid);
+}
+
+#[test]
 fn test_read_checkpoint_metadata_rejects_malformed_fields() {
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
     let checkpoint_dir = temp_dir.path().join("checkpoint");

@@ -895,7 +895,7 @@
 								<li>
 									<button
 										type="button"
-										class="w-full text-left px-3 py-1.5 hover:bg-hover transition-colors cursor-pointer"
+										class="w-full text-left px-3 py-2 hover:bg-hover transition-colors cursor-pointer"
 										title={t('graph.jumpToMatch')}
 										onclick={() => jumpToMatch(match.id)}
 									>

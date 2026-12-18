@@ -257,7 +257,7 @@
 				{manageLoading ? t('common.loading') : t('vector.list')}
 			</button>
 		</div>
-		<div class="grid grid-cols-2 lg:grid-cols-4 gap-2 text-sm mb-3">
+		<div class="grid grid-cols-2 md:grid-cols-4 gap-2 text-sm mb-3">
 			<div class="ui-field">
 				<span class="text-xs text-muted">{t('vector.spaceId')}</span>
 				<SpaceIdSelect bind:spaceId {currentSpace} />

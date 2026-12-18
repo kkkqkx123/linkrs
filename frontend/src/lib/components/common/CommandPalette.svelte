@@ -131,7 +131,7 @@
 					<li role="option" aria-selected={i === activeIndex}>
 						<button
 							type="button"
-							class="w-full text-left px-4 py-2.5 text-sm flex items-center gap-2 {i ===
+							class="w-full text-left px-4 py-2 text-sm flex items-center gap-2 {i ===
 							activeIndex
 								? 'bg-hover text-ink'
 								: 'text-ink'}"

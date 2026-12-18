@@ -41,14 +41,17 @@ pub mod writer;
 
 // Direct imports from core WAL layer
 pub use checkpoint::{Checkpoint, CheckpointManager, CheckpointMode, CheckpointResult};
-pub use commit::{collect_committed_transactions, CommittedWalTransaction, TransactionWalEntry};
+pub use commit::{
+    collect_committed_transactions, stream_committed_batches, CommittedBatch,
+    CommittedWalTransaction, TransactionWalEntry,
+};
 pub use filter::{filter_intents_for_index, filter_intents_for_indexes};
 pub use linkrs_core::types::{TableId, TableTracker, TableTrackerConfig, TableType};
 pub use linkrs_core::wal::redo::*;
 pub use linkrs_core::wal::types::*;
 pub use parser::{
-    LocalWalParser, ParallelWalParser, ParsedWalEntry, RecoveryResult, WalEntryIter, WalParser,
-    WalParserFactory,
+    LocalWalParser, ParallelWalParser, ParsedWalEntry, RecoveryResult, StreamScanStats,
+    WalEntryIter, WalParser, WalParserFactory,
 };
 pub use recovery::{RecoveryApplier, RecoveryConfig, RecoveryManager, RecoveryStats};
 

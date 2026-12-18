@@ -1,14 +1,31 @@
 //! Recovery orchestration skeleton and lifecycle interface
+//!
+//! Recovery streams the WAL twice instead of materializing every parsed
+//! entry: a validation pass folds commit-batch checksums and boundaries
+//! (retaining nothing per entry), then a replay pass re-streams the
+//! consistent prefix. Peak memory is one transaction batch plus the
+//! applier's own state, independent of WAL size.
 
-use crate::wal::{LocalWalParser, Lsn, ParallelWalParser, RecoveryResult, WalParser};
+use crate::wal::{Lsn, ParallelWalParser, ParsedWalEntry, RecoveryResult, WalOpType};
 use linkrs_core::{StorageError, StorageResult};
 
 use super::config::{RecoveryConfig, RecoveryStats};
+use crate::wal::commit::CommitBatchScanner;
 use super::RecoveryApplier;
 
 pub struct RecoveryManager {
     pub(super) config: RecoveryConfig,
     pub(super) stats: RecoveryStats,
+}
+
+/// Replay shape decided by the validation pass.
+enum ReplayMode {
+    /// No sync envelope in the stream: replay every entry in order.
+    Direct,
+    /// Envelope stream: replay committed batches up to this LSN.
+    PerTransaction(Lsn),
+    /// Envelope stream without a single valid commit: replay nothing.
+    Empty,
 }
 
 impl RecoveryManager {
@@ -28,80 +45,136 @@ impl RecoveryManager {
         self.stats = RecoveryStats::default();
         self.stats.last_lsn = self.config.start_lsn.unwrap_or(Lsn::ZERO);
 
-        let parse_start = std::time::Instant::now();
-        let wal_result = self.parse_wal_files()?;
-        self.stats.parse_time_ms = parse_start.elapsed().as_millis() as u64;
+        let parser = ParallelWalParser::new()
+            .with_recovery_mode(self.config.recovery_mode)
+            .with_verify_checksum(self.config.verify_checksum);
 
-        let filter_start = std::time::Instant::now();
-        let (wal_result, dry_stats) = self.apply_dry_replay_filter(wal_result)?;
-        if let Some(dry) = dry_stats {
-            log::info!(
-                "Dry replay: scanned={}, consistent={}, truncated_tail={}, corrupted={}, sequence_gaps={}, last_consistent_lsn={}",
-                dry.total_scanned,
-                dry.consistent_entries.len(),
-                dry.truncated_tail,
-                dry.corrupted_count,
-                dry.sequence_gaps,
-                dry.last_consistent_lsn
-            );
-            if dry.truncated_tail > 0 {
-                log::warn!(
-                    "WAL dry replay truncated {} torn-tail entries",
-                    dry.truncated_tail
-                );
-            }
-            if dry.sequence_gaps > 0 {
-                log::warn!(
-                    "WAL dry replay detected {} sequence gap(s)",
-                    dry.sequence_gaps
-                );
-            }
+        eprintln!("[stage] recovery:pass1-start");
+        // Pass 1: validate commit batches and fold watermarks without
+        // retaining entries.
+        let parse_start = std::time::Instant::now();
+        let mut scan = CommitBatchScanner::new();
+        let stream_stats = parser
+            .for_each_entry(&self.config.wal_dir, true, &mut |entry| {
+                let _ = scan.observe(entry);
+                true
+            })
+            .map_err(|e| StorageError::db_error(format!("WAL parse error: {}", e)))?;
+        self.stats.parse_time_ms = parse_start.elapsed().as_millis() as u64;
+        self.stats.filter_time_ms = self.stats.parse_time_ms;
+        self.stats.errors_encountered = stream_stats.corrupted_count;
+        self.stats.max_transaction_id = scan.max_transaction_id;
+
+        if let Some(reason) = &scan.first_invalid {
+            return Err(StorageError::wal_error(format!(
+                "Failed to validate committed WAL batches: {}",
+                reason
+            )));
         }
-        self.stats.max_timestamp = wal_result.last_timestamp;
-        self.stats.max_transaction_id = self.max_transaction_id(&wal_result);
-        self.stats.errors_encountered = wal_result
-            .corrupted_count
-            .saturating_add(wal_result.skipped_count);
-        self.stats.filter_time_ms = filter_start.elapsed().as_millis() as u64;
-        if self.stats.errors_encountered > 0 {
-            log::warn!(
-                "WAL recovery found {} recoverable tail/corruption markers",
-                self.stats.errors_encountered
-            );
-        }
+        let mode = if !scan.has_envelope {
+            ReplayMode::Direct
+        } else if scan.valid_commits == 0 {
+            ReplayMode::Empty
+        } else {
+            ReplayMode::PerTransaction(scan.last_valid_commit_lsn)
+        };
+        eprintln!("[stage] recovery:pass1-done mode={:?}", match &mode { ReplayMode::Direct => "direct", ReplayMode::PerTransaction(_) => "per-txn", ReplayMode::Empty => "empty" });
+        self.stats.max_timestamp = match &mode {
+            ReplayMode::Direct => stream_stats.last_timestamp,
+            ReplayMode::PerTransaction(_) | ReplayMode::Empty => scan.consistent_max_ts,
+        };
 
         let restore_start = std::time::Instant::now();
-        self.restore_from_checkpoint(&wal_result)?;
+        self.restore_from_checkpoint(&RecoveryResult::default())?;
         self.stats.restore_time_ms = restore_start.elapsed().as_millis() as u64;
+
+        eprintln!("[stage] recovery:pass2-start");
+        // Pass 2: replay the consistent prefix.
         let apply_start = std::time::Instant::now();
-        self.replay_wal_entries(&wal_result, applier)?;
+        let wal_dir = self.config.wal_dir.clone();
+        match mode {
+            ReplayMode::Empty => {}
+            ReplayMode::Direct => {
+                let mut apply_error: Option<linkrs_core::StorageError> = None;
+                let stream_result =
+                    parser.for_each_entry(&wal_dir, true, &mut |entry| {
+                        if apply_error.is_some() {
+                            return false;
+                        }
+                        if let Err(error) =
+                            self.replay_parsed_entries(std::slice::from_ref(entry), applier)
+                        {
+                            apply_error = Some(error);
+                            return false;
+                        }
+                        true
+                    });
+                if let Some(error) = apply_error {
+                    return Err(error);
+                }
+                stream_result
+                    .map_err(|e| StorageError::db_error(format!("WAL parse error: {}", e)))?;
+                self.stats.last_lsn = stream_stats.last_lsn;
+            }
+            ReplayMode::PerTransaction(consistent_end) => {
+                let mut pending: Vec<ParsedWalEntry> = Vec::new();
+                let mut apply_error: Option<linkrs_core::StorageError> = None;
+                let skip_lsn = self.config.start_lsn.unwrap_or(Lsn::ZERO);
+                let stream_result =
+                    parser.for_each_entry(&wal_dir, true, &mut |entry| {
+                    if apply_error.is_some() || entry.lsn > consistent_end {
+                        return false;
+                    }
+                    // Entries at or below the checkpoint frontier are
+                    // already durable in the baseline and the replay
+                    // filter would skip them; retaining them would
+                    // clone an entire pre-checkpoint mega-batch (one
+                    // COPY statement) into `pending` for nothing.
+                    if entry.lsn <= skip_lsn {
+                        if matches!(
+                            WalOpType::try_from(entry.header.op_type),
+                            Ok(WalOpType::TransactionCommit)
+                        ) {
+                            self.stats.last_lsn = Lsn::new(entry.lsn.as_u64());
+                        }
+                        return true;
+                    }
+                    let op = WalOpType::try_from(entry.header.op_type);
+                    match op {
+                        Ok(WalOpType::TransactionAbort) => pending.clear(),
+                        Ok(WalOpType::TransactionCommit) => {
+                            let redo: Vec<ParsedWalEntry> = pending
+                                .drain(..)
+                                .filter(|pending_entry| {
+                                    !matches!(
+                                        WalOpType::try_from(pending_entry.header.op_type),
+                                        Ok(WalOpType::OutboxIntent)
+                                    )
+                                })
+                                .collect();
+                            if let Err(error) =
+                                self.replay_parsed_entries(&redo, applier)
+                            {
+                                apply_error = Some(error);
+                                return false;
+                            }
+                            self.stats.last_lsn = Lsn::new(entry.lsn.as_u64());
+                        }
+                        _ => pending.push(entry.clone()),
+                    }
+                    true
+                    });
+                if let Some(error) = apply_error {
+                    return Err(error);
+                }
+                stream_result
+                    .map_err(|e| StorageError::db_error(format!("WAL parse error: {}", e)))?;
+            }
+        }
         self.stats.apply_time_ms = apply_start.elapsed().as_millis() as u64;
         self.stats.recovery_time_ms = start.elapsed().as_millis() as u64;
 
         Ok(self.stats.clone())
-    }
-
-    fn parse_wal_files(&self) -> StorageResult<RecoveryResult> {
-        if self.config.parallel_recovery {
-            let parser = ParallelWalParser::new()
-                .with_recovery_mode(self.config.recovery_mode)
-                .with_verify_checksum(self.config.verify_checksum);
-            parser
-                .parse_parallel(&self.config.wal_dir)
-                .map_err(|e| StorageError::db_error(format!("WAL parse error: {}", e)))
-        } else {
-            let mut parser = LocalWalParser::new();
-            parser
-                .open(&self.config.wal_dir.to_string_lossy())
-                .map_err(|e| StorageError::db_error(format!("WAL open error: {}", e)))?;
-            Ok(RecoveryResult {
-                all_entries: parser.parse_all_entries(),
-                last_timestamp: parser.last_timestamp(),
-                last_lsn: parser.last_lsn(),
-                corrupted_count: parser.corrupted_count(),
-                skipped_count: parser.skipped_count(),
-            })
-        }
     }
 
     fn restore_from_checkpoint(&mut self, _wal_result: &RecoveryResult) -> StorageResult<()> {

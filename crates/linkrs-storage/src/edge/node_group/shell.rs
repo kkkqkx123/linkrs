@@ -325,6 +325,37 @@ impl CsrShardSet {
         }
     }
 
+    /// Release one heap group's decoded variant into a mutable shell
+    /// at its just-written base file. Checkpoint flush calls this after
+    /// the base payload is durable and the append log cleared, so the
+    /// locator alone carries the group and the next touch reloads it
+    /// through the ordinary shell paths. Dead-entry accounting resets
+    /// here and is recomputed on materialization.
+    pub fn demote_group_to_shell(
+        &mut self,
+        gid: usize,
+        shell: GroupShell,
+    ) -> StorageResult<()> {
+        if self
+            .shell_cache
+            .read()
+            .as_ref()
+            .is_some_and(|(cached_gid, _)| *cached_gid == gid)
+        {
+            *self.shell_cache.write() = None;
+        }
+        let fresh = self.fresh_variant()?;
+        let shard = self.shards.get_mut(&gid).ok_or_else(|| {
+            StorageError::deserialize_error(format!("group {} missing on shell demote", gid))
+        })?;
+        shard.variant = fresh;
+        shard.mapped = None;
+        shard.shell = Some(shell);
+        shard.dead_entries = 0;
+        shard.reclaim_hint = false;
+        Ok(())
+    }
+
     /// Re-point a clean shell at the current checkpoint directory after
     /// a flush skipped rewriting it (the file now lives under the new
     /// directory through the generation link farm).

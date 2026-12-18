@@ -882,6 +882,35 @@ impl GraphStorageContext {
                     return Err(error);
                 }
             }
+            // WAL durability point: flush this statement's staged redo as
+            // one committed batch before visibility publishes. Without
+            // this, single auto-commit statements lose their redo on
+            // process death (grouped and explicit commits flush theirs),
+            // leaving recovery a WAL whose inserts reference labels and
+            // tables that were never replayed.
+            if let Some(transaction_id) = transaction_id {
+                if self.staged_wal_len_for(transaction_id) > 0 {
+                    if let Err(error) = self.commit_staged_writes_with_durability(
+                        transaction_id,
+                        &[],
+                        DurabilityLevel::Sync,
+                    ) {
+                        if let Some(undo) = &self.auto_commit_undo {
+                            let mut log = undo.lock();
+                            if let Err(undo_error) = log.execute_undo(self, timestamp) {
+                                log::error!("Auto-commit rollback failed: {}", undo_error);
+                            }
+                        }
+                        self.abort_write_timestamp(timestamp);
+                        if let Some(lease) = &self.write_gate_lease {
+                            lease.release();
+                        }
+                        self.discard_txn_staging_for(transaction_id);
+                        self.maybe_run_index_gc();
+                        return Err(error);
+                    }
+                }
+            }
             // Commit-ordered visibility: the conflict window below is
             // indexed by the same commit timestamp that advances the
             // read frontier, matching explicit transactions.

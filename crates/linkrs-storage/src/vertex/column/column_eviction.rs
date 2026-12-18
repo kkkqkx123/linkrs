@@ -21,6 +21,77 @@ impl Column {
             .is_some_and(|chunk| chunk.is_evictable())
     }
 
+    /// Whether a raw (unencoded) resident chunk may become evictable by
+    /// encoding it in place: resident, no overlay writes, no overflow
+    /// mappings. Freshly ingested chunks sit in this form until the
+    /// flush encoding pass, so pressure relief encodes-then-evicts them
+    /// instead of holding the whole ingest heap resident.
+    pub fn chunk_encode_evictable(&self, chunk_idx: usize) -> bool {
+        let chunks = self.chunks.read();
+        chunks.get(chunk_idx).is_some_and(|chunk| {
+            let state = chunk.read_state();
+            matches!(state.residency, ChunkResidency::Resident)
+                && !state.encoding.is_encoded()
+                && state.overlay.len() == 0
+                && state.overflow_rows.is_empty()
+        })
+    }
+
+    /// Encode one raw resident chunk in place so the ordinary eviction
+    /// path can capture and release it. Returns whether an encoding was
+    /// installed; a chunk whose selector decides raw form, or whose
+    /// state changed underfoot (overlay/overflow landed during the
+    /// encode), stays resident for a later pass.
+    pub fn encode_chunk_for_eviction(&self, chunk_idx: usize) -> StorageResult<bool> {
+        if !self.chunk_encode_evictable(chunk_idx) {
+            return Ok(false);
+        }
+        let (start, end) = {
+            let chunks = self.chunks.read();
+            let Some(chunk) = chunks.get(chunk_idx) else {
+                return Ok(false);
+            };
+            let start = chunk.row_offset;
+            (
+                start,
+                start
+                    .saturating_add(chunk.row_count)
+                    .min(self.len()),
+            )
+        };
+        let values: Vec<Option<Value>> =
+            (start..end).map(|r| self.encoding_base_value(r)).collect();
+        let selector = crate::encoding::EncodingSelector::default();
+        let selected = selector.select_for_chunk(&self.data_type, &values);
+        if selected == crate::encoding::EncodingType::None {
+            return Ok(false);
+        }
+        let encoded = Self::encode_slice(&values, &self.data_type, selected, 255);
+        if !encoded.is_encoded() {
+            return Ok(false);
+        }
+        let num_values = values.iter().filter(|v| v.is_some()).count() as u32;
+        let chunks = self.chunks.read();
+        let Some(chunk) = chunks.get(chunk_idx) else {
+            return Ok(false);
+        };
+        let mut state = chunk.write_state();
+        if !matches!(state.residency, ChunkResidency::Resident)
+            || state.encoding.is_encoded()
+            || state.overlay.len() != 0
+            || !state.overflow_rows.is_empty()
+        {
+            return Ok(false);
+        }
+        state.encoding_meta.scheme = encoded.encoding_type();
+        state.encoding_meta.num_values = num_values;
+        state.encoding_meta.all_null = num_values == 0;
+        state.encoding_meta.compressed_size = encoded.memory_usage() as u64;
+        state.encoding = encoded;
+        state.updates_since_encode = 0;
+        Ok(true)
+    }
+
     /// Synchronously load an evicted chunk and mark it hot. Returns whether
     /// a load happened. Load failures propagate as storage errors.
     ///
@@ -256,7 +327,18 @@ impl Column {
             let order: Vec<(u64, usize)> = {
                 let chunks = self.chunks.read();
                 let mut order: Vec<(u64, usize)> = (0..chunks.len())
-                    .filter(|&idx| chunks.get(idx).is_some_and(|chunk| chunk.is_evictable()))
+                    .filter(|&idx| {
+                        chunks.get(idx).is_some_and(|chunk| {
+                            if chunk.is_evictable() {
+                                return true;
+                            }
+                            let state = chunk.read_state();
+                            matches!(state.residency, ChunkResidency::Resident)
+                                && !state.encoding.is_encoded()
+                                && state.overlay.len() == 0
+                                && state.overflow_rows.is_empty()
+                        })
+                    })
                     .map(|idx| (chunks[idx].last_access.load(Ordering::Relaxed), idx))
                     .collect();
                 order.sort_unstable();
@@ -265,6 +347,23 @@ impl Column {
             segments += 1;
             let mut progress = false;
             for (_, idx) in order {
+                // Raw chunks encode first so the eviction recheck below
+                // sees the encoded form; a chunk the selector keeps raw
+                // stays resident.
+                if !self.chunk_evictable(idx) && self.chunk_encode_evictable(idx) {
+                    match self.encode_chunk_for_eviction(idx) {
+                        Ok(_) => {}
+                        Err(e) => {
+                            log::warn!(
+                                "chunk encode-for-eviction skipped for {}[{}]: {}",
+                                self.name,
+                                idx,
+                                e
+                            );
+                            continue;
+                        }
+                    }
+                }
                 // Recheck under the pass: a racing promotion or write
                 // abandons the chunk via the in-evict recheck.
                 if !self.chunk_evictable(idx) {

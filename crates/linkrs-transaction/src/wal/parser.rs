@@ -20,7 +20,7 @@ pub use factory::{WalParser, WalParserFactory};
 pub use parallel::ParallelWalParser;
 pub use scan::{compute_checksum_public, verify_entry_checksum};
 pub use sequential::LocalWalParser;
-pub use types::{ParsedWalEntry, RecoveryResult, WalEntryIter};
+pub use types::{ParsedWalEntry, RecoveryResult, StreamScanStats, WalEntryIter};
 
 #[cfg(test)]
 mod tests;

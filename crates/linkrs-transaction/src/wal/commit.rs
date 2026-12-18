@@ -1,11 +1,14 @@
+use std::path::Path;
+
 use crc32fast::Hasher;
 
 use linkrs_core::types::{CommitLsn, Timestamp, TransactionId};
+use linkrs_core::wal::types::{Lsn, WalRecoveryMode};
 use linkrs_core::wal::{
     OutboxIntent, TransactionAbort, TransactionCommit, WalError, WalOpType, WalResult,
 };
 
-use super::parser::ParsedWalEntry;
+use super::parser::{ParallelWalParser, ParsedWalEntry, StreamScanStats};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TransactionWalEntry {
@@ -142,6 +145,272 @@ pub fn collect_committed_transactions(
     }
 
     Ok(committed)
+}
+
+/// One validated committed batch from streaming scans. Redo payloads
+/// are not retained: the scanner folds their checksum and drops each
+/// entry, so peak memory is one batch's intents, not the whole WAL.
+#[derive(Debug, Clone)]
+pub struct CommittedBatch {
+    pub transaction_id: TransactionId,
+    pub commit_lsn: CommitLsn,
+    pub intents: Vec<OutboxIntent>,
+}
+
+/// Streaming committed-batch validator. Folds each pending batch into
+/// a rolling checksum plus counters (redo count, intent sequences),
+/// retaining only intent records. Semantics mirror
+/// [`collect_committed_transactions`]: an abort clears the pending
+/// batch, a commit validates checksum, entry count and intent
+/// sequence contiguity, and the first invalid commit is reported once
+/// via `first_invalid`.
+pub(crate) struct CommitBatchScanner {
+    pub(crate) has_envelope: bool,
+    pub(crate) valid_commits: usize,
+    pub(crate) last_valid_commit_lsn: Lsn,
+    pub(crate) first_invalid: Option<String>,
+    pub(crate) max_transaction_id: u64,
+    pub(crate) consistent_max_ts: Timestamp,
+    hasher: Hasher,
+    redo_count: u32,
+    intent_seqs: Vec<u32>,
+    intents: Vec<OutboxIntent>,
+    intent_txn: Option<TransactionId>,
+    retain_intents: bool,
+    batch_invalid: Option<String>,
+    pending_max_ts: Timestamp,
+}
+
+impl CommitBatchScanner {
+    pub(crate) fn new() -> Self {
+        Self {
+            has_envelope: false,
+            valid_commits: 0,
+            last_valid_commit_lsn: Lsn::ZERO,
+            first_invalid: None,
+            max_transaction_id: 0,
+            consistent_max_ts: 0,
+            hasher: Hasher::new(),
+            redo_count: 0,
+            intent_seqs: Vec::new(),
+            intents: Vec::new(),
+            intent_txn: None,
+            retain_intents: false,
+            batch_invalid: None,
+            pending_max_ts: 0,
+        }
+    }
+
+    /// Retain intent payloads for `CommittedBatch` outcomes. Off by
+    /// default: recovery validation only folds counters, and a giant
+    /// single-statement batch (one COPY) can carry tens of millions
+    /// of intents whose payloads would otherwise accumulate.
+    pub(crate) fn set_retain_intents(&mut self, retain: bool) {
+        self.retain_intents = retain;
+    }
+
+    fn mark_invalid(&mut self, reason: String) {
+        if self.first_invalid.is_none() {
+            self.first_invalid = Some(reason);
+        }
+    }
+
+    fn reset_pending(&mut self) {
+        self.hasher = Hasher::new();
+        self.redo_count = 0;
+        self.intent_seqs.clear();
+        self.intents.clear();
+        self.intent_txn = None;
+        self.batch_invalid = None;
+        self.pending_max_ts = 0;
+    }
+
+    /// Fold one entry. Returns the validated batch when the entry is a
+    /// valid commit; intents arrive sorted by sequence, matching the
+    /// collector. Recovery pass-one folds ignore the return value and
+    /// read the watermark fields instead.
+    pub(crate) fn observe(&mut self, entry: &ParsedWalEntry) -> Option<CommittedBatch> {
+        self.pending_max_ts = self.pending_max_ts.max(entry.header.timestamp);
+        let op = match WalOpType::try_from(entry.header.op_type) {
+            Ok(op) => op,
+            Err(error) => {
+                self.mark_invalid(format!("invalid WAL operation: {}", error));
+                self.reset_pending();
+                return None;
+            }
+        };
+        if matches!(
+            op,
+            WalOpType::OutboxIntent | WalOpType::TransactionCommit | WalOpType::TransactionAbort
+        ) {
+            self.has_envelope = true;
+        }
+        match op {
+            WalOpType::TransactionAbort => {
+                match postcard::from_bytes::<TransactionAbort>(&entry.payload) {
+                    Ok(abort) => {
+                        self.max_transaction_id =
+                            self.max_transaction_id.max(abort.transaction_id.as_u64());
+                        if let Err(error) = abort.validate() {
+                            self.mark_invalid(format!("invalid transaction abort: {}", error));
+                        }
+                    }
+                    Err(error) => {
+                        self.mark_invalid(format!("invalid transaction abort: {}", error));
+                    }
+                }
+                self.reset_pending();
+                None
+            }
+            WalOpType::TransactionCommit => {
+                let mut outcome = None;
+                match postcard::from_bytes::<TransactionCommit>(&entry.payload) {
+                    Ok(commit) => {
+                        self.max_transaction_id =
+                            self.max_transaction_id.max(commit.transaction_id.as_u64());
+                        let mut invalid = self.batch_invalid.take();
+                        if invalid.is_none() {
+                            if let Err(error) = commit.validate() {
+                                invalid = Some(format!("invalid transaction commit: {}", error));
+                            } else if self.hasher.clone().finalize() != commit.batch_checksum {
+                                invalid = Some("batch checksum mismatch".to_string());
+                            } else if self.redo_count != commit.entry_count {
+                                invalid = Some(format!(
+                                    "commit expected {} redo entries, recovered {}",
+                                    commit.entry_count, self.redo_count
+                                ));
+                            } else if self.intent_seqs.len() as u32 != commit.intent_count {
+                                invalid = Some(format!(
+                                    "commit expected {} intents, recovered {}",
+                                    commit.intent_count,
+                                    self.intent_seqs.len()
+                                ));
+                            } else if self
+                                .intent_txn
+                                .is_some_and(|txn| txn != commit.transaction_id)
+                            {
+                                invalid = Some(
+                                    "intent transaction does not match commit transaction"
+                                        .to_string(),
+                                );
+                            } else {
+                                let mut seqs = self.intent_seqs.clone();
+                                seqs.sort_unstable();
+                                let contiguous = seqs
+                                    .iter()
+                                    .enumerate()
+                                    .all(|(expected, seq)| *seq as usize == expected);
+                                if !contiguous {
+                                    invalid =
+                                        Some("intent sequence is not contiguous".to_string());
+                                }
+                            }
+                        }
+                        match invalid {
+                            None => {
+                                self.valid_commits += 1;
+                                self.last_valid_commit_lsn = entry.lsn;
+                                self.consistent_max_ts =
+                                    self.consistent_max_ts.max(self.pending_max_ts);
+                                let mut intents = std::mem::take(&mut self.intents);
+                                intents.sort_by_key(|intent| intent.intent_sequence);
+                                outcome = Some(CommittedBatch {
+                                    transaction_id: commit.transaction_id,
+                                    commit_lsn: CommitLsn::new(entry.lsn.as_u64()),
+                                    intents,
+                                });
+                            }
+                            Some(reason) => self.mark_invalid(reason),
+                        }
+                    }
+                    Err(error) => {
+                        self.mark_invalid(format!("invalid transaction commit: {}", error));
+                    }
+                }
+                self.reset_pending();
+                outcome
+            }
+            WalOpType::OutboxIntent => {
+                checksum_entry(
+                    &mut self.hasher,
+                    op,
+                    entry.header.timestamp,
+                    &entry.payload,
+                );
+                match postcard::from_bytes::<OutboxIntent>(&entry.payload) {
+                    Ok(intent) => {
+                        self.max_transaction_id =
+                            self.max_transaction_id.max(intent.transaction_id.as_u64());
+                        if let Err(error) = intent.validate() {
+                            self.batch_invalid
+                                .get_or_insert_with(|| format!("invalid intent: {}", error));
+                        } else {
+                            if self.intent_txn.is_none() {
+                                self.intent_txn = Some(intent.transaction_id);
+                            }
+                            self.intent_seqs.push(intent.intent_sequence);
+                            if self.retain_intents {
+                                self.intents.push(intent);
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        self.batch_invalid
+                            .get_or_insert_with(|| format!("invalid intent: {}", error));
+                    }
+                }
+                None
+            }
+            _ => {
+                checksum_entry(
+                    &mut self.hasher,
+                    op,
+                    entry.header.timestamp,
+                    &entry.payload,
+                );
+                self.redo_count = self.redo_count.saturating_add(1);
+                None
+            }
+        }
+    }
+}
+
+/// Stream validated committed batches from a WAL directory without
+/// retaining redo entries. The callback receives each valid batch
+/// (intents sorted by sequence) and may stop the stream by returning
+/// false. The first invalid batch fails the stream, matching the
+/// collector's whole-stream error.
+pub fn stream_committed_batches(
+    wal_dir: &Path,
+    recovery_mode: WalRecoveryMode,
+    verify_checksum: bool,
+    on_batch: &mut dyn FnMut(&CommittedBatch) -> bool,
+) -> WalResult<StreamScanStats> {
+    let parser = ParallelWalParser::new()
+        .with_recovery_mode(recovery_mode)
+        .with_verify_checksum(verify_checksum);
+    let mut scanner = CommitBatchScanner::new();
+    scanner.set_retain_intents(true);
+    let mut invalid: Option<String> = None;
+    let stats = parser.for_each_entry(wal_dir, true, &mut |entry| {
+        if let Some(batch) = scanner.observe(entry) {
+            if !on_batch(&batch) {
+                return false;
+            }
+        }
+        if let Some(reason) = &scanner.first_invalid {
+            invalid = Some(reason.clone());
+            return false;
+        }
+        true
+    });
+    match invalid {
+        Some(reason) => Err(WalError::Corrupted(format!(
+            "invalid committed WAL batch: {}",
+            reason
+        ))),
+        None => stats,
+    }
 }
 
 #[cfg(test)]

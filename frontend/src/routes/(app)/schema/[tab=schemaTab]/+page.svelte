@@ -855,7 +855,7 @@
 					{/if}
 				{:else if activeTab === 'versions'}
 					<div
-						class="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-5 gap-2 text-sm mb-3"
+						class="grid grid-cols-2 md:grid-cols-5 gap-2 text-sm mb-3"
 					>
 						<label class="flex flex-col gap-1 text-xs text-muted">
 							{t('migration.space')}
@@ -951,7 +951,10 @@
 						<EmptyState message={t('versions.hint')} />
 					{/if}
 				{:else if activeTab === 'visualization'}
-					<div class="mb-3 ui-card px-4 py-3">
+					<!-- The ER graph fills the remaining tab-body height: the flex chain
+					     runs from the app layout down to the graph container. -->
+					<div class="flex h-full flex-col">
+						<div class="mb-3 ui-card px-4 py-3">
 						<button
 							class="ui-btn ui-btn-ghost ui-btn-sm"
 							onclick={() => (showModelAssist = !showModelAssist)}
@@ -1039,6 +1042,7 @@
 							onAlterEdge={(name: string) => (alterEdgeName = name)}
 						/>
 					{/await}
+					</div>
 				{/if}
 			</div>
 		</div>

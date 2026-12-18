@@ -19,6 +19,14 @@ export interface MenuItem {
 	icon: LucideIcon;
 	label: MessageKey;
 	route?: string;
+	/**
+	 * Page layout mode, single source for both the route layout (width and
+	 * height of the content area) and the page frame class a route must use:
+	 * canvas pages fill the working area (w-full, h-full) and render inside
+	 * .ui-page; doc pages stay centered with a readable max width inside
+	 * .ui-page-doc. Defaults to doc.
+	 */
+	layout?: 'canvas' | 'doc';
 	/** Only visible to roles allowed to manage users/sessions. */
 	requiresUsers?: boolean;
 	group: GroupKey;
@@ -42,6 +50,7 @@ export const MENU_ITEMS: MenuItem[] = [
 		icon: Keyboard,
 		label: 'sidebar.console',
 		route: '/console',
+		layout: 'canvas',
 		group: 'explore',
 	},
 	{
@@ -49,6 +58,7 @@ export const MENU_ITEMS: MenuItem[] = [
 		icon: Table,
 		label: 'sidebar.dataBrowser',
 		route: '/data-browser',
+		layout: 'canvas',
 		group: 'explore',
 	},
 	{
@@ -56,6 +66,7 @@ export const MENU_ITEMS: MenuItem[] = [
 		icon: Database,
 		label: 'sidebar.schema',
 		route: '/schema',
+		layout: 'canvas',
 		group: 'data',
 	},
 	{
@@ -117,3 +128,11 @@ export const MENU_ITEMS: MenuItem[] = [
 		group: 'ops',
 	},
 ];
+
+/** Layout mode of an app route, defaulting to doc. */
+export function pageLayout(pathname: string): 'canvas' | 'doc' {
+	const canvas = MENU_ITEMS.some(
+		(item) => item.layout === 'canvas' && pathname.startsWith(item.route ?? item.key),
+	);
+	return canvas ? 'canvas' : 'doc';
+}

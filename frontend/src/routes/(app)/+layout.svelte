@@ -6,6 +6,7 @@
 	import { t } from '$i18n';
 	import { isAuthenticated, connectionStore } from '$stores/connection';
 	import { applyRouteDensity, openCommandPalette } from '$stores/ui';
+	import { pageLayout } from '$lib/config/navigation';
 	import LoadingScreen from '$components/common/LoadingScreen.svelte';
 	import CommandPalette from '$components/common/CommandPalette.svelte';
 	import Header from '$components/layout/Header.svelte';
@@ -16,12 +17,10 @@
 	let checking = $state(true);
 	const authState = fromStore(isAuthenticated);
 
-	// Canvas-like pages (graph, data browser) use the full working area;
-	// form/config pages stay centered with a readable max width.
-	const WIDE_ROUTES = ['/data-browser'];
-	const wide = $derived(
-		WIDE_ROUTES.some((r) => page.url.pathname.startsWith(r)),
-	);
+	// Page layout mode comes from the navigation config (single source): canvas
+	// pages (graph, data browser, schema) fill the working area with a definite
+	// height for flex-1 chains; doc pages stay centered with a readable width.
+	const canvas = $derived(pageLayout(page.url.pathname) === 'canvas');
 
 	$effect(() => {
 		applyRouteDensity(page.url.pathname);
@@ -67,7 +66,11 @@
 			<main
 				class="flex-1 overflow-auto py-4 px-4 md:py-8 md:px-7 bg-page transition-colors duration-300"
 			>
-				<div class={wide ? 'w-full' : 'max-w-[1500px] mx-auto w-full'}>
+				<div
+					class={canvas
+						? 'flex h-full w-full flex-col'
+						: 'max-w-(--page-max) mx-auto w-full'}
+				>
 					{@render children()}
 				</div>
 			</main>

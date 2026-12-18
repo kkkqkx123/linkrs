@@ -121,7 +121,7 @@
 				<div class="space-y-2 text-sm">
 					<div class="flex justify-between items-center">
 						<span class="text-muted">{t('common.status')}</span>
-						<span class="flex items-center gap-1.5">
+						<span class="flex items-center gap-2">
 							<span class="ui-dot {isConnected ? 'ui-dot-ok' : 'ui-dot-bad'}"
 							></span>
 							<span

@@ -33,7 +33,9 @@ impl crate::StorageCommitOps for GraphStorage {
         &self,
         sync_manager: &linkrs_sync::SyncManager,
     ) -> StorageResult<usize> {
-        use linkrs_transaction::wal::{collect_committed_transactions, LocalWalParser, WalParser};
+        use linkrs_transaction::wal::{
+            stream_committed_batches, ParallelWalParser, WalRecoveryMode,
+        };
         let Some(paths) = self.ctx.storage_paths() else {
             return Ok(0);
         };
@@ -48,47 +50,73 @@ impl crate::StorageCommitOps for GraphStorage {
             ))
         })?;
 
-        let mut parser = LocalWalParser::new();
-        parser
-            .open(&paths.wal_dir().to_string_lossy())
-            .map_err(|error| {
+        let parser = ParallelWalParser::new()
+            .with_recovery_mode(WalRecoveryMode::default())
+            .with_verify_checksum(true);
+        // Fast path: the materialization frontier already covers the
+        // whole WAL, so there is nothing to project. Without this, a
+        // clean reopen would re-scan every segment.
+        if let Some(snapshot_lsn) = snapshot_lsn {
+            let last_lsn = parser.last_lsn_in_dir(&paths.wal_dir()).map_err(|error| {
                 StorageError::wal_error(format!(
                     "Failed to parse WAL for outbox recovery: {}",
                     error
                 ))
             })?;
-        let transactions =
-            collect_committed_transactions(&parser.parse_all_entries()).map_err(|error| {
-                StorageError::wal_error(format!(
-                    "Failed to validate WAL for outbox recovery: {}",
-                    error
-                ))
-            })?;
-
-        let mut recovered = 0usize;
-        for transaction in transactions {
-            if transaction.intents.is_empty() {
-                continue;
+            if snapshot_lsn.get() >= last_lsn.as_u64() {
+                return Ok(0);
             }
-            if let Some(snapshot_lsn) = snapshot_lsn {
-                if transaction.commit_lsn <= snapshot_lsn {
-                    continue;
-                }
-            }
-            sync_manager
-                .materialize_committed_transaction(
-                    transaction.transaction_id,
-                    transaction.commit_lsn,
-                    &transaction.intents,
-                )
-                .map_err(|error| {
-                    StorageError::db_error(format!(
-                        "Failed to recover outbox transaction {}: {}",
-                        transaction.transaction_id, error
-                    ))
-                })?;
-            recovered = recovered.saturating_add(transaction.intents.len());
         }
+
+        // Stream validated batches: redo entries are folded and
+        // dropped by the scanner, so peak memory is one batch's
+        // intents, not the whole WAL (a single COPY batch can carry
+        // tens of millions of redo entries). Materialization is
+        // frontier-idempotent, so batches materialized before a later
+        // invalid batch are safe to replay again on retry.
+        let mut recovered = 0usize;
+        let mut failure: Option<StorageError> = None;
+        let stream_result = stream_committed_batches(
+            &paths.wal_dir(),
+            WalRecoveryMode::default(),
+            true,
+            &mut |batch| {
+                if batch.intents.is_empty() {
+                    return true;
+                }
+                if let Some(snapshot_lsn) = snapshot_lsn {
+                    if batch.commit_lsn <= snapshot_lsn {
+                        return true;
+                    }
+                }
+                match sync_manager.materialize_committed_transaction(
+                    batch.transaction_id,
+                    batch.commit_lsn,
+                    &batch.intents,
+                ) {
+                    Ok(()) => {
+                        recovered = recovered.saturating_add(batch.intents.len());
+                        true
+                    }
+                    Err(error) => {
+                        failure = Some(StorageError::db_error(format!(
+                            "Failed to recover outbox transaction {}: {}",
+                            batch.transaction_id, error
+                        )));
+                        false
+                    }
+                }
+            },
+        );
+        if let Some(error) = failure {
+            return Err(error);
+        }
+        stream_result.map_err(|error| {
+            StorageError::wal_error(format!(
+                "Failed to parse WAL for outbox recovery: {}",
+                error
+            ))
+        })?;
 
         log::info!(
             "Outbox projection recovery complete: {} intents replayed (snapshot_lsn={:?})",

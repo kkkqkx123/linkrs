@@ -70,7 +70,7 @@
 						{t(notif.key, notif.values)}
 					</p>
 					{#if notif.description}
-						<p class="text-xs mt-0.5 opacity-80 {colors.text}">
+						<p class="text-xs mt-1 opacity-80 {colors.text}">
 							{notif.description}
 						</p>
 					{/if}

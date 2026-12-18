@@ -6,8 +6,8 @@ use std::path::Path;
 use linkrs_core::wal::types::{WalRecoveryMode, WalResult};
 
 use super::discover::{self, read_wal_file};
-use super::scan::parse_wal_file_bytes;
-use super::types::RecoveryResult;
+use super::scan::{parse_wal_file_bytes, WalFileStream};
+use super::types::{ParsedWalEntry, RecoveryResult, StreamScanStats};
 
 /// Parallel WAL parser for faster recovery
 pub struct ParallelWalParser {
@@ -104,6 +104,62 @@ impl ParallelWalParser {
         })?;
 
         Ok(self.merge_results(results))
+    }
+
+    /// Stream every entry in segment order without retaining the WAL:
+    /// the callback sees one entry at a time and may stop the pass with
+    /// `false` from the callback. With `retain_payloads` false, payloads are
+    /// seek-skipped (watermark probes). Torn tails end the pass at the
+    /// last valid entry; `AbortOnCorruption` propagates stream errors.
+    pub fn for_each_entry(
+        &self,
+        wal_dir: &Path,
+        retain_payloads: bool,
+        visit: &mut dyn FnMut(&ParsedWalEntry) -> bool,
+    ) -> WalResult<StreamScanStats> {
+        let wal_files = discover::discover_wal_files(wal_dir, self.recovery_mode)?;
+        let mut stats = StreamScanStats::default();
+        for path in &wal_files {
+            let mut stream = WalFileStream::open(
+                path,
+                self.recovery_mode,
+                self.verify_checksum,
+                retain_payloads,
+            )?;
+            loop {
+                match stream.next() {
+                    Some(Ok(entry)) => {
+                        stats.last_lsn = stats.last_lsn.max(entry.lsn);
+                        stats.last_timestamp =
+                            stats.last_timestamp.max(entry.header.timestamp);
+                        stats.entries_seen += 1;
+                        if !visit(&entry) {
+                            stats.corrupted_count += stream.corrupted_count();
+                            return Ok(stats);
+                        }
+                    }
+                    Some(Err(error)) => {
+                        stats.corrupted_count += stream.corrupted_count();
+                        if self.recovery_mode == WalRecoveryMode::AbortOnCorruption {
+                            return Err(error);
+                        }
+                        break;
+                    }
+                    None => break,
+                }
+            }
+            stats.corrupted_count += stream.corrupted_count();
+            eprintln!("[stage] stream-file-done: {:?} seen={}", path, stats.entries_seen);
+        }
+        Ok(stats)
+    }
+
+    /// Highest entry LSN in the directory via a header-only streaming
+    /// probe (payloads seek-skipped, nothing retained). Chain breaks
+    /// end the affected segment scan at its last valid entry.
+    pub fn last_lsn_in_dir(&self, wal_dir: &Path) -> WalResult<linkrs_core::wal::types::Lsn> {
+        let stats = self.for_each_entry(wal_dir, false, &mut |_| true)?;
+        Ok(stats.last_lsn)
     }
 
     /// Parse a single WAL file with shared discovery and byte scan.

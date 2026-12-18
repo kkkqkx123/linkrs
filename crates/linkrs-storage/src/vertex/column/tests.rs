@@ -1062,6 +1062,34 @@ mod tests {
     }
 
     #[test]
+    fn test_raw_chunks_encode_then_evict_under_pressure() {
+        // Freshly ingested rows sit raw (encoding undecided until flush).
+        // Pressure eviction encodes them in place first, then releases
+        // the payload; reads after eviction and after promotion match.
+        let col = Column::new("age".into(), 0, DataType::Int, true);
+        col.set_chunk_capacity(4);
+        for i in 0..8 {
+            col.set(i, Some(&Value::Int((i % 4) as i32))).unwrap();
+        }
+        col.clear_dirty();
+        col.materialize_chunks();
+        assert!(!col.chunk_evictable(0));
+        assert!(col.chunk_encode_evictable(0));
+        let (evicted, freed) = col.evict_cold_chunks(u64::MAX);
+        assert_eq!(evicted, 2);
+        assert!(freed > 0);
+        assert_eq!(col.buffer_ledger().evicted_chunks, 2);
+        for i in 0..8 {
+            assert_eq!(col.get(i), Some(Value::Int((i % 4) as i32)));
+        }
+        let loaded = col.ensure_resident_range(&[0, 7]).unwrap();
+        assert_eq!(loaded, 2);
+        for i in 0..8 {
+            assert_eq!(col.get(i), Some(Value::Int((i % 4) as i32)));
+        }
+    }
+
+    #[test]
     fn test_overlay_chunks_never_evict() {
         let col = encoded_two_chunk_column();
         // Out-of-width update lands in the overlay: chunk 0 goes dirty.

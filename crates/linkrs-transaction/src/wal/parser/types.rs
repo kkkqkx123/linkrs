@@ -18,6 +18,19 @@ pub struct RecoveryResult {
     pub skipped_count: usize,
 }
 
+/// Watermarks folded over one streaming WAL pass.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct StreamScanStats {
+    /// Highest entry LSN seen.
+    pub last_lsn: Lsn,
+    /// Highest entry timestamp seen.
+    pub last_timestamp: Timestamp,
+    /// Records skipped as corrupted during the pass.
+    pub corrupted_count: usize,
+    /// Entries delivered to the callback (or counted in probe mode).
+    pub entries_seen: usize,
+}
+
 /// Parse result for a single WAL entry
 #[derive(Debug, Clone)]
 pub struct ParsedWalEntry {

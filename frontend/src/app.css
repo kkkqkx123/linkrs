@@ -117,6 +117,9 @@
 	--comp-height-xs: 20px;
 	--comp-height-top: 58px;
 
+	/* Max width of a doc-mode page content column (see +layout.svelte) */
+	--page-max: 1500px;
+
 	/* Keyboard focus ring, derived from the active primary so both
 	   appearances keep a matching halo */
 	--focus-ring: 0 0 0 2px
@@ -633,7 +636,9 @@
 	}
 
 	/* Below the desktop breakpoint tables scroll horizontally; pinning the
-	   first column keeps the row identity visible while scrolling. */
+	   first column keeps the row identity visible while scrolling. 1279px
+	   meets the xl canvas breakpoint (1280px) exactly: pinned columns only
+	   apply below it. */
 	@media (max-width: 1279px) {
 		.ui-table-frame .ui-table th:first-child,
 		.ui-table-frame .ui-table td:first-child {

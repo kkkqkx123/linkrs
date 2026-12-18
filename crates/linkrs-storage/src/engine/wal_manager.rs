@@ -69,6 +69,7 @@ impl WalManager {
     pub fn open(&mut self, wal_dir: &Path, thread_id: u32) -> StorageResult<()> {
         let wal_uri = wal_dir.to_string_lossy().to_string();
         let mut writer = LocalWalWriter::with_config(&wal_uri, thread_id, self.config.clone());
+        eprintln!("[stage] wal-writer-open:start");
         writer
             .open()
             .map_err(|e| StorageError::wal_error(format!("Failed to open WAL: {:?}", e)))?;
@@ -88,6 +89,7 @@ impl WalManager {
                 let _ = writer.start_background_flush();
             }
         }
+        eprintln!("[stage] wal-writer-open:done");
         self.local_writer = Some(Arc::new(Mutex::new(writer)));
         Ok(())
     }

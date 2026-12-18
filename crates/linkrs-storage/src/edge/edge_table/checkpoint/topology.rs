@@ -116,6 +116,8 @@ impl EdgeStore {
                 let variant = shards.group_variant(gid).ok_or_else(|| {
                     StorageError::deserialize_error(format!("group {} missing on flush", gid))
                 })?;
+                let demote = !matches!(variant, CsrVariant::Frozen(_));
+                let demote_edges = variant.edge_count() as u64;
                 let mut payload = Vec::new();
                 super::super::persistence::serialize_csr_with_scratch(
                     variant,
@@ -142,6 +144,20 @@ impl EdgeStore {
                 };
                 shards.clear_group_dirty(gid);
                 shards.clear_group_append_log(gid);
+                if demote {
+                    shards.demote_group_to_shell(
+                        gid,
+                        crate::edge::node_group::shell::GroupShell {
+                            base_path: base_path.clone(),
+                            append_path: append_path.clone(),
+                            expected_section: section_id,
+                            append_section: append_section_id,
+                            manifest: manifest.clone(),
+                            frozen: false,
+                            dir_edge_count: demote_edges,
+                        },
+                    )?;
+                }
                 rebalanced |= had_delete_dirt;
             } else {
                 let shards = if outgoing {
@@ -167,6 +183,8 @@ impl EdgeStore {
                     let variant = shards.group_variant(gid).ok_or_else(|| {
                         StorageError::deserialize_error(format!("group {} missing on flush", gid))
                     })?;
+                    let demote = !matches!(variant, CsrVariant::Frozen(_));
+                    let demote_edges = variant.edge_count() as u64;
                     let mut payload = Vec::new();
                     super::super::persistence::serialize_csr_with_scratch(
                         variant,
@@ -193,6 +211,20 @@ impl EdgeStore {
                     };
                     shards.clear_group_dirty(gid);
                     shards.clear_group_append_log(gid);
+                    if demote {
+                        shards.demote_group_to_shell(
+                            gid,
+                            crate::edge::node_group::shell::GroupShell {
+                                base_path: base_path.clone(),
+                                append_path: append_path.clone(),
+                                expected_section: section_id,
+                                append_section: append_section_id,
+                                manifest: manifest.clone(),
+                                frozen: false,
+                                dir_edge_count: demote_edges,
+                            },
+                        )?;
+                    }
                 } else {
                     let ops = encode_append_ops(manifest, &merged_inserts, &merged_deletes);
                     let mut payload = Vec::new();
@@ -315,12 +347,12 @@ impl EdgeStore {
             // persisted form, and neither form decodes its base file at
             // open. Frozen groups attach their mapped snapshot (pages
             // fault in on first read); mutable groups keep only the
-            // locator until a read or write touches them. Pending
-            // append deltas keep the heap path below, since shell loads
-            // replay appends only on materialization and the owner-map
-            // rebuild at the end of load reads through the shell cache
-            // regardless — but the delta's write-through log must land
-            // in the heap base before any of that, exactly as before.
+            // locator until a read or write touches them — a pending
+            // append sidecar rides along in the locator and replays
+            // during materialization, so incremental generations open
+            // exactly as lazily as rewritten ones. Frozen groups with a
+            // pending delta keep the heap path below, since a mapped
+            // read view cannot absorb the delta.
             // A missing base file means a torn epoch for this group only: the
             // manifest is the sole validity bit, so the group is rebuilt
             // empty and its residuals are cleaned instead of stitching
@@ -339,7 +371,18 @@ impl EdgeStore {
             }
             let snapshot = snapshot_path_for(&path);
             let has_append_delta = append_path.exists();
-            if !has_append_delta && !dir_entry.frozen {
+            if !dir_entry.frozen {
+                // The base decodes lazily, but a pending append sidecar
+                // is validated at open: a torn delta must fail the load
+                // closed here, not surface later on first touch. The
+                // decoded ops are discarded; materialization replays
+                // them onto the decoded base.
+                if has_append_delta {
+                    let (raw, _) =
+                        super::super::persistence::read_pages_from_file(&append_path)?;
+                    let carried = Self::unwrap_append_sidecar(&raw, append_section)?;
+                    decode_append_ops(&carried, manifest)?;
+                }
                 shards.install_mutable_shell(gid, shell)?;
                 shards.clear_group_dirty(gid);
                 continue;

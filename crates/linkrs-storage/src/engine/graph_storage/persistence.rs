@@ -123,11 +123,27 @@ fn read_version_high_water(data_dir: &Path) -> StorageResult<u64> {
     ))
 }
 
+
+fn rss_mark(tag: &str) {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let pick = |k: &str| {
+        status
+            .lines()
+            .find(|l| l.starts_with(k))
+            .unwrap_or("")
+            .to_string()
+    };
+    eprintln!("[rssmark] {} {} {}", tag, pick("VmRSS:"), pick("VmHWM:"));
+}
+
 pub(crate) fn bootstrap_from_disk(ctx: &GraphStorageContext) -> StorageResult<()> {
+    rss_mark("bootstrap:start");
     load_schema_and_index_metadata(ctx)?;
+    rss_mark("bootstrap:schema-meta");
     super::schema_writer::ensure_graph_types_from_schema(ctx)?;
 
     let checkpoint_info = load_latest_checkpoint(ctx)?;
+    rss_mark("bootstrap:checkpoint-loaded");
     if let Some(ref info) = checkpoint_info {
         // A fully materialized checkpoint may have reclaimed every WAL record
         // from the active segment. Re-establish the logical WAL baseline so a

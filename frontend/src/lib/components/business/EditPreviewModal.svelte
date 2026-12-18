@@ -66,7 +66,7 @@
 		{#each keys as key (key)}
 			{@const isChanged = changed(key)}
 			<div
-				class="text-sm rounded-sm px-2 py-1.5 {isChanged
+				class="text-sm rounded-sm px-2 py-2 {isChanged
 					? 'bg-warning-light border border-warning/40'
 					: ''}"
 			>

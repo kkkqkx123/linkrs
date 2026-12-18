@@ -103,13 +103,13 @@
 	});
 </script>
 
-<div class="flex flex-col gap-3 h-[calc(100vh-280px)] min-h-[400px]">
+<div class="flex flex-1 flex-col gap-3 min-h-[400px]">
 	<div class="flex items-center gap-4 text-xs text-muted">
-		<span class="flex items-center gap-1.5">
+		<span class="flex items-center gap-2">
 			<span class="ui-dot ui-dot-info"></span>
 			{t('schema.erLegendTag')}
 		</span>
-		<span class="flex items-center gap-1.5">
+		<span class="flex items-center gap-2">
 			<span class="ui-dot ui-dot-accent"></span>
 			{t('schema.erLegendEdge')}
 		</span>

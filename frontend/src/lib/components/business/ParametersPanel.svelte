@@ -84,7 +84,7 @@
 							class="flex-1 ui-input ui-input-sm font-mono"
 						/>
 						<button
-							class="px-1.5 ui-link-danger text-xs"
+							class="px-2 ui-link-danger text-xs"
 							onclick={() => removeRow(row.id)}
 							aria-label={t('common.delete')}><X size={12} /></button
 						>
@@ -116,7 +116,7 @@
 							class="flex-1 ui-input ui-input-sm font-mono"
 						/>
 						<button
-							class="px-1.5 ui-link-danger text-xs"
+							class="px-2 ui-link-danger text-xs"
 							onclick={() => removeSessionVariable(row.id)}
 							aria-label={t('common.delete')}><X size={12} /></button
 						>

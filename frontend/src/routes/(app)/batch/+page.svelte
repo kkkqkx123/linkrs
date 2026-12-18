@@ -378,7 +378,7 @@
 						{t('batch.progress')}
 					</h3>
 					<div
-						class="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-5 gap-2 text-sm font-mono"
+						class="grid grid-cols-2 md:grid-cols-5 gap-2 text-sm font-mono"
 					>
 						<div>total: {progress.total ?? 0}</div>
 						<div>processed: {progress.processed ?? 0}</div>
