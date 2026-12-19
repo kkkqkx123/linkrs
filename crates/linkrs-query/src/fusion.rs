@@ -18,6 +18,222 @@
 
 use linkrs_core::fusion::{normalize_vector_hits, rrf_fuse, weighted_fuse_multi};
 use linkrs_core::types::search::SearchHit;
+use linkrs_core::types::VertexId;
+use linkrs_core::vertex_edge_path::Edge;
+use linkrs_core::Value;
+
+use crate::ppr::{run_ppr, PprHit, PprParams};
+
+/// Read-time freshness decay for volatile `(tag, field)` content.
+///
+/// Decay is multiplicative (`floor + (1 - floor) * 0.5^(age / half_life)`),
+/// so it acts as a per-hit ranking adjustment on any fused score scale;
+/// it never writes back to storage. Classification (which `(tag, field)`
+/// pairs are volatile) is the caller's policy decision — this struct
+/// only carries the decay curve. Hits whose date property is missing or
+/// unparseable keep their score and gain no stale note, so legacy
+/// vertices without verification stamps are never silently penalized.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FreshnessParams {
+    pub half_life_days: f64,
+    pub floor: f64,
+    pub stale_days: u64,
+    pub date_property: String,
+}
+
+impl Default for FreshnessParams {
+    fn default() -> Self {
+        Self {
+            half_life_days: 90.0,
+            floor: 0.75,
+            stale_days: 60,
+            date_property: "verified_at".to_string(),
+        }
+    }
+}
+
+impl FreshnessParams {
+    pub fn validate(&self) -> Result<(), String> {
+        if !self.half_life_days.is_finite() || self.half_life_days <= 0.0 {
+            return Err(format!(
+                "freshness half_life_days must be a positive finite number, got {}",
+                self.half_life_days
+            ));
+        }
+        if !self.floor.is_finite() || !(0.0..=1.0).contains(&self.floor) {
+            return Err(format!(
+                "freshness floor must be in [0, 1], got {}",
+                self.floor
+            ));
+        }
+        if self.date_property.is_empty() {
+            return Err("freshness date_property must be non-empty".to_string());
+        }
+        Ok(())
+    }
+
+    /// Multiplicative decay factor for a hit verified `age_days` ago.
+    pub fn factor(&self, age_days: f64) -> f64 {
+        let age = age_days.max(0.0);
+        self.floor + (1.0 - self.floor) * 0.5f64.powf(age / self.half_life_days)
+    }
+}
+
+/// Extract a whole-day epoch count from a date-typed property value.
+///
+/// Accepts `Date`, `DateTime`, and strings beginning with a
+/// `YYYY-MM-DD` date. Anything else yields `None` (no decay).
+pub fn value_to_days(value: &Value) -> Option<i64> {
+    match value {
+        Value::Date(date) => Some(date.to_days()),
+        Value::DateTime(datetime) => Some(
+            linkrs_core::value::DateValue {
+                year: datetime.year,
+                month: datetime.month,
+                day: datetime.day,
+            }
+            .to_days(),
+        ),
+        Value::String(text) => parse_date_prefix(text),
+        Value::FixedString(text) => parse_date_prefix(text),
+        _ => None,
+    }
+}
+
+fn parse_date_prefix(text: &str) -> Option<i64> {
+    let date_part = text.split(['T', ' ']).next()?;
+    let mut parts = date_part.split('-');
+    let year: i32 = parts.next()?.parse().ok()?;
+    let month: u32 = parts.next()?.parse().ok()?;
+    let day: u32 = parts.next()?.parse().ok()?;
+    if parts.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    Some(linkrs_core::value::DateValue { year, month, day }.to_days())
+}
+
+/// Current day count on the same epoch scale as [`value_to_days`].
+pub fn current_days() -> i64 {
+    match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+        Ok(elapsed) => (elapsed.as_secs() / 86_400) as i64,
+        Err(_) => 0,
+    }
+}
+
+/// Resolve a hit id back to a vertex id under the space vid type.
+///
+/// Hit ids carry only the display form, which loses the vid kind:
+/// an int-space id `"1"` must become the integer vid `1`, while a
+/// text-space id is the raw text (indexing writes the display form,
+/// which quotes text vids, so surrounding quotes are stripped when
+/// present). Wrong-kind vids would silently miss every storage
+/// lookup, which is why the space vid type is a required input
+/// rather than inferred from the id shape. Non-parsing ids (edge
+/// documents in int spaces) yield `None`.
+pub fn hit_id_to_vertex_id(id: &str, vid_type: &linkrs_core::DataType) -> Option<VertexId> {
+    match vid_type {
+        linkrs_core::DataType::SmallInt
+        | linkrs_core::DataType::Int
+        | linkrs_core::DataType::BigInt => id
+            .parse::<i64>()
+            .ok()
+            .and_then(|value| VertexId::try_from_int64(value).ok()),
+        linkrs_core::DataType::String | linkrs_core::DataType::FixedString(_) => {
+            let text = id
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .unwrap_or(id);
+            VertexId::try_from_string(text).ok()
+        }
+        _ => None,
+    }
+}
+
+/// Apply freshness decay in place and re-sort by decayed score.
+///
+/// `verified_days` resolves a vertex to its date-property day count;
+/// `now_days` is the query-time day count on the same scale. Hits
+/// older than `stale_days` gain a `stale:` reason (the just-in-time
+/// hint channel) in addition to the score adjustment.
+pub fn apply_freshness(
+    hits: &mut [SearchHit],
+    params: &FreshnessParams,
+    vid_type: &linkrs_core::DataType,
+    now_days: i64,
+    verified_days: &dyn Fn(&VertexId) -> Option<i64>,
+) {
+    for hit in hits.iter_mut() {
+        let Some(vid) = hit_id_to_vertex_id(&hit.id, vid_type) else {
+            continue;
+        };
+        let Some(verified) = verified_days(&vid) else {
+            continue;
+        };
+        let age = (now_days - verified).max(0);
+        hit.score *= params.factor(age as f64) as f32;
+        if age > params.stale_days as i64 {
+            hit.push_reason(format!(
+                "stale: {} is {} days old",
+                params.date_property, age
+            ));
+        }
+    }
+    hits.sort_by(|a, b| b.score.total_cmp(&a.score));
+}
+
+/// Derive graph-diffusion seeds from the two recall branches.
+///
+/// Seed weight is rank-derived (`1 / (60 + rank)` per branch, summed
+/// when a vertex appears in both), NOT the raw branch score: BM25
+/// scores are unbounded while vector scores are bounded, so raw-score
+/// transforms (such as squaring) are incomparable across branches and
+/// amplify outliers. Rank weights live on the same scale as RRF.
+/// Hits whose id is not a vertex id (edge documents) are skipped.
+/// Result is capped at `seed_limit`, ordered by weight descending with
+/// vertex-id order as the deterministic tiebreak.
+pub fn derive_graph_seeds(
+    fulltext: &[SearchHit],
+    vector_normalized: &[SearchHit],
+    vid_type: &linkrs_core::DataType,
+    seed_limit: usize,
+) -> Vec<(VertexId, f64)> {
+    let mut weights: std::collections::HashMap<VertexId, f64> = std::collections::HashMap::new();
+    for branch in [fulltext, vector_normalized] {
+        for (position, hit) in branch.iter().enumerate() {
+            if let Some(vid) = hit_id_to_vertex_id(&hit.id, vid_type) {
+                let rank = position as f64 + 1.0;
+                *weights.entry(vid).or_insert(0.0) += 1.0 / (60.0 + rank);
+            }
+        }
+    }
+    let mut seeds: Vec<(VertexId, f64)> = weights.into_iter().collect();
+    seeds.sort_by(|a, b| {
+        b.1.total_cmp(&a.1)
+            .then_with(|| a.0.to_string().cmp(&b.0.to_string()))
+    });
+    seeds.truncate(seed_limit);
+    seeds
+}
+
+/// Convert personalized PageRank output rows to fusion-ready hits.
+///
+/// Each hit carries one reason naming the graph contribution, its hop
+/// distance, and the edge-type chain back to a seed, e.g.
+/// `graph(0.42) hop=2 via=knows->likes`.
+pub fn ppr_hits_to_search_hits(hits: &[PprHit]) -> Vec<SearchHit> {
+    hits.iter()
+        .map(|hit| {
+            let mut search_hit = SearchHit::new(hit.vertex.to_string(), hit.score as f32);
+            search_hit.push_reason(format!(
+                "graph({:.2}) hop={} via={}",
+                hit.score,
+                hit.hop,
+                hit.via.join("->")
+            ));
+            search_hit
+        })
+        .collect()
+}
 
 pub use linkrs_core::fusion::NormalizeStrategy;
 
@@ -68,6 +284,17 @@ pub struct HybridFusionRequest {
     pub per_branch_limit: usize,
     pub fused_limit: usize,
     pub yield_fields: Vec<String>,
+    /// Optional personalized-PageRank graph branch. When set, the
+    /// retrieval wrappers derive seeds from the two recall branches,
+    /// diffuse them over the graph, and fuse the (seed-excluded)
+    /// expansion hits as a third branch. The pure [`Self::execute`]
+    /// entry cannot run this branch (it has no storage access) and
+    /// rejects requests that carry it; use
+    /// [`fuse_hybrid_branches`] / `search_hybrid_with_graph` instead.
+    pub graph: Option<PprParams>,
+    /// Optional read-time freshness decay, applied after fusion over
+    /// an over-fetched candidate set (see [`fuse_hybrid_branches`]).
+    pub freshness: Option<FreshnessParams>,
 }
 
 impl HybridFusionRequest {
@@ -86,7 +313,21 @@ impl HybridFusionRequest {
             per_branch_limit,
             fused_limit,
             yield_fields,
+            graph: None,
+            freshness: None,
         }
+    }
+
+    /// Attach a graph-diffusion branch with the given parameters.
+    pub fn with_graph(mut self, params: PprParams) -> Self {
+        self.graph = Some(params);
+        self
+    }
+
+    /// Attach read-time freshness decay for volatile content.
+    pub fn with_freshness(mut self, params: FreshnessParams) -> Self {
+        self.freshness = Some(params);
+        self
     }
 
     pub fn validate(&self) -> Result<(), String> {
@@ -111,6 +352,16 @@ impl HybridFusionRequest {
         self.validate_strategy()?;
         if self.yield_fields.is_empty() {
             return Err("hybrid fusion requires non-empty yield_fields".to_string());
+        }
+        if let Some(graph) = &self.graph {
+            graph
+                .validate()
+                .map_err(|e| format!("hybrid fusion graph branch: {e}"))?;
+        }
+        if let Some(freshness) = &self.freshness {
+            freshness
+                .validate()
+                .map_err(|e| format!("hybrid fusion freshness: {e}"))?;
         }
         Ok(())
     }
@@ -145,6 +396,18 @@ impl HybridFusionRequest {
         vector: Vec<SearchHit>,
     ) -> Result<Vec<SearchHit>, String> {
         self.validate()?;
+        if self.graph.is_some() {
+            return Err(
+                "hybrid fusion graph branch requires storage-backed execution via fuse_hybrid_branches"
+                    .to_string(),
+            );
+        }
+        if self.freshness.is_some() {
+            return Err(
+                "hybrid fusion freshness requires storage-backed execution via fuse_hybrid_branches"
+                    .to_string(),
+            );
+        }
         let mut fulltext = fulltext;
         let mut vector = vector;
         fulltext.truncate(self.per_branch_limit);
@@ -164,6 +427,12 @@ impl HybridFusionRequest {
     /// The strategy is validated through the same contract fields; at least
     /// two branches must be supplied.
     pub fn execute_multi(&self, lists: Vec<Vec<SearchHit>>) -> Result<Vec<SearchHit>, String> {
+        if self.graph.is_some() || self.freshness.is_some() {
+            return Err(
+                "hybrid fusion graph/freshness branches require storage-backed execution via fuse_hybrid_branches"
+                    .to_string(),
+            );
+        }
         self.validate_strategy()?;
         if self.per_branch_limit == 0 || self.fused_limit == 0 {
             return Err("hybrid fusion limits must be > 0".to_string());
@@ -187,6 +456,136 @@ impl HybridFusionRequest {
             .collect();
         Ok(fuse_multi(&lists, self.strategy, self.fused_limit))
     }
+
+    /// Execute the validated fusion over two recall branches plus a
+    /// precomputed graph-expansion branch.
+    ///
+    /// Contract notes:
+    /// - An empty graph branch degrades to the two-branch fusion
+    ///   instead of failing: no seeds or no reachable expansion is a
+    ///   normal outcome, not an error.
+    /// - Graph hits must already exclude seeds (see
+    ///   [`ppr_hits_to_search_hits`] callers): seed evidence already
+    ///   entered through the recall branches, so feeding seeds back
+    ///   as a third list would count it twice.
+    /// - Under `Weighted`, `alpha` keeps its two-branch meaning
+    ///   (vector weight) by ordering the lists `[vector, fulltext,
+    ///   graph]` with the remaining weight split evenly between
+    ///   fulltext and graph. Routing three lists through `fuse_multi`
+    ///   directly would silently reassign `alpha` to the fulltext
+    ///   branch.
+    /// - Graph hits are expected to carry their own `graph(...)`
+    ///   reasons; keyword/vector reasons are annotated here.
+    pub fn execute_with_graph(
+        &self,
+        fulltext: Vec<SearchHit>,
+        vector: Vec<SearchHit>,
+        graph: Vec<SearchHit>,
+    ) -> Result<Vec<SearchHit>, String> {
+        self.validate()?;
+        if graph.is_empty() {
+            let mut plain = self.clone();
+            plain.graph = None;
+            plain.freshness = None;
+            return plain.execute(fulltext, vector);
+        }
+        let mut fulltext = fulltext;
+        let mut vector = vector;
+        let mut graph = graph;
+        fulltext.truncate(self.per_branch_limit);
+        vector.truncate(self.per_branch_limit);
+        graph.truncate(self.per_branch_limit);
+        let vector = annotate_branch(
+            normalize_vector_hits(&vector, &self.tag, &self.field),
+            "vector",
+        );
+        let fulltext = annotate_branch(fulltext, "keyword");
+        match self.strategy {
+            FusionStrategy::Rrf { k } => {
+                Ok(rrf_fuse(&[fulltext, vector, graph], k, self.fused_limit))
+            }
+            FusionStrategy::Weighted { alpha, normalize } => {
+                let vector_weight = alpha.clamp(0.0, 1.0);
+                let rest = (1.0 - vector_weight) / 2.0;
+                Ok(weighted_fuse_multi(
+                    &[vector, fulltext, graph],
+                    &[vector_weight, rest, rest],
+                    normalize,
+                    self.fused_limit,
+                ))
+            }
+        }
+    }
+}
+
+/// Fuse retrieved branches, optionally diffusing a graph branch and
+/// applying freshness decay.
+///
+/// This is the shared post-retrieval pipeline for every hybrid entry
+/// point: branch fetching differs per surface (embedded session,
+/// HTTP, `CALL hybrid.search`), but seed derivation, diffusion,
+/// three-way fusion, freshness over-fetch, and decay are identical.
+///
+/// - `fetch_edges` is required iff `request.graph` is set; it returns
+///   every edge incident to a vertex (both directions).
+/// - `property_of` is required iff `request.freshness` is set; it
+///   resolves `(vertex, property)` to the stored value.
+/// - Freshness decay needs candidates beyond `fused_limit` (a decayed
+///   top hit must let an undecayed runner-up in), so when freshness
+///   is set the fusion runs with `fused_limit = per_branch_limit`
+///   and the result is decayed, re-sorted, and truncated back.
+pub fn fuse_hybrid_branches(
+    request: &HybridFusionRequest,
+    vid_type: &linkrs_core::DataType,
+    fulltext: Vec<SearchHit>,
+    vector: Vec<SearchHit>,
+    fetch_edges: Option<&dyn Fn(&VertexId) -> Result<Vec<Edge>, String>>,
+    property_of: Option<&dyn Fn(&VertexId, &str) -> Option<Value>>,
+) -> Result<Vec<SearchHit>, String> {
+    request.validate()?;
+    let mut executed = request.clone();
+    if executed.freshness.is_some() {
+        executed.fused_limit = executed.per_branch_limit;
+    }
+    let fused = if let Some(graph_params) = &request.graph {
+        let fetch_edges =
+            fetch_edges.ok_or("hybrid fusion graph branch requires a graph edge source")?;
+        let vector_normalized = normalize_vector_hits(&vector, &request.tag, &request.field);
+        let seeds = derive_graph_seeds(
+            &fulltext,
+            &vector_normalized,
+            vid_type,
+            graph_params.seed_limit,
+        );
+        let graph_hits = if seeds.is_empty() {
+            Vec::new()
+        } else {
+            let mut diffusion = graph_params.clone();
+            diffusion.include_seeds = false;
+            let ppr_hits = run_ppr(&seeds, &diffusion, fetch_edges)?;
+            ppr_hits_to_search_hits(&ppr_hits)
+        };
+        executed.execute_with_graph(fulltext, vector, graph_hits)?
+    } else {
+        let mut plain = executed.clone();
+        plain.graph = None;
+        plain.freshness = None;
+        plain.execute(fulltext, vector)?
+    };
+    let Some(freshness) = &request.freshness else {
+        return Ok(fused);
+    };
+    let property_of =
+        property_of.ok_or("hybrid fusion freshness requires a vertex property source")?;
+    let now_days = current_days();
+    let mut fused = fused;
+    apply_freshness(&mut fused, freshness, vid_type, now_days, &|vid| {
+        property_of(vid, &freshness.date_property)
+            .as_ref()
+            .and_then(value_to_days)
+    });
+    fused.truncate(request.fused_limit);
+    Ok(fused)
 }
 
 /// Validate that a fusion request carries at least two branches.
@@ -280,6 +679,9 @@ pub fn fuse_fulltext_and_vector(
 ///
 /// Both secondary-index coordinators/backends must be available; failures
 /// from either branch are surfaced as strings rather than swallowed.
+/// Requests carrying a graph or freshness branch are rejected here:
+/// those branches need storage-backed property/edge sources, supplied
+/// through [`search_hybrid_with_graph`] instead.
 #[cfg(all(feature = "fulltext", feature = "vector"))]
 pub async fn search_hybrid(
     fulltext_manager: &linkrs_fulltext::manager::FulltextIndexManager,
@@ -290,6 +692,68 @@ pub async fn search_hybrid(
     query_vector: Vec<f32>,
 ) -> Result<Vec<SearchHit>, String> {
     request.validate()?;
+    if request.graph.is_some() || request.freshness.is_some() {
+        return Err("hybrid graph/freshness branches require search_hybrid_with_graph".to_string());
+    }
+    let (fulltext_hits, vector_hits) = fetch_branch_hits(
+        fulltext_manager,
+        vector_coordinator,
+        space_id,
+        request,
+        query_text,
+        query_vector,
+    )
+    .await?;
+    request.execute(fulltext_hits, vector_hits)
+}
+
+/// Run both recall branches, then diffuse/fuse/decay through
+/// [`fuse_hybrid_branches`] with caller-supplied storage sources.
+///
+/// `fetch_edges` / `property_of` are only consulted when the request
+/// carries the corresponding optional branch; passing `None` for an
+/// unused source is fine, omitting a required one is an error.
+#[cfg(all(feature = "fulltext", feature = "vector"))]
+pub async fn search_hybrid_with_graph(
+    fulltext_manager: &linkrs_fulltext::manager::FulltextIndexManager,
+    vector_coordinator: &linkrs_sync::vector_sync::VectorSyncCoordinator,
+    space_id: u64,
+    vid_type: &linkrs_core::DataType,
+    request: &HybridFusionRequest,
+    query_text: &str,
+    query_vector: Vec<f32>,
+    fetch_edges: Option<&dyn Fn(&VertexId) -> Result<Vec<Edge>, String>>,
+    property_of: Option<&dyn Fn(&VertexId, &str) -> Option<Value>>,
+) -> Result<Vec<SearchHit>, String> {
+    request.validate()?;
+    let (fulltext_hits, vector_hits) = fetch_branch_hits(
+        fulltext_manager,
+        vector_coordinator,
+        space_id,
+        request,
+        query_text,
+        query_vector,
+    )
+    .await?;
+    fuse_hybrid_branches(
+        request,
+        vid_type,
+        fulltext_hits,
+        vector_hits,
+        fetch_edges,
+        property_of,
+    )
+}
+
+#[cfg(all(feature = "fulltext", feature = "vector"))]
+async fn fetch_branch_hits(
+    fulltext_manager: &linkrs_fulltext::manager::FulltextIndexManager,
+    vector_coordinator: &linkrs_sync::vector_sync::VectorSyncCoordinator,
+    space_id: u64,
+    request: &HybridFusionRequest,
+    query_text: &str,
+    query_vector: Vec<f32>,
+) -> Result<(Vec<SearchHit>, Vec<SearchHit>), String> {
     let recall_depth = request.per_branch_limit;
     let fulltext_results = fulltext_manager
         .search(
@@ -340,7 +804,7 @@ pub async fn search_hybrid(
         })
         .collect();
 
-    request.execute(fulltext_hits, vector_hits)
+    Ok((fulltext_hits, vector_hits))
 }
 
 #[cfg(test)]
@@ -515,6 +979,178 @@ mod tests {
         );
         assert!(request.execute_multi(single).is_err());
         assert!(request.execute_multi(two).is_ok());
+    }
+
+    fn vid(id: i64) -> VertexId {
+        VertexId::try_from_int64(id).expect("valid vertex id")
+    }
+
+    #[test]
+    fn derive_graph_seeds_use_rank_weights_and_skip_edge_docs() {
+        let fulltext = vec![
+            SearchHit::new(vid(1).to_string(), 30.0),
+            SearchHit::new(vid(2).to_string(), 20.0),
+            SearchHit::new("1->2#knows#0", 10.0),
+        ];
+        let vector = vec![SearchHit::new(vid(2).to_string(), 0.9)];
+        let seeds = derive_graph_seeds(&fulltext, &vector, &linkrs_core::DataType::BigInt, 20);
+        assert_eq!(seeds.len(), 2);
+        // Vertex 2 appears in both branches (rank 2 + rank 1) and must
+        // outweigh vertex 1 (rank 1 only), regardless of raw scores.
+        assert_eq!(seeds[0].0, vid(2));
+        assert_eq!(seeds[1].0, vid(1));
+        let capped = derive_graph_seeds(&fulltext, &vector, &linkrs_core::DataType::BigInt, 1);
+        assert_eq!(capped.len(), 1);
+    }
+
+    #[test]
+    fn execute_with_graph_fuses_expansion_and_falls_back_when_empty() {
+        let request = HybridFusionRequest::new(
+            "Person",
+            "embedding",
+            FusionStrategy::default(),
+            10,
+            5,
+            vec!["name".to_string()],
+        )
+        .with_graph(PprParams::default());
+        let fulltext = vec![SearchHit::new(vid(1).to_string(), 3.0)];
+        let vector = vec![SearchHit::new(format!("{}#Person#embedding", vid(1)), 0.9)];
+        let mut graph_hit = SearchHit::new(vid(3).to_string(), 0.4);
+        graph_hit.push_reason("graph(0.40) hop=2 via=knows->likes");
+        let fused = request
+            .execute_with_graph(fulltext.clone(), vector.clone(), vec![graph_hit])
+            .expect("three-way fusion holds");
+        let expanded = fused
+            .iter()
+            .find(|h| h.id == vid(3).to_string())
+            .expect("expansion hit survives");
+        assert!(expanded.reasons.iter().any(|r| r.contains("hop=2")));
+
+        // Pure execute() must refuse a graph-carrying request rather
+        // than silently dropping the branch.
+        assert!(request.execute(fulltext.clone(), vector.clone()).is_err());
+
+        let fallback = request
+            .execute_with_graph(fulltext, vector, Vec::new())
+            .expect("empty graph branch degrades to two-way");
+        assert!(fallback.iter().all(|h| h.id == vid(1).to_string()));
+    }
+
+    #[test]
+    fn fuse_hybrid_branches_diffuses_seeded_graph() {
+        use std::collections::HashMap;
+        let request = HybridFusionRequest::new(
+            "Person",
+            "embedding",
+            FusionStrategy::default(),
+            10,
+            5,
+            vec!["name".to_string()],
+        )
+        .with_graph(PprParams::default());
+        let edges = vec![
+            Edge::new(vid(1), vid(2), "knows".to_string(), 0, HashMap::new()),
+            Edge::new(vid(2), vid(3), "likes".to_string(), 0, HashMap::new()),
+        ];
+        let fetch = |v: &VertexId| {
+            Ok(edges
+                .iter()
+                .filter(|e| &e.src == v || &e.dst == v)
+                .cloned()
+                .collect::<Vec<_>>())
+        };
+        let fulltext = vec![SearchHit::new(vid(1).to_string(), 3.0)];
+        let fused = fuse_hybrid_branches(
+            &request,
+            &linkrs_core::DataType::BigInt,
+            fulltext,
+            Vec::new(),
+            Some(&fetch),
+            None,
+        )
+        .expect("graph fusion holds");
+        // Seed 1 comes from the keyword branch; vertices 2 and 3 are
+        // pure expansion hits and must carry graph reasons.
+        for expanded_id in [2, 3] {
+            let hit = fused
+                .iter()
+                .find(|h| h.id == vid(expanded_id).to_string())
+                .expect("expansion hit present");
+            assert!(
+                hit.reasons.iter().any(|r| r.starts_with("graph(")),
+                "{hit:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn freshness_decay_reorders_and_marks_stale() {
+        let params = FreshnessParams::default();
+        let now = 1000;
+        let mut hits = vec![
+            SearchHit::new(vid(1).to_string(), 10.0),
+            SearchHit::new(vid(2).to_string(), 9.0),
+            SearchHit::new(vid(3).to_string(), 8.0),
+        ];
+        let verified = |v: &VertexId| -> Option<i64> {
+            match v.to_string().as_str() {
+                "1" => Some(now - 90),
+                "2" => Some(now),
+                _ => None,
+            }
+        };
+        apply_freshness(
+            &mut hits,
+            &params,
+            &linkrs_core::DataType::BigInt,
+            now,
+            &verified,
+        );
+        // 90 days at half-life 90 with floor 0.75 decays vertex 1 to
+        // 8.75, below undecayed vertex 2; vertex 3 has no stamp and
+        // keeps its score with no stale note.
+        assert_eq!(hits[0].id, vid(2).to_string());
+        let stale = hits
+            .iter()
+            .find(|h| h.id == vid(1).to_string())
+            .expect("hit 1");
+        assert!((stale.score - 8.75).abs() < 1e-5);
+        assert!(stale.reasons.iter().any(|r| r.starts_with("stale:")));
+        let unstamped = hits
+            .iter()
+            .find(|h| h.id == vid(3).to_string())
+            .expect("hit 3");
+        assert!((unstamped.score - 8.0).abs() < 1e-6);
+        assert!(unstamped.reasons.is_empty());
+        assert!(params.validate().is_ok());
+        assert!(FreshnessParams {
+            floor: 1.5,
+            ..Default::default()
+        }
+        .validate()
+        .is_err());
+    }
+
+    #[test]
+    fn value_to_days_parses_date_shapes() {
+        let date = linkrs_core::value::DateValue {
+            year: 2026,
+            month: 1,
+            day: 15,
+        };
+        let expected_days = date.to_days();
+        assert_eq!(value_to_days(&Value::Date(date)), Some(expected_days));
+        assert_eq!(
+            value_to_days(&Value::string("2026-01-15")),
+            Some(expected_days)
+        );
+        assert_eq!(
+            value_to_days(&Value::string("2026-01-15T10:00:00Z")),
+            Some(expected_days)
+        );
+        assert_eq!(value_to_days(&Value::string("2026-13-15")), None);
+        assert_eq!(value_to_days(&Value::BigInt(42)), None);
     }
 
     #[test]

@@ -337,6 +337,7 @@ impl FunctionRegistry {
         self.register_builtin(BuiltinFunction::Graph(GraphFunction::ConnectedComponents));
         self.register_builtin(BuiltinFunction::Graph(GraphFunction::VariableLengthPath));
         self.register_builtin(BuiltinFunction::Graph(GraphFunction::PageRank));
+        self.register_builtin(BuiltinFunction::Graph(GraphFunction::Ppr));
 
         // Register container operation functions
         use super::super::ContainerFunction;
@@ -633,6 +634,9 @@ fn builtin_return_type(func: &BuiltinFunction) -> DataType {
                 DataType::List(Box::new(DataType::List(Box::new(DataType::BigInt))))
             }
             GraphFunction::PageRank => DataType::Map(Box::new(DataType::Double)),
+            GraphFunction::Ppr => {
+                DataType::List(Box::new(DataType::Map(Box::new(DataType::Empty))))
+            }
         },
         BuiltinFunction::Container(c) => match c {
             ContainerFunction::Head => DataType::Unknown,

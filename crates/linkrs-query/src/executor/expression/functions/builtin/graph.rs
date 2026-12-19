@@ -13,14 +13,15 @@ mod storage;
 use pure::{
     execute_bfs, execute_connected_components, execute_degree, execute_dst, execute_edge_type,
     execute_endnode, execute_id, execute_in_edges, execute_labels, execute_neighbors,
-    execute_out_edges, execute_pagerank, execute_properties, execute_rank, execute_shortest_path,
-    execute_src, execute_startnode, execute_tags, execute_variable_length_path,
+    execute_out_edges, execute_pagerank, execute_ppr, execute_properties, execute_rank,
+    execute_shortest_path, execute_src, execute_startnode, execute_tags,
+    execute_variable_length_path,
 };
 use storage::{
     execute_bfs_with_storage, execute_connected_components_with_storage,
     execute_degree_with_storage, execute_endnode_with_storage, execute_in_edges_with_storage,
     execute_neighbors_with_storage, execute_out_edges_with_storage, execute_pagerank_with_storage,
-    execute_shortest_path_with_storage, execute_startnode_with_storage,
+    execute_ppr_with_storage, execute_shortest_path_with_storage, execute_startnode_with_storage,
     execute_variable_length_path_with_storage,
 };
 
@@ -45,6 +46,7 @@ pub enum GraphFunction {
     ConnectedComponents,
     VariableLengthPath,
     PageRank,
+    Ppr,
 }
 
 impl GraphFunction {
@@ -70,6 +72,7 @@ impl GraphFunction {
             Self::ConnectedComponents => "connected_components",
             Self::VariableLengthPath => "variable_length_path",
             Self::PageRank => "pagerank",
+            Self::Ppr => "ppr",
         }
     }
 
@@ -95,6 +98,7 @@ impl GraphFunction {
             Self::ConnectedComponents => 0,
             Self::VariableLengthPath => 3,
             Self::PageRank => 0,
+            Self::Ppr => 1,
         }
     }
 
@@ -125,6 +129,7 @@ impl GraphFunction {
             Self::ConnectedComponents => "Find all connected components in the graph",
             Self::VariableLengthPath => "Find all paths between two vertices within a depth range (start_vid, end_vid, max_depth) or (start_vid, end_vid, min_depth, max_depth)",
             Self::PageRank => "Calculate PageRank scores for all vertices in the graph; optionally accepts a map with damping, maxIter, tolerance, and weight options",
+            Self::Ppr => "Personalized PageRank from weighted seeds; accepts one options map with seeds and restart, maxIter, tolerance, max_hops, reverse_factor, edge_types, edge_type_weights, weight, min_score, limit, and max_vertices options, and returns a list of {vertex, score, hop, path, via} maps",
         }
     }
 
@@ -156,6 +161,7 @@ impl GraphFunction {
             Self::ConnectedComponents => execute_connected_components(args),
             Self::VariableLengthPath => execute_variable_length_path(args),
             Self::PageRank => execute_pagerank(args),
+            Self::Ppr => execute_ppr(args),
         }
     }
 
@@ -185,6 +191,7 @@ impl GraphFunction {
             Self::ConnectedComponents => execute_connected_components_with_storage(args, storage),
             Self::VariableLengthPath => execute_variable_length_path_with_storage(args, storage),
             Self::PageRank => execute_pagerank_with_storage(args, storage),
+            Self::Ppr => execute_ppr_with_storage(args, storage),
             _ => self.execute(args),
         }
     }

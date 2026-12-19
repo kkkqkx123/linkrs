@@ -636,3 +636,316 @@ pub(crate) fn execute_pagerank_with_storage(
 
     Ok(Value::string_map(result))
 }
+
+fn parse_ppr_seed_entry(value: &Value) -> Result<(VertexId, f64), ExpressionError> {
+    match value {
+        Value::Vertex(v) => Ok((v.vid.clone(), 1.0)),
+        Value::SmallInt(id) => VertexId::try_from_int64(*id as i64)
+            .map(|vid| (vid, 1.0))
+            .map_err(|e| ExpressionError::type_error(e.to_string())),
+        Value::Int(id) => VertexId::try_from_int64(*id as i64)
+            .map(|vid| (vid, 1.0))
+            .map_err(|e| ExpressionError::type_error(e.to_string())),
+        Value::BigInt(id) => VertexId::try_from_int64(*id)
+            .map(|vid| (vid, 1.0))
+            .map_err(|e| ExpressionError::type_error(e.to_string())),
+        Value::String(text) => VertexId::try_from_string(text.as_str())
+            .map(|vid| (vid, 1.0))
+            .map_err(|e| ExpressionError::type_error(e.to_string())),
+        Value::List(list) if list.values.len() == 1 || list.values.len() == 2 => {
+            let (vid, _) = parse_ppr_seed_entry(&list.values[0])?;
+            let weight = if list.values.len() == 2 {
+                value_as_f64(&list.values[1]).ok_or_else(|| {
+                    ExpressionError::type_error("ppr seed weight must be a number")
+                })?
+            } else {
+                1.0
+            };
+            Ok((vid, weight))
+        }
+        Value::Map(map) => {
+            let mut id_value: Option<&Value> = None;
+            let mut weight = 1.0;
+            for (key, entry) in map.iter() {
+                match key.string_value() {
+                    Some("id" | "vid" | "vertex") => id_value = Some(entry),
+                    Some("weight") => {
+                        weight = value_as_f64(entry).ok_or_else(|| {
+                            ExpressionError::type_error("ppr seed weight must be a number")
+                        })?;
+                    }
+                    _ => {}
+                }
+            }
+            let id_value = id_value.ok_or_else(|| {
+                ExpressionError::type_error("ppr seed map requires an 'id' entry")
+            })?;
+            let (vid, _) = parse_ppr_seed_entry(id_value)?;
+            Ok((vid, weight))
+        }
+        _ => Err(ExpressionError::type_error(
+            "ppr seeds must be vertex ids, vertices, [id, weight] lists, or {id, weight} maps",
+        )),
+    }
+}
+
+fn parse_ppr_options(
+    args: &[Value],
+) -> Result<(Vec<(VertexId, f64)>, crate::ppr::PprParams), ExpressionError> {
+    if args.len() != 1 {
+        return Err(ExpressionError::function_error(format!(
+            "ppr requires exactly one options map, got {} arguments",
+            args.len()
+        )));
+    }
+    let options = match &args[0] {
+        Value::Map(map) => map,
+        _ => return Err(ExpressionError::type_error("ppr options must be a map")),
+    };
+    let mut seeds: Option<Vec<(VertexId, f64)>> = None;
+    let mut params = crate::ppr::PprParams::default();
+    let need_number = |key: &str, value: &Value| -> Result<f64, ExpressionError> {
+        value_as_f64(value)
+            .ok_or_else(|| ExpressionError::type_error(format!("ppr {key} must be a number")))
+    };
+    for (key, value) in options.iter() {
+        let key = key
+            .string_value()
+            .ok_or_else(|| ExpressionError::type_error("ppr options require string keys"))?;
+        match key {
+            "seeds" => {
+                let list = match value {
+                    Value::List(list) => list,
+                    _ => return Err(ExpressionError::type_error("ppr seeds must be a list")),
+                };
+                let mut parsed = Vec::with_capacity(list.values.len());
+                for entry in &list.values {
+                    parsed.push(parse_ppr_seed_entry(entry)?);
+                }
+                seeds = Some(parsed);
+            }
+            "restart" | "alpha" | "restart_probability" | "restartProbability" => {
+                params.restart = need_number("restart", value)?;
+            }
+            "maxIter" | "max_iter" | "maxIterations" | "max_iterations" | "iters" => {
+                params.max_iterations = value_as_u64(value).ok_or_else(|| {
+                    ExpressionError::type_error("ppr maxIter must be a non-negative integer")
+                })? as usize;
+            }
+            "tolerance" | "tol" => {
+                params.tolerance = need_number("tolerance", value)?;
+            }
+            "max_hops" | "maxHops" | "hops" => {
+                params.max_hops = value_as_u64(value).ok_or_else(|| {
+                    ExpressionError::type_error("ppr max_hops must be a non-negative integer")
+                })? as usize;
+            }
+            "reverse_factor" | "reverseFactor" => {
+                params.reverse_factor = need_number("reverse_factor", value)?;
+            }
+            "edge_types" | "edgeTypes" => {
+                let list = match value {
+                    Value::List(list) => list,
+                    _ => {
+                        return Err(ExpressionError::type_error(
+                            "ppr edge_types must be a list of strings",
+                        ))
+                    }
+                };
+                let mut types = Vec::with_capacity(list.values.len());
+                for entry in &list.values {
+                    types.push(
+                        entry
+                            .string_value()
+                            .ok_or_else(|| {
+                                ExpressionError::type_error(
+                                    "ppr edge_types entries must be strings",
+                                )
+                            })?
+                            .to_string(),
+                    );
+                }
+                params.edge_types = Some(types);
+            }
+            "edge_type_weights" | "edgeTypeWeights" => {
+                let map = match value {
+                    Value::Map(map) => map,
+                    _ => {
+                        return Err(ExpressionError::type_error(
+                            "ppr edge_type_weights must be a map",
+                        ))
+                    }
+                };
+                for (type_key, type_value) in map.iter() {
+                    let edge_type = type_key.string_value().ok_or_else(|| {
+                        ExpressionError::type_error("ppr edge_type_weights keys must be strings")
+                    })?;
+                    params.edge_type_weights.insert(
+                        edge_type.to_string(),
+                        need_number("edge_type_weights", type_value)?,
+                    );
+                }
+            }
+            "weight" | "weight_attribute" | "weightAttribute" => {
+                params.weight_attribute = Some(
+                    value
+                        .string_value()
+                        .ok_or_else(|| ExpressionError::type_error("ppr weight must be a string"))?
+                        .to_string(),
+                );
+            }
+            "min_score" | "minScore" => {
+                params.min_score = need_number("min_score", value)?;
+            }
+            "limit" => {
+                params.limit = value_as_u64(value).ok_or_else(|| {
+                    ExpressionError::type_error("ppr limit must be a non-negative integer")
+                })? as usize;
+            }
+            "max_vertices" | "maxVertices" => {
+                params.max_vertices = value_as_u64(value).ok_or_else(|| {
+                    ExpressionError::type_error("ppr max_vertices must be a non-negative integer")
+                })? as usize;
+            }
+            other => {
+                return Err(ExpressionError::function_error(format!(
+                    "unknown ppr option: {other}"
+                )));
+            }
+        }
+    }
+    let seeds =
+        seeds.ok_or_else(|| ExpressionError::function_error("ppr requires a 'seeds' option"))?;
+    params.validate().map_err(ExpressionError::function_error)?;
+    Ok((seeds, params))
+}
+
+pub(crate) fn execute_ppr_with_storage(
+    args: &[Value],
+    storage: &GraphStorageRef,
+) -> Result<Value, ExpressionError> {
+    let (seeds, params) = parse_ppr_options(args)?;
+    let reader = storage.storage.read();
+    let fetch_edges = |vid: &VertexId| {
+        reader
+            .get_node_edges(
+                &storage.space,
+                vid,
+                linkrs_core::types::EdgeDirection::Both,
+                &[],
+            )
+            .map_err(|e| format!("Storage error: {e}"))
+    };
+    let hits = crate::ppr::run_ppr(&seeds, &params, &fetch_edges)
+        .map_err(ExpressionError::function_error)?;
+    drop(reader);
+
+    let rows: Vec<Value> = hits
+        .iter()
+        .map(|hit| {
+            let mut row: std::collections::HashMap<String, Value> =
+                std::collections::HashMap::new();
+            row.insert("vertex".to_string(), Value::string(hit.vertex.to_string()));
+            row.insert("score".to_string(), Value::Double(hit.score));
+            row.insert("hop".to_string(), Value::BigInt(hit.hop as i64));
+            row.insert(
+                "path".to_string(),
+                Value::list(List {
+                    values: hit
+                        .path
+                        .iter()
+                        .map(|vid| Value::string(vid.to_string()))
+                        .collect(),
+                }),
+            );
+            row.insert(
+                "via".to_string(),
+                Value::list(List {
+                    values: hit.via.iter().cloned().map(Value::string).collect(),
+                }),
+            );
+            Value::string_map(row)
+        })
+        .collect();
+    Ok(Value::list(List { values: rows }))
+}
+
+#[cfg(test)]
+mod ppr_options_tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn options_map(entries: Vec<(&str, Value)>) -> Value {
+        let map: HashMap<Value, Value> = entries
+            .into_iter()
+            .map(|(k, v)| (Value::string(k), v))
+            .collect();
+        Value::Map(Box::new(map))
+    }
+
+    #[test]
+    fn parse_ppr_options_reads_seeds_and_tunables() {
+        let args = vec![options_map(vec![
+            (
+                "seeds",
+                Value::list(List {
+                    values: vec![
+                        Value::BigInt(1),
+                        Value::list(List {
+                            values: vec![Value::BigInt(2), Value::Double(2.5)],
+                        }),
+                        options_map(vec![("id", Value::string("3")), ("weight", Value::Int(2))]),
+                    ],
+                }),
+            ),
+            ("alpha", Value::Double(0.45)),
+            ("max_hops", Value::Int(2)),
+            ("reverse_factor", Value::Double(0.5)),
+            (
+                "edge_types",
+                Value::list(List {
+                    values: vec![Value::string("knows")],
+                }),
+            ),
+            (
+                "edge_type_weights",
+                options_map(vec![("knows", Value::Double(2.0))]),
+            ),
+        ])];
+        let (seeds, params) = parse_ppr_options(&args).expect("options parse");
+        assert_eq!(seeds.len(), 3);
+        assert_eq!(seeds[1].1, 2.5);
+        assert_eq!(seeds[2].1, 2.0);
+        assert_eq!(params.restart, 0.45);
+        assert_eq!(params.max_hops, 2);
+        assert_eq!(params.reverse_factor, 0.5);
+        assert_eq!(params.edge_types, Some(vec!["knows".to_string()]));
+        assert_eq!(params.edge_type_weights.get("knows"), Some(&2.0));
+    }
+
+    #[test]
+    fn parse_ppr_options_rejects_missing_seeds_and_unknown_keys() {
+        let no_seeds = vec![options_map(vec![("alpha", Value::Double(0.2))])];
+        assert!(parse_ppr_options(&no_seeds).is_err());
+        let unknown = vec![options_map(vec![
+            (
+                "seeds",
+                Value::list(List {
+                    values: vec![Value::BigInt(1)],
+                }),
+            ),
+            ("bogus", Value::Int(1)),
+        ])];
+        assert!(parse_ppr_options(&unknown).is_err());
+        let bad_restart = vec![options_map(vec![
+            (
+                "seeds",
+                Value::list(List {
+                    values: vec![Value::BigInt(1)],
+                }),
+            ),
+            ("restart", Value::Double(1.0)),
+        ])];
+        assert!(parse_ppr_options(&bad_restart).is_err());
+    }
+}

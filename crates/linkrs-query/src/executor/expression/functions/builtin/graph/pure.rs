@@ -242,3 +242,9 @@ pub(crate) fn execute_pagerank(_args: &[Value]) -> Result<Value, ExpressionError
         "pagerank() requires graph storage access; use within a query context".to_string(),
     ))
 }
+
+pub(crate) fn execute_ppr(_args: &[Value]) -> Result<Value, ExpressionError> {
+    Err(ExpressionError::function_error(
+        "ppr() requires graph storage access; use within a query context".to_string(),
+    ))
+}

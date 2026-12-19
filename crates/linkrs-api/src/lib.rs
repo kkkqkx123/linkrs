@@ -39,7 +39,7 @@ pub use linkrs_core::types::search::SearchHit;
 // it (or `fuse_fulltext_and_vector` on the query crate) rather than wiring
 // the raw core helpers by hand.
 #[cfg(all(feature = "fulltext", feature = "vector"))]
-pub use linkrs_query::{FusionStrategy, HybridFusionRequest};
+pub use linkrs_query::{FusionStrategy, FreshnessParams, HybridFusionRequest, PprParams};
 
 /// Mapping helpers between raw linkrs-config settings and simvec
 /// types; keeps the two crates decoupled from each other.

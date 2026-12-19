@@ -63,6 +63,10 @@ impl<
                 } else {
                     Some(req.yield_fields)
                 },
+                // The proto carries no graph-branch fields yet; gRPC
+                // callers get the two-branch fusion (server-config
+                // freshness still applies in the HTTP handler).
+                graph: None,
             };
             match crate::http::handlers::hybrid::search(
                 axum::extract::State(self.app_state.clone()),

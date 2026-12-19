@@ -20,6 +20,7 @@ pub mod optimizer;
 pub mod parser;
 pub mod pipeline;
 pub mod planning;
+pub mod ppr;
 pub mod query_core;
 pub mod query_manager;
 pub mod session_events;
@@ -56,16 +57,18 @@ pub use optimizer::OptimizerEngine;
 // (`fusion::fuse_fulltext_and_vector`) normalizes vector point IDs before
 // fusion because vector and fulltext ID spaces differ — prefer it over
 // wiring the raw core helpers by hand.
-#[cfg(all(feature = "fulltext", feature = "vector"))]
-pub use fusion::search_hybrid;
 pub use fusion::{
-    fuse_fulltext_and_vector, fuse_multi, FusionStrategy, HybridFusionRequest, NormalizeStrategy,
+    fuse_fulltext_and_vector, fuse_hybrid_branches, fuse_multi, FreshnessParams, FusionStrategy,
+    HybridFusionRequest, NormalizeStrategy,
 };
+#[cfg(all(feature = "fulltext", feature = "vector"))]
+pub use fusion::{search_hybrid, search_hybrid_with_graph};
 pub use linkrs_core::fusion::{
     normalize_vector_hits, normalize_vector_point_id, rrf_fuse, weighted_fuse,
     weighted_fuse_with_normalize,
 };
 pub use linkrs_core::types::search::SearchHit;
+pub use ppr::{run_ppr, PprHit, PprParams};
 
 pub mod storage {
     pub use linkrs_storage::*;

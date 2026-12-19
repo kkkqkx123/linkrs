@@ -48,7 +48,11 @@ fn execute_hybrid_call_enabled(
     args_json: &str,
     yield_items: &[(String, String)],
 ) -> Result<DataChunk, QueryError> {
-    use crate::fusion::{search_hybrid, FusionStrategy, HybridFusionRequest, NormalizeStrategy};
+    use crate::fusion::{
+        search_hybrid_with_graph, FreshnessParams, FusionStrategy, HybridFusionRequest,
+        NormalizeStrategy,
+    };
+    use crate::ppr::PprParams;
 
     let args: Vec<serde_json::Value> = serde_json::from_str(args_json).map_err(|e| {
         QueryError::execution(format!("CALL hybrid.search arguments are invalid: {e}"))
@@ -139,14 +143,16 @@ fn execute_hybrid_call_enabled(
             "CALL hybrid.search fused_limit must be > 0",
         ));
     }
-    let fusion = HybridFusionRequest::new(
-        tag,
+    let mut fusion = HybridFusionRequest::new(
+        tag.clone(),
         field,
         strategy,
         per_branch_limit,
         fused_limit,
         yield_fields,
     );
+    fusion.graph = graph_params_from_options(options)?;
+    fusion.freshness = freshness_params_from_options(options)?;
     fusion.validate().map_err(QueryError::execution)?;
 
     let runtime = runtime
@@ -159,27 +165,59 @@ fn execute_hybrid_call_enabled(
             QueryError::execution("CALL hybrid.search requires a vector coordinator")
         })?;
 
-    let space_id = {
+    let (space_id, vid_type) = {
         let lock = storage
             .as_ref()
             .ok_or_else(|| QueryError::execution("No storage available for CALL hybrid.search"))?;
         let reader = lock.read();
-        reader
+        let info = reader
             .get_space(space_name)
             .map_err(|e| QueryError::execution(format!("Failed to resolve space: {e}")))?
-            .ok_or_else(|| QueryError::execution(format!("Space '{}' not found", space_name)))?
-            .space_id
+            .ok_or_else(|| QueryError::execution(format!("Space '{}' not found", space_name)))?;
+        (info.space_id, info.vid_type)
+    };
+
+    // Storage-backed sources for the optional graph/freshness
+    // branches; inert when the request carries neither.
+    let storage_arc = storage
+        .clone()
+        .ok_or_else(|| QueryError::execution("No storage available for CALL hybrid.search"))?;
+    let fetch_space = space_name.to_string();
+    let fetch_storage = storage_arc.clone();
+    let fetch_edges = move |vid: &linkrs_core::types::VertexId| {
+        let guard = fetch_storage.read();
+        guard
+            .get_node_edges(
+                &fetch_space,
+                vid,
+                linkrs_core::types::EdgeDirection::Both,
+                &[],
+            )
+            .map_err(|e| format!("Storage error: {e}"))
+    };
+    let property_space = space_name.to_string();
+    let property_storage = storage_arc;
+    let property_of = move |vid: &linkrs_core::types::VertexId, property: &str| {
+        let guard = property_storage.read();
+        guard
+            .get_vertex(&property_space, &tag, vid)
+            .ok()
+            .flatten()
+            .and_then(|vertex| vertex.get_property(property).cloned())
     };
 
     let hits = crate::executor::streaming::helpers::runtime_bridge::wait(
         "CALL hybrid.search",
-        search_hybrid(
+        search_hybrid_with_graph(
             &fulltext_manager,
             &vector_coordinator,
             space_id,
+            &vid_type,
             &fusion,
             &query_text,
             query_vector,
+            Some(&fetch_edges),
+            Some(&property_of),
         ),
     )?;
 
@@ -274,6 +312,114 @@ fn option_string_array(
             names[0]
         ))),
     }
+}
+
+#[cfg(all(feature = "fulltext", feature = "vector"))]
+/// Parse the optional `graph` object into diffusion parameters.
+///
+/// Keys mirror the HTTP graph body: `restart`/`alpha`, `max_hops`,
+/// `max_iter`, `tolerance`, `reverse_factor`, `edge_types`,
+/// `edge_type_weights`, `weight_attribute`, `min_score`, `limit`,
+/// `seed_limit`, `max_vertices`. Parameter validation runs through
+/// the fusion contract, not here.
+#[cfg(all(feature = "fulltext", feature = "vector"))]
+fn graph_params_from_options(
+    options: Option<&serde_json::Map<String, serde_json::Value>>,
+) -> Result<Option<PprParams>, QueryError> {
+    let Some(graph) = option_value(options, &["graph"]) else {
+        return Ok(None);
+    };
+    if graph.is_null() {
+        return Ok(None);
+    }
+    let graph = graph.as_object().ok_or_else(|| {
+        QueryError::execution("CALL hybrid.search option 'graph' must be an object")
+    })?;
+    let mut params = PprParams::default();
+    if let Some(restart) = option_f64(Some(graph), &["restart", "alpha"])? {
+        params.restart = restart;
+    }
+    if let Some(max_hops) = option_u64(Some(graph), &["max_hops", "hops"])? {
+        params.max_hops = max_hops as usize;
+    }
+    if let Some(max_iter) = option_u64(Some(graph), &["max_iter", "max_iterations"])? {
+        params.max_iterations = max_iter as usize;
+    }
+    if let Some(tolerance) = option_f64(Some(graph), &["tolerance"])? {
+        params.tolerance = tolerance;
+    }
+    if let Some(reverse_factor) = option_f64(Some(graph), &["reverse_factor"])? {
+        params.reverse_factor = reverse_factor;
+    }
+    if let Some(edge_types) = option_string_array(Some(graph), &["edge_types"])? {
+        params.edge_types = Some(edge_types);
+    }
+    if let Some(weights) = option_value(Some(graph), &["edge_type_weights"]) {
+        let weights = weights.as_object().ok_or_else(|| {
+            QueryError::execution(
+                "CALL hybrid.search option 'graph.edge_type_weights' must be an object",
+            )
+        })?;
+        for (edge_type, weight) in weights {
+            let weight = weight.as_f64().filter(|w| w.is_finite()).ok_or_else(|| {
+                QueryError::execution(format!(
+                    "CALL hybrid.search graph.edge_type_weights['{edge_type}'] must be a finite number"
+                ))
+            })?;
+            params.edge_type_weights.insert(edge_type.clone(), weight);
+        }
+    }
+    if let Some(weight_attribute) = option_string(Some(graph), &["weight_attribute", "weight"])? {
+        params.weight_attribute = Some(weight_attribute);
+    }
+    if let Some(min_score) = option_f64(Some(graph), &["min_score"])? {
+        params.min_score = min_score;
+    }
+    if let Some(limit) = option_u64(Some(graph), &["limit"])? {
+        params.limit = limit as usize;
+    }
+    if let Some(seed_limit) = option_u64(Some(graph), &["seed_limit"])? {
+        params.seed_limit = seed_limit as usize;
+    }
+    if let Some(max_vertices) = option_u64(Some(graph), &["max_vertices"])? {
+        params.max_vertices = max_vertices as usize;
+    }
+    Ok(Some(params))
+}
+
+/// Parse the optional top-level `freshness: true` switch plus
+/// `half_life_days`, `decay_floor`/`floor`, `stale_days`, and
+/// `date_property` overrides.
+#[cfg(all(feature = "fulltext", feature = "vector"))]
+fn freshness_params_from_options(
+    options: Option<&serde_json::Map<String, serde_json::Value>>,
+) -> Result<Option<FreshnessParams>, QueryError> {
+    let enabled = match option_value(options, &["freshness"]) {
+        None | Some(serde_json::Value::Null) => false,
+        Some(serde_json::Value::Bool(value)) => *value,
+        Some(_) => {
+            return Err(QueryError::execution(
+                "CALL hybrid.search option 'freshness' must be a boolean",
+            ))
+        }
+    };
+    if !enabled {
+        return Ok(None);
+    }
+    let mut params = FreshnessParams::default();
+    if let Some(half_life) = option_f64(options, &["half_life_days"])? {
+        params.half_life_days = half_life;
+    }
+    if let Some(floor) = option_f64(options, &["decay_floor", "floor"])? {
+        params.floor = floor;
+    }
+    if let Some(stale_days) = option_u64(options, &["stale_days"])? {
+        params.stale_days = stale_days;
+    }
+    if let Some(date_property) = option_string(options, &["date_property"])? {
+        params.date_property = date_property;
+    }
+    Ok(Some(params))
 }
 
 #[cfg(all(feature = "fulltext", feature = "vector"))]

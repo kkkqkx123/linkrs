@@ -8,6 +8,7 @@ pub mod migration;
 pub mod monitoring;
 pub mod optimizer;
 pub mod parallel;
+pub mod recall;
 pub mod runtime;
 pub mod storage;
 pub mod transaction;
@@ -34,6 +35,7 @@ pub use migration::*;
 pub use monitoring::*;
 pub use optimizer::*;
 pub use parallel::*;
+pub use recall::*;
 pub use runtime::*;
 pub use storage::*;
 pub use transaction::*;
@@ -78,6 +80,8 @@ pub struct CommonConfig {
     pub query_resource: QueryResourceConfig,
     #[serde(default)]
     pub columnar: ColumnarConfig,
+    #[serde(default)]
+    pub recall: RecallConfig,
 }
 
 impl CommonConfig {
@@ -95,6 +99,7 @@ impl CommonConfig {
         self.monitoring.validate()?;
         self.migration.validate()?;
         self.query_resource.validate()?;
+        self.recall.validate()?;
         Ok(())
     }
 }
