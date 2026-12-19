@@ -11,7 +11,7 @@ use tantivy::doc;
 use tantivy::index::Bm25Params as TantivyBm25Params;
 use tantivy::index::IndexSettings;
 use tantivy::query::{
-    wildcard_query_to_regex_str, BooleanQuery, EmptyQuery, FuzzyTermQuery, Occur,
+    wildcard_query_to_regex_str, BooleanQuery, BoostQuery, EmptyQuery, FuzzyTermQuery, Occur,
     PhrasePrefixQuery, PhraseQuery, Query, QueryParser, RangeQuery, RegexQuery, TermQuery,
 };
 use tantivy::schema::Value as SchemaValue;
@@ -116,6 +116,7 @@ pub struct TantivySearchEngine {
     index_path: PathBuf,
     id_field: Field,
     text_field: Field,
+    boost: f32,
     writer: Arc<Mutex<IndexWriter>>,
     reader: Arc<tantivy::IndexReader>,
     consistency_state: AtomicU8,
@@ -172,6 +173,18 @@ impl TantivySearchEngine {
     }
 
     pub fn open_or_create(path: &Path, config: TantivyConfig) -> Result<Self, SearchError> {
+        Self::open_or_create_with_boost(path, config, 1.0)
+    }
+
+    /// Open or create an index whose query scores are multiplied by `boost`.
+    ///
+    /// Field-level weights live on the engine because each `(tag, field)`
+    /// index is a separate tantivy index serving exactly one logical field.
+    pub fn open_or_create_with_boost(
+        path: &Path,
+        config: TantivyConfig,
+        boost: f32,
+    ) -> Result<Self, SearchError> {
         let (schema, id_field, text_field) = build_schema(&config);
 
         if !path.exists() {
@@ -210,6 +223,7 @@ impl TantivySearchEngine {
             index_path,
             id_field,
             text_field,
+            boost,
             writer: Arc::new(Mutex::new(writer)),
             reader: Arc::new(reader),
             consistency_state: AtomicU8::new(0),
@@ -270,8 +284,16 @@ impl TantivySearchEngine {
         let query = query_parser
             .parse_query(query)
             .map_err(|e| SearchError::QueryParseError(e.to_string()))?;
+        let query = self.apply_boost(query);
 
         collect_search_results(&searcher, &*query, self.text_field, self.id_field, limit)
+    }
+
+    fn apply_boost(&self, query: Box<dyn Query>) -> Box<dyn Query> {
+        if (self.boost - 1.0).abs() <= f32::EPSILON || !self.boost.is_finite() {
+            return query;
+        }
+        Box::new(BoostQuery::new(query, self.boost))
     }
 
     /// Tokenize text into tantivy terms using the index's field tokenizer.
@@ -415,6 +437,7 @@ impl TantivySearchEngine {
         }
         let searcher = self.reader.searcher();
         let tantivy_query = self.build_structured_query(query)?;
+        let tantivy_query = self.apply_boost(tantivy_query);
         collect_search_results(
             &searcher,
             &*tantivy_query,

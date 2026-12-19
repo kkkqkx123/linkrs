@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 /// Where fulltext indexes are physically stored.
@@ -148,6 +149,12 @@ impl Default for Bm25Params {
     }
 }
 
+/// Per-field boosts keyed by `"tag.field"`.
+pub type FieldWeights = HashMap<String, f32>;
+
+/// Per-field tokenizer overrides keyed by `"tag.field"`.
+pub type FieldTokenizers = HashMap<String, TokenizerKind>;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TantivyConfig {
@@ -158,6 +165,30 @@ pub struct TantivyConfig {
     pub doc_store_cache_num_blocks: usize,
     #[serde(default)]
     pub bm25_params: Bm25Params,
+    /// Field-level score boosts keyed by `"tag.field"`; unlisted fields use `1.0`.
+    #[serde(default)]
+    pub field_weights: FieldWeights,
+    /// Tokenizer overrides keyed by `"tag.field"`; unlisted fields use `tokenizer`.
+    #[serde(default, alias = "tokenizers")]
+    pub field_tokenizers: FieldTokenizers,
+}
+
+impl TantivyConfig {
+    /// Resolve the configured boost for one `(tag, field)` index.
+    pub fn field_weight(&self, tag: &str, field: &str) -> f32 {
+        self.field_weights
+            .get(&format!("{tag}.{field}"))
+            .copied()
+            .unwrap_or(1.0)
+    }
+
+    /// Resolve the configured tokenizer for one `(tag, field)` index.
+    pub fn field_tokenizer(&self, tag: &str, field: &str) -> TokenizerKind {
+        self.field_tokenizers
+            .get(&format!("{tag}.{field}"))
+            .copied()
+            .unwrap_or(self.tokenizer)
+    }
 }
 
 fn default_doc_store_cache_num_blocks() -> usize {
@@ -171,6 +202,8 @@ impl Default for TantivyConfig {
             tokenizer: TokenizerKind::default(),
             doc_store_cache_num_blocks: 100,
             bm25_params: Bm25Params::default(),
+            field_weights: FieldWeights::new(),
+            field_tokenizers: FieldTokenizers::new(),
         }
     }
 }
@@ -279,6 +312,21 @@ impl FulltextConfig {
         {
             return Err("fulltext bm25_params.b must be within 0.0..=1.0".to_string());
         }
+        for (field, boost) in &self.tantivy.field_weights {
+            if field.trim().is_empty() {
+                return Err("fulltext field_weights keys must not be empty".to_string());
+            }
+            if !boost.is_finite() || *boost <= 0.0 || *boost > 100.0 {
+                return Err(format!(
+                    "fulltext field_weights['{field}'] must be within (0, 100], got {boost}"
+                ));
+            }
+        }
+        for field in self.tantivy.field_tokenizers.keys() {
+            if field.trim().is_empty() {
+                return Err("fulltext field_tokenizers keys must not be empty".to_string());
+            }
+        }
         if self.backend == FulltextBackendKind::Es {
             self.es.validate()?;
         }
@@ -308,6 +356,49 @@ mod tests {
             ..Default::default()
         };
         assert!(bm25.validate().is_err());
+    }
+
+    #[test]
+    fn test_field_weights_and_tokenizers() {
+        let mut config = TantivyConfig::default();
+        config.field_weights.insert("person.name".to_string(), 4.0);
+        config
+            .field_tokenizers
+            .insert("person.bio".to_string(), TokenizerKind::Jieba);
+        assert_eq!(config.field_weight("person", "name"), 4.0);
+        assert_eq!(config.field_weight("person", "bio"), 1.0);
+        assert_eq!(
+            config.field_tokenizer("person", "bio"),
+            TokenizerKind::Jieba
+        );
+        assert_eq!(
+            config.field_tokenizer("person", "name"),
+            TokenizerKind::Default
+        );
+
+        let good = FulltextConfig {
+            tantivy: config.clone(),
+            ..Default::default()
+        };
+        assert!(good.validate().is_ok());
+
+        let mut bad = config.clone();
+        bad.field_weights.insert("person.bad".to_string(), 0.0);
+        let bad_config = FulltextConfig {
+            tantivy: bad,
+            ..Default::default()
+        };
+        assert!(bad_config.validate().is_err());
+
+        let mut too_large = config;
+        too_large
+            .field_weights
+            .insert("person.huge".to_string(), 100.5);
+        let too_large_config = FulltextConfig {
+            tantivy: too_large,
+            ..Default::default()
+        };
+        assert!(too_large_config.validate().is_err());
     }
 
     #[test]

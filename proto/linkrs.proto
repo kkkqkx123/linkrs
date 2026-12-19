@@ -140,6 +140,7 @@ service LinkrsService {
   rpc ClearFulltextIndex(ClearFulltextIndexRequest) returns (ClearFulltextIndexResponse);
   rpc ListInconsistentFulltext(ListInconsistentFulltextRequest) returns (ListInconsistentFulltextResponse);
   rpc SearchFulltext(SearchFulltextRequest) returns (SearchFulltextResponse);
+  rpc SearchHybrid(SearchHybridRequest) returns (SearchHybridResponse);
 
   // Query Extras
   rpc ExplainQuery(ExplainQueryRequest) returns (ExplainQueryResponse);
@@ -1585,6 +1586,41 @@ message FulltextSearchHit {
 
 message SearchFulltextResponse {
   repeated FulltextSearchHit results = 1;
+  uint64 total_hits = 2;
+  string error = 3;
+}
+
+// ============================================================
+// Hybrid Search (fulltext + vector fusion)
+// ============================================================
+
+message SearchHybridRequest {
+  uint64 space_id = 1;
+  string tag_name = 2;
+  string field_name = 3;
+  string query = 4;
+  repeated float query_vector = 5;
+  string strategy = 6;
+  optional float alpha = 7;
+  optional uint32 rrf_k = 8;
+  string normalize = 9;
+  uint32 per_branch_limit = 10;
+  uint32 fused_limit = 11;
+  repeated string yield_fields = 12;
+  string session_id = 13;
+}
+
+message HybridSearchHit {
+  string id = 1;
+  float score = 2;
+  repeated string highlights = 3;
+  string payload_json = 4;
+  string source_json = 5;
+  repeated string reasons = 6;
+}
+
+message SearchHybridResponse {
+  repeated HybridSearchHit results = 1;
   uint64 total_hits = 2;
   string error = 3;
 }

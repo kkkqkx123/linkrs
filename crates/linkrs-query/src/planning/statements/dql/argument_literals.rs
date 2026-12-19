@@ -7,7 +7,11 @@
 
 use crate::planning::planner::PlannerError;
 use linkrs_core::types::expr::contextual::ContextualExpression;
+use linkrs_core::types::expr::Expression;
+use linkrs_core::types::operators::UnaryOperator;
+use linkrs_core::value::list::List;
 use linkrs_core::Value;
+use std::collections::HashMap;
 
 /// Serialize `args` as a JSON array of literal values.
 ///
@@ -18,7 +22,7 @@ pub(super) fn literal_arguments_json(
 ) -> Result<String, PlannerError> {
     let mut values = Vec::with_capacity(args.len());
     for arg in args {
-        let value = arg.as_literal().ok_or_else(|| {
+        let value = constant_value(arg).ok_or_else(|| {
             PlannerError::UnsupportedOperation(format!(
                 "{} arguments must be literals, got: {}",
                 clause,
@@ -30,6 +34,54 @@ pub(super) fn literal_arguments_json(
     serde_json::to_string(&values).map_err(|e| {
         PlannerError::PlanGenerationFailed(format!("{} arguments cannot be encoded: {}", clause, e))
     })
+}
+
+/// Evaluate a literal tree (scalars, list literals, map literals, and
+/// unary-signed numbers) into a runtime value at plan time.
+fn constant_value(expr: &ContextualExpression) -> Option<Value> {
+    let expression = expr.get_expression()?;
+    constant_expression_value(&expression)
+}
+
+fn constant_expression_value(expression: &Expression) -> Option<Value> {
+    match expression {
+        Expression::Literal(value) => Some(value.clone()),
+        Expression::List(items) => {
+            let values = items
+                .iter()
+                .map(constant_expression_value)
+                .collect::<Option<Vec<_>>>()?;
+            Some(Value::list(List::from(values)))
+        }
+        Expression::Map(pairs) => {
+            let mut map = HashMap::with_capacity(pairs.len());
+            for (key, value_expression) in pairs {
+                let value = constant_expression_value(value_expression)?;
+                map.insert(Value::string(key.clone()), value);
+            }
+            Some(Value::Map(Box::new(map)))
+        }
+        Expression::Unary { op, operand } => {
+            let value = constant_expression_value(operand)?;
+            match op {
+                UnaryOperator::Plus => Some(value),
+                UnaryOperator::Minus => negate_value(&value),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn negate_value(value: &Value) -> Option<Value> {
+    match value {
+        Value::SmallInt(v) => Some(Value::Int(-(*v as i32))),
+        Value::Int(v) => Some(Value::BigInt(-(*v as i64))),
+        Value::BigInt(v) => Some(Value::BigInt(-*v)),
+        Value::Float(v) => Some(Value::Float(-*v)),
+        Value::Double(v) => Some(Value::Double(-*v)),
+        _ => None,
+    }
 }
 
 fn value_to_json(value: &Value, clause: &str) -> Result<serde_json::Value, PlannerError> {

@@ -12,7 +12,11 @@ pub(super) fn parse_in_query_call_statement(ctx: &mut ParseContext) -> Result<St
     let start_span = ctx.current_span();
     ctx.consume_keyword("CALL")?;
 
-    let func_name = ctx.expect_identifier()?;
+    let mut func_name = ctx.expect_identifier()?;
+    while ctx.match_token(TokenKind::Dot) {
+        func_name.push('.');
+        func_name.push_str(&ctx.expect_identifier()?);
+    }
     ctx.expect_token(TokenKind::LParen)?;
     let mut args = Vec::new();
     if !ctx.check_token(TokenKind::RParen) {

@@ -1,12 +1,26 @@
-//! Application-layer fusion for fulltext and vector results.
+//! Application-layer fusion for ranked search result lists.
 //!
-//! Both search paths emit [`SearchHit`] rows independently. This module
-//! merges those rows without touching the existing planners or operators.
-//! Rank fusion needs no score calibration; weighted fusion normalizes each
-//! input list before combining.
+//! Search paths emit [`SearchHit`] rows independently. This module merges
+//! those rows without touching planners or operators. Rank fusion needs no
+//! score calibration; weighted fusion normalizes each input list before
+//! combining, with the normalization strategy selectable per request.
 
 use crate::types::search::SearchHit;
 use std::collections::HashMap;
+
+/// Score normalization applied to each branch before weighted fusion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NormalizeStrategy {
+    /// Min-max normalization into `0..=1`.
+    #[default]
+    MinMax,
+    /// Reciprocal-rank log score `ln(1 + 1 / rank)`.
+    RankLog,
+    /// Per-list z-score: `(score - mean) / std_dev`.
+    ZScore,
+    /// Use raw scores unchanged.
+    None,
+}
 
 /// Fuse ranked lists with reciprocal rank fusion.
 ///
@@ -48,64 +62,85 @@ pub fn weighted_fuse(
     alpha: f32,
     limit: usize,
 ) -> Vec<SearchHit> {
+    weighted_fuse_with_normalize(vector, fulltext, alpha, NormalizeStrategy::MinMax, limit)
+}
+
+/// Weighted fusion with an explicit normalization strategy.
+pub fn weighted_fuse_with_normalize(
+    vector: &[SearchHit],
+    fulltext: &[SearchHit],
+    alpha: f32,
+    normalize: NormalizeStrategy,
+    limit: usize,
+) -> Vec<SearchHit> {
     let weight = alpha.clamp(0.0, 1.0);
-    let vector_norm = normalize(vector);
-    let fulltext_norm = normalize(fulltext);
+    // Vector is the first list so `weight` applies to it, matching the
+    // historical `alpha * vector + (1 - alpha) * fulltext` contract.
+    weighted_fuse_multi(
+        &[vector.to_vec(), fulltext.to_vec()],
+        &[weight, 1.0 - weight],
+        normalize,
+        limit,
+    )
+}
 
-    // Collect the contributing hit references per id, preferring fulltext as
-    // the base carrier but retaining vector-only payload.
-    let mut by_id: HashMap<String, (Option<&SearchHit>, Option<&SearchHit>)> = HashMap::new();
-    for hit in vector {
-        by_id.entry(hit.id.clone()).or_default().0 = Some(hit);
-    }
-    for hit in fulltext {
-        by_id.entry(hit.id.clone()).or_default().1 = Some(hit);
+/// Fuse an arbitrary number of ranked lists by weighted sum.
+///
+/// Each list is normalized independently under `normalize`, then each hit
+/// contributes `weights[list_index] * normalized_score`. Missing weights are
+/// treated as zero. Duplicate ids accumulate scores across lists and merge
+/// highlight, payload, source, and reason metadata.
+pub fn weighted_fuse_multi(
+    lists: &[Vec<SearchHit>],
+    weights: &[f32],
+    normalize: NormalizeStrategy,
+    limit: usize,
+) -> Vec<SearchHit> {
+    if lists.is_empty() || limit == 0 {
+        return Vec::new();
     }
 
-    let mut fused: Vec<SearchHit> = by_id
+    let normalized: Vec<HashMap<String, f32>> = lists
+        .iter()
+        .map(|list| normalize_list(list, normalize))
+        .collect();
+
+    let mut totals: HashMap<String, (f32, Vec<&SearchHit>)> = HashMap::new();
+    for (list_index, list) in lists.iter().enumerate() {
+        let weight = weights.get(list_index).copied().unwrap_or(0.0);
+        for hit in list {
+            let normalized_score = normalized[list_index].get(&hit.id).copied().unwrap_or(0.0);
+            let entry = totals
+                .entry(hit.id.clone())
+                .or_insert_with(|| (0.0, Vec::new()));
+            entry.0 += weight * normalized_score;
+            entry.1.push(hit);
+        }
+    }
+
+    let mut fused: Vec<SearchHit> = totals
         .into_iter()
-        .map(|(id, (v_hit, f_hit))| {
-            let vscore = vector_norm
-                .iter()
-                .find(|(hid, _)| hid == &id)
-                .map(|(_, s)| *s)
-                .unwrap_or(0.0);
-            let fscore = fulltext_norm
-                .iter()
-                .find(|(hid, _)| hid == &id)
-                .map(|(_, s)| *s)
-                .unwrap_or(0.0);
-            let score = weight * vscore + (1.0 - weight) * fscore;
-            let mut hits: Vec<&SearchHit> = Vec::new();
-            if let Some(h) = f_hit {
-                hits.push(h);
-            }
-            if let Some(h) = v_hit {
-                hits.push(h);
-            }
-            if hits.is_empty() {
-                // Should not happen: by_id only contains seen hits.
-                return SearchHit::new(id, score);
-            }
-            merge_hits(&id, score, &hits)
-        })
+        .map(|(id, (score, hits))| merge_hits(&id, score, &hits))
         .collect();
     fused.sort_by(|a, b| b.score.total_cmp(&a.score));
     fused.truncate(limit);
     fused
 }
 
-/// Merge highlight/payload/source data from multiple contributing hits into
-/// one fused row.
+/// Merge highlight/payload/source/reason data from multiple contributing hits
+/// into one fused row.
 ///
-/// The first hit in `hits` is the base carrier (fulltext first in the
-/// hybrid chain). Highlights, source, and any payload keys already present
-/// on the base are preserved; payload keys present only on later hits (e.g.
+/// The first hit in `hits` is the base carrier (fulltext first in the hybrid
+/// chain). Highlights, source, and any payload keys already present on the
+/// base are preserved; payload keys present only on later hits (e.g.
 /// vector-only fields) are added without overwriting existing values.
+/// Reasons from every contributor are concatenated in order with duplicates
+/// removed.
 fn merge_hits(id: &str, score: f32, hits: &[&SearchHit]) -> SearchHit {
     let mut highlights = None;
     let mut payload: Option<HashMap<String, crate::Value>> = None;
     let mut source = None;
+    let mut reasons: Vec<String> = Vec::new();
     for hit in hits {
         if highlights.is_none() {
             highlights = hit.highlights.clone();
@@ -125,6 +160,11 @@ fn merge_hits(id: &str, score: f32, hits: &[&SearchHit]) -> SearchHit {
                 }
             }
         }
+        for reason in &hit.reasons {
+            if !reasons.contains(reason) {
+                reasons.push(reason.clone());
+            }
+        }
     }
     SearchHit {
         id: id.to_string(),
@@ -132,6 +172,7 @@ fn merge_hits(id: &str, score: f32, hits: &[&SearchHit]) -> SearchHit {
         highlights,
         payload,
         source,
+        reasons,
     }
 }
 
@@ -160,6 +201,54 @@ fn normalize(hits: &[SearchHit]) -> Vec<(String, f32)> {
             (hit.id.clone(), normalized)
         })
         .collect()
+}
+
+fn normalize_list(hits: &[SearchHit], strategy: NormalizeStrategy) -> HashMap<String, f32> {
+    match strategy {
+        NormalizeStrategy::MinMax => normalize(hits).into_iter().collect(),
+        NormalizeStrategy::RankLog => {
+            let mut map = HashMap::new();
+            for (position, hit) in hits.iter().enumerate() {
+                let rank = position as f32 + 1.0;
+                let score = (1.0 + 1.0 / rank).ln();
+                map.entry(hit.id.clone())
+                    .and_modify(|existing: &mut f32| {
+                        if score > *existing {
+                            *existing = score;
+                        }
+                    })
+                    .or_insert(score);
+            }
+            map
+        }
+        NormalizeStrategy::ZScore => {
+            if hits.is_empty() {
+                return HashMap::new();
+            }
+            let count = hits.len() as f32;
+            let mean = hits.iter().map(|h| h.score).sum::<f32>() / count;
+            let variance = hits
+                .iter()
+                .map(|h| {
+                    let delta = h.score - mean;
+                    delta * delta
+                })
+                .sum::<f32>()
+                / count;
+            let std_dev = variance.sqrt();
+            hits.iter()
+                .map(|hit| {
+                    let normalized = if std_dev <= f32::EPSILON {
+                        0.0
+                    } else {
+                        (hit.score - mean) / std_dev
+                    };
+                    (hit.id.clone(), normalized)
+                })
+                .collect()
+        }
+        NormalizeStrategy::None => hits.iter().map(|hit| (hit.id.clone(), hit.score)).collect(),
+    }
 }
 
 /// Normalize a vector point ID to its vertex document key for fusion.
@@ -233,6 +322,67 @@ mod tests {
         assert_eq!(fused.len(), 1);
         assert_eq!(fused[0].id, "a");
         assert!((fused[0].score - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn weighted_fuse_rank_log_prefers_top_rank() {
+        let vector = vec![hit("a", 0.9), hit("b", 0.8)];
+        let fulltext = vec![hit("b", 3.0)];
+        let fused =
+            weighted_fuse_with_normalize(&vector, &fulltext, 1.0, NormalizeStrategy::RankLog, 10);
+        assert_eq!(fused[0].id, "a");
+        let a_score = fused.iter().find(|h| h.id == "a").expect("a").score;
+        let b_score = fused.iter().find(|h| h.id == "b").expect("b").score;
+        assert!(a_score > b_score);
+    }
+
+    #[test]
+    fn weighted_fuse_zscore_handles_degenerate_list() {
+        let vector = vec![hit("a", 1.0), hit("b", 1.0)];
+        let fulltext = vec![hit("a", 1.0), hit("b", 2.0)];
+        let fused =
+            weighted_fuse_with_normalize(&vector, &fulltext, 0.5, NormalizeStrategy::ZScore, 10);
+        assert_eq!(fused[0].id, "b");
+    }
+
+    #[test]
+    fn weighted_fuse_none_preserves_raw_scores() {
+        let vector = vec![hit("a", 10.0)];
+        let fulltext = vec![hit("a", 2.0)];
+        let fused =
+            weighted_fuse_with_normalize(&vector, &fulltext, 0.5, NormalizeStrategy::None, 10);
+        assert!((fused[0].score - 6.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn fusion_merges_reasons_deduplicated() {
+        let mut first = hit("a", 1.0);
+        first.push_reason("keyword(0.90)");
+        let mut second = hit("a", 0.8);
+        second.push_reason("vector(0.80)");
+        let mut duplicate = hit("b", 0.5);
+        duplicate.push_reason("keyword(0.20)");
+        let fused = rrf_fuse(&[vec![first, duplicate], vec![second]], 60, 10);
+        let top = fused.iter().find(|h| h.id == "a").expect("hit present");
+        assert_eq!(
+            top.reasons,
+            vec!["keyword(0.90)".to_string(), "vector(0.80)".to_string()]
+        );
+    }
+
+    #[test]
+    fn multi_list_weighted_fusion_mixes_three_branches() {
+        let first = vec![hit("a", 0.9), hit("b", 0.1)];
+        let second = vec![hit("b", 0.9), hit("c", 0.1)];
+        let third = vec![hit("c", 0.9)];
+        let fused = weighted_fuse_multi(
+            &[first, second, third],
+            &[0.4, 0.4, 0.2],
+            NormalizeStrategy::MinMax,
+            10,
+        );
+        assert_eq!(fused.len(), 3);
+        assert!(fused.iter().any(|h| h.id == "c"));
     }
 
     #[test]

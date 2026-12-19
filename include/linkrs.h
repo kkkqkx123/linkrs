@@ -1441,13 +1441,14 @@ int linkrs_fulltext_search(struct linkrs_session_t *session,
 /**
  * Fused hybrid fulltext + vector search over `(tag, field)`.
  *
- * `strategy` is `rrf` (reciprocal rank fusion, `k` fixed at 60) or
- * `weighted` (blend controlled by `alpha`); other names fail with
- * LINKRS_MISUSE. `yield_fields_json` is a JSON array of field names shared
- * by both branches, `query_text` feeds the fulltext branch and
- * `vector_json` (a JSON array of floats) feeds the vector branch.
+ * `strategy` is `rrf` (reciprocal rank fusion, `k` supplied via `rrf_k`
+ * with `0` falling back to 60) or `weighted` (blend controlled by `alpha`);
+ * other names fail with LINKRS_MISUSE. `yield_fields_json` is a JSON array
+ * of field names shared by both branches, `query_text` feeds the fulltext
+ * branch and `vector_json` (a JSON array of floats) feeds the vector branch.
  * `*out_json` receives a heap JSON array of fused hits ordered by fused
- * score descending (`{"id","score","highlights","payload","source"}`).
+ * score descending
+ * (`{"id","score","highlights","payload","source","reasons"}`).
  *
  * Both branches must be compiled in and configured; otherwise the call
  * fails with LINKRS_NOT_IMPLEMENTED or the embedded error.
@@ -1463,6 +1464,7 @@ int linkrs_hybrid_search(struct linkrs_session_t *session,
                          const char *field,
                          const char *strategy,
                          float alpha,
+                         uint32_t rrf_k,
                          uint64_t per_branch_limit,
                          uint64_t fused_limit,
                          const char *yield_fields_json,

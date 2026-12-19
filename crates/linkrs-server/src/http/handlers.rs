@@ -8,6 +8,8 @@ pub mod export;
 pub mod fulltext;
 pub mod function;
 pub mod health;
+#[cfg(all(feature = "fulltext", feature = "vector"))]
+pub mod hybrid;
 pub mod import;
 pub mod metrics;
 pub mod migration_progress;
@@ -35,6 +37,8 @@ pub use export::{export_data, ExportQuery};
 pub use fulltext::search as fulltext_search;
 pub use function::{info as function_info, list, register, unregister};
 pub use health::check;
+#[cfg(all(feature = "fulltext", feature = "vector"))]
+pub use hybrid::search as hybrid_search;
 pub use import::{import_file, import_status, ImportResponse, ImportStatusResponse};
 pub use query::{execute, validate};
 pub use schema::{

@@ -26,6 +26,8 @@ pub struct SearchHit {
     pub payload: Option<HashMap<String, Value>>,
     /// Optional source document data.
     pub source: Option<HashMap<String, Value>>,
+    /// Human-readable contribution notes accumulated during fusion.
+    pub reasons: Vec<String>,
 }
 
 impl SearchHit {
@@ -50,6 +52,15 @@ impl SearchHit {
     pub fn with_source(mut self, source: HashMap<String, Value>) -> Self {
         self.source = Some(source);
         self
+    }
+
+    pub fn with_reasons(mut self, reasons: Vec<String>) -> Self {
+        self.reasons = reasons;
+        self
+    }
+
+    pub fn push_reason(&mut self, reason: impl Into<String>) {
+        self.reasons.push(reason.into());
     }
 }
 

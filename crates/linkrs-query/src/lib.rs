@@ -56,9 +56,14 @@ pub use optimizer::OptimizerEngine;
 // (`fusion::fuse_fulltext_and_vector`) normalizes vector point IDs before
 // fusion because vector and fulltext ID spaces differ — prefer it over
 // wiring the raw core helpers by hand.
-pub use fusion::{fuse_fulltext_and_vector, FusionStrategy, HybridFusionRequest};
+#[cfg(all(feature = "fulltext", feature = "vector"))]
+pub use fusion::search_hybrid;
+pub use fusion::{
+    fuse_fulltext_and_vector, fuse_multi, FusionStrategy, HybridFusionRequest, NormalizeStrategy,
+};
 pub use linkrs_core::fusion::{
     normalize_vector_hits, normalize_vector_point_id, rrf_fuse, weighted_fuse,
+    weighted_fuse_with_normalize,
 };
 pub use linkrs_core::types::search::SearchHit;
 

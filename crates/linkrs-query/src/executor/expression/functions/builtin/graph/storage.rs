@@ -409,10 +409,141 @@ pub(crate) fn execute_variable_length_path_with_storage(
     }))
 }
 
+struct PageRankParams {
+    damping_factor: f64,
+    max_iterations: usize,
+    tolerance: f64,
+    weight_attribute: Option<String>,
+}
+
+impl Default for PageRankParams {
+    fn default() -> Self {
+        Self {
+            damping_factor: 0.85,
+            max_iterations: 100,
+            tolerance: 1e-6,
+            weight_attribute: None,
+        }
+    }
+}
+
+fn value_as_f64(value: &Value) -> Option<f64> {
+    match value {
+        Value::SmallInt(v) => Some(*v as f64),
+        Value::Int(v) => Some(*v as f64),
+        Value::BigInt(v) => Some(*v as f64),
+        Value::Float(v) => Some(*v as f64),
+        Value::Double(v) => Some(*v),
+        _ => None,
+    }
+}
+
+fn value_as_u64(value: &Value) -> Option<u64> {
+    match value {
+        Value::SmallInt(v) if *v >= 0 => Some(*v as u64),
+        Value::Int(v) if *v >= 0 => Some(*v as u64),
+        Value::BigInt(v) if *v >= 0 => Some(*v as u64),
+        Value::Float(v) if v.is_finite() && *v >= 0.0 => Some(*v as u64),
+        Value::Double(v) if v.is_finite() && *v >= 0.0 => Some(*v as u64),
+        _ => None,
+    }
+}
+
+fn parse_pagerank_params(args: &[Value]) -> Result<PageRankParams, ExpressionError> {
+    if args.is_empty() {
+        return Ok(PageRankParams::default());
+    }
+    if args.len() > 1 {
+        return Err(ExpressionError::function_error(format!(
+            "pagerank accepts at most one options map, got {} arguments",
+            args.len()
+        )));
+    }
+    let options = match &args[0] {
+        Value::Map(map) => map,
+        Value::Null(_) => return Ok(PageRankParams::default()),
+        _ => {
+            return Err(ExpressionError::type_error(
+                "pagerank options must be a map",
+            ))
+        }
+    };
+    let mut params = PageRankParams::default();
+    for (key, value) in options.iter() {
+        let key = key
+            .string_value()
+            .ok_or_else(|| ExpressionError::type_error("pagerank options require string keys"))?;
+        match key {
+            "damping" | "damping_factor" | "dampingFactor" => {
+                params.damping_factor = value_as_f64(value).ok_or_else(|| {
+                    ExpressionError::type_error("pagerank damping must be a number")
+                })?;
+            }
+            "maxIter" | "max_iter" | "maxIterations" | "max_iterations" => {
+                params.max_iterations = value_as_u64(value).ok_or_else(|| {
+                    ExpressionError::type_error("pagerank maxIter must be a non-negative integer")
+                })? as usize;
+            }
+            "tolerance" | "tol" => {
+                params.tolerance = value_as_f64(value).ok_or_else(|| {
+                    ExpressionError::type_error("pagerank tolerance must be a number")
+                })?;
+            }
+            "weight" | "weight_attribute" | "weightAttribute" => {
+                params.weight_attribute = Some(
+                    value
+                        .string_value()
+                        .ok_or_else(|| {
+                            ExpressionError::type_error("pagerank weight must be a string")
+                        })?
+                        .to_string(),
+                );
+            }
+            other => {
+                return Err(ExpressionError::function_error(format!(
+                    "unknown pagerank option: {other}"
+                )));
+            }
+        }
+    }
+    if !params.damping_factor.is_finite()
+        || params.damping_factor <= 0.0
+        || params.damping_factor >= 1.0
+    {
+        return Err(ExpressionError::function_error(
+            "pagerank damping must be in (0, 1)",
+        ));
+    }
+    if params.max_iterations == 0 {
+        return Err(ExpressionError::function_error(
+            "pagerank maxIter must be >= 1",
+        ));
+    }
+    if !params.tolerance.is_finite() || params.tolerance <= 0.0 {
+        return Err(ExpressionError::function_error(
+            "pagerank tolerance must be a positive finite number",
+        ));
+    }
+    Ok(params)
+}
+
+fn edge_weight(edge: &linkrs_core::vertex_edge_path::Edge, attribute: Option<&str>) -> f64 {
+    let Some(attribute) = attribute else {
+        return 1.0;
+    };
+    match edge.get_property(attribute).and_then(value_as_f64) {
+        Some(weight) if weight.is_finite() && weight > 0.0 => weight,
+        Some(weight) if !weight.is_finite() || weight <= 0.0 => 0.0,
+        Some(_) => 0.0,
+        None => 1.0,
+    }
+}
+
 pub(crate) fn execute_pagerank_with_storage(
-    _args: &[Value],
+    args: &[Value],
     storage: &GraphStorageRef,
 ) -> Result<Value, ExpressionError> {
+    let params = parse_pagerank_params(args)?;
     let reader = storage.storage.read();
     let all_vertices = reader
         .scan_vertices(&storage.space)
@@ -432,14 +563,9 @@ pub(crate) fn execute_pagerank_with_storage(
         vid_to_index.insert(*vid, i);
     }
 
-    let damping_factor: f64 = 0.85;
-    let max_iterations: usize = 100;
-    let tolerance: f64 = 1e-6;
-
     let mut scores: Vec<f64> = vec![1.0 / vertex_count as f64; vertex_count];
-    let mut out_degrees: Vec<usize> = vec![0; vertex_count];
-
-    let mut adjacency: Vec<Vec<usize>> = vec![Vec::new(); vertex_count];
+    let mut out_weight_sum: Vec<f64> = vec![0.0; vertex_count];
+    let mut adjacency: Vec<Vec<(usize, f64)>> = vec![Vec::new(); vertex_count];
 
     for vid in &vertex_ids {
         let reader = storage.storage.read();
@@ -454,36 +580,38 @@ pub(crate) fn execute_pagerank_with_storage(
         drop(reader);
 
         let src_index = vid_to_index[vid];
-        out_degrees[src_index] = edges.len();
-
         for edge in edges {
             if let Some(&dst_index) = vid_to_index.get(&edge.dst) {
-                adjacency[src_index].push(dst_index);
+                let weight = edge_weight(&edge, params.weight_attribute.as_deref());
+                if weight > 0.0 {
+                    adjacency[src_index].push((dst_index, weight));
+                    out_weight_sum[src_index] += weight;
+                }
             }
         }
     }
 
-    for _ in 0..max_iterations {
+    for _ in 0..params.max_iterations {
         let mut new_scores: Vec<f64> = vec![0.0; vertex_count];
         let mut dangling_sum: f64 = 0.0;
 
         for i in 0..vertex_count {
-            if out_degrees[i] == 0 {
+            if out_weight_sum[i] <= 0.0 {
                 dangling_sum += scores[i];
             }
         }
 
-        let base = (1.0 - damping_factor) / vertex_count as f64
-            + damping_factor * dangling_sum / vertex_count as f64;
+        let base = (1.0 - params.damping_factor) / vertex_count as f64
+            + params.damping_factor * dangling_sum / vertex_count as f64;
         for score in new_scores.iter_mut() {
             *score = base;
         }
 
         for i in 0..vertex_count {
-            if out_degrees[i] > 0 {
-                let share = scores[i] / out_degrees[i] as f64;
-                for &j in &adjacency[i] {
-                    new_scores[j] += damping_factor * share;
+            if out_weight_sum[i] > 0.0 {
+                let source_mass = scores[i] / out_weight_sum[i];
+                for &(j, weight) in &adjacency[i] {
+                    new_scores[j] += params.damping_factor * source_mass * weight;
                 }
             }
         }
@@ -495,7 +623,7 @@ pub(crate) fn execute_pagerank_with_storage(
 
         scores = new_scores;
 
-        if diff < tolerance {
+        if diff < params.tolerance {
             break;
         }
     }

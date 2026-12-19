@@ -283,6 +283,7 @@ pub fn create_router<
     let protected_routes = add_vector_routes(protected_routes);
     let protected_routes = add_fulltext_routes(protected_routes);
     let protected_routes = add_fulltext_search_route(protected_routes);
+    let protected_routes = add_hybrid_search_routes(protected_routes);
 
     let router = Router::new()
         .nest("/v1", public_routes.merge(protected_routes))
@@ -487,6 +488,39 @@ fn add_vector_routes<
 
 #[cfg(not(feature = "vector"))]
 fn add_vector_routes<
+    S: crate::storage::StorageClient
+        + crate::storage::StorageSchemaContextOps
+        + crate::storage::StorageSyncContextOps
+        + crate::storage::StorageOperationContextOps
+        + Clone
+        + Send
+        + Sync
+        + 'static,
+>(
+    router: Router<super::state::AppState<S>>,
+) -> Router<super::state::AppState<S>> {
+    router
+}
+
+/// Add the hybrid search endpoint when both secondary-index backends exist.
+#[cfg(all(feature = "fulltext", feature = "vector"))]
+fn add_hybrid_search_routes<
+    S: crate::storage::StorageClient
+        + crate::storage::StorageSchemaContextOps
+        + crate::storage::StorageSyncContextOps
+        + crate::storage::StorageOperationContextOps
+        + Clone
+        + Send
+        + Sync
+        + 'static,
+>(
+    router: Router<super::state::AppState<S>>,
+) -> Router<super::state::AppState<S>> {
+    router.route("/search/hybrid", post(super::handlers::hybrid_search))
+}
+
+#[cfg(not(all(feature = "fulltext", feature = "vector")))]
+fn add_hybrid_search_routes<
     S: crate::storage::StorageClient
         + crate::storage::StorageSchemaContextOps
         + crate::storage::StorageSyncContextOps

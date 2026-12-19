@@ -251,6 +251,15 @@ struct VectorDoc;
 )]
 struct FulltextDoc;
 
+#[cfg(all(feature = "fulltext", feature = "vector"))]
+#[derive(OpenApi)]
+#[openapi(
+    info(title = "Linkrs API", version = "1.0.0"),
+    paths(crate::http::handlers::hybrid::search),
+    tags((name = "Hybrid", description = "Hybrid fulltext and vector search"))
+)]
+struct HybridDoc;
+
 /// Serialize the OpenAPI document, cached after the first call.
 pub fn openapi_json() -> String {
     static CACHE: OnceLock<String> = OnceLock::new();
@@ -265,6 +274,10 @@ pub fn openapi_json() -> String {
             #[cfg(feature = "fulltext")]
             {
                 doc = doc.merge_from(FulltextDoc::openapi());
+            }
+            #[cfg(all(feature = "fulltext", feature = "vector"))]
+            {
+                doc = doc.merge_from(HybridDoc::openapi());
             }
             serde_json::to_string_pretty(&doc).expect("OpenAPI document must serialize")
         })
@@ -481,21 +494,23 @@ mod tests {
     }
 
     /// Whole-module feature gates live in `handlers.rs` (`pub mod vector` /
-    /// `pub mod fulltext`), so the source text of these files is present but
-    /// uncompiled when the feature is off. Skip them up front; per-item gates
-    /// inside `rebuild.rs` are honored by [`parse_utoipa_annotations`].
-    fn file_feature_gate(rel: &str) -> Option<&str> {
+    /// `pub mod fulltext` / `pub mod hybrid`), so the source text of these
+    /// files is present but uncompiled when the feature is off. Skip them up
+    /// front; per-item gates inside `rebuild.rs` are honored by
+    /// [`parse_utoipa_annotations`].
+    fn file_feature_gate(rel: &str) -> bool {
         match rel {
-            "http/handlers/vector.rs" => Some("vector"),
-            "http/handlers/fulltext.rs" => Some("fulltext"),
-            _ => None,
+            "http/handlers/vector.rs" => cfg!(feature = "vector"),
+            "http/handlers/fulltext.rs" => cfg!(feature = "fulltext"),
+            "http/handlers/hybrid.rs" => cfg!(all(feature = "fulltext", feature = "vector")),
+            _ => true,
         }
     }
 
     fn collect_annotated() -> BTreeSet<(String, String)> {
         let mut out = BTreeSet::new();
         for (rel, text) in source_files() {
-            if file_feature_gate(&rel).is_some_and(|name| !feature_enabled(name)) {
+            if !file_feature_gate(&rel) {
                 continue;
             }
             for (method, path) in parse_utoipa_annotations(&text) {

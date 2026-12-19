@@ -55,6 +55,10 @@ impl<'a> ParseContext<'a> {
                 self.next_token();
                 Ok("CONTAINS".to_string())
             }
+            TokenKind::Search => {
+                self.next_token();
+                Ok("search".to_string())
+            }
             TokenKind::Tags => {
                 self.next_token();
                 Ok("tags".to_string())

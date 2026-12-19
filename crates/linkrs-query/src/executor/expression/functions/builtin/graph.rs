@@ -100,7 +100,7 @@ impl GraphFunction {
 
     /// Is it a function with variable parameters?
     pub fn is_variadic(&self) -> bool {
-        matches!(self, Self::VariableLengthPath)
+        matches!(self, Self::VariableLengthPath | Self::PageRank)
     }
 
     /// Obtain the function description
@@ -124,7 +124,7 @@ impl GraphFunction {
             Self::Bfs => "Breadth-first search traversal (start_vid, max_depth)",
             Self::ConnectedComponents => "Find all connected components in the graph",
             Self::VariableLengthPath => "Find all paths between two vertices within a depth range (start_vid, end_vid, max_depth) or (start_vid, end_vid, min_depth, max_depth)",
-            Self::PageRank => "Calculate PageRank scores for all vertices in the graph",
+            Self::PageRank => "Calculate PageRank scores for all vertices in the graph; optionally accepts a map with damping, maxIter, tolerance, and weight options",
         }
     }
 

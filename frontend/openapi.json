@@ -3978,6 +3978,43 @@
         }
       }
     },
+    "/v1/search/hybrid": {
+      "post": {
+        "tags": [
+          "Hybrid"
+        ],
+        "summary": "Search fulltext and vector indexes and fuse their results.",
+        "operationId": "post_v1_search_hybrid",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HybridSearchRequestBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Hybrid search results",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HybridSearchResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid fusion parameters"
+          },
+          "500": {
+            "description": "Internal error"
+          }
+        }
+      }
+    },
     "/v1/sessions": {
       "get": {
         "tags": [
@@ -10983,6 +11020,169 @@
           }
         }
       },
+      "HybridSearchHit": {
+        "type": "object",
+        "description": "One fused hybrid search hit.",
+        "required": [
+          "id",
+          "score",
+          "reasons"
+        ],
+        "properties": {
+          "highlights": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            }
+          },
+          "id": {
+            "type": "string"
+          },
+          "payload": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "additionalProperties": {
+              "$ref": "#/components/schemas/CellValue"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "reasons": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "score": {
+            "type": "number",
+            "format": "float"
+          },
+          "source": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "additionalProperties": {
+              "$ref": "#/components/schemas/CellValue"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "HybridSearchRequestBody": {
+        "type": "object",
+        "description": "Hybrid search request body.",
+        "required": [
+          "space_id",
+          "tag_name",
+          "field_name"
+        ],
+        "properties": {
+          "alpha": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "float",
+            "description": "Weight of the vector branch for `weighted` fusion, in `[0, 1]`."
+          },
+          "field_name": {
+            "type": "string"
+          },
+          "fused_limit": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          },
+          "normalize": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Normalization for `weighted` fusion: `minmax` (default), `rank_log`,\n`zscore`, or `none`."
+          },
+          "per_branch_limit": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          },
+          "query": {
+            "type": "string"
+          },
+          "query_vector": {
+            "type": "array",
+            "items": {
+              "type": "number",
+              "format": "float"
+            }
+          },
+          "rrf_k": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Rank constant for `rrf` fusion; defaults to `60`.",
+            "minimum": 0
+          },
+          "space_id": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "strategy": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`rrf` (default) or `weighted`."
+          },
+          "tag_name": {
+            "type": "string"
+          },
+          "yield_fields": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "HybridSearchResponse": {
+        "type": "object",
+        "description": "Hybrid search response body.",
+        "required": [
+          "results",
+          "count"
+        ],
+        "properties": {
+          "count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "results": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/HybridSearchHit"
+            }
+          }
+        }
+      },
       "ImportResponse": {
         "type": "object",
         "required": [
@@ -15678,6 +15878,10 @@
     {
       "name": "Fulltext",
       "description": "Fulltext index management"
+    },
+    {
+      "name": "Hybrid",
+      "description": "Hybrid fulltext and vector search"
     }
   ]
 }

@@ -151,13 +151,14 @@ pub unsafe extern "C" fn linkrs_fulltext_search(
 
 /// Fused hybrid fulltext + vector search over `(tag, field)`.
 ///
-/// `strategy` is `rrf` (reciprocal rank fusion, `k` fixed at 60) or
-/// `weighted` (blend controlled by `alpha`); other names fail with
-/// LINKRS_MISUSE. `yield_fields_json` is a JSON array of field names shared
-/// by both branches, `query_text` feeds the fulltext branch and
-/// `vector_json` (a JSON array of floats) feeds the vector branch.
+/// `strategy` is `rrf` (reciprocal rank fusion, `k` supplied via `rrf_k`
+/// with `0` falling back to 60) or `weighted` (blend controlled by `alpha`);
+/// other names fail with LINKRS_MISUSE. `yield_fields_json` is a JSON array
+/// of field names shared by both branches, `query_text` feeds the fulltext
+/// branch and `vector_json` (a JSON array of floats) feeds the vector branch.
 /// `*out_json` receives a heap JSON array of fused hits ordered by fused
-/// score descending (`{"id","score","highlights","payload","source"}`).
+/// score descending
+/// (`{"id","score","highlights","payload","source","reasons"}`).
 ///
 /// Both branches must be compiled in and configured; otherwise the call
 /// fails with LINKRS_NOT_IMPLEMENTED or the embedded error.
@@ -175,6 +176,7 @@ pub unsafe extern "C" fn linkrs_hybrid_search(
     field: *const c_char,
     strategy: *const c_char,
     alpha: f32,
+    rrf_k: u32,
     per_branch_limit: u64,
     fused_limit: u64,
     yield_fields_json: *const c_char,
@@ -200,6 +202,7 @@ pub unsafe extern "C" fn linkrs_hybrid_search(
             field,
             strategy,
             alpha,
+            rrf_k,
             per_branch_limit,
             fused_limit,
             yield_fields_json,
@@ -237,8 +240,13 @@ pub unsafe extern "C" fn linkrs_hybrid_search(
         };
         let handle = &mut *(session as *mut LinkrsSessionHandle);
         let fusion = match strategy_str.trim().to_ascii_lowercase().as_str() {
-            "rrf" => FusionStrategy::Rrf { k: 60 },
-            "weighted" => FusionStrategy::Weighted { alpha },
+            "rrf" => FusionStrategy::Rrf {
+                k: if rrf_k == 0 { 60 } else { rrf_k },
+            },
+            "weighted" => FusionStrategy::Weighted {
+                alpha,
+                normalize: linkrs_query::NormalizeStrategy::MinMax,
+            },
             _ => {
                 handle.set_error(
                     format!("unknown fusion strategy: {strategy_str}"),
@@ -314,6 +322,7 @@ pub unsafe extern "C" fn linkrs_hybrid_search(
                             "highlights": hit.highlights,
                             "payload": payload,
                             "source": source,
+                            "reasons": hit.reasons,
                         })
                     })
                     .collect();
@@ -399,6 +408,7 @@ mod tests {
                     ptr::null(),
                     ptr::null(),
                     0.0,
+                    0,
                     0,
                     0,
                     ptr::null(),

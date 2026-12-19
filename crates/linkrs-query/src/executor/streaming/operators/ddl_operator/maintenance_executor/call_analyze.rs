@@ -9,6 +9,7 @@ use super::common::json_to_value;
 pub(crate) fn execute_in_query_call(
     op: &mut super::super::DdlOperator,
 ) -> Result<Option<DataChunk>, QueryError> {
+    let runtime = op.runtime.clone();
     let super::super::DdlOperatorKind::InQueryCall {
         storage,
         space_name,
@@ -26,6 +27,17 @@ pub(crate) fn execute_in_query_call(
         return Ok(None);
     }
     *emitted = true;
+
+    if func_name == "hybrid.search" {
+        let chunk = super::call_hybrid::execute_hybrid_call(
+            runtime.as_deref(),
+            storage,
+            space_name,
+            args_json,
+            yield_items,
+        )?;
+        return Ok(Some(chunk));
+    }
 
     let names: Vec<String> = if !yield_items.is_empty() {
         yield_items.iter().map(|(alias, _)| alias.clone()).collect()

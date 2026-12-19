@@ -699,6 +699,13 @@ impl<
         self.handle_search_fulltext(request).await
     }
 
+    async fn search_hybrid(
+        &self,
+        request: Request<SearchHybridRequest>,
+    ) -> Result<Response<SearchHybridResponse>, Status> {
+        self.handle_search_hybrid(request).await
+    }
+
     async fn explain_query(
         &self,
         request: Request<ExplainQueryRequest>,

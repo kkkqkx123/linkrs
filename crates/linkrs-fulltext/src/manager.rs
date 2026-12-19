@@ -90,8 +90,23 @@ impl FulltextIndexManager {
         let _ = index_id;
         match self.config.backend {
             FulltextBackendKind::Local => {
-                let engine =
-                    TantivySearchEngine::open_or_create(storage_path, self.config.tantivy.clone())?;
+                let mut tantivy_config = self.config.tantivy.clone();
+                let mut boost = 1.0;
+                if let Some(key) = IndexKey::from_index_id(index_id) {
+                    tantivy_config.tokenizer = self
+                        .config
+                        .tantivy
+                        .field_tokenizer(&key.tag_name, &key.field_name);
+                    boost = self
+                        .config
+                        .tantivy
+                        .field_weight(&key.tag_name, &key.field_name);
+                }
+                let engine = TantivySearchEngine::open_or_create_with_boost(
+                    storage_path,
+                    tantivy_config,
+                    boost,
+                )?;
                 Ok(Arc::new(engine) as Arc<dyn FulltextSearchEngine>)
             }
             FulltextBackendKind::Es => {
@@ -170,10 +185,7 @@ impl FulltextIndexManager {
             if let Ok(loaded) = self.load_metadata_from_file() {
                 for metadata in loaded {
                     if self.restore_index_from_metadata(&metadata).is_ok() {
-                        log::debug!(
-                            "Restored index {} from metadata",
-                            metadata.index_id
-                        );
+                        log::debug!("Restored index {} from metadata", metadata.index_id);
                     }
                 }
                 return Ok(());

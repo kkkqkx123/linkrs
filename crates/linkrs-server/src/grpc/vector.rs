@@ -542,7 +542,7 @@ impl<
                     exists: true,
                     point_json: serde_json::to_string(&serde_json::json!({
                         "id": point.id.to_string(),
-                        "vector": point.vector,
+                        "vector": point.vector(),
                         "payload": point.payload,
                     }))
                     .unwrap_or_else(|_| "{}".to_string()),
@@ -895,6 +895,7 @@ pub(crate) fn grpc_index_info_to_proto(
             metric: distance_to_proto_metric(meta.config.distance),
             index_type: grpc_index_type_name(&meta.config),
             parameters: std::collections::HashMap::new(),
+            kind: meta.config.kind.as_name().to_string(),
         }),
         created_at: meta.created_at.timestamp(),
         indexed_vectors: meta.vector_count as i64,

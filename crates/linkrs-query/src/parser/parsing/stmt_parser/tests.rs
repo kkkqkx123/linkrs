@@ -1250,6 +1250,27 @@ fn test_parse_call_no_args() {
 }
 
 #[test]
+fn test_parse_call_qualified_name_with_structured_args() {
+    let mut ctx = create_parser_context(
+        "CALL hybrid.search('query', [0.1, 0.2], {tag: 'Person', field: 'bio'}) YIELD id, score",
+    );
+    let result = StmtParser::parse_statement(&mut ctx);
+    assert!(
+        result.is_ok(),
+        "qualified CALL parse failure: {:?}",
+        result.err()
+    );
+    if let Ok(Stmt::InQueryCall(stmt)) = result {
+        assert_eq!(stmt.func_name, "hybrid.search");
+        assert_eq!(stmt.args.len(), 3);
+        let yield_clause = stmt.yield_clause.expect("YIELD clause");
+        assert_eq!(yield_clause.items.len(), 2);
+    } else {
+        panic!("Expected InQueryCall statement");
+    }
+}
+
+#[test]
 fn test_parse_call_with_args_yield() {
     let mut ctx = create_parser_context("CALL list_touch(1, 2) YIELD result AS x");
     let result = StmtParser::parse_statement(&mut ctx);
