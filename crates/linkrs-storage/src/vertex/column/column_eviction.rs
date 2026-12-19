@@ -326,6 +326,10 @@ impl Column {
             let target = freed.saturating_add(segment).min(budget);
             let order: Vec<(u64, usize)> = {
                 let chunks = self.chunks.read();
+                // Evictable now, or raw chunks that become evictable
+                // by encoding in place below. Chunks carrying overlay
+                // writes are neither: they stay resident by design
+                // until their writes merge or flush.
                 let mut order: Vec<(u64, usize)> = (0..chunks.len())
                     .filter(|&idx| {
                         chunks.get(idx).is_some_and(|chunk| {

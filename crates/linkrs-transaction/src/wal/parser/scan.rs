@@ -270,7 +270,6 @@ pub(super) struct WalFileStream {
     fragment_buffer: FragmentBuffer,
     done: bool,
     corrupted: usize,
-    probe_seen: u64,
 }
 
 impl WalFileStream {
@@ -282,7 +281,6 @@ impl WalFileStream {
         verify_checksum: bool,
         retain_payloads: bool,
     ) -> WalResult<Self> {
-        eprintln!("[stage] stream-open: {:?}", path);
         use std::io::{Read, Seek, SeekFrom};
         let metadata =
             std::fs::metadata(path).map_err(|e| WalError::IoError(e.to_string()))?;
@@ -301,7 +299,6 @@ impl WalFileStream {
                 fragment_buffer: FragmentBuffer::new(),
                 done: true,
                 corrupted: 0,
-                probe_seen: 0,
             });
         }
         if file_len < WAL_FILE_HEADER_SIZE as u64 {
@@ -330,7 +327,6 @@ impl WalFileStream {
             fragment_buffer: FragmentBuffer::new(),
             done: false,
             corrupted: 0,
-            probe_seen: 0,
         })
     }
 
@@ -433,10 +429,6 @@ impl Iterator for WalFileStream {
                 self.remaining -= payload_len as u64;
                 self.offset += payload_len;
                 self.expected_prev_lsn = entry_lsn;
-                self.probe_seen += 1;
-                if self.probe_seen % 10_000_000 == 0 {
-                    eprintln!("[stage] probe {} offset={}", self.probe_seen, self.offset);
-                }
                 return Some(Ok(ParsedWalEntry {
                     header,
                     payload: Vec::new(),

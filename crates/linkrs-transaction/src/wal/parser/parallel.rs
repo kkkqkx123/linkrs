@@ -149,7 +149,6 @@ impl ParallelWalParser {
                 }
             }
             stats.corrupted_count += stream.corrupted_count();
-            eprintln!("[stage] stream-file-done: {:?} seen={}", path, stats.entries_seen);
         }
         Ok(stats)
     }

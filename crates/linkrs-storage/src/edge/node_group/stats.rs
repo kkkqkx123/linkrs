@@ -49,14 +49,19 @@ impl CsrShardSet {
         self.group_edge_count(gid)
     }
 
-    /// Fragmentation ratio of one group across heap, mapped and shell
-    /// forms. Mapped frozen groups report zero (packed, no gaps);
-    /// mutable shells decode through the read cache.
+    /// Fragmentation ratio of one group across heap and mapped forms.
+    /// Mapped frozen groups and lazy shells report zero: neither holds
+    /// heap capacity, so there is no reclaimable heap waste to act on
+    /// (measuring a shell would materialize it just to read a ratio
+    /// whose only consumer is the reclaim trigger).
     pub(crate) fn group_fragmentation_ratio(&self, gid: usize) -> f32 {
         if self.group_mapped(gid).is_some() {
             return 0.0;
         }
-        if !self.shards.contains_key(&gid) {
+        let Some(shard) = self.shards.get(&gid) else {
+            return 0.0;
+        };
+        if shard.shell.is_some() {
             return 0.0;
         }
         self.with_effective_variant(gid, |variant| variant.fragmentation_ratio())

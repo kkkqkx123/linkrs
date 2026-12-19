@@ -210,7 +210,6 @@ impl PersistenceCoordinator {
             None
         };
 
-        eprintln!("[stage] coordinator:wal-done");
         // Open-time checkpoint cleanup and the manifest read share the
         // process-wide checkpoint lock with checkpoint execution: a second
         // checkpoint (or a background one outliving a dropped handle) must
@@ -242,13 +241,11 @@ impl PersistenceCoordinator {
                 Ok::<_, StorageError>((manifest_manager, published_sequence))
             })?;
 
-        eprintln!("[stage] coordinator:cleanup-done");
         let mut checkpoint_manager =
             CheckpointManager::new(&config.wal_dir, &config.checkpoint_dir, None);
         checkpoint_manager.init().map_err(|e| {
             linkrs_core::StorageError::db_error(format!("Failed to init checkpoint manager: {}", e))
         })?;
-        eprintln!("[stage] coordinator:ckpt-init-done");
         checkpoint_manager
             .adopt_published_sequence(published_sequence)
             .map_err(|error| {

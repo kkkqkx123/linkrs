@@ -232,6 +232,16 @@ impl GraphStorageContext {
         if guard.is_some() {
             return;
         }
+        // The scheduler starts only once initialization has produced a
+        // consistent baseline; any checkpoint age accumulated during a
+        // long open (checkpoint load, recovery, serial seeding) must not
+        // fire an immediate checkpoint on the first poll. Re-anchor the
+        // baseline clock at scheduler start, keeping the loaded LSN.
+        {
+            let coord = persistence.read();
+            let lsn = *coord.last_checkpoint_lsn.read();
+            coord.mark_checkpointed(lsn);
+        }
         // The executor is stored inside the scheduler, which itself lives in
         // `checkpoint_scheduler`. A captured context must therefore not retain
         // that same `Arc`, or executor and scheduler form a reference cycle

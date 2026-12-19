@@ -288,71 +288,58 @@ pub(crate) fn find_dangling_edges(
         .map(|edge_type| (edge_type.edge_type_id, edge_type.edge_type_name))
         .collect();
 
-    let edge_records = ctx.collect_all_edge_records(ts);
-    // Batch existence probe: one vertex lookup per unique (label, internal)
-    // endpoint instead of two lookups per edge plus two more for external
-    // resolution. Cached records also supply the external id for dangling
-    // endpoints without re-querying.
-    let mut unique_endpoints: std::collections::HashSet<(LabelId, u32)> =
-        std::collections::HashSet::with_capacity(edge_records.len().saturating_mul(2));
-    for (src_label_id, dst_label_id, _, record) in &edge_records {
-        if let Some(internal) = record.src_vid.as_internal_u32() {
-            unique_endpoints.insert((*src_label_id, internal));
-        }
-        if let Some(internal) = record.dst_vid.as_internal_u32() {
-            unique_endpoints.insert((*dst_label_id, internal));
-        }
-    }
-    let mut endpoint_records: std::collections::HashMap<
-        (LabelId, u32),
-        Option<crate::vertex::VertexRecord>,
-    > = std::collections::HashMap::with_capacity(unique_endpoints.len());
-    for (label, internal) in unique_endpoints {
-        let record = ctx.get_vertex_by_internal_id(label, internal, ts);
-        endpoint_records.insert((label, internal), record);
-    }
-    for (src_label_id, dst_label_id, edge_label_id, record) in edge_records {
+    // Streaming scan: one edge record at a time, existence probed
+    // once per unique (label, internal) endpoint into a boolean
+    // cache. A whole-graph proof therefore peaks at the endpoint
+    // cache plus the (small) dangling result, never at every edge
+    // record with properties materialized.
+    let mut existence: std::collections::HashMap<(LabelId, u32), bool> =
+        std::collections::HashMap::new();
+    ctx.for_each_all_edge_records(ts, &mut |src_label_id, dst_label_id, edge_label_id, record| {
         let Some(edge_type_name) = edge_type_names.get(&edge_label_id) else {
-            continue;
+            return true;
         };
         let src_internal = record.src_vid.as_internal_u32();
         let dst_internal = record.dst_vid.as_internal_u32();
-        let src_exists = src_internal
-            .and_then(|internal| {
-                endpoint_records
-                    .get(&(src_label_id, internal))
-                    .and_then(|entry| entry.as_ref())
-            })
-            .is_some();
-        let dst_exists = dst_internal
-            .and_then(|internal| {
-                endpoint_records
-                    .get(&(dst_label_id, internal))
-                    .and_then(|entry| entry.as_ref())
-            })
-            .is_some();
-
+        let mut exists = |label: LabelId, internal: Option<u32>| -> bool {
+            let Some(internal) = internal else {
+                return false;
+            };
+            if let Some(hit) = existence.get(&(label, internal)) {
+                return *hit;
+            }
+            let present = ctx.get_vertex_by_internal_id(label, internal, ts).is_some();
+            existence.insert((label, internal), present);
+            present
+        };
+        let src_exists = exists(src_label_id, src_internal);
+        let dst_exists = exists(dst_label_id, dst_internal);
         if !src_exists || !dst_exists {
-            let src_external = src_internal
-                .and_then(|internal| {
-                    endpoint_records
-                        .get(&(src_label_id, internal))
-                        .and_then(|entry| entry.as_ref().map(|vr| vr.vid))
-                        .or_else(|| ctx.get_external_id_by_internal_id(src_label_id, internal))
-                })
-                .unwrap_or(record.src_vid);
-            let dst_external = dst_internal
-                .and_then(|internal| {
-                    endpoint_records
-                        .get(&(dst_label_id, internal))
-                        .and_then(|entry| entry.as_ref().map(|vr| vr.vid))
-                        .or_else(|| ctx.get_external_id_by_internal_id(dst_label_id, internal))
-                })
-                .unwrap_or(record.dst_vid);
+            let mut resolve = |label: LabelId,
+                           internal: Option<u32>,
+                           fallback: linkrs_core::types::VertexId|
+             -> linkrs_core::types::VertexId {
+                let Some(internal) = internal else {
+                    return fallback;
+                };
+                // A present endpoint resolves through its record;
+                // a missing one falls back to the id mapping, which
+                // outlives the (possibly deleted) vertex row.
+                if exists(label, Some(internal)) {
+                    if let Some(vr) = ctx.get_vertex_by_internal_id(label, internal, ts) {
+                        return vr.vid;
+                    }
+                }
+                ctx.get_external_id_by_internal_id(label, internal)
+                    .unwrap_or(fallback)
+            };
+            let src_external = resolve(src_label_id, src_internal, record.src_vid);
+            let dst_external = resolve(dst_label_id, dst_internal, record.dst_vid);
             let edge = edge_record_to_edge(record, edge_type_name, src_external, dst_external);
             dangling_edges.push(edge);
         }
-    }
+        true
+    });
 
     Ok(dangling_edges)
 }

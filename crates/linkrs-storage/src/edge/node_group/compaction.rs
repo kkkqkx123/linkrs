@@ -285,6 +285,21 @@ impl CsrShardSet {
         reserve_ratio: f32,
         on_edge_removed: &mut dyn FnMut(EdgeId, Timestamp),
     ) -> usize {
+        // Frozen shells serve reads from their mapping and reclaim
+        // through the flush-time scope walk, never through in-place
+        // compaction: materializing one here would install a heap
+        // frozen copy for every mapped group on every maintenance
+        // pass. Mutable shells compact through their heap form, but a
+        // group that reclaims nothing returns to its locator below so
+        // a whole-set pass over clean shells stays disk-backed
+        // instead of heap-resident.
+        if self.group_shell_frozen(gid) {
+            return 0;
+        }
+        let shell_locator = self
+            .shards
+            .get(&gid)
+            .and_then(|shard| shard.shell.clone());
         if !self.materialize_best_effort(gid) {
             return 0;
         }
@@ -304,6 +319,16 @@ impl CsrShardSet {
             }
             None => return 0,
         };
+        if removed == 0 {
+            if let Some(locator) = shell_locator {
+                // Nothing dropped: the heap form is identical to
+                // base-plus-append, so the locator alone carries the
+                // group again and reads reload through the cache.
+                if let Err(error) = self.demote_group_to_shell(gid, locator) {
+                    log::warn!("group {} shell restore after compact failed: {}", gid, error);
+                }
+            }
+        }
         self.note_group_reclaimed(gid, removed);
         removed
     }
@@ -317,30 +342,15 @@ impl CsrShardSet {
         reserve_ratio: f32,
         on_edge_removed: &mut dyn FnMut(EdgeId, Timestamp),
     ) -> usize {
-        if self.shards.values().any(|shard| shard.shell.is_some()) {
-            if let Err(e) = self.materialize_all_shells() {
-                log::warn!("group compaction materialize failed: {}", e);
-                return 0;
-            }
-        }
+        let gids: Vec<usize> = self.shards.keys().copied().collect();
         let mut removed = 0usize;
-        for shard in self.shards.values_mut() {
-            let before = removed;
-            removed +=
-                shard
-                    .variant
-                    .compact_with_ts_reporting(cutoff, reserve_ratio, on_edge_removed);
-            let delta = removed - before;
-            if delta > 0 {
-                shard.dirty.deleted = true;
-                for region in shard.regions.iter_mut() {
-                    region.deleted = true;
-                }
-                shard.dead_entries = shard.dead_entries.saturating_sub(delta);
-                if shard.dead_entries == 0 {
-                    shard.reclaim_hint = false;
-                }
-            }
+        for gid in gids {
+            removed += self.compact_group_with_reporting(
+                gid,
+                cutoff,
+                reserve_ratio,
+                on_edge_removed,
+            );
         }
         removed
     }

@@ -49,7 +49,6 @@ impl RecoveryManager {
             .with_recovery_mode(self.config.recovery_mode)
             .with_verify_checksum(self.config.verify_checksum);
 
-        eprintln!("[stage] recovery:pass1-start");
         // Pass 1: validate commit batches and fold watermarks without
         // retaining entries.
         let parse_start = std::time::Instant::now();
@@ -78,7 +77,6 @@ impl RecoveryManager {
         } else {
             ReplayMode::PerTransaction(scan.last_valid_commit_lsn)
         };
-        eprintln!("[stage] recovery:pass1-done mode={:?}", match &mode { ReplayMode::Direct => "direct", ReplayMode::PerTransaction(_) => "per-txn", ReplayMode::Empty => "empty" });
         self.stats.max_timestamp = match &mode {
             ReplayMode::Direct => stream_stats.last_timestamp,
             ReplayMode::PerTransaction(_) | ReplayMode::Empty => scan.consistent_max_ts,
@@ -88,7 +86,6 @@ impl RecoveryManager {
         self.restore_from_checkpoint(&RecoveryResult::default())?;
         self.stats.restore_time_ms = restore_start.elapsed().as_millis() as u64;
 
-        eprintln!("[stage] recovery:pass2-start");
         // Pass 2: replay the consistent prefix.
         let apply_start = std::time::Instant::now();
         let wal_dir = self.config.wal_dir.clone();

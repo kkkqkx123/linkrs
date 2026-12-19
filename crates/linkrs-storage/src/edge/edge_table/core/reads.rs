@@ -1743,6 +1743,50 @@ impl EdgeStore {
         records
     }
 
+    /// Streaming twin of [`Self::scan_with_gate_projected`]: invokes
+    /// `visit` per visible record without materializing the table.
+    /// Returning `false` stops the scan early. Offline consumers
+    /// (dangling proof, audits) walk whole tables through here so a
+    /// beyond-memory graph never holds every record resident.
+    pub fn for_each_visible_edge(
+        &self,
+        ts: Timestamp,
+        gate: &crate::mvcc_visibility::PendingGate<'_>,
+        visit: &mut dyn FnMut(EdgeRecord) -> bool,
+    ) {
+        if !self.is_open {
+            return;
+        }
+        if self.schema.has_out() {
+            for (src_vid, nbr) in self.out_csr.iter_all() {
+                if !self.is_visible_with_gate(nbr.edge_id, ts, gate) {
+                    continue;
+                }
+                let Some(src) = src_vid.as_internal_u32() else {
+                    continue;
+                };
+                let record =
+                    self.edge_record_from_nbr_projected_assume_visible(src, nbr, ts, None);
+                if !visit(record) {
+                    return;
+                }
+            }
+            return;
+        }
+        for (dst_vid, nbr) in self.in_csr.iter_all() {
+            if !self.is_visible_with_gate(nbr.edge_id, ts, gate) {
+                continue;
+            }
+            let Some(dst) = dst_vid.as_internal_u32() else {
+                continue;
+            };
+            let record = self.edge_record_from_in_nbr_assume_visible(dst, nbr, ts, None);
+            if !visit(record) {
+                return;
+            }
+        }
+    }
+
     /// Optimizer-facing statistics snapshot for one property column
     /// (zone-map aggregated, with live row count).
     pub fn column_stats_snapshot(

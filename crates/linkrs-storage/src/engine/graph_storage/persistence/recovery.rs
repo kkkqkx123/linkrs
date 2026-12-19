@@ -15,13 +15,10 @@ use super::checkpoint::create_checkpoint;
 use super::GraphStorageContext;
 
 pub(crate) fn recover_from_wal(ctx: &GraphStorageContext) -> StorageResult<RecoveryStats> {
-    eprintln!("[stage] recover_from_wal:enter");
     let (wal_dir, data_dir, checkpoint_dir) = persistence_dirs(ctx)
         .ok_or_else(|| StorageError::db_error("No work directory configured".to_string()))?;
 
-    eprintln!("[stage] recover_from_wal:dirs-done");
     let start_lsn = latest_checkpoint_info_from_dir(&checkpoint_dir)?.map(|info| info.lsn);
-    eprintln!("[stage] recover_from_wal:ckpt-info-done start_lsn={:?}", start_lsn);
     let config = RecoveryConfig {
         wal_dir,
         data_dir,
@@ -50,11 +47,9 @@ fn finish_recovery(
     ctx: &GraphStorageContext,
     config: RecoveryConfig,
 ) -> StorageResult<RecoveryStats> {
-    eprintln!("[stage] finish_recovery:enter");
     let mut manager = RecoveryManager::new(config);
 
     let stats = manager.recover_with_applier(ctx)?;
-    eprintln!("[stage] finish_recovery:replayed");
     ctx.restore_auto_transaction_id(stats.max_transaction_id);
 
     // Replay deferred edge operations (two-phase recovery)
@@ -109,13 +104,11 @@ pub(crate) fn needs_recovery(ctx: &GraphStorageContext) -> bool {
                 .map(|info| info.lsn)
                 .unwrap_or(Lsn::ZERO);
 
-            eprintln!("[stage] needs_recovery:probe-start ckpt_lsn={}", latest_checkpoint_lsn);
             match ParallelWalParser::new()
                 .with_recovery_mode(WalRecoveryMode::default())
                 .last_lsn_in_dir(&wal_dir)
             {
                 Ok(last_lsn) => {
-                    eprintln!("[stage] needs_recovery:probe-done last={} ckpt={}", last_lsn, latest_checkpoint_lsn);
                     return last_lsn > latest_checkpoint_lsn;
                 }
                 Err(_) => {

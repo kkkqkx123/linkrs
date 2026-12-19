@@ -213,18 +213,26 @@ fn test_scan() {
 
 #[test]
 fn test_sharded_eviction_pressure_scan_matches_resident() {
-    let table = ShardedVertexTable::with_config(1, "t".into(), test_schema(), 4);
-    let ts = TEST_TS;
-    for i in 0..200 {
-        insert_with_name(&table, &format!("p_{}", i), ts);
+    fn populated() -> ShardedVertexTable {
+        let table = ShardedVertexTable::with_config(1, "t".into(), test_schema(), 4);
+        for i in 0..200 {
+            insert_with_name(&table, &format!("p_{}", i), TEST_TS);
+        }
+        table
     }
+    let ts = TEST_TS;
     let manager = linkrs_transaction::VersionManager::new();
+    // Fresh overlay chunks stay resident by design; materialized raw
+    // chunks encode-evict under pressure. The quota-segmented pass
+    // must release the same totals as the full pass on identical
+    // input and leave scans intact. Each pass runs on its own
+    // populated table: eviction is destructive, so running both on
+    // one table would compare the second pass against an empty set.
+    let full_table = populated();
+    let (full_evicted, full_freed) = full_table.evict_cold_chunks(u64::MAX);
+    let table = populated();
     let expected = table.scan(&scan_guard(ts, &manager));
     assert_eq!(expected.len(), 200);
-    // Fresh overlay chunks stay resident by design; the sharded pass
-    // must still keep quota totals consistent with the full pass and
-    // leave scans intact.
-    let (full_evicted, full_freed) = table.evict_cold_chunks(u64::MAX);
     let (seg_evicted, seg_freed, _) = table.evict_cold_chunks_with_quota(u64::MAX, 1);
     assert_eq!((seg_evicted, seg_freed), (full_evicted, full_freed));
     let after = table.scan(&scan_guard(ts, &manager));

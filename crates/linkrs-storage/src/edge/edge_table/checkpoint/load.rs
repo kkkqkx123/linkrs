@@ -6,17 +6,6 @@ use crate::edge::node_group::TableShardManifest;
 use linkrs_core::{StorageError, StorageResult};
 use std::path::Path;
 
-fn rss_mark(tag: &str) {
-    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
-    let pick = |k: &str| {
-        status
-            .lines()
-            .find(|l| l.starts_with(k))
-            .unwrap_or("")
-            .to_string()
-    };
-    eprintln!("[rssmark] {} {} {}", tag, pick("VmRSS:"), pick("VmHWM:"));
-}
 
 impl EdgeStore {
     /// Load an incremental checkpoint. Damage detection only: section and
@@ -85,18 +74,13 @@ impl EdgeStore {
         self.out_csr.set_groups(&manifest.out_groups)?;
         self.in_csr.set_groups(&manifest.in_groups)?;
         self.load_group_set(dir, true, &manifest.out_groups, &manifest)?;
-        rss_mark("edge-load:out-groups");
         self.load_group_set(dir, false, &manifest.in_groups, &manifest)?;
-        rss_mark("edge-load:in-groups");
         self.load_timestamp_shards(dir, &manifest)?;
-        rss_mark("edge-load:timestamps");
         self.load_property_shards(dir, &manifest)?;
-        rss_mark("edge-load:properties");
         self.invalidate_incomplete_owner_groups(dir, &manifest);
         self.load_segment_stats(dir)?;
         self.load_form_profile(dir)?;
         let owner_stats = self.rebuild_owner_map_with_stats();
-        rss_mark("edge-load:owner-rebuild");
         if let Some(stats) = &self.stats_manager {
             stats.add_value_with_amount(
                 linkrs_metrics::MetricType::EdgeRelocatedOrphans,

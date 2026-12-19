@@ -135,9 +135,7 @@ impl WalWriter for LocalWalWriter {
         }
 
         self.version += 1;
-        eprintln!("[stage] writer:find-path");
         let path = self.find_available_path()?;
-        eprintln!("[stage] writer:path={:?}", path);
 
         if let Some(file_name) = path.file_name().and_then(|n| n.to_str()) {
             if let Some(version_str) =
@@ -156,7 +154,6 @@ impl WalWriter for LocalWalWriter {
             .truncate(true)
             .open(&path)?;
 
-        eprintln!("[stage] writer:probe-start");
         // A new WAL segment continues the logical LSN range of existing
         // segments. Without this fence, reopening a writer resets LSN to zero
         // and recovery can reorder records from different files.
@@ -182,9 +179,7 @@ impl WalWriter for LocalWalWriter {
             }
         }
 
-        eprintln!("[stage] writer:probe-done");
         file.set_len(self.config.truncate_size as u64)?;
-        eprintln!("[stage] writer:set-len-done");
 
         self.file = Some(file);
         self.file_path = Some(path);

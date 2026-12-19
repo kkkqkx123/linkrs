@@ -107,6 +107,12 @@ impl CsrShardSet {
         reserve_ratio: f32,
         on_edge_removed: &mut dyn FnMut(EdgeId, Timestamp),
     ) -> StorageResult<u64> {
+        // Gate before materializing: a frozen shell's placeholder
+        // already reports read-only, so rejection must not install a
+        // heap copy as a side effect.
+        if let Err(reason) = self.check_freeze_gate(gid) {
+            return Err(StorageError::invalid_operation(reason.message(gid)));
+        }
         self.materialize_group(gid)?;
         if let Err(reason) = self.check_freeze_gate(gid) {
             return Err(StorageError::invalid_operation(reason.message(gid)));

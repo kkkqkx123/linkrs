@@ -114,6 +114,48 @@ impl GraphStorageContext {
             .collect()
     }
 
+    /// Streaming twin of [`Self::collect_all_edge_records`]: visits
+    /// every visible edge record one at a time (partitions sequential
+    /// under their own read locks) so whole-graph audits never hold
+    /// every record resident. Returning `false` stops early.
+    pub fn for_each_all_edge_records(
+        &self,
+        ts: Timestamp,
+        visit: &mut dyn FnMut(LabelId, LabelId, LabelId, crate::edge::EdgeRecord) -> bool,
+    ) {
+        use crate::engine::data_store::EdgeTableKey;
+        let arcs: Vec<(
+            EdgeTableKey,
+            std::sync::Arc<parking_lot::RwLock<crate::edge::EdgeStore>>,
+        )> = self
+            .persistent
+            .data_store
+            .catalog_read_snapshot()
+            .with_edge_tables(|tables| {
+                tables
+                    .iter()
+                    .map(|(key, arc)| (*key, arc.clone()))
+                    .collect()
+            });
+        let version_manager = self.persistent.version_manager.clone();
+        let own_write = self
+            .operation_context
+            .as_ref()
+            .and_then(|context| context.write_timestamp);
+        for (key, arc) in &arcs {
+            let table = arc.read();
+            let gate = crate::mvcc_visibility::PendingGate::new(&version_manager, own_write);
+            let mut cont = true;
+            table.for_each_visible_edge(ts, &gate, &mut |record| {
+                cont = visit(key.src_label, key.dst_label, key.edge_label, record);
+                cont
+            });
+            if !cont {
+                return;
+            }
+        }
+    }
+
     // ── Edge Property Index ──
 
     pub fn enable_edge_property_index(

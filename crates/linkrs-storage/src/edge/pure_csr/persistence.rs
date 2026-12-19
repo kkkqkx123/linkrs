@@ -74,13 +74,34 @@ impl CsrBase for PureTopologyCsr {
 
     fn dump_into(&self, out: &mut Vec<u8>) {
         let start = out.len();
+        // The heap primary columns are sparse: row windows jump over
+        // reserve holes (invalid slots between windows). The persisted
+        // form is packed — one slot per live primary entry in row
+        // order — because load rebuilds row offsets from the dumped
+        // degrees and a sparse dump would shift every later window
+        // onto hole slots. Degrees dump as packed per-row counts.
+        let mut packed_degrees: Vec<u32> = Vec::with_capacity(self.rows.degrees.len());
+        let mut packed_endpoints: Vec<u32> = Vec::new();
+        let mut packed_edge_ids: Vec<u64> = Vec::new();
+        for vid in 0..self.rows.len() {
+            let (slot_start, slot_end) = self.primary_window(vid);
+            let mut packed = 0u32;
+            for idx in slot_start..slot_end {
+                if self.edge_ids[idx] != INVALID_EDGE_ID.0 {
+                    packed_endpoints.push(self.endpoints[idx]);
+                    packed_edge_ids.push(self.edge_ids[idx]);
+                    packed += 1;
+                }
+            }
+            packed_degrees.push(packed);
+        }
         out.extend_from_slice(&(self.rows.adj_offsets.len() as u64).to_le_bytes());
         out.extend_from_slice(&self.edge_count.to_le_bytes());
-        out.extend_from_slice(&(self.endpoints.len() as u64).to_le_bytes());
+        out.extend_from_slice(&(packed_endpoints.len() as u64).to_le_bytes());
 
-        Self::dump_columns(out, &self.rows.degrees);
-        Self::dump_columns(out, &self.endpoints);
-        Self::dump_columns_u64(out, &self.edge_ids);
+        Self::dump_columns(out, &packed_degrees);
+        Self::dump_columns(out, &packed_endpoints);
+        Self::dump_columns_u64(out, &packed_edge_ids);
 
         for vid in 0..self.rows.adj_offsets.len() {
             let chunks = self.overflow_chunks.get(vid as u32);

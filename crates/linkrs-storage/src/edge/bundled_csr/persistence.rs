@@ -187,8 +187,29 @@ impl CsrBase for BundledCsr {
         let topo = self.topology.dump();
         out.extend_from_slice(&(topo.len() as u64).to_le_bytes());
         out.extend_from_slice(&topo);
-        Self::dump_values_u64(out, &self.primary_values);
-        Self::dump_valid_bits(out, &self.primary_valid);
+        // Topology dumps pack primary slots (reserve holes dropped), so
+        // the inline value columns pack by the same slot selection or
+        // every later row would read a shifted value.
+        let col_len = self
+            .topology
+            .endpoints
+            .len()
+            .min(self.topology.edge_ids.len())
+            .min(self.primary_values.len())
+            .min(self.primary_valid.len());
+        let mut packed_values: Vec<u64> = Vec::new();
+        let mut packed_valid: BitVec<u8, Lsb0> = BitVec::new();
+        for vid in 0..self.topology.vertex_capacity() {
+            let (slot_start, slot_end) = self.topology.primary_window(vid);
+            for idx in slot_start..slot_end {
+                if self.topology.edge_ids[idx] != super::super::INVALID_EDGE_ID.0 {
+                    packed_values.push(self.primary_values[idx]);
+                    packed_valid.push(self.primary_valid[idx]);
+                }
+            }
+        }
+        Self::dump_values_u64(out, &packed_values);
+        Self::dump_valid_bits(out, &packed_valid);
         for vid in 0..self.topology.vertex_capacity() {
             match self.overflow_values.get(vid as u32) {
                 Some(chunks) => {
