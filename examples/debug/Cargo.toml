@@ -1,0 +1,12 @@
+[package]
+name = "linkrs-debug-tools"
+version = "1.0.0"
+edition = "2021"
+
+[workspace]
+
+[dependencies]
+libc = "0.2"
+linkrs = { path = "../..", features = ["embedded"] }
+linkrs-core = { path = "../../crates/linkrs-core" }
+linkrs-transaction = { path = "../../crates/linkrs-transaction" }

@@ -131,14 +131,16 @@ impl CsrShardSet {
     /// standalone variant.
     fn load_shell_variant(&self, shell: &GroupShell) -> StorageResult<CsrVariant> {
         let mut variant = self.fresh_variant()?;
+        let base_path = resolve_shell_file(&shell.base_path);
         crate::edge::edge_table::persistence::load_csr(
-            &shell.base_path,
+            &base_path,
             &mut variant,
             shell.expected_section,
         )?;
-        if shell.append_path.exists() {
+        let append_path = resolve_shell_file(&shell.append_path);
+        if append_path.exists() {
             let (raw, _) =
-                crate::edge::edge_table::persistence::read_pages_from_file(&shell.append_path)?;
+                crate::edge::edge_table::persistence::read_pages_from_file(&append_path)?;
             let carried = unwrap_append_payload(&raw, shell.append_section)?;
             let (inserts, deletes) =
                 super::append_log::decode_append_ops(&carried, &shell.manifest)?;
@@ -334,8 +336,13 @@ impl CsrShardSet {
     pub fn demote_group_to_shell(
         &mut self,
         gid: usize,
-        shell: GroupShell,
+        mut shell: GroupShell,
     ) -> StorageResult<()> {
+        // Flush demotes happen against the checkpoint temp directory
+        // before publication rename; store the published path so the
+        // locator stays valid after the rename lands.
+        shell.base_path = published_form(&shell.base_path);
+        shell.append_path = published_form(&shell.append_path);
         if self
             .shell_cache
             .read()
@@ -367,6 +374,50 @@ impl CsrShardSet {
             }
         }
     }
+}
+
+/// Published form of a checkpoint-relative path: a `checkpoint_N.tmp`
+/// component loses its suffix (content lands at `checkpoint_N` when
+/// the checkpoint publishes). Other components pass through.
+fn published_form(path: &std::path::Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        let s = comp.as_os_str().to_string_lossy();
+        if s.starts_with("checkpoint_") && s.ends_with(".tmp") {
+            out.push(s.trim_end_matches(".tmp").to_string());
+        } else {
+            out.push(comp.as_os_str());
+        }
+    }
+    out
+}
+
+/// Temp form of a published checkpoint path (inverse of
+/// [`published_form`]), for resolving locators stored before the
+/// publication rename lands.
+fn tmp_form(path: &std::path::Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        let s = comp.as_os_str().to_string_lossy();
+        if s.starts_with("checkpoint_") && !s.ends_with(".tmp") {
+            out.push(format!("{s}.tmp"));
+        } else {
+            out.push(comp.as_os_str());
+        }
+    }
+    out
+}
+
+/// First existing candidate among the stored path, its published form
+/// and its temp form; the stored path itself when none exists (so the
+/// caller surfaces the original error).
+fn resolve_shell_file(path: &PathBuf) -> PathBuf {
+    for cand in [path.clone(), published_form(path), tmp_form(path)] {
+        if cand.exists() {
+            return cand;
+        }
+    }
+    path.clone()
 }
 
 /// Unwrap one append-sidecar page payload: section header, length prefix

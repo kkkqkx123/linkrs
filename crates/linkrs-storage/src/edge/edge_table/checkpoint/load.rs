@@ -239,16 +239,17 @@ impl EdgeStore {
                 continue;
             }
             if !ts_group_path(dir, gid).exists() {
-                self.remove_invalid_group_files(dir, gid);
-                if use_out {
-                    self.out_csr.clear_group_to_empty(gid as usize);
-                    self.out_csr.clear_group_dirty(gid as usize);
-                    self.out_csr.clear_group_append_log(gid as usize);
-                } else {
-                    self.in_csr.clear_group_to_empty(gid as usize);
-                    self.in_csr.clear_group_dirty(gid as usize);
-                    self.in_csr.clear_group_append_log(gid as usize);
-                }
+                // A missing timestamp shard for a non-empty group is
+                // suspicious, but clearing the topology would silently
+                // drop committed edges when the authority entries were
+                // persisted under a different owner. Keep the topology
+                // and warn; load_timestamp_shards simply contributes no
+                // entries for this group, so visibility falls back to the
+                // entries already present in the authority map.
+                log::warn!(
+                    "EdgeTable[{}] group {} has edges but no timestamp shard; keeping topology",
+                    self.label_name, gid
+                );
                 continue;
             }
             if needs_props && !props_group_path(dir, gid).exists() {
