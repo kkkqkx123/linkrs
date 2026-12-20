@@ -114,9 +114,19 @@ fn parse_date_prefix(text: &str) -> Option<i64> {
 
 /// Current day count on the same epoch scale as [`value_to_days`].
 pub fn current_days() -> i64 {
+    // `value_to_days` uses `DateValue::to_days`, which counts days from
+    // the proleptic Gregorian civil epoch, not from the Unix epoch. Offset
+    // the Unix day count by the civil ordinal of 1970-01-01 so ages are
+    // comparable on both sides.
+    let unix_epoch = linkrs_core::value::DateValue {
+        year: 1970,
+        month: 1,
+        day: 1,
+    }
+    .to_days();
     match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
-        Ok(elapsed) => (elapsed.as_secs() / 86_400) as i64,
-        Err(_) => 0,
+        Ok(elapsed) => (elapsed.as_secs() / 86_400) as i64 + unix_epoch,
+        Err(_) => unix_epoch,
     }
 }
 
@@ -550,9 +560,13 @@ pub fn fuse_hybrid_branches(
     let fused = if let Some(graph_params) = &request.graph {
         let fetch_edges =
             fetch_edges.ok_or("hybrid fusion graph branch requires a graph edge source")?;
-        let vector_normalized = normalize_vector_hits(&vector, &request.tag, &request.field);
+        // Seed derivation honors the same recall depth as fusion: hits
+        // beyond `per_branch_limit` must not gain seed weight.
+        let fulltext_capped = &fulltext[..fulltext.len().min(request.per_branch_limit)];
+        let vector_capped = &vector[..vector.len().min(request.per_branch_limit)];
+        let vector_normalized = normalize_vector_hits(vector_capped, &request.tag, &request.field);
         let seeds = derive_graph_seeds(
-            &fulltext,
+            fulltext_capped,
             &vector_normalized,
             vid_type,
             graph_params.seed_limit,
@@ -1133,6 +1147,18 @@ mod tests {
     }
 
     #[test]
+    fn current_days_matches_value_to_days_scale() {
+        let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+        let parsed = value_to_days(&Value::string(today)).expect("date parses");
+        let diff = (parsed - current_days()).abs();
+        assert!(
+            diff <= 1,
+            "epoch mismatch: parsed={parsed} current={}",
+            current_days()
+        );
+    }
+
+    #[test]
     fn value_to_days_parses_date_shapes() {
         let date = linkrs_core::value::DateValue {
             year: 2026,
@@ -1151,6 +1177,136 @@ mod tests {
         );
         assert_eq!(value_to_days(&Value::string("2026-13-15")), None);
         assert_eq!(value_to_days(&Value::BigInt(42)), None);
+    }
+
+    #[test]
+    fn graph_seeds_respect_per_branch_limit() {
+        use std::collections::HashMap;
+        let request = HybridFusionRequest::new(
+            "Person",
+            "embedding",
+            FusionStrategy::Weighted {
+                alpha: 0.5,
+                normalize: NormalizeStrategy::None,
+            },
+            1,
+            1,
+            vec!["name".to_string()],
+        )
+        .with_graph(PprParams {
+            max_hops: 1,
+            ..Default::default()
+        });
+        // Component 1 splits mass between 2 and 5; component 3 reaches 4
+        // directly. If vertex 3 leaks into the seeds from beyond the
+        // recall depth, vertex 4 outranks the component-1 expansion.
+        let edges = vec![
+            Edge::new(vid(1), vid(2), "knows".to_string(), 0, HashMap::new()),
+            Edge::new(vid(1), vid(5), "knows".to_string(), 0, HashMap::new()),
+            Edge::new(vid(3), vid(4), "knows".to_string(), 0, HashMap::new()),
+        ];
+        let fetch = |v: &VertexId| {
+            Ok(edges
+                .iter()
+                .filter(|e| &e.src == v || &e.dst == v)
+                .cloned()
+                .collect::<Vec<_>>())
+        };
+        // The trailing entries sit beyond per_branch_limit=1; duplicate
+        // entries make vertex 3 heavier than vertex 1 if they are used.
+        let fulltext = vec![
+            SearchHit::new(vid(1).to_string(), 0.1),
+            SearchHit::new(vid(3).to_string(), 0.1),
+            SearchHit::new(vid(3).to_string(), 0.1),
+        ];
+        let fused = fuse_hybrid_branches(
+            &request,
+            &linkrs_core::DataType::BigInt,
+            fulltext,
+            Vec::new(),
+            Some(&fetch),
+            None,
+        )
+        .expect("graph fusion holds");
+        assert_eq!(fused.len(), 1);
+        // Component-1 expansion: 2 and 5 tie on mass and vertex-id order
+        // selects 2 as the single truncated graph hit.
+        assert_eq!(fused[0].id, vid(2).to_string());
+    }
+
+    #[test]
+    fn weighted_three_way_preserves_vector_alpha_and_splits_rest() {
+        let request = HybridFusionRequest::new(
+            "Person",
+            "embedding",
+            FusionStrategy::Weighted {
+                alpha: 0.5,
+                normalize: NormalizeStrategy::None,
+            },
+            10,
+            5,
+            vec!["name".to_string()],
+        )
+        .with_graph(PprParams::default());
+        let fulltext = vec![SearchHit::new("fulltext-only", 2.0)];
+        let vector = vec![SearchHit::new("vector-only#Person#embedding", 1.0)];
+        let graph = vec![SearchHit::new("graph-only", 0.4)];
+        let fused = request
+            .execute_with_graph(fulltext, vector, graph)
+            .expect("three-way fusion holds");
+        let score_of = |id: &str| {
+            fused
+                .iter()
+                .find(|hit| hit.id == id)
+                .expect("fused hit present")
+                .score
+        };
+        // alpha stays the vector weight; the remainder splits evenly
+        // between fulltext and graph.
+        assert!((score_of("vector-only") - 0.5).abs() < 1e-6);
+        assert!((score_of("fulltext-only") - 0.5).abs() < 1e-6);
+        assert!((score_of("graph-only") - 0.1).abs() < 1e-6);
+    }
+
+    #[test]
+    fn freshness_overfetches_before_truncation() {
+        let request = HybridFusionRequest::new(
+            "Person",
+            "embedding",
+            FusionStrategy::Rrf { k: 60 },
+            2,
+            1,
+            vec!["name".to_string()],
+        )
+        .with_freshness(FreshnessParams::default());
+        let fulltext = vec![
+            SearchHit::new(vid(1).to_string(), 10.0),
+            SearchHit::new(vid(2).to_string(), 9.0),
+        ];
+        let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+        let property_of = |vertex: &VertexId, property: &str| -> Option<Value> {
+            if property != "verified_at" {
+                return None;
+            }
+            match vertex.to_string().as_str() {
+                "1" => Some(Value::string("2000-01-01")),
+                "2" => Some(Value::string(today.clone())),
+                _ => None,
+            }
+        };
+        let fused = fuse_hybrid_branches(
+            &request,
+            &linkrs_core::DataType::BigInt,
+            fulltext,
+            Vec::new(),
+            None,
+            Some(&property_of),
+        )
+        .expect("freshness fusion holds");
+        // Without over-fetching, the stale top hit would be truncated in
+        // before decay and the fresh runner-up could never surface.
+        assert_eq!(fused.len(), 1);
+        assert_eq!(fused[0].id, vid(2).to_string());
     }
 
     #[test]

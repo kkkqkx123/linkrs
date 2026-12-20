@@ -115,6 +115,16 @@ impl FreshnessConfig {
             if key.trim().is_empty() {
                 return Err("recall freshness classification keys must be non-empty".to_string());
             }
+            let mut parts = key.split('.');
+            let valid = matches!(
+                (parts.next(), parts.next(), parts.next()),
+                (Some(tag), Some(field), None) if !tag.is_empty() && !field.is_empty()
+            );
+            if !valid || key.trim() != key {
+                return Err(format!(
+                    "recall freshness classification key must be 'tag.field' without surrounding whitespace, got {key:?}"
+                ));
+            }
         }
         Ok(())
     }
@@ -169,6 +179,32 @@ mod tests {
     }
 
     #[test]
+    fn freshness_classification_key_requires_tag_field_shape() {
+        for bad in [
+            "person",
+            ".values",
+            "person.",
+            "person.values.extra",
+            " person.values",
+            "person.values ",
+        ] {
+            let config = FreshnessConfig {
+                classification: HashMap::from([(bad.to_string(), Volatility::Volatile)]),
+                ..Default::default()
+            };
+            assert!(config.validate().is_err(), "key {bad:?} must be rejected");
+        }
+        let good = FreshnessConfig {
+            classification: HashMap::from([(
+                "note.model_limits".to_string(),
+                Volatility::Volatile,
+            )]),
+            ..Default::default()
+        };
+        assert!(good.validate().is_ok());
+    }
+
+    #[test]
     fn recall_section_deserializes_from_toml() {
         // `RecallConfig` is the value of the top-level `[recall]`
         // section, so its own TOML shape starts at `[freshness]`.
@@ -187,5 +223,36 @@ date_property = "checked_at"
         assert!(config.freshness.is_volatile("note", "model_limits"));
         assert_eq!(config.freshness.half_life_days, 30.0);
         config.validate().expect("recall section validates");
+    }
+
+    #[test]
+    fn recall_section_merges_into_global_config() {
+        use std::io::Write;
+        let mut file = tempfile::NamedTempFile::new().expect("temp config");
+        write!(
+            file,
+            r#"
+[recall.freshness]
+enabled = true
+half_life_days = 45
+decay_floor = 0.6
+stale_days = 30
+date_property = "checked_at"
+
+[recall.freshness.classification]
+"note.model_limits" = "volatile"
+"person.values" = "timeless"
+"#
+        )
+        .expect("write temp config");
+        let config = crate::Config::load(file.path()).expect("config loads");
+        let freshness = &config.common.recall.freshness;
+        assert!(freshness.enabled);
+        assert_eq!(freshness.half_life_days, 45.0);
+        assert_eq!(freshness.decay_floor, 0.6);
+        assert_eq!(freshness.stale_days, 30);
+        assert_eq!(freshness.date_property, "checked_at");
+        assert!(freshness.is_volatile("note", "model_limits"));
+        assert!(!freshness.is_volatile("person", "values"));
     }
 }

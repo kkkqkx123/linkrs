@@ -556,6 +556,29 @@ mod tests {
     }
 
     #[test]
+    fn ppr_max_vertices_bounds_output_and_run_is_deterministic() {
+        let edges = vec![
+            edge(1, 2, "knows"),
+            edge(2, 3, "knows"),
+            edge(3, 4, "knows"),
+        ];
+        let params = PprParams {
+            max_vertices: 2,
+            max_hops: 3,
+            ..Default::default()
+        };
+        let first = run_ppr(&[(vid(1), 1.0)], &params, &source(&edges)).expect("ppr runs");
+        let second = run_ppr(&[(vid(1), 1.0)], &params, &source(&edges)).expect("ppr runs");
+        assert_eq!(first, second);
+        assert_eq!(first.len(), 2);
+        assert!(first
+            .iter()
+            .all(|h| h.vertex == vid(1) || h.vertex == vid(2)));
+        let total: f64 = first.iter().map(|h| h.score).sum();
+        assert!((total - 1.0).abs() < 1e-9, "mass conserved, got {total}");
+    }
+
+    #[test]
     fn ppr_min_score_and_limit_trim_output() {
         let edges = chain();
         let params = PprParams {

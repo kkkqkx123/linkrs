@@ -86,3 +86,7 @@ harness = false
 [[bench]]
 name = "columnar_probe_bench"
 harness = false
+
+[[bench]]
+name = "ppr_fusion_bench"
+harness = false

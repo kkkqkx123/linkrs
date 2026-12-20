@@ -184,6 +184,23 @@ k1 = 1.2
 # BM25 length normalization, 0.0..=1.0
 b = 0.75
 
+[recall.freshness]
+# Enable read-time decay for volatile (tag, field) indexes (default false)
+enabled = false
+# Half-life in days for the multiplicative decay curve (default 90)
+half_life_days = 90
+# Score multiplier floor approached as content ages, 0.0..=1.0 (default 0.75)
+decay_floor = 0.75
+# Age in days beyond which hits gain a stale hint in reasons (default 60)
+stale_days = 60
+# Vertex property holding the verification date (default "verified_at")
+date_property = "verified_at"
+# Per-(tag, field) volatility classification keyed "tag.field"; values are
+# "volatile" or "timeless"; unlisted pairs are timeless.
+# [recall.freshness.classification]
+# "note.model_limits" = "volatile"
+# "person.values" = "timeless"
+
 [monitoring]
 # Enable monitoring (default true)
 enabled = true
