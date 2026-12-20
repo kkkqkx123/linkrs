@@ -144,14 +144,17 @@ pub fn serialize_timestamp_shard(
     Ok(())
 }
 
-/// Load one timestamp shard payload, failing closed on section, length or
-/// trailing-byte mismatches.
-pub fn load_timestamp_shard(
+/// Stream one timestamp shard payload entry-by-entry through a bounded page
+/// window, failing closed on section, length or trailing-byte mismatches.
+pub fn for_each_timestamp_shard_entry<F>(
     path: &Path,
     expected_section: u32,
-) -> StorageResult<Vec<(EdgeId, EdgeTimestamps)>> {
-    let (raw_data, _) = read_pages_from_file(path)?;
-    let mut cursor = &raw_data[..];
+    mut visit: F,
+) -> StorageResult<()>
+where
+    F: FnMut(EdgeId, EdgeTimestamps) -> StorageResult<()>,
+{
+    let (_header, mut cursor) = crate::compression::PageWindowCursor::open(path)?;
     let mut header_buf = [0u8; HEADER_SIZE];
     cursor.read_exact(&mut header_buf)?;
     {
@@ -167,27 +170,45 @@ pub fn load_timestamp_shard(
     let mut len_bytes = [0u8; 8];
     cursor.read_exact(&mut len_bytes)?;
     let len = u64::from_le_bytes(len_bytes) as usize;
-    let mut out = Vec::with_capacity(len);
+    if len as u64 > cursor.remaining() / 24 {
+        return Err(StorageError::deserialize_error(format!(
+            "ts shard entry count {} exceeds payload capacity {} bytes",
+            len,
+            cursor.remaining()
+        )));
+    }
     for _ in 0..len {
-        let mut edge_id_bytes = [0u8; 8];
-        cursor.read_exact(&mut edge_id_bytes)?;
-        let mut create_bytes = [0u8; 8];
-        cursor.read_exact(&mut create_bytes)?;
-        let mut delete_bytes = [0u8; 8];
-        cursor.read_exact(&mut delete_bytes)?;
-        out.push((
-            EdgeId(u64::from_le_bytes(edge_id_bytes)),
-            EdgeTimestamps {
-                create_ts: u64::from_le_bytes(create_bytes),
-                delete_ts: u64::from_le_bytes(delete_bytes),
-            },
+        let mut entry = [0u8; 24];
+        cursor.read_exact(&mut entry)?;
+        let edge_id = EdgeId(u64::from_le_bytes(
+            entry[0..8].try_into().expect("entry width"),
         ));
+        let ts = EdgeTimestamps {
+            create_ts: u64::from_le_bytes(entry[8..16].try_into().expect("entry width")),
+            delete_ts: u64::from_le_bytes(entry[16..24].try_into().expect("entry width")),
+        };
+        visit(edge_id, ts)?;
     }
-    if !cursor.is_empty() {
-        return Err(StorageError::deserialize_error(
-            "unexpected trailing data in ts shard".to_string(),
-        ));
+    if cursor.remaining() != 0 {
+        return Err(StorageError::deserialize_error(format!(
+            "unexpected trailing data in ts shard: {} bytes",
+            cursor.remaining()
+        )));
     }
+    Ok(())
+}
+
+/// Load one timestamp shard payload, failing closed on section, length or
+/// trailing-byte mismatches.
+pub fn load_timestamp_shard(
+    path: &Path,
+    expected_section: u32,
+) -> StorageResult<Vec<(EdgeId, EdgeTimestamps)>> {
+    let mut out = Vec::new();
+    for_each_timestamp_shard_entry(path, expected_section, |edge_id, ts| {
+        out.push((edge_id, ts));
+        Ok(())
+    })?;
     Ok(out)
 }
 

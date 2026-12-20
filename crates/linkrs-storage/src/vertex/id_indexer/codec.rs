@@ -142,8 +142,14 @@ pub(super) fn serialize_entries(entries: &[(u32, IdKey)]) -> Vec<u8> {
 /// Deserialize from bytes, rebuilding the index.
 pub fn deserialize(data: &[u8]) -> StorageResult<IdManager> {
     let mut cursor = data;
+    deserialize_reader(&mut cursor, data.len())
+}
+
+/// Deserialize from any reader (a `PageWindowCursor` on the open path),
+/// rebuilding the index with the same validation as [`deserialize`].
+pub fn deserialize_reader<R: Read>(reader: &mut R, payload_len: usize) -> StorageResult<IdManager> {
     let mut count_bytes = [0u8; 4];
-    cursor.read_exact(&mut count_bytes)?;
+    reader.read_exact(&mut count_bytes)?;
     let count = u32::from_le_bytes(count_bytes) as usize;
 
     // Sanity bound: every entry needs at least its id, key length, and
@@ -151,12 +157,11 @@ pub fn deserialize(data: &[u8]) -> StorageResult<IdManager> {
     // hold is corruption rather than data. This also bounds the
     // pre-allocation below by the file size.
     const MIN_ENTRY_BYTES: usize = 9;
-    if count > data.len().saturating_sub(4) / MIN_ENTRY_BYTES {
+    if count > payload_len.saturating_sub(4) / MIN_ENTRY_BYTES {
         return Err(linkrs_core::error::StorageError::deserialize_error(
             format!(
                 "pk baseline count {} exceeds wire capacity of {} bytes",
-                count,
-                data.len(),
+                count, payload_len,
             ),
         ));
     }
@@ -166,14 +171,14 @@ pub fn deserialize(data: &[u8]) -> StorageResult<IdManager> {
 
     for _ in 0..count {
         let mut id_bytes = [0u8; 4];
-        cursor.read_exact(&mut id_bytes)?;
+        reader.read_exact(&mut id_bytes)?;
         let internal_id = u32::from_le_bytes(id_bytes);
 
         let mut key_len_bytes = [0u8; 4];
-        cursor.read_exact(&mut key_len_bytes)?;
+        reader.read_exact(&mut key_len_bytes)?;
         let key_len = u32::from_le_bytes(key_len_bytes) as usize;
         let mut key_bytes = vec![0u8; key_len];
-        cursor.read_exact(&mut key_bytes)?;
+        reader.read_exact(&mut key_bytes)?;
 
         let key = IdKey::from_bytes(&key_bytes)?;
         validate_key_shape(&key)?;

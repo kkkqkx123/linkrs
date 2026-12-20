@@ -146,7 +146,7 @@ impl GraphStorageContext {
             let table = arc.read();
             let gate = crate::mvcc_visibility::PendingGate::new(&version_manager, own_write);
             let mut cont = true;
-            table.for_each_visible_edge(ts, &gate, &mut |record| {
+            table.for_each_visible_edge_projected(ts, &gate, Some(&[]), &mut |record| {
                 cont = visit(key.src_label, key.dst_label, key.edge_label, record);
                 cont
             });

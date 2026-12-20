@@ -412,6 +412,40 @@ impl GraphStorageContext {
             wm.safe_gc_timestamp()
         );
 
+        // Idle maintenance must stay cheap on healthy tables: without any
+        // vertex hole/version debt, edge tombstone or fragmented group, and
+        // index tombstone there is nothing to reclaim, so skip every
+        // full-table scan, freeze-input walk and cache flush below.
+        let vertex_debt = self
+            .persistent
+            .data_store
+            .with_vertex_tables(|tables| {
+                tables.values().any(|table| {
+                    let (live, allocated) = table.approximate_id_hole_stats(cleanup_ts);
+                    let (version_entries, _, _) = table.version_chain_pressure();
+                    version_entries > 0 || allocated > live
+                })
+            });
+        let edge_debt = self
+            .persistent
+            .data_store
+            .for_all_edge_partitions_mut(|_key, table| {
+                Ok(table.deletion_stats().total_deleted_edges > 0
+                    || table.has_fragmented_group(crate::edge::GROUP_FRAGMENTATION_THRESHOLD))
+            })?
+            .into_iter()
+            .any(|debt| debt);
+        let index_debt = self
+            .persistent
+            .index_data_manager
+            .read()
+            .cached_tombstone_count()
+            > 0;
+        if !vertex_debt && !edge_debt && !index_debt {
+            log::debug!("Compact maintenance skipped: no vertex/edge/index debt");
+            return Ok(());
+        }
+
         let total_vertices_removed = if STABLE_ROW_IDS_ENABLED {
             self.compact_vertex_remap_stable(cleanup_ts)?
         } else {
@@ -571,6 +605,7 @@ impl GraphStorageContext {
         // monotonic layout version so cached plans that assumed the
         // previous layout are invalidated.
         self.bump_layout_version();
+        crate::engine::allocator::release_free_pages();
 
         Ok(())
     }

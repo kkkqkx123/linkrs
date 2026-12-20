@@ -206,6 +206,15 @@ pub struct ResourceSnapshot {
     /// Clean-page discard relief (page-frame `DontNeed` step).
     pub clean_relief_bytes: u64,
     pub clean_relief_triggers: u64,
+    /// Resident bytes not attributed to any accounted category
+    /// (`VmRSS - total_current_bytes`, clamped at zero). Observability and
+    /// trim-trigger input only; admission keeps gating on live categories
+    /// so process baseline (code, stacks, allocator metadata) never
+    /// consumes a small test budget.
+    pub unaccounted_resident_bytes: u64,
+    /// Allocator trim relief (glibc `malloc_trim` step).
+    pub allocator_relief_bytes: u64,
+    pub allocator_relief_triggers: u64,
 }
 
 impl ResourceSnapshot {
@@ -238,16 +247,19 @@ pub enum ReliefStep {
     Compaction,
     /// Drop clean pages of registered read-only mappings.
     CleanDiscard,
+    /// Hand allocator-retained free pages back to the OS.
+    AllocatorTrim,
 }
 
 impl ReliefStep {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::ExpiredTrim,
         Self::ColumnEvict,
         Self::IndexEvict,
         Self::CacheShrink,
         Self::Compaction,
         Self::CleanDiscard,
+        Self::AllocatorTrim,
     ];
 }
 
@@ -272,6 +284,8 @@ pub struct MemoryAccounting {
     column_relief_triggers: AtomicU64,
     clean_relief_bytes: AtomicU64,
     clean_relief_triggers: AtomicU64,
+    allocator_relief_bytes: AtomicU64,
+    allocator_relief_triggers: AtomicU64,
 }
 
 impl std::fmt::Debug for MemoryAccounting {
@@ -304,6 +318,8 @@ impl MemoryAccounting {
             column_relief_triggers: AtomicU64::new(0),
             clean_relief_bytes: AtomicU64::new(0),
             clean_relief_triggers: AtomicU64::new(0),
+            allocator_relief_bytes: AtomicU64::new(0),
+            allocator_relief_triggers: AtomicU64::new(0),
         }
     }
 
@@ -475,6 +491,12 @@ impl MemoryAccounting {
                     .fetch_add(freed_bytes, Ordering::Relaxed);
                 self.clean_relief_triggers.fetch_add(1, Ordering::Relaxed);
             }
+            ReliefStep::AllocatorTrim => {
+                self.allocator_relief_bytes
+                    .fetch_add(freed_bytes, Ordering::Relaxed);
+                self.allocator_relief_triggers
+                    .fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
 
@@ -531,6 +553,9 @@ impl MemoryAccounting {
             mapped_sampled_bytes: 0,
             clean_relief_bytes: self.clean_relief_bytes.load(Ordering::Relaxed),
             clean_relief_triggers: self.clean_relief_triggers.load(Ordering::Relaxed),
+            unaccounted_resident_bytes: 0,
+            allocator_relief_bytes: self.allocator_relief_bytes.load(Ordering::Relaxed),
+            allocator_relief_triggers: self.allocator_relief_triggers.load(Ordering::Relaxed),
             page_frame_evictions: 0,
             page_frame_writebacks: 0,
             page_frame_pin_failures: 0,

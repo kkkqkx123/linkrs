@@ -85,6 +85,7 @@ pub(crate) fn create_checkpoint_with_guard(
         Ok(stats) => {
             ctx.commit_write_timestamp_ordered(ts)?;
             ctx.clear_checkpoint_tracking();
+            crate::engine::allocator::release_free_pages();
             Ok(Some(stats))
         }
         Err(error) => {
@@ -359,6 +360,7 @@ pub(crate) fn compact_transactional(
                 crate::engine::storage_events::GLOBAL_COMPACTION_SPACE_ID,
                 reclaimed_bytes,
             );
+            crate::engine::allocator::release_free_pages();
 
             Ok(())
         }

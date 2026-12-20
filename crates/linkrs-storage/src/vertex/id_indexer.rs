@@ -378,6 +378,18 @@ impl IdIndexer {
             manager: std::sync::Arc::new(manager),
         })
     }
+
+    /// Deserialize from a reader, rebuilding the index without first
+    /// materializing the whole baseline payload in memory.
+    pub fn deserialize_reader<R: std::io::Read>(
+        reader: &mut R,
+        payload_len: usize,
+    ) -> linkrs_core::error::StorageResult<Self> {
+        let manager = IdManager::deserialize_reader(reader, payload_len)?;
+        Ok(Self {
+            manager: std::sync::Arc::new(manager),
+        })
+    }
 }
 
 impl Default for IdIndexer {

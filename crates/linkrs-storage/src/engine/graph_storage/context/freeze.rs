@@ -246,6 +246,7 @@ impl GraphStorageContext {
             });
         let freeze_progress = self.trigger_background_freeze_with_watermarks(&wm)?;
         let edge_progress = self.trigger_auto_edge_maintenance_with_watermarks(&wm)?;
+        crate::engine::allocator::release_free_pages();
         Ok(vertex_progress || freeze_progress || edge_progress)
     }
 
@@ -263,12 +264,11 @@ impl GraphStorageContext {
                 if ran > 0 {
                     progressed_clone.store(true, std::sync::atomic::Ordering::Release);
                     if log::log_enabled!(log::Level::Debug) {
-                        let stats = table.mvcc.tombstone_stats();
                         log::debug!(
                             "Auto edge maintenance (watermark) ran {} passes on {} (tombstones={})",
                             ran,
                             table.label(),
-                            stats.count
+                            table.mvcc.total_tombstone_count()
                         );
                     }
                 }
@@ -374,25 +374,24 @@ impl GraphStorageContext {
             .data_store
             .for_all_edge_partitions_mut(|_key, table| {
                 let delta_edges = table.delta_edge_count();
-                let delta_memory = table.used_memory_size() as u64;
                 let mut frozen_here = 0u64;
                 let mut any_here = false;
 
+                // Skip healthy tables: a full CSR rebuild frees nothing
+                // when there are no tombstones and no group is fragmented.
+                // Checked before the memory walk so insert-only tables pay
+                // no full-table sizing pass on every idle wakeup.
+                let deletion_stats = table.deletion_stats();
+                let needs_reclaim = deletion_stats.total_deleted_edges > 0
+                    || table.has_fragmented_group(crate::edge::GROUP_FRAGMENTATION_THRESHOLD);
+
                 if let Some(ref manager) = self.runtime.background_freeze_manager {
                     manager.record_delta_size(delta_edges);
-
-                    let deletion_ratio = table.deletion_stats().deletion_ratio();
-                    // Skip healthy tables: a full CSR rebuild frees nothing
-                    // when there are no tombstones and no group is fragmented.
-                    // The check is per-group so a fragmented group cannot drag
-                    // clean groups into the rebuild set; the whole-table ratio
-                    // stays an observation metric (0.5 wasted share is the
-                    // documented rebuild-worthy level, applied per group).
-                    let needs_reclaim = table.deletion_stats().total_deleted_edges > 0
-                        || table.has_fragmented_group(crate::edge::GROUP_FRAGMENTATION_THRESHOLD);
                     if !needs_reclaim {
                         return Ok(());
                     }
+                    let delta_memory = table.used_memory_size() as u64;
+                    let deletion_ratio = deletion_stats.deletion_ratio();
 
                     let input = crate::engine::config::FreezeDecisionInput {
                         delta_edge_count: delta_edges,
@@ -417,7 +416,9 @@ impl GraphStorageContext {
                         log::debug!("Skip freeze: {}", manager.get_reason(&input));
                     }
                 } else {
-                    if delta_edges >= self.persistent.config.freeze.delta_edge_threshold {
+                    if needs_reclaim
+                        && delta_edges >= self.persistent.config.freeze.delta_edge_threshold
+                    {
                         let reserve_ratio =
                             config.compute_reserve_ratio(table.edge_count() as usize, 0);
                         frozen_here =

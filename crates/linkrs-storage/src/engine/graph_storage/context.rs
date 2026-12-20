@@ -163,6 +163,7 @@ impl WriteTimestampLease {
 
 impl GraphStorageRuntime {
     fn new() -> Self {
+        crate::engine::allocator::tune_allocator();
         let thread_pool = Arc::new(crate::thread_pool::StorageThreadPool::new().unwrap_or_else(
             |e| {
                 log::error!("Failed to build storage thread pool: {}", e);

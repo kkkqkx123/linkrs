@@ -467,8 +467,8 @@ impl EdgeStore {
             if !path.exists() {
                 continue;
             }
-            let (raw, _) = super::super::persistence::read_pages_from_file(&path)?;
-            let mut cursor = &raw[..];
+            let (_file_header, mut cursor) =
+                crate::compression::PageWindowCursor::open(&path)?;
             let mut header_buf = [0u8; crate::persistence::HEADER_SIZE];
             cursor.read_exact(&mut header_buf)?;
             {
@@ -485,9 +485,16 @@ impl EdgeStore {
             let mut len_bytes = [0u8; 8];
             cursor.read_exact(&mut len_bytes)?;
             let len = u64::from_le_bytes(len_bytes) as usize;
+            if len as u64 != cursor.remaining() {
+                return Err(StorageError::deserialize_error(format!(
+                    "props shard length mismatch: declared {} payload bytes, remaining {}",
+                    len,
+                    cursor.remaining()
+                )));
+            }
             let mut data = vec![0u8; len];
             cursor.read_exact(&mut data)?;
-            if !cursor.is_empty() {
+            if cursor.remaining() != 0 {
                 return Err(StorageError::deserialize_error(
                     "unexpected trailing data in props shard".to_string(),
                 ));

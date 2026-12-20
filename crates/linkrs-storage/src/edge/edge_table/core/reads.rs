@@ -1754,6 +1754,18 @@ impl EdgeStore {
         gate: &crate::mvcc_visibility::PendingGate<'_>,
         visit: &mut dyn FnMut(EdgeRecord) -> bool,
     ) {
+        self.for_each_visible_edge_projected(ts, gate, None, visit);
+    }
+
+    /// Projection-aware streaming scan: callers that only need endpoints
+    /// pass `Some(&[])` so no property payload is materialized per row.
+    pub fn for_each_visible_edge_projected(
+        &self,
+        ts: Timestamp,
+        gate: &crate::mvcc_visibility::PendingGate<'_>,
+        projection: Option<&[Arc<str>]>,
+        visit: &mut dyn FnMut(EdgeRecord) -> bool,
+    ) {
         if !self.is_open {
             return;
         }
@@ -1765,8 +1777,9 @@ impl EdgeStore {
                 let Some(src) = src_vid.as_internal_u32() else {
                     continue;
                 };
-                let record =
-                    self.edge_record_from_nbr_projected_assume_visible(src, nbr, ts, None);
+                let record = self.edge_record_from_nbr_projected_assume_visible(
+                    src, nbr, ts, projection,
+                );
                 if !visit(record) {
                     return;
                 }
@@ -1780,7 +1793,8 @@ impl EdgeStore {
             let Some(dst) = dst_vid.as_internal_u32() else {
                 continue;
             };
-            let record = self.edge_record_from_in_nbr_assume_visible(dst, nbr, ts, None);
+            let record =
+                self.edge_record_from_in_nbr_assume_visible(dst, nbr, ts, projection);
             if !visit(record) {
                 return;
             }

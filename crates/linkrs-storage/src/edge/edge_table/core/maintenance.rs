@@ -377,7 +377,13 @@ impl EdgeStore {
             }
         }
 
-        if cfg.property_compact_ratio > 0.0 && bound != Timestamp::MAX {
+        // Row-valued visibility scan is O(rows); a table without authority
+        // tombstones cannot have reclaimable property rows, so skip the
+        // compaction-stat walk entirely on healthy insert-only tables.
+        if cfg.property_compact_ratio > 0.0
+            && bound != Timestamp::MAX
+            && self.mvcc.total_tombstone_count() > 0
+        {
             let prop_stats = self.properties.compaction_stats();
             if prop_stats.fragmentation_ratio() >= cfg.property_compact_ratio as f64 {
                 self.compact_properties(bound);

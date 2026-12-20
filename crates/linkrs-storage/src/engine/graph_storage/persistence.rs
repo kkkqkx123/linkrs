@@ -26,20 +26,6 @@ pub(crate) use checkpoint::{
 };
 pub(crate) use recovery::{needs_recovery, recover_from_wal, recover_from_wal_with_config};
 
-fn rss_mark(label: &str) {
-    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
-    let mut rss = String::new();
-    let mut hwm = String::new();
-    for line in status.lines() {
-        if let Some(v) = line.strip_prefix("VmRSS:") {
-            rss = v.trim().to_string();
-        } else if let Some(v) = line.strip_prefix("VmHWM:") {
-            hwm = v.trim().to_string();
-        }
-    }
-    eprintln!("[rssmark] {label} VmRSS: {rss} VmHWM: {hwm}");
-}
-
 fn load_schema_and_index_metadata(ctx: &GraphStorageContext) -> StorageResult<()> {
     if let Some(path) = ctx.work_dir().as_ref() {
         let paths = StoragePaths::new(path.clone());
@@ -186,12 +172,8 @@ pub(crate) fn initialize_with_recovery(
     bootstrap_from_disk(ctx)?;
 
     if !needs_recovery(ctx) {
-        rss_mark("post:recovery-done");
-    super::serial::seed_serial_allocators(ctx)?;
-    rss_mark("post:seed-serial");
-        rss_mark("post:seed-serial-skip-recovery");
+        super::serial::seed_serial_allocators(ctx)?;
         ctx.ensure_checkpoint_scheduler();
-        rss_mark("post:scheduler-skip-recovery");
         return Ok(None);
     }
 

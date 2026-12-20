@@ -127,21 +127,15 @@ impl VertexTable {
     }
 
     pub(crate) fn load_id_indexer(&mut self, path: &Path) -> StorageResult<()> {
-        let (data, total_rows) = Self::read_pages_from_file(path)?;
-        let mut cursor = &data[..];
-        let mut header_buf = [0u8; HEADER_SIZE];
-        cursor.read_exact(&mut header_buf)?;
-        {
-            let mut slice = &header_buf[..];
-            let sid = read_header(&mut slice)?;
-            if sid != section::VERTEX_ID_INDEXER {
-                return Err(StorageError::deserialize_error(format!(
-                    "unexpected section id in vertex id_indexer: expected {:#06x}, got {:#06x}",
-                    section::VERTEX_ID_INDEXER,
-                    sid
-                )));
-            }
-        }
+        // Read only the column-file header first: the tier fast path must
+        // not decompress the whole baseline just to learn its row count.
+        let total_rows = {
+            let file = std::fs::File::open(path).map_err(|e| {
+                StorageError::io_error(format!("Failed to open {}: {}", path.display(), e))
+            })?;
+            let mut reader = std::io::BufReader::new(file);
+            crate::compression::ColumnFileHeader::deserialize(&mut reader)?.total_rows
+        };
 
         // Disk-tier fast path: a tier file beside the baseline serves the
         // whole baseline from its mapping without heap materialization.
@@ -158,9 +152,31 @@ impl VertexTable {
                 }
             }
         }
-        // Use the new deserialize method
-        let remaining = cursor;
-        let indexer = crate::vertex::IdIndexer::deserialize(remaining)?;
+
+        // Heap fallback: stream the baseline through the bounded page
+        // window instead of decompressing it into one contiguous vector.
+        let (_header, mut cursor) = crate::compression::PageWindowCursor::open(path)?;
+        let mut header_buf = [0u8; HEADER_SIZE];
+        cursor.read_exact(&mut header_buf)?;
+        {
+            let mut slice = &header_buf[..];
+            let sid = read_header(&mut slice)?;
+            if sid != section::VERTEX_ID_INDEXER {
+                return Err(StorageError::deserialize_error(format!(
+                    "unexpected section id in vertex id_indexer: expected {:#06x}, got {:#06x}",
+                    section::VERTEX_ID_INDEXER,
+                    sid
+                )));
+            }
+        }
+        let payload_len = cursor.remaining() as usize;
+        let indexer = crate::vertex::IdIndexer::deserialize_reader(&mut cursor, payload_len)?;
+        if cursor.remaining() != 0 {
+            return Err(StorageError::deserialize_error(format!(
+                "id_indexer baseline has {} trailing bytes",
+                cursor.remaining()
+            )));
+        }
         self.id_indexer = indexer;
         // Large integer baselines tier out after load (and from then on at
         // every baseline flush) so steady-state residency stays bounded.
@@ -766,8 +782,8 @@ impl VertexTable {
     }
 
     pub(crate) fn load_timestamps(&mut self, path: &Path) -> StorageResult<()> {
-        let (data, total_rows) = Self::read_pages_from_file(path)?;
-        let mut cursor = &data[..];
+        let (file_header, mut cursor) = crate::compression::PageWindowCursor::open(path)?;
+        let total_rows = file_header.total_rows;
         let mut header_buf = [0u8; HEADER_SIZE];
         cursor.read_exact(&mut header_buf)?;
         {
@@ -790,6 +806,14 @@ impl VertexTable {
             return Err(StorageError::deserialize_error(format!(
                 "timestamps total_rows mismatch: header={}, actual={}",
                 total_rows, count
+            )));
+        }
+        if (count as u64).saturating_mul(8) != cursor.remaining() {
+            return Err(StorageError::deserialize_error(format!(
+                "timestamps payload mismatch: {} rows need {} bytes, remaining {}",
+                count,
+                count as u64 * 8,
+                cursor.remaining()
             )));
         }
 

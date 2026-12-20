@@ -308,7 +308,7 @@ pub(crate) fn find_dangling_edges(
             if let Some(hit) = existence.get(&(label, internal)) {
                 return *hit;
             }
-            let present = ctx.get_vertex_by_internal_id(label, internal, ts).is_some();
+            let present = ctx.vertex_exists_by_internal_id(label, internal, ts);
             existence.insert((label, internal), present);
             present
         };
@@ -322,12 +322,12 @@ pub(crate) fn find_dangling_edges(
                 let Some(internal) = internal else {
                     return fallback;
                 };
-                // A present endpoint resolves through its record;
-                // a missing one falls back to the id mapping, which
-                // outlives the (possibly deleted) vertex row.
+                // A present endpoint resolves through its visible id
+                // mapping; a missing one falls back to the raw mapping,
+                // which outlives the (possibly deleted) vertex row.
                 if exists(label, Some(internal)) {
-                    if let Some(vr) = ctx.get_vertex_by_internal_id(label, internal, ts) {
-                        return vr.vid;
+                    if let Some(vid) = ctx.get_external_vertex_id(label, internal, ts) {
+                        return vid;
                     }
                 }
                 ctx.get_external_id_by_internal_id(label, internal)
@@ -374,6 +374,7 @@ pub(crate) fn repair_dangling_edges(
     if failures == 0 {
         ctx.mark_space_dangling_free(space);
     }
+    crate::engine::allocator::release_free_pages();
     Ok(repaired_count)
 }
 

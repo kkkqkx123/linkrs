@@ -1,5 +1,6 @@
 //! Storage Engine Module
 
+pub mod allocator;
 pub mod background_freeze;
 pub mod cache_manager;
 pub mod config;

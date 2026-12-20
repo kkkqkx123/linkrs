@@ -309,6 +309,8 @@ impl GraphStorageContext {
             .snapshot_tracker()
             .cleanup_threshold();
         snapshot.resident_estimate_bytes = resident_estimate_bytes;
+        snapshot.unaccounted_resident_bytes = crate::engine::allocator::process_rss_bytes()
+            .saturating_sub(snapshot.total_current_bytes);
         snapshot.mapped_sampled_bytes = frames.sampled_resident_bytes;
         snapshot.page_frame_resident_bytes = frames.resident_bytes;
         snapshot.page_frame_count = frames.frame_count;
@@ -390,6 +392,9 @@ impl GraphStorageContext {
         }
         // Step 5: compaction and generation retirement.
         current = self.relief_step_compaction(current);
+        if current.hard_limit_exceeded() {
+            current = self.relief_step_allocator_trim(current);
+        }
         current
     }
 
@@ -421,6 +426,9 @@ impl GraphStorageContext {
             return current;
         }
         current = self.relief_step_clean_discard_soft(current);
+        if current.soft_limit_exceeded() {
+            current = self.relief_step_allocator_trim(current);
+        }
         current
     }
 
@@ -598,6 +606,23 @@ impl GraphStorageContext {
         self.relief_step_clean_discard(before)
     }
 
+    /// Final hard/soft chain step: return allocator-retained free pages to
+    /// the operating system. Freed bytes use the process RSS delta because
+    /// deleted-but-retained heap never appears in a tracked category.
+    fn relief_step_allocator_trim(&self, before: ResourceSnapshot) -> ResourceSnapshot {
+        let rss_before = crate::engine::allocator::process_rss_bytes();
+        crate::engine::allocator::release_free_pages();
+        let rss_after = crate::engine::allocator::process_rss_bytes();
+        let after = self.refresh_snapshot_totals();
+        let freed = rss_before
+            .saturating_sub(rss_after)
+            .max(before.total_current_bytes.saturating_sub(after.total_current_bytes));
+        self.persistent
+            .resource_accounting
+            .record_relief(ReliefStep::AllocatorTrim, freed);
+        self.merge_relief_counters(after)
+    }
+
     fn refresh_snapshot_totals(&self) -> ResourceSnapshot {
         self.persistent
             .resource_accounting
@@ -634,6 +659,8 @@ impl GraphStorageContext {
         );
         let _ = self.persistent.cache_manager.refresh_memory_usage();
         let mut snapshot = self.persistent.resource_accounting.snapshot();
+        snapshot.unaccounted_resident_bytes = crate::engine::allocator::process_rss_bytes()
+            .saturating_sub(snapshot.total_current_bytes);
         snapshot.mapped_sampled_bytes = frames.sampled_resident_bytes;
         snapshot.page_frame_resident_bytes = frames.resident_bytes;
         snapshot.page_frame_count = frames.frame_count;
@@ -659,6 +686,8 @@ impl GraphStorageContext {
         snapshot.column_relief_triggers = live.column_relief_triggers;
         snapshot.clean_relief_bytes = live.clean_relief_bytes;
         snapshot.clean_relief_triggers = live.clean_relief_triggers;
+        snapshot.allocator_relief_bytes = live.allocator_relief_bytes;
+        snapshot.allocator_relief_triggers = live.allocator_relief_triggers;
         snapshot.mapped_sampled_bytes = live.mapped_sampled_bytes
             .max(snapshot.mapped_sampled_bytes);
         let total = live.total_current_bytes;
@@ -1085,6 +1114,9 @@ mod tests {
             mapped_sampled_bytes: 0,
             clean_relief_bytes: 0,
             clean_relief_triggers: 0,
+            unaccounted_resident_bytes: 0,
+            allocator_relief_bytes: 0,
+            allocator_relief_triggers: 0,
         }
     }
 

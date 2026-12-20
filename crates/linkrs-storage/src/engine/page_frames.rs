@@ -207,14 +207,28 @@ fn kind_index(kind: FrameKind) -> usize {
     }
 }
 
+/// Reusable scratch buffers for one residency walking pass. Keeping them
+/// across frames removes the per-frame page-table sized allocations that
+/// otherwise spike the allocator on every sample.
+#[derive(Debug, Default)]
+struct SampleScratch {
+    pagemap: Vec<u8>,
+    mincore: Vec<u8>,
+}
+
 /// Sample resident pages of every addressable frame right now, freshly
 /// walks all ranges. Linux-only residency bits; other platforms read 0.
 fn sample_all_locked(frames: &HashMap<u64, FrameState>) -> [u64; 4] {
     let mut by_kind = [0u64; 4];
+    let mut scratch = SampleScratch::default();
     for frame in frames.values() {
         if frame.addr != 0 && frame.sampled_len > 0 {
             by_kind[kind_index(frame.kind)] =
-                by_kind[kind_index(frame.kind)].saturating_add(sample_range(frame.addr, frame.sampled_len));
+                by_kind[kind_index(frame.kind)].saturating_add(sample_range(
+                    frame.addr,
+                    frame.sampled_len,
+                    &mut scratch,
+                ));
         }
     }
     // Overlapping ranges (several segment frames over one sidecar
@@ -262,10 +276,11 @@ fn sampled_by_kind_fresh(force: bool) -> [u64; 4] {
 /// Advise the kernel to drop clean pages of every registered mapping
 /// (`MADV_DONTNEED` on Linux). All registered ranges are read-only file
 /// mappings, so dropped pages re-fault from their files on next touch.
-/// Returns the sampled resident bytes observed just before the discard.
+/// Returns the window-cached sampled reading observed before the discard
+/// so idle paths honor the sampling TTL instead of forcing a full walk.
 /// Other platforms discard nothing and return the (zero) sample.
 pub fn discard_clean_pages() -> u64 {
-    let before: u64 = sampled_by_kind_fresh(true).iter().sum();
+    let before: u64 = sampled_by_kind().iter().sum();
     discard_ranges();
     let mut cache = SAMPLE_CACHE.lock().expect("sample cache poisoned");
     cache.0 = None;
@@ -284,21 +299,21 @@ fn page_size() -> usize {
 }
 
 #[cfg(target_os = "linux")]
-fn sample_range(addr: usize, len: u64) -> u64 {
+fn sample_range(addr: usize, len: u64, scratch: &mut SampleScratch) -> u64 {
     // Pagemap present bits measure this process's page-table residency:
     // untouched mappings and DontNeed-dropped pages read absent even
     // while their file pages linger in the shared page cache, which is
     // exactly the locked-residency quantity admission must price.
     // Mincore would report page-cache presence instead, so it serves
     // only as the fallback when pagemap is unreadable.
-    if let Some(resident) = sample_range_pagemap(addr, len) {
+    if let Some(resident) = sample_range_pagemap(addr, len, scratch) {
         return resident;
     }
-    sample_range_mincore(addr, len)
+    sample_range_mincore(addr, len, scratch)
 }
 
 #[cfg(target_os = "linux")]
-fn sample_range_pagemap(addr: usize, len: u64) -> Option<u64> {
+fn sample_range_pagemap(addr: usize, len: u64, scratch: &mut SampleScratch) -> Option<u64> {
     use std::os::unix::fs::FileExt;
     static PAGEMAP: std::sync::OnceLock<std::fs::File> = std::sync::OnceLock::new();
     let file = PAGEMAP.get_or_init(|| {
@@ -308,8 +323,9 @@ fn sample_range_pagemap(addr: usize, len: u64) -> Option<u64> {
     let base = (addr as u64) & !(ps - 1);
     let span = (addr as u64 - base).saturating_add(len);
     let pages = span.div_ceil(ps) as usize;
-    let mut entries = vec![0u8; pages * 8];
-    file.read_exact_at(&mut entries, (base / ps) * 8).ok()?;
+    let entries = &mut scratch.pagemap;
+    entries.resize(pages * 8, 0);
+    file.read_exact_at(entries, (base / ps) * 8).ok()?;
     let present = entries
         .as_chunks::<8>()
         .0
@@ -320,12 +336,13 @@ fn sample_range_pagemap(addr: usize, len: u64) -> Option<u64> {
 }
 
 #[cfg(target_os = "linux")]
-fn sample_range_mincore(addr: usize, len: u64) -> u64 {
+fn sample_range_mincore(addr: usize, len: u64, scratch: &mut SampleScratch) -> u64 {
     let ps = page_size() as u64;
     let base = (addr as u64) & !(ps - 1);
     let span = (addr as u64 - base).saturating_add(len);
     let pages = span.div_ceil(ps) as usize;
-    let mut resident = vec![0u8; pages];
+    let resident = &mut scratch.mincore;
+    resident.resize(pages, 0);
     let ret = unsafe {
         libc::mincore(
             base as *mut libc::c_void,
@@ -362,7 +379,7 @@ fn discard_ranges() {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn sample_range(_addr: usize, _len: u64) -> u64 {
+fn sample_range(_addr: usize, _len: u64, _scratch: &mut SampleScratch) -> u64 {
     0
 }
 

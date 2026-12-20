@@ -583,7 +583,7 @@ impl EdgeStore {
     ) -> StorageResult<usize> {
         use linkrs_core::StorageError;
         let cutoff = watermarks.safe_gc_timestamp_with_margin(margin);
-        if cutoff == Timestamp::MAX {
+        if cutoff == Timestamp::MAX || self.mvcc.total_tombstone_count() == 0 {
             return Ok(0);
         }
         let (orphan_mappings, orphan_csr_rows, live_orphans) = self.copy_audit();
@@ -649,10 +649,9 @@ impl EdgeStore {
 
     /// Get deletion statistics for the sharded table.
     pub fn deletion_stats(&self) -> DeletionStats {
-        let stats = self.mvcc.tombstone_stats();
         DeletionStats {
             total_live_edges: self.out_csr.edge_count(),
-            total_deleted_edges: stats.count as u64,
+            total_deleted_edges: self.mvcc.total_tombstone_count() as u64,
         }
     }
 }

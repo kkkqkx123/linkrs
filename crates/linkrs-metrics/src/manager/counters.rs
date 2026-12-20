@@ -52,7 +52,7 @@ impl CounterStore {
     /// Saturating decrement: gauges that count in-flight work never go below 0.
     #[inline]
     pub(crate) fn dec(&self, metric_type: MetricType) {
-        let _ = self.slot(metric_type).try_update(
+        let _ = self.slot(metric_type).fetch_update(
             Ordering::Relaxed,
             Ordering::Relaxed,
             |value| Some(value.saturating_sub(1)),
@@ -101,7 +101,7 @@ fn scoped_set(map: &SpaceMetrics, metric_type: MetricType, value: u64) {
 
 fn scoped_dec(map: &SpaceMetrics, metric_type: MetricType) {
     if let Some(counter) = map.get(&metric_type) {
-        let _ = counter.try_update(
+        let _ = counter.fetch_update(
             Ordering::Relaxed,
             Ordering::Relaxed,
             |value| Some(value.saturating_sub(1)),

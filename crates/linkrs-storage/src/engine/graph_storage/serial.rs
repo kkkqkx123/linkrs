@@ -29,10 +29,6 @@ pub(crate) struct SerialColumnScan {
 }
 
 impl SerialColumnScan {
-    pub(crate) fn max(&self) -> Option<i64> {
-        self.max_value
-    }
-
     pub(crate) fn contains(&self, value: i64) -> bool {
         self.present.binary_search(&value).is_ok()
     }
@@ -119,6 +115,75 @@ pub(crate) fn scan_vertex_serial_column(
     })
 }
 
+/// Streaming max-only scan of one SERIAL column for startup seeding: decodes
+/// bounded id batches instead of materializing the whole live-id list and
+/// projection result set.
+pub(crate) fn max_vertex_serial_column(
+    ctx: &GraphStorageContext,
+    label: LabelId,
+    prop_name: &str,
+) -> StorageResult<Option<i64>> {
+    let ts = ctx.version_manager().write_timestamp();
+    let guard = ctx.visibility_guard(ts);
+    const BATCH: u32 = 4096;
+    ctx.data_store().with_vertex_tables(|tables| {
+        let Some(table) = tables.get(&label) else {
+            return Ok(None);
+        };
+        let projection = [Arc::<str>::from(prop_name)];
+        let mut max_value: Option<i64> = None;
+        table.for_each_live_id_batch(&guard, BATCH, &mut |ids| {
+            for record in table.resolve_projected_batch(ids, &guard, Some(&projection))? {
+                let Some(record) = record else {
+                    continue;
+                };
+                if let Some((_, value)) = record
+                    .properties
+                    .iter()
+                    .find(|(name, _)| *name.as_ref() == *prop_name)
+                {
+                    if let Some(integer) = value_as_i64(value) {
+                        max_value = Some(max_value.map_or(integer, |m| m.max(integer)));
+                    }
+                }
+            }
+            Ok(())
+        })?;
+        Ok(max_value)
+    })
+}
+
+/// Streaming max-only scan of one edge SERIAL column for startup seeding.
+pub(crate) fn max_edge_serial_column(
+    ctx: &GraphStorageContext,
+    label: LabelId,
+    prop_name: &str,
+) -> Option<i64> {
+    let ts = ctx.version_manager().write_timestamp();
+    ctx.data_store().with_edge_tables(|tables| {
+        let mut max_value: Option<i64> = None;
+        let projection = vec![Arc::<str>::from(prop_name)];
+        for (key, arc) in tables.iter() {
+            if key.edge_label != label {
+                continue;
+            }
+            let table = arc.read();
+            for record in table.iter_projected(ts, Some(projection.clone())) {
+                if let Some((_, value)) = record
+                    .properties
+                    .iter()
+                    .find(|(name, _)| *name.as_ref() == *prop_name)
+                {
+                    if let Some(integer) = value_as_i64(value) {
+                        max_value = Some(max_value.map_or(integer, |m| m.max(integer)));
+                    }
+                }
+            }
+        }
+        max_value
+    })
+}
+
 /// Scan the `prop_name` column of the edge tables labeled `label` for its max
 /// value and the set of present values. Returns `None` when no edge table is
 /// present.
@@ -189,10 +254,10 @@ pub(crate) fn seed_serial_allocators(ctx: &GraphStorageContext) -> StorageResult
                     continue;
                 }
                 let key = SerialKey::new(space_id, tag.tag_name.clone());
-                if let Some(scan) = scan_vertex_serial_column(ctx, tag.tag_id, &prop.name)? {
-                    if let Some(max) = scan.max().filter(|max| *max >= 0) {
-                        allocator.seed(&key, (max as u64).saturating_add(1));
-                    }
+                if let Some(max) = max_vertex_serial_column(ctx, tag.tag_id, &prop.name)?
+                    .filter(|max| *max >= 0)
+                {
+                    allocator.seed(&key, (max as u64).saturating_add(1));
                 }
             }
         }
@@ -202,11 +267,10 @@ pub(crate) fn seed_serial_allocators(ctx: &GraphStorageContext) -> StorageResult
                     continue;
                 }
                 let key = SerialKey::new(space_id, edge_type.edge_type_name.clone());
-                if let Some(scan) = scan_edge_serial_column(ctx, edge_type.edge_type_id, &prop.name)
+                if let Some(max) = max_edge_serial_column(ctx, edge_type.edge_type_id, &prop.name)
+                    .filter(|max| *max >= 0)
                 {
-                    if let Some(max) = scan.max().filter(|max| *max >= 0) {
-                        allocator.seed(&key, (max as u64).saturating_add(1));
-                    }
+                    allocator.seed(&key, (max as u64).saturating_add(1));
                 }
             }
         }

@@ -68,6 +68,13 @@ impl ShardedVertexTable {
         table.get_external_id(local_id, ts)
     }
 
+    /// Row liveness probe without decoding any column payload.
+    pub(crate) fn is_row_live(&self, global_id: u32, guard: &VisibilityGuard<'_>) -> bool {
+        let (idx, local_id) = self.decode_id(global_id);
+        let table = self.shards[idx].read();
+        Self::shard_row_visible(&table, local_id, guard)
+    }
+
     // ── Guarded reads ──
 
     /// Whether one shard row is live for `guard` at its snapshot.
@@ -250,6 +257,47 @@ impl ShardedVertexTable {
             .collect();
         out.clear();
         Self::merge_sorted_ids(&mut per_shard, out, &mut ScanTimings::default());
+    }
+
+    /// Streaming live-id enumeration in bounded per-shard batches.
+    ///
+    /// Callers that only need a fold over live rows (SERIAL seeding,
+    /// audits) pass a small chunk size so neither a whole-table id list
+    /// nor a whole-table projection batch is ever materialized. Batches
+    /// arrive in global-id order within each shard, with shards visited
+    /// sequentially.
+    pub(crate) fn for_each_live_id_batch<F>(
+        &self,
+        guard: &VisibilityGuard<'_>,
+        chunk_size: u32,
+        visit: &mut F,
+    ) -> StorageResult<()>
+    where
+        F: FnMut(&[u32]) -> StorageResult<()>,
+    {
+        if chunk_size == 0 {
+            return Ok(());
+        }
+        let mut ids = Vec::new();
+        for (shard_idx, shard) in self.shards.iter().enumerate() {
+            let universe = shard.read().id_indexer.next_index();
+            let mut start = 0u32;
+            while start < universe {
+                let end = start.saturating_add(chunk_size).min(universe);
+                {
+                    let table = shard.read();
+                    table.live_ids_in_range(start..end, guard, &mut ids);
+                }
+                if !ids.is_empty() {
+                    for id in ids.iter_mut() {
+                        *id = self.encode_id(shard_idx, *id);
+                    }
+                    visit(&ids)?;
+                }
+                start = end;
+            }
+        }
+        Ok(())
     }
 
     /// High-water mark of every shard's local-id universe. Every assigned

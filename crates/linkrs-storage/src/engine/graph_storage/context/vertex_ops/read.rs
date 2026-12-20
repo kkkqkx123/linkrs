@@ -117,6 +117,31 @@ impl GraphStorageContext {
         self.get_full_record_by_internal_id(label, internal_id, ts)
     }
 
+    /// Existence probe by internal id without decoding property columns or
+    /// building a record. Staged rows still compose through the full path
+    /// so read-your-writes visibility is preserved.
+    pub fn vertex_exists_by_internal_id(
+        &self,
+        label: LabelId,
+        internal_id: u32,
+        ts: Timestamp,
+    ) -> bool {
+        if !self.persistent.is_open.load(Ordering::Acquire) {
+            return false;
+        }
+        if self.staged_key_for_id(label, internal_id).is_some() {
+            return self
+                .get_full_record_by_internal_id(label, internal_id, ts)
+                .is_some();
+        }
+        let guard = self.visibility_guard(ts);
+        self.persistent.data_store.with_vertex_tables(|tables| {
+            tables
+                .get(&label)
+                .is_some_and(|table| table.is_row_live(internal_id, &guard))
+        })
+    }
+
     pub fn get_external_vertex_id(
         &self,
         label: LabelId,

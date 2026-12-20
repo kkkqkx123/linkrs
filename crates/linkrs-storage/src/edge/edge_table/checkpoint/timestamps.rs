@@ -139,37 +139,38 @@ impl EdgeStore {
             if !path.exists() {
                 continue;
             }
-            let entries = super::super::persistence::load_timestamp_shard(
+            super::super::persistence::for_each_timestamp_shard_entry(
                 &path,
                 crate::persistence::section::EDGE_TS_SHARD,
-            )?;
-            for (edge_id, ts) in entries {
-                if !linkrs_core::types::is_allocatable_timestamp(ts.create_ts) {
-                    return Err(StorageError::deserialize_error(format!(
-                        "timestamp shard entry for edge {:?} carries reserved creation stamp {}",
-                        edge_id, ts.create_ts
-                    )));
-                }
-                if ts.delete_ts != linkrs_core::types::Timestamp::MAX
-                    && !linkrs_core::types::is_allocatable_timestamp(ts.delete_ts)
-                {
-                    return Err(StorageError::deserialize_error(format!(
-                        "timestamp shard entry for edge {:?} carries reserved deletion stamp {}",
-                        edge_id, ts.delete_ts
-                    )));
-                }
-                if let Some(prev) = self.mvcc.edge_timestamps.get(&edge_id) {
-                    if prev.create_ts != ts.create_ts || prev.delete_ts != ts.delete_ts {
+                |edge_id, ts| {
+                    if !linkrs_core::types::is_allocatable_timestamp(ts.create_ts) {
                         return Err(StorageError::deserialize_error(format!(
-                            "duplicate timestamp shard entry for edge {:?}",
-                            edge_id
+                            "timestamp shard entry for edge {:?} carries reserved creation stamp {}",
+                            edge_id, ts.create_ts
                         )));
                     }
-                    continue;
-                }
-                self.mvcc.edge_timestamps.insert(edge_id, ts);
-                self.edge_owner.or_insert(edge_id, *gid);
-            }
+                    if ts.delete_ts != linkrs_core::types::Timestamp::MAX
+                        && !linkrs_core::types::is_allocatable_timestamp(ts.delete_ts)
+                    {
+                        return Err(StorageError::deserialize_error(format!(
+                            "timestamp shard entry for edge {:?} carries reserved deletion stamp {}",
+                            edge_id, ts.delete_ts
+                        )));
+                    }
+                    if let Some(prev) = self.mvcc.edge_timestamps.get(&edge_id) {
+                        if prev.create_ts != ts.create_ts || prev.delete_ts != ts.delete_ts {
+                            return Err(StorageError::deserialize_error(format!(
+                                "duplicate timestamp shard entry for edge {:?}",
+                                edge_id
+                            )));
+                        }
+                        return Ok(());
+                    }
+                    self.mvcc.edge_timestamps.insert(edge_id, ts);
+                    self.edge_owner.or_insert(edge_id, *gid);
+                    Ok(())
+                },
+            )?;
         }
         Ok(())
     }

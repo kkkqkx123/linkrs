@@ -64,6 +64,10 @@ pub(super) struct SharedCore {
     pub(super) reuse_count: u64,
     pub(super) delta_log: Vec<IndexDelta>,
     pub(super) baseline_invalidated: bool,
+    /// A spilled disk tier contains holes that have not been scanned into
+    /// the free list yet. The rebuild is deferred to the first allocation
+    /// so opening a large baseline never walks every by-id page.
+    pub(super) disk_free_pending: bool,
     pub(super) config: IdIndexerConfig,
 }
 
@@ -77,6 +81,7 @@ impl SharedCore {
         self.reuse_count = fresh.reuse_count;
         self.delta_log = fresh.delta_log.clone();
         self.baseline_invalidated = fresh.baseline_invalidated;
+        self.disk_free_pending = fresh.disk_free_pending;
         self.config = fresh.config.clone();
     }
 
@@ -196,6 +201,7 @@ impl IdManager {
                 reuse_count: 0,
                 delta_log: Vec::new(),
                 baseline_invalidated: false,
+                disk_free_pending: false,
                 config,
             }),
         }
@@ -218,6 +224,7 @@ impl IdManager {
 
     pub fn insert(&self, key: IdKey) -> StorageResult<u32> {
         validate_key_shape(&key)?;
+        self.ensure_disk_free_list();
         let stripe = stripe_index(&key);
         let mut map = self.stripes[stripe].lock();
         if map.contains_key(&key) || self.disk_contains(&key) {
@@ -227,6 +234,35 @@ impl IdManager {
         let id = Self::take_next_id_locked(&mut core)?;
         Self::bind_slot_locked(&mut core, &mut map, key, id);
         Ok(id)
+    }
+
+    /// Materialize disk-tier holes into the free list on first allocation.
+    /// Opening a tiered baseline leaves this pending so the open path does
+    /// not fault every by-id page; dense tiers have nothing to rebuild and
+    /// skip the scan entirely.
+    fn ensure_disk_free_list(&self) {
+        let pending = self.core.lock().disk_free_pending;
+        if !pending {
+            return;
+        }
+        let guard = self.disk.lock();
+        let Some(tier) = guard.as_ref() else {
+            self.core.lock().disk_free_pending = false;
+            return;
+        };
+        let mut core = self.core.lock();
+        if !core.disk_free_pending {
+            return;
+        }
+        if core.key_by_id.is_empty() && core.live_ids.is_empty() {
+            core.clear_free();
+            for slot in 0..tier.id_slots as u32 {
+                if tier.slot_is_hole(slot) {
+                    core.push_free(slot);
+                }
+            }
+        }
+        core.disk_free_pending = false;
     }
 
     /// Acquire an unbound local id, preferring a deleted slot from the free
@@ -298,6 +334,7 @@ impl IdManager {
 
     /// Acquire an unbound local id (see [`Self::take_next_id_locked`]).
     pub fn reserve_next(&self) -> StorageResult<u32> {
+        self.ensure_disk_free_list();
         let mut core = self.core.lock();
         Self::take_next_id_locked(&mut core)
     }
@@ -710,6 +747,13 @@ impl IdManager {
         codec::deserialize(data)
     }
 
+    pub fn deserialize_reader<R: std::io::Read>(
+        reader: &mut R,
+        payload_len: usize,
+    ) -> StorageResult<Self> {
+        codec::deserialize_reader(reader, payload_len)
+    }
+
     /// Serialize all live entries (heap plus disk tier) in baseline format,
     /// sorted by internal id. Checkpoint path only: materializes.
     pub fn serialize_baseline(&self) -> Vec<u8> {
@@ -796,6 +840,7 @@ impl IdManager {
     /// the snapshot being restored is heap-only by construction).
     pub fn clear_disk_tier(&self) {
         let _ = self.disk.lock().take();
+        self.core.lock().disk_free_pending = false;
     }
 
     /// Pull every live tier entry back onto the heap and drop the tier.
@@ -811,17 +856,20 @@ impl IdManager {
             }
             self.set_at(id, key);
         }
+        self.core.lock().disk_free_pending = false;
     }
 
     /// Install a disk tier from a file written by
     /// [`Self::spill_baseline_to_disk`]. Validates magic, lengths, CRC and
     /// by-key sortedness; any mismatch is a hard error (callers may fall
     /// back to the heap baseline, which stays authoritative on disk).
-    /// Sets the allocation high-water mark and rebuilds the free list for
-    /// holes when the heap holds no baseline entries.
+    /// Sets the allocation high-water mark. Free-list rebuilding for holes
+    /// is deferred to the first allocation so opening a tiered baseline
+    /// stays O(1) instead of walking every by-id page.
     pub fn install_disk_tier_file(&self, path: &std::path::Path) -> StorageResult<bool> {
         let tier = DiskTier::open(path)?;
         let id_slots = tier.id_slots as u32;
+        let has_holes = tier.count < tier.id_slots;
         {
             let mut core = self.core.lock();
             if id_slots > core.next_id {
@@ -829,11 +877,7 @@ impl IdManager {
             }
             if core.key_by_id.is_empty() && core.live_ids.is_empty() {
                 core.clear_free();
-                for slot in 0..tier.id_slots {
-                    if tier.key_at_id(slot as u32).is_none() {
-                        core.push_free(slot as u32);
-                    }
-                }
+                core.disk_free_pending = has_holes;
             }
         }
         crate::engine::page_frames::record_eviction();
@@ -895,6 +939,7 @@ impl IdManager {
             core.clear_free();
             core.free_ids = std::collections::BinaryHeap::new();
             core.free_set = std::collections::HashSet::new();
+            core.disk_free_pending = false;
         }
         match self.install_disk_tier_file(path) {
             Ok(_) => true,
@@ -1143,6 +1188,26 @@ impl DiskTier {
             }
         }
         None
+    }
+
+    /// Whether a by-id slot is a hole, without decoding the key itself.
+    pub(super) fn slot_is_hole(&self, id: u32) -> bool {
+        let idx = id as usize;
+        if idx >= self.id_slots {
+            return true;
+        }
+        match &self.kind {
+            DiskTierKind::Int(data) => {
+                let off = data.by_id_start + idx * 8;
+                i64::from_le_bytes(self.map[off..off + 8].try_into().expect("entry width"))
+                    == DISK_TIER_HOLE
+            }
+            DiskTierKind::Text(data) => {
+                let off = data.by_id_start + idx * 8;
+                u64::from_le_bytes(self.map[off..off + 8].try_into().expect("entry width"))
+                    == DISK_TIER_TEXT_HOLE
+            }
+        }
     }
 
     fn key_at_id(&self, id: u32) -> Option<IdKey> {
