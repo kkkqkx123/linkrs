@@ -54,14 +54,14 @@ impl EdgeStore {
             )>,
         > = HashMap::new();
         let mut fallback_hits = 0usize;
-        for (edge_id, ts) in self.mvcc.edge_timestamps.iter() {
+        self.mvcc.edge_timestamps.for_each_entry(|edge_id, ts| {
             let (gid, fell_back) =
                 Self::resolve_owner_gid(&edge_id, &self.edge_owner, &live, fallback);
             fallback_hits += usize::from(fell_back);
             if wanted.contains(&gid) {
-                grouped.entry(gid).or_default().push((edge_id, *ts));
+                grouped.entry(gid).or_default().push((edge_id, ts));
             }
-        }
+        });
         if fallback_hits > 0 {
             log::debug!(
                 "grouped_timestamps: {} authority entries fell back to smallest owner",
@@ -92,7 +92,11 @@ impl EdgeStore {
                 dirty_set.insert(gid);
             }
         }
+        let dense_target = dir.join("timestamps.dense");
         if dirty_set.is_empty() {
+            if self.mvcc.edge_timestamps.has_backing() {
+                self.mvcc.edge_timestamps.sync_dense_to(&dense_target)?;
+            }
             return Ok(0);
         }
         let mut dirty: Vec<u32> = dirty_set.iter().copied().collect();
@@ -123,6 +127,11 @@ impl EdgeStore {
             )?;
             written += super::layout::file_bytes(&path);
         }
+        if self.mvcc.edge_timestamps.has_backing() {
+            self.mvcc.edge_timestamps.sync_dense_to(&dense_target)?;
+        } else if dense_target.exists() {
+            let _ = std::fs::remove_file(&dense_target);
+        }
         Ok(written)
     }
 
@@ -133,12 +142,30 @@ impl EdgeStore {
     ) -> StorageResult<()> {
         use linkrs_core::StorageError;
         self.mvcc.edge_timestamps.clear();
+        let dense_path = dir.join("timestamps.dense");
+        match super::super::timestamp_dense::DenseBacking::open(&dense_path) {
+            Ok(Some(backing)) => {
+                self.mvcc.edge_timestamps.attach_backing(backing);
+                return Ok(());
+            }
+            Ok(None) => {}
+            Err(e) => {
+                log::warn!(
+                    "discarding corrupt timestamp dense sidecar {}: {}",
+                    dense_path.display(),
+                    e
+                );
+                let _ = std::fs::remove_file(&dense_path);
+            }
+        }
         let owners = self.owner_list_for_load(manifest);
+        let mut builder = super::super::timestamp_dense::DenseBuilder::create(&dense_path)?;
         for gid in &owners {
             let path = ts_group_path(dir, *gid);
             if !path.exists() {
                 continue;
             }
+            let gid = *gid;
             super::super::persistence::for_each_timestamp_shard_entry(
                 &path,
                 crate::persistence::section::EDGE_TS_SHARD,
@@ -157,21 +184,21 @@ impl EdgeStore {
                             edge_id, ts.delete_ts
                         )));
                     }
-                    if let Some(prev) = self.mvcc.edge_timestamps.get(&edge_id) {
-                        if prev.create_ts != ts.create_ts || prev.delete_ts != ts.delete_ts {
-                            return Err(StorageError::deserialize_error(format!(
-                                "duplicate timestamp shard entry for edge {:?}",
-                                edge_id
-                            )));
-                        }
-                        return Ok(());
-                    }
-                    self.mvcc.edge_timestamps.insert(edge_id, ts);
-                    self.edge_owner.or_insert(edge_id, *gid);
+                    builder.insert(edge_id, ts)?;
+                    self.edge_owner.or_insert(edge_id, gid);
                     Ok(())
                 },
             )?;
         }
+        builder.finish()?;
+        let Some(backing) =
+            super::super::timestamp_dense::DenseBacking::open(&dense_path)?
+        else {
+            return Err(StorageError::io_error(
+                "timestamp dense sidecar missing after build".to_string(),
+            ));
+        };
+        self.mvcc.edge_timestamps.attach_backing(backing);
         Ok(())
     }
 }

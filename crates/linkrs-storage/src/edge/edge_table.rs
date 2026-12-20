@@ -44,6 +44,7 @@ pub mod schema_drop_column;
 pub mod schema_rename_column;
 pub mod staging;
 pub mod stats;
+pub(crate) mod timestamp_dense;
 pub mod wal;
 
 // Re-export commonly used types

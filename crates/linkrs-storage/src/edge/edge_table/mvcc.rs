@@ -10,6 +10,7 @@
 use super::stats::TombstoneStats;
 use super::Nbr;
 use linkrs_core::types::{EdgeId, Timestamp};
+use linkrs_core::StorageResult;
 use std::collections::HashMap;
 
 /// Segmented sparse per-edge visibility authority keyed by edge id.
@@ -20,7 +21,7 @@ use std::collections::HashMap;
 /// Middle segments are never compacted; empty segments are freed in place
 /// and only trailing holes are truncated on reclaim, matching the property
 /// edge-map caliber.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct AuthorityMap {
     segments: Vec<Option<Box<[Option<EdgeTimestamps>; 1024]>>>,
     live: usize,
@@ -28,7 +29,8 @@ pub struct AuthorityMap {
     ///
     /// Incrementally maintained by every mutation below so the commit path
     /// never scans the authority to decide whether a reclaim pass is
-    /// worthwhile. Load rebuilds it through `insert`, one entry at a time.
+    /// worthwhile. Load rebuilds it through `insert` or seeds it from the
+    /// dense sidecar header.
     tombstones: usize,
     /// High-water creation stamp over all inserted edges.
     ///
@@ -37,6 +39,25 @@ pub struct AuthorityMap {
     /// newer than the snapshot. Reclaim and rollback keep it monotonic
     /// (false negatives fall back to the exact walk, never miscount).
     max_create: Timestamp,
+    /// Derived dense timestamp mapping serving untouched baseline rows by
+    /// direct edge-id offset. `None` keeps the classic fully-resident path.
+    backing: Option<std::sync::Arc<super::timestamp_dense::DenseBacking>>,
+    /// Baseline edge ids removed from the overlay path: masks the dense
+    /// mapping so a removed row cannot resurrect on lookup.
+    removed: Vec<u64>,
+    max_edge_id: u64,
+}
+
+impl std::fmt::Debug for AuthorityMap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthorityMap")
+            .field("live", &self.live)
+            .field("tombstones", &self.tombstones)
+            .field("max_create", &self.max_create)
+            .field("backed", &self.backing.is_some())
+            .field("overlay_segments", &self.allocated_segments())
+            .finish()
+    }
 }
 
 impl AuthorityMap {
@@ -50,7 +71,78 @@ impl AuthorityMap {
             live: 0,
             tombstones: 0,
             max_create: 0,
+            backing: None,
+            removed: Vec::new(),
+            max_edge_id: 0,
         }
+    }
+
+    /// Install a loaded dense baseline and seed all aggregate counters.
+    pub(crate) fn attach_backing(&mut self, backing: super::timestamp_dense::DenseBacking) {
+        let header = backing.header;
+        self.segments.clear();
+        self.removed.clear();
+        self.live = header.count as usize;
+        self.tombstones = header.tombstones as usize;
+        self.max_create = header.max_create;
+        self.max_edge_id = header.max_edge_id;
+        self.backing = Some(std::sync::Arc::new(backing));
+    }
+
+    pub(crate) fn has_backing(&self) -> bool {
+        self.backing.is_some()
+    }
+
+    pub(crate) fn dense_backing_path(&self) -> Option<&std::path::Path> {
+        self.backing.as_ref().map(|backing| backing.path.as_path())
+    }
+
+    #[inline]
+    fn is_removed(&self, edge_id: &EdgeId) -> bool {
+        let slot = edge_id.0 as usize;
+        let word = slot / 64;
+        let bit = slot % 64;
+        self.removed
+            .get(word)
+            .is_some_and(|word| word & (1u64 << bit) != 0)
+    }
+
+    fn set_removed(&mut self, edge_id: &EdgeId) {
+        let slot = edge_id.0 as usize;
+        let word = slot / 64;
+        if word >= self.removed.len() {
+            self.removed.resize(word + 1, 0);
+        }
+        self.removed[word] |= 1u64 << (slot % 64);
+    }
+
+    fn clear_removed(&mut self, edge_id: &EdgeId) {
+        let slot = edge_id.0 as usize;
+        let word = slot / 64;
+        if let Some(word) = self.removed.get_mut(word) {
+            *word &= !(1u64 << (slot % 64));
+        }
+    }
+
+    #[inline]
+    fn overlay_get(&self, edge_id: &EdgeId) -> Option<EdgeTimestamps> {
+        let (seg, off) = Self::segment_of(edge_id);
+        self.segments
+            .get(seg)?
+            .as_ref()?
+            .get(off)?
+            .as_ref()
+            .copied()
+    }
+
+    fn overlay_insert_raw(&mut self, edge_id: EdgeId, ts: EdgeTimestamps) {
+        let (seg, off) = Self::segment_of(&edge_id);
+        if seg >= self.segments.len() {
+            self.segments.resize_with(seg + 1, || None);
+        }
+        let segment =
+            self.segments[seg].get_or_insert_with(|| Box::new([None; Self::SEGMENT_ROWS]));
+        segment[off] = Some(ts);
     }
 
     #[inline]
@@ -59,33 +151,30 @@ impl AuthorityMap {
         (slot >> Self::SEGMENT_SHIFT, slot & Self::SEGMENT_MASK)
     }
 
-    pub fn get(&self, edge_id: &EdgeId) -> Option<&EdgeTimestamps> {
-        let (seg, off) = Self::segment_of(edge_id);
-        self.segments.get(seg)?.as_ref()?[off].as_ref()
-    }
-
-    pub fn get_mut(&mut self, edge_id: &EdgeId) -> Option<&mut EdgeTimestamps> {
-        let (seg, off) = Self::segment_of(edge_id);
-        self.segments.get_mut(seg)?.as_mut()?.get_mut(off)?.as_mut()
+    pub fn get(&self, edge_id: &EdgeId) -> Option<EdgeTimestamps> {
+        if self.is_removed(edge_id) {
+            return None;
+        }
+        if let Some(ts) = self.overlay_get(edge_id) {
+            return Some(ts);
+        }
+        self.backing.as_ref()?.get(*edge_id)
     }
 
     pub fn insert(&mut self, edge_id: EdgeId, ts: EdgeTimestamps) {
-        let (seg, off) = Self::segment_of(&edge_id);
-        if seg >= self.segments.len() {
-            self.segments.resize_with(seg + 1, || None);
+        let prev = self.get(&edge_id);
+        self.clear_removed(&edge_id);
+        self.overlay_insert_raw(edge_id, ts);
+        if edge_id.0 > self.max_edge_id {
+            self.max_edge_id = edge_id.0;
         }
-        let segment =
-            self.segments[seg].get_or_insert_with(|| Box::new([None; Self::SEGMENT_ROWS]));
-        let was_tombstoned = segment[off].is_some_and(|prev| prev.delete_ts != Timestamp::MAX);
-        if segment[off].is_none() {
+        if prev.is_none() {
             self.live += 1;
         }
-        segment[off] = Some(ts);
         if ts.create_ts > self.max_create {
             self.max_create = ts.create_ts;
         }
-        // Overwrites keep the count exact: only a fresh tombstone state
-        // transition moves it.
+        let was_tombstoned = prev.is_some_and(|prev| prev.delete_ts != Timestamp::MAX);
         let is_tombstoned = ts.delete_ts != Timestamp::MAX;
         match (was_tombstoned, is_tombstoned) {
             (false, true) => self.tombstones += 1,
@@ -99,17 +188,20 @@ impl AuthorityMap {
     /// Returns whether this call newly tombstoned the edge, so the caller
     /// keeps the cached tombstone count without a second lookup.
     pub fn note_deletion(&mut self, edge_id: &EdgeId, delete_ts: Timestamp) -> bool {
-        let (seg, off) = Self::segment_of(edge_id);
-        let Some(slot) = self
-            .segments
-            .get_mut(seg)
-            .and_then(|s| s.as_mut())
-            .and_then(|values| values[off].as_mut())
-        else {
+        let Some(prev) = self.get(edge_id) else {
             return false;
         };
-        let newly = slot.delete_ts == Timestamp::MAX && delete_ts != Timestamp::MAX;
-        slot.delete_ts = slot.delete_ts.min(delete_ts);
+        let new_delete = prev.delete_ts.min(delete_ts);
+        if new_delete == prev.delete_ts {
+            return false;
+        }
+        let updated = EdgeTimestamps {
+            create_ts: prev.create_ts,
+            delete_ts: new_delete,
+        };
+        self.clear_removed(edge_id);
+        self.overlay_insert_raw(*edge_id, updated);
+        let newly = prev.delete_ts == Timestamp::MAX && new_delete != Timestamp::MAX;
         if newly {
             self.tombstones += 1;
         }
@@ -121,17 +213,19 @@ impl AuthorityMap {
     /// Returns whether a tombstone was lifted, so the caller keeps the
     /// cached tombstone count without a second lookup.
     pub fn revive(&mut self, edge_id: &EdgeId) -> bool {
-        let (seg, off) = Self::segment_of(edge_id);
-        let Some(slot) = self
-            .segments
-            .get_mut(seg)
-            .and_then(|s| s.as_mut())
-            .and_then(|values| values[off].as_mut())
-        else {
+        let Some(prev) = self.get(edge_id) else {
             return false;
         };
-        let was_tombstoned = slot.delete_ts != Timestamp::MAX;
-        slot.delete_ts = Timestamp::MAX;
+        let was_tombstoned = prev.delete_ts != Timestamp::MAX;
+        if !was_tombstoned {
+            return false;
+        }
+        let updated = EdgeTimestamps {
+            create_ts: prev.create_ts,
+            delete_ts: Timestamp::MAX,
+        };
+        self.clear_removed(edge_id);
+        self.overlay_insert_raw(*edge_id, updated);
         if was_tombstoned {
             self.tombstones = self.tombstones.saturating_sub(1);
         }
@@ -139,19 +233,27 @@ impl AuthorityMap {
     }
 
     pub fn remove(&mut self, edge_id: &EdgeId) {
-        let (seg, off) = Self::segment_of(edge_id);
-        let Some(segment) = self.segments.get_mut(seg).and_then(|s| s.as_mut()) else {
+        let Some(prev) = self.get(edge_id) else {
             return;
         };
-        if let Some(prev) = segment[off].take() {
-            if prev.delete_ts != Timestamp::MAX {
-                self.tombstones = self.tombstones.saturating_sub(1);
-            }
-            self.live = self.live.saturating_sub(1);
+        if prev.delete_ts != Timestamp::MAX {
+            self.tombstones = self.tombstones.saturating_sub(1);
+        }
+        self.live = self.live.saturating_sub(1);
+        let (seg, off) = Self::segment_of(edge_id);
+        if let Some(segment) = self.segments.get_mut(seg).and_then(|s| s.as_mut()) {
+            segment[off] = None;
             if segment.iter().all(|slot| slot.is_none()) {
                 self.segments[seg] = None;
             }
             self.truncate_empty_tail_segments();
+        }
+        if self
+            .backing
+            .as_ref()
+            .is_some_and(|backing| backing.exists(*edge_id))
+        {
+            self.set_removed(edge_id);
         }
     }
 
@@ -172,6 +274,80 @@ impl AuthorityMap {
         self.live = 0;
         self.tombstones = 0;
         self.max_create = 0;
+        self.backing = None;
+        self.removed.clear();
+        self.max_edge_id = 0;
+    }
+
+    /// Visit every current authority entry exactly once, streaming the
+    /// baseline mapping without materializing it.
+    pub(crate) fn for_each_entry<F: FnMut(EdgeId, EdgeTimestamps)>(&self, mut visit: F) {
+        for (seg, segment) in self.segments.iter().enumerate() {
+            let Some(values) = segment.as_ref() else {
+                continue;
+            };
+            let base = seg * Self::SEGMENT_ROWS;
+            for (off, slot) in values.iter().enumerate() {
+                if let Some(ts) = slot {
+                    visit(EdgeId((base + off) as u64), *ts);
+                }
+            }
+        }
+        let Some(backing) = self.backing.as_ref() else {
+            return;
+        };
+        for id in 0..=backing.header.max_edge_id {
+            let edge_id = EdgeId(id);
+            if self.is_removed(&edge_id) || self.overlay_get(&edge_id).is_some() {
+                continue;
+            }
+            if let Some(ts) = backing.get(edge_id) {
+                visit(edge_id, ts);
+            }
+        }
+    }
+
+    pub(crate) fn sync_dense_to(
+        &self,
+        target: &std::path::Path,
+    ) -> StorageResult<bool> {
+        let Some(backing) = self.backing.as_ref() else {
+            return Ok(false);
+        };
+        let mut overlay = Vec::new();
+        for (seg, segment) in self.segments.iter().enumerate() {
+            let Some(values) = segment.as_ref() else {
+                continue;
+            };
+            let base = seg * Self::SEGMENT_ROWS;
+            for (off, slot) in values.iter().enumerate() {
+                if let Some(ts) = slot {
+                    overlay.push((EdgeId((base + off) as u64), *ts));
+                }
+            }
+        }
+        let mut removed = Vec::new();
+        for (word_idx, word) in self.removed.iter().enumerate() {
+            let mut bits = *word;
+            while bits != 0 {
+                let bit = bits.trailing_zeros() as usize;
+                removed.push(EdgeId((word_idx * 64 + bit) as u64));
+                bits &= bits - 1;
+            }
+        }
+        let header = super::timestamp_dense::DenseHeader {
+            count: self.live as u64,
+            tombstones: self.tombstones as u64,
+            max_create: self.max_create,
+            max_edge_id: self.max_edge_id,
+        };
+        super::timestamp_dense::sync_dense_to(
+            Some(backing.path.as_path()),
+            target,
+            overlay.into_iter(),
+            removed.into_iter(),
+            header,
+        )
     }
 
     /// Cached tombstone count, maintained by every mutation above.
@@ -184,41 +360,18 @@ impl AuthorityMap {
         self.max_create
     }
 
-    pub fn values(&self) -> impl Iterator<Item = &EdgeTimestamps> {
-        self.segments
-            .iter()
-            .filter_map(|segment| segment.as_ref())
-            .flat_map(|values| values.iter().filter_map(|slot| slot.as_ref()))
+    pub fn values(&self) -> impl Iterator<Item = EdgeTimestamps> {
+        self.iter().map(|(_, ts)| ts)
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = (EdgeId, &EdgeTimestamps)> {
-        self.segments
-            .iter()
-            .enumerate()
-            .filter_map(|(seg, segment)| {
-                segment.as_ref().map(|values| {
-                    let base = seg * Self::SEGMENT_ROWS;
-                    values.iter().enumerate().filter_map(move |(off, slot)| {
-                        slot.as_ref().map(|ts| (EdgeId((base + off) as u64), ts))
-                    })
-                })
-            })
-            .flatten()
+    pub fn iter(&self) -> std::vec::IntoIter<(EdgeId, EdgeTimestamps)> {
+        let mut out = Vec::new();
+        self.for_each_entry(|edge_id, ts| out.push((edge_id, ts)));
+        out.into_iter()
     }
 
-    pub fn keys(&self) -> impl Iterator<Item = EdgeId> + '_ {
-        self.segments
-            .iter()
-            .enumerate()
-            .filter_map(|(seg, segment)| {
-                segment.as_ref().map(|values| {
-                    let base = seg * Self::SEGMENT_ROWS;
-                    values.iter().enumerate().filter_map(move |(off, slot)| {
-                        slot.is_some().then_some(EdgeId((base + off) as u64))
-                    })
-                })
-            })
-            .flatten()
+    pub fn keys(&self) -> impl Iterator<Item = EdgeId> {
+        self.iter().map(|(edge_id, _)| edge_id)
     }
 
     pub fn allocated_segments(&self) -> usize {
@@ -231,6 +384,7 @@ impl AuthorityMap {
             + self.allocated_segments()
                 * Self::SEGMENT_ROWS
                 * std::mem::size_of::<Option<EdgeTimestamps>>()
+            + self.removed.capacity() * std::mem::size_of::<u64>()
     }
 
     fn truncate_empty_tail_segments(&mut self) {
@@ -241,10 +395,6 @@ impl AuthorityMap {
 
     /// Batch visibility probe over `edge_ids` at `ts`, appending one flag
     /// per id to `out`.
-    ///
-    /// One segment lookup per id with direct subscript. Missing
-    /// slots read as absent (fail closed: invisible), matching `get`-based
-    /// single checks.
     pub fn fill_visibility_mask(&self, edge_ids: &[EdgeId], ts: Timestamp, out: &mut Vec<bool>) {
         out.clear();
         out.reserve(edge_ids.len());
@@ -258,15 +408,14 @@ impl AuthorityMap {
     /// Eligibility shares the single [`crate::mvcc_visibility::Visibility::is_gc_eligible`]
     /// predicate with the CSR and property reclaim paths, so the three layers
     /// cannot drift apart by one round at the boundary stamp.
-    /// Returns the reclaimed count, frees emptied segments in place and
-    /// truncates trailing holes so a delete-heavy table does not hold an
-    /// ever-longer tail of empty segments.
     pub fn reclaim_where(
         &mut self,
         watermark: Timestamp,
         is_gone: impl Fn(EdgeId) -> bool,
     ) -> usize {
+        let backing = self.backing.clone();
         let mut reclaimed = 0usize;
+        let mut reclaimed_overlay = Vec::new();
         for (seg, segment) in self.segments.iter_mut().enumerate() {
             let Some(values) = segment.as_mut() else {
                 continue;
@@ -280,8 +429,10 @@ impl AuthorityMap {
                             watermark,
                         )
                 });
-                if eligible && is_gone(EdgeId((base + off) as u64)) {
+                let edge_id = EdgeId((base + off) as u64);
+                if eligible && is_gone(edge_id) {
                     *slot = None;
+                    reclaimed_overlay.push(edge_id);
                     reclaimed += 1;
                 }
             }
@@ -289,9 +440,33 @@ impl AuthorityMap {
                 *segment = None;
             }
         }
+        if let Some(backing) = backing.as_ref() {
+            for id in 0..=backing.header.max_edge_id {
+                let edge_id = EdgeId(id);
+                if self.is_removed(&edge_id) || self.overlay_get(&edge_id).is_some() {
+                    continue;
+                }
+                let Some(ts) = backing.get(edge_id) else {
+                    continue;
+                };
+                if ts.delete_ts != Timestamp::MAX
+                    && crate::mvcc_visibility::Visibility::is_gc_eligible(ts.delete_ts, watermark)
+                    && is_gone(edge_id)
+                {
+                    self.set_removed(&edge_id);
+                    reclaimed += 1;
+                }
+            }
+        }
+        for edge_id in reclaimed_overlay {
+            if backing
+                .as_ref()
+                .is_some_and(|backing| backing.exists(edge_id))
+            {
+                self.set_removed(&edge_id);
+            }
+        }
         self.live = self.live.saturating_sub(reclaimed);
-        // Every reclaimed record passed the tombstone eligibility check
-        // above, so each one leaves the tombstone count as well.
         self.tombstones = self.tombstones.saturating_sub(reclaimed);
         self.truncate_empty_tail_segments();
         reclaimed

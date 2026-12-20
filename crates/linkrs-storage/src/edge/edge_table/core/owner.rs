@@ -179,12 +179,14 @@ impl EdgeStore {
         }
         let fallback = existing.first().copied().unwrap_or(0) as u32;
         let mut relocated_orphans = 0usize;
-        for edge_id in self.mvcc.edge_timestamps.keys() {
+        let authority = &self.mvcc.edge_timestamps;
+        let edge_owner = &mut self.edge_owner;
+        authority.for_each_entry(|edge_id, _| {
             if !topology_ids.contains(&edge_id) {
                 relocated_orphans += 1;
             }
-            self.edge_owner.or_insert(edge_id, fallback);
-        }
+            edge_owner.or_insert(edge_id, fallback);
+        });
         for edge_id in self.properties.edge_ids() {
             self.edge_owner.or_insert(edge_id, fallback);
         }

@@ -573,5 +573,58 @@ mod tests {
             loaded.mvcc.creation_ts_of(linkrs_core::types::EdgeId(2)),
             Some(300)
         );
+        assert!(temp_dir.path().join("timestamps.dense").exists());
+
+        // Overlay mutations after a backed load must survive both the
+        // dense sidecar patch and a torn reload.
+        loaded
+            .delete_edge(1, 2, 0, 400)
+            .expect("delete should commit");
+        loaded
+            .flush(
+                temp_dir.path(),
+                crate::compression::CompressionType::Zstd { level: 3 },
+            )
+            .expect("second flush should succeed");
+
+        let mut reloaded = create_edge_table();
+        reloaded
+            .load(temp_dir.path())
+            .expect("reload from patched dense sidecar");
+        assert_eq!(reloaded.mvcc.edge_timestamps.len(), 3);
+        assert_eq!(reloaded.mvcc.edge_timestamps.tombstone_count(), 1);
+        assert_eq!(
+            reloaded
+                .mvcc
+                .edge_timestamps
+                .get(&linkrs_core::types::EdgeId(0))
+                .map(|ts| ts.delete_ts),
+            Some(400)
+        );
+    }
+
+    #[test]
+    fn test_corrupt_dense_sidecar_falls_back_to_shards() {
+        let mut table = create_edge_table();
+        table
+            .insert_edge(1, 2, 0, &[("weight".into(), Value::Double(1.0))], 100)
+            .expect("insert should commit");
+        let temp_dir = tempfile::tempdir().expect("temporary edge table directory");
+        table
+            .flush(
+                temp_dir.path(),
+                crate::compression::CompressionType::Zstd { level: 3 },
+            )
+            .expect("flush should succeed");
+
+        std::fs::write(temp_dir.path().join("timestamps.dense"), b"bad")
+            .expect("corrupt sidecar");
+        let mut loaded = create_edge_table();
+        loaded.load(temp_dir.path()).expect("fallback load should succeed");
+        assert_eq!(loaded.mvcc.edge_timestamps.len(), 1);
+        assert_eq!(
+            loaded.mvcc.creation_ts_of(linkrs_core::types::EdgeId(0)),
+            Some(100)
+        );
     }
 }
