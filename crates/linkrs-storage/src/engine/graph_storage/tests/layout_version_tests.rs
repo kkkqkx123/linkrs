@@ -89,7 +89,30 @@ fn layout_version_bumps_after_compaction_and_restore() {
 
     let before_compact = storage.layout_version();
 
-    // Run a compact maintenance pass via the public admin API.
+    // A debt-free table takes the maintenance early exit: nothing was
+    // rewritten, so the layout version must not move.
+    storage
+        .compact(&linkrs_core::types::CompactConfig {
+            enable_structure_compaction: true,
+            ..Default::default()
+        })
+        .expect("compact should succeed");
+    assert_eq!(
+        storage.layout_version(),
+        before_compact,
+        "debt-free compaction must leave the layout version unchanged"
+    );
+
+    // Deleting a vertex leaves an id hole for the remap pass to reclaim;
+    // that physical rewrite is what bumps the layout version. A middle
+    // id keeps the domain end (the maximum live id) unchanged.
+    storage
+        .delete_vertex(
+            "test_space",
+            "Person",
+            &VertexId::try_from_int64(5).expect("test vertex id"),
+        )
+        .expect("delete vertex");
     storage
         .compact(&linkrs_core::types::CompactConfig {
             enable_structure_compaction: true,

@@ -363,6 +363,14 @@ impl CsrWithProperties {
     /// Dropped version chains start a new history epoch at the maximum
     /// creation stamp; strict reads below it fail instead of serving the
     /// current value as history. Zero on empty stores, disabling the fence.
+    /// Override the history floor after load. The sharded store
+    /// applies the table-wide floor (authority high-water) to every
+    /// group at materialization so strict reads fence identically
+    /// regardless of which group holds the newest row.
+    pub(crate) fn set_history_floor(&mut self, floor: linkrs_core::types::Timestamp) {
+        self.history_floor = floor;
+    }
+
     pub(crate) fn recompute_history_floor(&mut self) {
         self.history_floor = self
             .visibility

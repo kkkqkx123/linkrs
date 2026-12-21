@@ -2,7 +2,10 @@
 //! under idle / dangling-repair / query-loop / checkpoint-on-close
 //! modes. Discriminates background-thread churn from query churn
 //! at small scale. Env: WATCH_DB, WATCH_MODE, WATCH_SECS,
-//! WATCH_BUDGET_MB, WATCH_SPACE.
+//! WATCH_BUDGET_MB, WATCH_SPACE. Optional gates:
+//! WATCH_HWM_LIMIT_MB (VmHWM ceiling) and WATCH_RSS_GROWTH_LIMIT_MB
+//! (VmRSS ceiling relative to the open reading); a failed gate
+//! prints a FAIL line and exits nonzero.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -89,6 +92,15 @@ fn main() {
     let t_start = Instant::now();
 
     let mut config = DatabaseConfig::file(&db).with_snapshots(false);
+    // Keep the checkpoint scheduler out of measurement windows by
+    // default (a mid-run checkpoint plus retention rewrites the
+    // fixture and pollutes RSS attribution); override with
+    // WATCH_AUTO_CHECKPOINT_SECS to observe scheduler behavior.
+    let auto_checkpoint_secs: u64 = std::env::var("WATCH_AUTO_CHECKPOINT_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(24 * 3600);
+    config = config.with_auto_checkpoint_interval(Duration::from_secs(auto_checkpoint_secs));
     if mode == "checkpoint" {
         config = config.with_checkpoint_on_close(true);
     }
@@ -99,10 +111,12 @@ fn main() {
     }
     let mut database = GraphDatabase::<GraphStorage>::open_with_config(config)
         .unwrap_or_else(|e| panic!("open {db}: {e}"));
+    let opened_rss_kb =
+        vm_kb(&std::fs::read_to_string("/proc/self/status").unwrap_or_default(), "VmRSS:");
     eprintln!(
         "[watch] opened mode={mode} in {:?} VmRSS={}kB",
         t_start.elapsed(),
-        vm_kb(&std::fs::read_to_string("/proc/self/status").unwrap_or_default(), "VmRSS:")
+        opened_rss_kb
     );
 
     let stop = Arc::new(AtomicBool::new(false));
@@ -169,10 +183,43 @@ fn main() {
     stop.store(true, Ordering::Relaxed);
     let _ = sampler.join();
     let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let final_rss_kb = vm_kb(&status, "VmRSS:");
+    let final_hwm_kb = vm_kb(&status, "VmHWM:");
     eprintln!(
         "[watch] done mode={mode} total={:?} VmRSS={}kB VmHWM={}kB",
         t_start.elapsed(),
-        vm_kb(&status, "VmRSS:"),
-        vm_kb(&status, "VmHWM:")
+        final_rss_kb,
+        final_hwm_kb
     );
+    let mut gate_failed = false;
+    if let Ok(mb) = std::env::var("WATCH_HWM_LIMIT_MB") {
+        if let Ok(limit_mb) = mb.parse::<u64>() {
+            let limit_kb = limit_mb.saturating_mul(1024);
+            let pass = final_hwm_kb <= limit_kb;
+            eprintln!(
+                "[watch] gate hwm VmHWM={}kB limit={}kB {}",
+                final_hwm_kb,
+                limit_kb,
+                if pass { "PASS" } else { "FAIL" }
+            );
+            gate_failed |= !pass;
+        }
+    }
+    if let Ok(mb) = std::env::var("WATCH_RSS_GROWTH_LIMIT_MB") {
+        if let Ok(limit_mb) = mb.parse::<u64>() {
+            let limit_kb = limit_mb.saturating_mul(1024);
+            let growth_kb = final_rss_kb.saturating_sub(opened_rss_kb);
+            let pass = growth_kb <= limit_kb;
+            eprintln!(
+                "[watch] gate rss-growth growth={}kB limit={}kB {}",
+                growth_kb,
+                limit_kb,
+                if pass { "PASS" } else { "FAIL" }
+            );
+            gate_failed |= !pass;
+        }
+    }
+    if gate_failed {
+        std::process::exit(1);
+    }
 }

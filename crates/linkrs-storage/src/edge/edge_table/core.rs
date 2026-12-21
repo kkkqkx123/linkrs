@@ -25,7 +25,7 @@ use super::mvcc::MVCCManager;
 use super::schema_add_column::PendingAddColumn;
 use super::schema_drop_column::PendingDropColumn;
 use super::stats::GroupSegmentStats;
-use crate::edge::CsrWithProperties;
+use super::property_store::ShardedPropertyStore;
 use crate::edge::IndexConsistency;
 use crate::index::edge_index_manager::EdgePropertyIndex;
 use crate::schema::LabelVersionHistory;
@@ -50,7 +50,10 @@ pub struct EdgeStore {
     pub out_csr: CsrShardSet,
     pub in_csr: CsrShardSet,
     pub mvcc: MVCCManager,
-    pub properties: CsrWithProperties,
+    /// Columnar property rows sharded by owner group: checkpoint
+    /// shards stay shelled until touched, so opening a table never
+    /// materializes property rows for groups nobody reads.
+    pub properties: ShardedPropertyStore,
     /// Whether property columns changed since the last checkpoint.
     pub properties_dirty: bool,
     /// Dirty property columns by owner group, keyed by the same owner id

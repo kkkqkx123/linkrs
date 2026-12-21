@@ -940,14 +940,21 @@ impl EdgeStore {
         }
         // Snapshot read through the property version chain so an old reader
         // observes the before-image, not the latest write.
-        self.properties
-            .get_projected_physical_by_edge_id(edge_id, query_ts, projection)
-            .map(|rows| {
-                rows.into_iter()
-                    .filter_map(|(name, value)| value.map(|v| (name, v)))
-                    .collect()
-            })
-            .unwrap_or_default()
+        let gid = self.property_owner_of(edge_id);
+        match self
+            .properties
+            .get_projected_physical_by_edge_id(gid, edge_id, query_ts, projection)
+        {
+            Ok(Some(rows)) => rows
+                .into_iter()
+                .filter_map(|(name, value)| value.map(|v| (name, v)))
+                .collect(),
+            Ok(None) => Vec::new(),
+            Err(e) => {
+                log::warn!("property read failed for edge {:?}: {e}", edge_id);
+                Vec::new()
+            }
+        }
     }
 
     /// Visibility-assumed property reads: the caller already resolved
@@ -1022,14 +1029,21 @@ impl EdgeStore {
         query_ts: Timestamp,
         projection: Option<&[Arc<str>]>,
     ) -> Vec<(Arc<str>, Value)> {
-        self.properties
-            .get_projected_physical_by_edge_id(edge_id, query_ts, projection)
-            .map(|rows| {
-                rows.into_iter()
-                    .filter_map(|(name, value)| value.map(|v| (name, v)))
-                    .collect()
-            })
-            .unwrap_or_default()
+        let gid = self.property_owner_of(edge_id);
+        match self
+            .properties
+            .get_projected_physical_by_edge_id(gid, edge_id, query_ts, projection)
+        {
+            Ok(Some(rows)) => rows
+                .into_iter()
+                .filter_map(|(name, value)| value.map(|v| (name, v)))
+                .collect(),
+            Ok(None) => Vec::new(),
+            Err(e) => {
+                log::warn!("property read failed for edge {:?}: {e}", edge_id);
+                Vec::new()
+            }
+        }
     }
 
     /// Columnar batch projection without a visibility recheck.
@@ -1046,19 +1060,44 @@ impl EdgeStore {
         query_ts: Timestamp,
         projection: Option<&[Arc<str>]>,
     ) -> Vec<Vec<(Arc<str>, Value)>> {
-        self.properties
-            .get_projected_physical_batch_by_edge_ids(edge_ids, query_ts, projection)
-            .into_iter()
-            .map(|rows| {
-                rows.map(|pairs| {
-                    pairs
-                        .into_iter()
-                        .filter_map(|(name, value)| value.map(|v| (name, v)))
-                        .collect()
-                })
-                .unwrap_or_default()
-            })
-            .collect()
+        // Route the batch per owner group (adjacency batches are
+        // normally single-group already) and scatter results back to
+        // input order; unmapped edges stay empty.
+        let mut out: Vec<Vec<(Arc<str>, Value)>> = vec![Vec::new(); edge_ids.len()];
+        let mut by_group: std::collections::HashMap<u32, Vec<(usize, EdgeId)>> =
+            std::collections::HashMap::new();
+        for (pos, edge_id) in edge_ids.iter().enumerate() {
+            by_group
+                .entry(self.property_owner_of(*edge_id))
+                .or_default()
+                .push((pos, *edge_id));
+        }
+        for (gid, members) in by_group {
+            let ids: Vec<EdgeId> = members.iter().map(|(_, id)| *id).collect();
+            let rows = match self.properties.get_projected_physical_batch_by_edge_ids(
+                gid,
+                &ids,
+                query_ts,
+                projection,
+            ) {
+                Ok(rows) => rows,
+                Err(e) => {
+                    log::warn!("property batch read failed for group {gid}: {e}");
+                    vec![None; ids.len()]
+                }
+            };
+            for ((pos, _), row) in members.into_iter().zip(rows) {
+                out[pos] = row
+                    .map(|pairs| {
+                        pairs
+                            .into_iter()
+                            .filter_map(|(name, value)| value.map(|v| (name, v)))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+            }
+        }
+        out
     }
 
     /// Typed column-major batch without a visibility recheck.
@@ -1123,10 +1162,83 @@ impl EdgeStore {
                 crate::cursor::ColumnValues::General(general_opts),
             )];
         }
-        self.properties
-            .get_typed_columns_batch_by_edge_ids(edge_ids, query_ts, projection)
-            .into_iter()
-            .collect()
+        // Single-group batches (the adjacency hot path) keep the
+        // typed layout; cross-group batches scatter per-row values
+        // into General columns, which the executor decodes identically.
+        let mut by_group: std::collections::HashMap<u32, Vec<(usize, EdgeId)>> =
+            std::collections::HashMap::new();
+        for (pos, edge_id) in edge_ids.iter().enumerate() {
+            by_group
+                .entry(self.property_owner_of(*edge_id))
+                .or_default()
+                .push((pos, *edge_id));
+        }
+        if by_group.len() <= 1 {
+            let gid = by_group.keys().next().copied().unwrap_or(0);
+            return match self.properties.get_typed_columns_batch_by_edge_ids(
+                gid,
+                edge_ids,
+                query_ts,
+                projection,
+            ) {
+                Ok(columns) => columns.into_iter().collect(),
+                Err(e) => {
+                    log::warn!("typed property batch failed for group {gid}: {e}");
+                    Vec::new()
+                }
+            };
+        }
+        let mut per_group: std::collections::HashMap<
+            u32,
+            Vec<(Arc<str>, crate::cursor::ColumnValues)>,
+        > = std::collections::HashMap::new();
+        let mut local_index: std::collections::HashMap<u32, std::collections::HashMap<usize, usize>> =
+            std::collections::HashMap::new();
+        let mut column_names: Vec<Arc<str>> = Vec::new();
+        for (gid, members) in &by_group {
+            let ids: Vec<EdgeId> = members.iter().map(|(_, id)| *id).collect();
+            let columns = match self.properties.get_typed_columns_batch_by_edge_ids(
+                *gid,
+                &ids,
+                query_ts,
+                projection,
+            ) {
+                Ok(columns) => columns,
+                Err(e) => {
+                    log::warn!("typed property batch failed for group {gid}: {e}");
+                    Vec::new()
+                }
+            };
+            if column_names.is_empty() {
+                column_names = columns.iter().map(|(name, _)| name.clone()).collect();
+            }
+            let mut positions = std::collections::HashMap::new();
+            for (local, (pos, _)) in members.iter().enumerate() {
+                positions.insert(*pos, local);
+            }
+            local_index.insert(*gid, positions);
+            per_group.insert(*gid, columns);
+        }
+        let mut out = Vec::with_capacity(column_names.len());
+        for name in &column_names {
+            let mut values = vec![None; edge_ids.len()];
+            for (pos, edge_id) in edge_ids.iter().enumerate() {
+                let gid = self.property_owner_of(*edge_id);
+                if let Some(columns) = per_group.get(&gid) {
+                    if let Some((_, column)) =
+                        columns.iter().find(|(n, _)| n == name)
+                    {
+                        if let Some(local) =
+                            local_index.get(&gid).and_then(|m| m.get(&pos))
+                        {
+                            values[pos] = column.value_at(*local);
+                        }
+                    }
+                }
+            }
+            out.push((name.clone(), crate::cursor::ColumnValues::General(values)));
+        }
+        out
     }
 
     /// Hot record assembly without a visibility recheck.

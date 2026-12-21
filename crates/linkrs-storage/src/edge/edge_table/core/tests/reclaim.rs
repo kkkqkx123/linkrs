@@ -272,7 +272,11 @@ fn test_topology_property_authority_consistency() {
         .map(|(_, nbr)| nbr.edge_id)
         .collect();
     in_topo.sort();
-    let mut props: Vec<EdgeId> = table.properties.edge_ids().collect();
+    let mut props: Vec<EdgeId> = Vec::new();
+    table
+        .properties
+        .for_each_edge_id(&mut |edge_id| props.push(edge_id))
+        .expect("walk property edges");
     props.sort();
     let mut authority: Vec<EdgeId> = table.mvcc.edge_timestamps.keys().collect();
     authority.sort();

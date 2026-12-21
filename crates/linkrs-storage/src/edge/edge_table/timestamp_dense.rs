@@ -26,6 +26,14 @@ pub(crate) struct DenseHeader {
     pub tombstones: u64,
     pub max_create: u64,
     pub max_edge_id: u64,
+    /// Earliest deletion stamp among tombstoned rows;
+    /// `Timestamp::MAX` when the sidecar holds no tombstone.
+    pub min_delete: Timestamp,
+    /// Latest deletion stamp among tombstoned rows; zero when none.
+    /// Valid deletion stamps are never zero, so a zero pair with a
+    /// nonzero tombstone count marks a sidecar written before bounds
+    /// were recorded and forces a streaming recompute on open.
+    pub max_delete: Timestamp,
 }
 
 #[derive(Debug)]
@@ -60,9 +68,15 @@ impl DenseBacking {
         let mmap = unsafe { memmap2::Mmap::map(&file) }
             .map_err(|e| StorageError::io_error(format!("Failed to map {}: {}", path.display(), e)))?;
         let header = decode_header(&mmap[..HEADER_SIZE as usize])?;
-        let needed = HEADER_SIZE
-            .checked_add(header.max_edge_id.saturating_add(1).saturating_mul(ENTRY_SIZE))
-            .unwrap_or(u64::MAX);
+        // An empty sidecar (no entries were ever inserted) is header
+        // only: its zeroed max_edge_id addresses nothing.
+        let needed = if header.count == 0 {
+            HEADER_SIZE
+        } else {
+            HEADER_SIZE
+                .checked_add(header.max_edge_id.saturating_add(1).saturating_mul(ENTRY_SIZE))
+                .unwrap_or(u64::MAX)
+        };
         if len < needed || (len - HEADER_SIZE) % ENTRY_SIZE != 0 {
             return Err(StorageError::deserialize_error(format!(
                 "timestamp dense sidecar {} length {} cannot address max edge {}",
@@ -89,7 +103,7 @@ impl DenseBacking {
 
     #[inline]
     pub(crate) fn get(&self, edge_id: EdgeId) -> Option<EdgeTimestamps> {
-        if edge_id.0 > self.header.max_edge_id {
+        if header_is_empty(&self.header) || edge_id.0 > self.header.max_edge_id {
             return None;
         }
         let offset = HEADER_SIZE.checked_add(edge_id.0.checked_mul(ENTRY_SIZE)?)? as usize;
@@ -124,6 +138,8 @@ fn decode_header(bytes: &[u8]) -> StorageResult<DenseHeader> {
         tombstones: read_u64(24),
         max_create: read_u64(32),
         max_edge_id: read_u64(40),
+        min_delete: read_u64(48),
+        max_delete: read_u64(56),
     })
 }
 
@@ -135,6 +151,8 @@ fn encode_header(header: DenseHeader) -> [u8; HEADER_SIZE as usize] {
     out[24..32].copy_from_slice(&header.tombstones.to_le_bytes());
     out[32..40].copy_from_slice(&header.max_create.to_le_bytes());
     out[40..48].copy_from_slice(&header.max_edge_id.to_le_bytes());
+    out[48..56].copy_from_slice(&header.min_delete.to_le_bytes());
+    out[56..64].copy_from_slice(&header.max_delete.to_le_bytes());
     out
 }
 
@@ -144,6 +162,10 @@ fn encode_entry(ts: EdgeTimestamps) -> [u8; ENTRY_SIZE as usize] {
     out[..8].copy_from_slice(&ts.create_ts.to_le_bytes());
     out[8..16].copy_from_slice(&ts.delete_ts.to_le_bytes());
     out
+}
+
+fn header_is_empty(header: &DenseHeader) -> bool {
+    header.count == 0
 }
 
 #[inline]
@@ -168,6 +190,8 @@ pub(crate) struct DenseBuilder {
     tombstones: u64,
     max_create: Timestamp,
     max_edge_id: u64,
+    min_delete: Timestamp,
+    max_delete: Timestamp,
 }
 
 impl DenseBuilder {
@@ -192,6 +216,8 @@ impl DenseBuilder {
             tombstones: 0,
             max_create: 0,
             max_edge_id: 0,
+            min_delete: Timestamp::MAX,
+            max_delete: 0,
         })
     }
 
@@ -226,6 +252,12 @@ impl DenseBuilder {
         self.count += 1;
         if ts.delete_ts != Timestamp::MAX {
             self.tombstones += 1;
+            if ts.delete_ts < self.min_delete {
+                self.min_delete = ts.delete_ts;
+            }
+            if ts.delete_ts > self.max_delete {
+                self.max_delete = ts.delete_ts;
+            }
         }
         if ts.create_ts > self.max_create {
             self.max_create = ts.create_ts;
@@ -242,6 +274,8 @@ impl DenseBuilder {
             tombstones: self.tombstones,
             max_create: self.max_create,
             max_edge_id: self.max_edge_id,
+            min_delete: self.min_delete,
+            max_delete: self.max_delete,
         });
         self.file
             .write_all_at(&header, 0)
@@ -328,4 +362,92 @@ pub(crate) fn sync_dense_to(
     file.sync_all()
         .map_err(|e| StorageError::io_error(format!("Failed to sync dense sidecar: {}", e)))?;
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ts(create: Timestamp, delete: Timestamp) -> EdgeTimestamps {
+        EdgeTimestamps {
+            create_ts: create,
+            delete_ts: delete,
+        }
+    }
+
+    fn build(path: &Path) {
+        let mut builder = DenseBuilder::create(path).expect("builder");
+        builder.insert(EdgeId(0), ts(10, Timestamp::MAX)).expect("insert 0");
+        builder.insert(EdgeId(2), ts(11, 50)).expect("insert 2");
+        builder.insert(EdgeId(5), ts(12, 30)).expect("insert 5");
+        builder.finish().expect("finish");
+    }
+
+    #[test]
+    fn builder_roundtrip_and_header_bounds() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("timestamps.dense");
+        build(&path);
+        let backing = DenseBacking::open(&path)
+            .expect("open")
+            .expect("dense present");
+        assert_eq!(backing.header.count, 3);
+        assert_eq!(backing.header.tombstones, 2);
+        assert_eq!(backing.header.min_delete, 30);
+        assert_eq!(backing.header.max_delete, 50);
+        assert_eq!(backing.header.max_create, 12);
+        assert_eq!(backing.header.max_edge_id, 5);
+        assert_eq!(backing.get(EdgeId(0)).expect("id0").create_ts, 10);
+        assert_eq!(backing.get(EdgeId(2)).expect("id2").delete_ts, 50);
+        assert_eq!(backing.get(EdgeId(5)).expect("id5").delete_ts, 30);
+        assert!(backing.get(EdgeId(1)).is_none());
+        assert!(backing.get(EdgeId(9)).is_none());
+    }
+
+    #[test]
+    fn conflicting_duplicate_insert_fails() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("timestamps.dense");
+        let mut builder = DenseBuilder::create(&path).expect("builder");
+        builder.insert(EdgeId(1), ts(10, Timestamp::MAX)).expect("insert");
+        assert!(builder.insert(EdgeId(1), ts(11, Timestamp::MAX)).is_err());
+    }
+
+    #[test]
+    fn bad_magic_is_rejected() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("timestamps.dense");
+        std::fs::write(&path, [0xABu8; 128]).expect("write garbage");
+        assert!(DenseBacking::open(&path).is_err());
+    }
+
+    #[test]
+    fn empty_sidecar_opens_and_reads_absent() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("timestamps.dense");
+        let builder = DenseBuilder::create(&path).expect("builder");
+        builder.finish().expect("finish");
+        let backing = DenseBacking::open(&path)
+            .expect("open")
+            .expect("dense present");
+        assert_eq!(backing.header.count, 0);
+        assert_eq!(backing.header.tombstones, 0);
+        assert_eq!(backing.header.min_delete, Timestamp::MAX);
+        assert_eq!(backing.header.max_delete, 0);
+        assert!(backing.get(EdgeId(0)).is_none());
+    }
+
+    #[test]
+    fn truncated_sidecar_is_rejected() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("timestamps.dense");
+        build(&path);
+        let file = OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .expect("open for truncate");
+        file.set_len(32).expect("truncate");
+        drop(file);
+        assert!(DenseBacking::open(&path).is_err());
+    }
 }

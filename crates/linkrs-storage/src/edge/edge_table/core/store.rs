@@ -5,7 +5,7 @@ use super::super::config::EdgeTableConfig;
 use super::super::mvcc::MVCCManager;
 use super::EdgeStore;
 use crate::edge::property_schema::PropertySchema;
-use crate::edge::CsrWithProperties;
+use super::super::property_store::ShardedPropertyStore;
 use crate::schema::{LabelVersionHistory, SchemaObjectType};
 use linkrs_core::types::{EdgeId, EdgeStrategy, LabelId, Timestamp};
 use linkrs_core::{StorageError, StorageResult};
@@ -130,8 +130,8 @@ impl EdgeStore {
         // Inline forms keep a schema-only stub: the single scalar (or no
         // property at all) lives in the CSR value column, never in columns.
         let properties = match record_form {
-            RecordForm::Pure | RecordForm::Bundled => CsrWithProperties::inline_stub(prop_schemas),
-            RecordForm::Columnar => CsrWithProperties::new(prop_schemas),
+            RecordForm::Pure | RecordForm::Bundled => ShardedPropertyStore::inline_stub(prop_schemas),
+            RecordForm::Columnar => ShardedPropertyStore::new(prop_schemas),
         };
 
         let label_id = schema.label_id;

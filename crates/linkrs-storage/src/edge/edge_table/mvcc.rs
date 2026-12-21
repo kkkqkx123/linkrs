@@ -32,6 +32,20 @@ pub struct AuthorityMap {
     /// worthwhile. Load rebuilds it through `insert` or seeds it from the
     /// dense sidecar header.
     tombstones: usize,
+    /// Earliest and latest deletion stamps over current tombstones.
+    ///
+    /// Maintained incrementally alongside `tombstones` so observability
+    /// never walks (or heap-materializes) the authority: inserting a
+    /// tombstone only widens the bounds, and losing an extremal
+    /// tombstone marks them unknown until one streaming recompute
+    /// over the overlay plus dense baseline restores them.
+    delete_min: Option<Timestamp>,
+    delete_max: Option<Timestamp>,
+    /// Whether `delete_min`/`delete_max` are exact. False after
+    /// attaching a sidecar whose header predates recorded bounds, or
+    /// after an extremal tombstone disappears and before the
+    /// recompute inside that same mutation restores them.
+    delete_bounds_known: bool,
     /// High-water creation stamp over all inserted edges.
     ///
     /// Monotonic upper bound used as the quiescence fence for metadata
@@ -70,6 +84,9 @@ impl AuthorityMap {
             segments: Vec::new(),
             live: 0,
             tombstones: 0,
+            delete_min: None,
+            delete_max: None,
+            delete_bounds_known: true,
             max_create: 0,
             backing: None,
             removed: Vec::new(),
@@ -84,6 +101,25 @@ impl AuthorityMap {
         self.removed.clear();
         self.live = header.count as usize;
         self.tombstones = header.tombstones as usize;
+        // Seed deletion bounds from the header so the first stats read
+        // after open stays off the mapping. A header whose bounds were
+        // never recorded (zero pair with tombstones present) stays
+        // unknown until a mutation or stats read recomputes them.
+        if header.tombstones == 0 {
+            self.delete_min = None;
+            self.delete_max = None;
+            self.delete_bounds_known = true;
+        } else if header.min_delete == 0 && header.max_delete == 0 {
+            self.delete_min = None;
+            self.delete_max = None;
+            self.delete_bounds_known = false;
+        } else {
+            self.delete_min = (header.min_delete != Timestamp::MAX)
+                .then_some(header.min_delete);
+            self.delete_max = (header.max_delete != 0).then_some(header.max_delete);
+            self.delete_bounds_known =
+                self.delete_min.is_some() && self.delete_max.is_some();
+        }
         self.max_create = header.max_create;
         self.max_edge_id = header.max_edge_id;
         self.backing = Some(std::sync::Arc::new(backing));
@@ -161,6 +197,63 @@ impl AuthorityMap {
         self.backing.as_ref()?.get(*edge_id)
     }
 
+    /// Streaming exact deletion bounds over overlay plus baseline.
+    fn scan_delete_bounds(&self) -> (Option<Timestamp>, Option<Timestamp>) {
+        let mut min: Option<Timestamp> = None;
+        let mut max: Option<Timestamp> = None;
+        self.for_each_entry(|_, info| {
+            if info.delete_ts != Timestamp::MAX {
+                min = Some(min.map_or(info.delete_ts, |cur| cur.min(info.delete_ts)));
+                max = Some(max.map_or(info.delete_ts, |cur| cur.max(info.delete_ts)));
+            }
+        });
+        (min, max)
+    }
+
+    fn recompute_delete_bounds(&mut self) {
+        let (min, max) = self.scan_delete_bounds();
+        self.delete_min = min;
+        self.delete_max = max;
+        self.delete_bounds_known = true;
+    }
+
+    /// Drop cached deletion bounds when a mutation retires the stamp
+    /// currently sitting on an extreme; the caller recomputes once the
+    /// mutation lands.
+    fn invalidate_delete_bound(&mut self, retired: Timestamp) {
+        if retired != Timestamp::MAX
+            && (self.delete_min == Some(retired) || self.delete_max == Some(retired))
+        {
+            self.delete_min = None;
+            self.delete_max = None;
+            self.delete_bounds_known = false;
+        }
+    }
+
+    /// Fold one completed mutation into the cached deletion bounds.
+    fn finish_delete_bound(&mut self, new_delete: Timestamp) {
+        if self.tombstones == 0 {
+            self.delete_min = None;
+            self.delete_max = None;
+            self.delete_bounds_known = true;
+            return;
+        }
+        if !self.delete_bounds_known {
+            self.recompute_delete_bounds();
+            return;
+        }
+        if new_delete != Timestamp::MAX {
+            self.delete_min = Some(
+                self.delete_min
+                    .map_or(new_delete, |cur| cur.min(new_delete)),
+            );
+            self.delete_max = Some(
+                self.delete_max
+                    .map_or(new_delete, |cur| cur.max(new_delete)),
+            );
+        }
+    }
+
     pub fn insert(&mut self, edge_id: EdgeId, ts: EdgeTimestamps) {
         let prev = self.get(&edge_id);
         self.clear_removed(&edge_id);
@@ -181,6 +274,12 @@ impl AuthorityMap {
             (true, false) => self.tombstones = self.tombstones.saturating_sub(1),
             _ => {}
         }
+        if let Some(prev) = prev {
+            if prev.delete_ts != ts.delete_ts {
+                self.invalidate_delete_bound(prev.delete_ts);
+            }
+        }
+        self.finish_delete_bound(ts.delete_ts);
     }
 
     /// Record a deletion stamp, keeping the earliest stamp on repeat calls.
@@ -205,6 +304,10 @@ impl AuthorityMap {
         if newly {
             self.tombstones += 1;
         }
+        if new_delete != prev.delete_ts {
+            self.invalidate_delete_bound(prev.delete_ts);
+        }
+        self.finish_delete_bound(new_delete);
         newly
     }
 
@@ -228,7 +331,9 @@ impl AuthorityMap {
         self.overlay_insert_raw(*edge_id, updated);
         if was_tombstoned {
             self.tombstones = self.tombstones.saturating_sub(1);
+            self.invalidate_delete_bound(prev.delete_ts);
         }
+        self.finish_delete_bound(Timestamp::MAX);
         was_tombstoned
     }
 
@@ -238,6 +343,7 @@ impl AuthorityMap {
         };
         if prev.delete_ts != Timestamp::MAX {
             self.tombstones = self.tombstones.saturating_sub(1);
+            self.invalidate_delete_bound(prev.delete_ts);
         }
         self.live = self.live.saturating_sub(1);
         let (seg, off) = Self::segment_of(edge_id);
@@ -255,6 +361,7 @@ impl AuthorityMap {
         {
             self.set_removed(edge_id);
         }
+        self.finish_delete_bound(Timestamp::MAX);
     }
 
     pub fn contains_key(&self, edge_id: &EdgeId) -> bool {
@@ -273,6 +380,9 @@ impl AuthorityMap {
         self.segments.clear();
         self.live = 0;
         self.tombstones = 0;
+        self.delete_min = None;
+        self.delete_max = None;
+        self.delete_bounds_known = true;
         self.max_create = 0;
         self.backing = None;
         self.removed.clear();
@@ -335,11 +445,22 @@ impl AuthorityMap {
                 bits &= bits - 1;
             }
         }
+        let (min_delete, max_delete) = if self.delete_bounds_known {
+            (
+                self.delete_min.unwrap_or(Timestamp::MAX),
+                self.delete_max.unwrap_or(0),
+            )
+        } else {
+            let (min, max) = self.scan_delete_bounds();
+            (min.unwrap_or(Timestamp::MAX), max.unwrap_or(0))
+        };
         let header = super::timestamp_dense::DenseHeader {
             count: self.live as u64,
             tombstones: self.tombstones as u64,
             max_create: self.max_create,
             max_edge_id: self.max_edge_id,
+            min_delete,
+            max_delete,
         };
         super::timestamp_dense::sync_dense_to(
             Some(backing.path.as_path()),
@@ -413,6 +534,7 @@ impl AuthorityMap {
         watermark: Timestamp,
         is_gone: impl Fn(EdgeId) -> bool,
     ) -> usize {
+        let mut extremal_reclaimed = false;
         let backing = self.backing.clone();
         let mut reclaimed = 0usize;
         let mut reclaimed_overlay = Vec::new();
@@ -431,6 +553,13 @@ impl AuthorityMap {
                 });
                 let edge_id = EdgeId((base + off) as u64);
                 if eligible && is_gone(edge_id) {
+                    if let Some(ts) = *slot {
+                        if self.delete_min == Some(ts.delete_ts)
+                            || self.delete_max == Some(ts.delete_ts)
+                        {
+                            extremal_reclaimed = true;
+                        }
+                    }
                     *slot = None;
                     reclaimed_overlay.push(edge_id);
                     reclaimed += 1;
@@ -453,6 +582,11 @@ impl AuthorityMap {
                     && crate::mvcc_visibility::Visibility::is_gc_eligible(ts.delete_ts, watermark)
                     && is_gone(edge_id)
                 {
+                    if self.delete_min == Some(ts.delete_ts)
+                        || self.delete_max == Some(ts.delete_ts)
+                    {
+                        extremal_reclaimed = true;
+                    }
                     self.set_removed(&edge_id);
                     reclaimed += 1;
                 }
@@ -468,6 +602,13 @@ impl AuthorityMap {
         }
         self.live = self.live.saturating_sub(reclaimed);
         self.tombstones = self.tombstones.saturating_sub(reclaimed);
+        if self.tombstones == 0 {
+            self.delete_min = None;
+            self.delete_max = None;
+            self.delete_bounds_known = true;
+        } else if extremal_reclaimed {
+            self.recompute_delete_bounds();
+        }
         self.truncate_empty_tail_segments();
         reclaimed
     }
@@ -593,18 +734,22 @@ impl MVCCManager {
 
     /// Get current tombstone statistics for observability.
     ///
-    /// Derived from the authority records; no second table is maintained.
+    /// Count and bounds come from the incrementally maintained cache,
+    /// so checkpoint flush pays no authority walk. Bounds are unknown
+    /// only right after attaching a sidecar written before they were
+    /// recorded; that one read falls back to a streaming scan.
     pub fn tombstone_stats(&self) -> TombstoneStats {
-        let mut count = 0usize;
-        let mut oldest: Option<Timestamp> = None;
-        let mut newest: Option<Timestamp> = None;
-        for info in self.edge_timestamps.values() {
-            if info.delete_ts != Timestamp::MAX {
-                count += 1;
-                oldest = Some(oldest.map_or(info.delete_ts, |cur| cur.min(info.delete_ts)));
-                newest = Some(newest.map_or(info.delete_ts, |cur| cur.max(info.delete_ts)));
-            }
-        }
+        let count = self.edge_timestamps.tombstone_count();
+        let (oldest, newest) = if count == 0 {
+            (None, None)
+        } else if self.edge_timestamps.delete_bounds_known {
+            (
+                self.edge_timestamps.delete_min,
+                self.edge_timestamps.delete_max,
+            )
+        } else {
+            self.edge_timestamps.scan_delete_bounds()
+        };
         TombstoneStats {
             count,
             memory_bytes: TombstoneStats::estimate_memory(count),
@@ -1182,5 +1327,132 @@ mod tests {
         assert_eq!(mvcc.max_create_ts(), 150);
         mvcc.edge_timestamps.clear();
         assert_eq!(mvcc.max_create_ts(), 0);
+    }
+
+    fn dense_backed_authority(dir: &std::path::Path) -> AuthorityMap {
+        use super::super::timestamp_dense::{DenseBacking, DenseBuilder};
+        let path = dir.join("timestamps.dense");
+        let mut builder = DenseBuilder::create(&path).expect("dense builder");
+        let live = |create| EdgeTimestamps {
+            create_ts: create,
+            delete_ts: Timestamp::MAX,
+        };
+        let dead = |create, delete| EdgeTimestamps {
+            create_ts: create,
+            delete_ts: delete,
+        };
+        builder.insert(EdgeId(0), live(100)).expect("insert 0");
+        builder.insert(EdgeId(1), dead(100, 150)).expect("insert 1");
+        builder.insert(EdgeId(2), dead(100, 250)).expect("insert 2");
+        builder.insert(EdgeId(3), live(100)).expect("insert 3");
+        builder.finish().expect("dense finish");
+        let backing = DenseBacking::open(&path)
+            .expect("dense open")
+            .expect("dense present");
+        let mut authority = AuthorityMap::new();
+        authority.attach_backing(backing);
+        authority
+    }
+
+    #[test]
+    fn dense_backed_bounds_seeded_from_header() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let authority = dense_backed_authority(dir.path());
+        let stats = authority_tombstone_stats(&authority);
+        assert_eq!(stats.count, 2);
+        assert_eq!(stats.oldest_delete_ts, Some(150));
+        assert_eq!(stats.newest_delete_ts, Some(250));
+        assert_eq!(authority.get(&EdgeId(1)).expect("baseline hit").delete_ts, 150);
+        assert!(authority.get(&EdgeId(9)).is_none());
+    }
+
+    fn authority_tombstone_stats(authority: &AuthorityMap) -> TombstoneStats {
+        let mut mvcc = MVCCManager::new();
+        mvcc.edge_timestamps = authority.clone();
+        mvcc.tombstone_stats()
+    }
+
+    #[test]
+    fn dense_removed_baseline_does_not_resurrect() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut authority = dense_backed_authority(dir.path());
+        authority.remove(&EdgeId(1));
+        assert!(authority.get(&EdgeId(1)).is_none());
+        let stats = authority_tombstone_stats(&authority);
+        assert_eq!(stats.count, 1);
+        assert_eq!(stats.oldest_delete_ts, Some(250));
+        assert_eq!(stats.newest_delete_ts, Some(250));
+        // Reinsertion clears the removed mask and lands in the overlay.
+        authority.insert(
+            EdgeId(1),
+            EdgeTimestamps {
+                create_ts: 100,
+                delete_ts: Timestamp::MAX,
+            },
+        );
+        assert!(authority.get(&EdgeId(1)).is_some());
+        assert_eq!(authority.tombstone_count(), 1);
+    }
+
+    #[test]
+    fn dense_reclaim_does_not_resurrect() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut authority = dense_backed_authority(dir.path());
+        let reclaimed = authority.reclaim_where(150, |_| true);
+        assert_eq!(reclaimed, 1);
+        assert!(authority.get(&EdgeId(1)).is_none());
+        let stats = authority_tombstone_stats(&authority);
+        assert_eq!(stats.count, 1);
+        assert_eq!(stats.oldest_delete_ts, Some(250));
+    }
+
+    #[test]
+    fn dense_overlay_patch_sync_roundtrip() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut authority = dense_backed_authority(dir.path());
+        assert!(authority.note_deletion(&EdgeId(0), 175));
+        authority.remove(&EdgeId(3));
+        authority.insert(
+            EdgeId(7),
+            EdgeTimestamps {
+                create_ts: 120,
+                delete_ts: 300,
+            },
+        );
+        let target = dir.path().join("checkpoint2").join("timestamps.dense");
+        assert!(authority.sync_dense_to(&target).expect("sync"));
+        let backing = super::super::timestamp_dense::DenseBacking::open(&target)
+            .expect("open target")
+            .expect("target present");
+        assert_eq!(backing.header.count, 4);
+        assert_eq!(backing.header.tombstones, 4);
+        assert_eq!(backing.header.min_delete, 150);
+        assert_eq!(backing.header.max_delete, 300);
+        assert_eq!(backing.get(EdgeId(0)).expect("patched").delete_ts, 175);
+        assert!(backing.get(EdgeId(3)).is_none());
+        assert_eq!(backing.get(EdgeId(7)).expect("overlay").delete_ts, 300);
+    }
+
+    #[test]
+    fn delete_bounds_recompute_after_extremal_removal() {
+        let mut authority = AuthorityMap::new();
+        let dead = |delete| EdgeTimestamps {
+            create_ts: 100,
+            delete_ts: delete,
+        };
+        authority.insert(EdgeId(0), dead(150));
+        authority.insert(EdgeId(1), dead(250));
+        authority.insert(EdgeId(2), dead(200));
+        let stats = authority_tombstone_stats(&authority);
+        assert_eq!(stats.oldest_delete_ts, Some(150));
+        assert_eq!(stats.newest_delete_ts, Some(250));
+        authority.remove(&EdgeId(0));
+        let stats = authority_tombstone_stats(&authority);
+        assert_eq!(stats.count, 2);
+        assert_eq!(stats.oldest_delete_ts, Some(200));
+        authority.revive(&EdgeId(1));
+        let stats = authority_tombstone_stats(&authority);
+        assert_eq!(stats.count, 1);
+        assert_eq!(stats.newest_delete_ts, Some(200));
     }
 }

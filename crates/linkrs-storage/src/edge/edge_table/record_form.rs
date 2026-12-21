@@ -78,7 +78,7 @@ struct LiveEdge {
 struct RebuiltForm {
     out_new: CsrShardSet,
     in_new: CsrShardSet,
-    properties_new: CsrWithProperties,
+    properties_new: crate::edge::edge_table::property_store::ShardedPropertyStore,
     owner_new: EdgeOwnerMap,
     dropped: Vec<EdgeId>,
     stats: MigrateStats,
@@ -269,7 +269,7 @@ impl EdgeStore {
             return Ok(RebuiltForm {
                 out_new: self.out_csr.clone(),
                 in_new: self.in_csr.clone(),
-                properties_new: self.properties.clone(),
+                properties_new: self.properties.clone_snapshot()?, 
                 owner_new: EdgeOwnerMap::new(),
                 dropped: Vec::new(),
                 stats: MigrateStats {
@@ -309,8 +309,14 @@ impl EdgeStore {
             })
             .collect();
         let mut properties_new = match target {
-            RecordForm::Pure | RecordForm::Bundled => CsrWithProperties::inline_stub(prop_schemas),
-            RecordForm::Columnar => CsrWithProperties::new(prop_schemas),
+            RecordForm::Pure | RecordForm::Bundled => {
+                crate::edge::edge_table::property_store::ShardedPropertyStore::inline_stub(
+                    prop_schemas,
+                )
+            }
+            RecordForm::Columnar => {
+                crate::edge::edge_table::property_store::ShardedPropertyStore::new(prop_schemas)
+            }
         };
         let mut owner_new = EdgeOwnerMap::new();
         let mut moved = 0u64;
@@ -329,11 +335,17 @@ impl EdgeStore {
             } else {
                 out_new.insert_edge(edge.row, dst_key, edge.edge_id, edge.create_ts)?;
             }
+            let owner_gid = self.owner_gid_for(edge.row, edge.endpoint);
             if target == RecordForm::Columnar {
                 let converted = self.convert_property_values(&edge.props)?;
-                properties_new.insert_for_edge_at(edge.edge_id, &converted, edge.create_ts)?;
+                properties_new.insert_for_edge_at(
+                    owner_gid,
+                    edge.edge_id,
+                    &converted,
+                    edge.create_ts,
+                )?;
             }
-            owner_new.insert(edge.edge_id, self.owner_gid_for(edge.row, edge.endpoint));
+            owner_new.insert(edge.edge_id, owner_gid);
             moved += 1;
         }
         for edge in &in_live {
@@ -521,7 +533,8 @@ impl EdgeStore {
             RecordForm::Pure => Vec::new(),
             RecordForm::Columnar => self
                 .properties
-                .latest_properties_by_edge_id(edge_id)
+                .latest_properties_by_edge_id(self.property_owner_of(edge_id), edge_id)
+                .unwrap_or_default()
                 .unwrap_or_default(),
             RecordForm::Bundled => match shards.bundled_value_at(row, edge_id) {
                 Some((raw, true)) => {

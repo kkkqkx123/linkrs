@@ -583,9 +583,13 @@ impl EdgeStore {
     ) -> StorageResult<usize> {
         use linkrs_core::StorageError;
         let cutoff = watermarks.safe_gc_timestamp_with_margin(margin);
-        if cutoff == Timestamp::MAX || self.mvcc.total_tombstone_count() == 0 {
+        if cutoff == Timestamp::MAX {
             return Ok(0);
         }
+        // The audit runs even with zero tombstones: an authority record
+        // dropped out from under live CSR/property rows is drift the
+        // refusal exists to surface, and it is invisible to the
+        // tombstone count. Only the reclaim scan below may short-circuit.
         let (orphan_mappings, orphan_csr_rows, live_orphans) = self.copy_audit();
         if orphan_mappings + orphan_csr_rows + live_orphans > 0 {
             // The refusal is observable, not just logged: the same three
@@ -611,6 +615,9 @@ impl EdgeStore {
                 orphan_mappings, orphan_csr_rows, live_orphans
             )));
         }
+        if self.mvcc.total_tombstone_count() == 0 {
+            return Ok(0);
+        }
         // One bit per allocated id instead of a hash set per live edge:
         // the same single CSR pass feeds the check at a fraction of the
         // peak memory.
@@ -619,25 +626,37 @@ impl EdgeStore {
         for (_, nbr) in self.out_csr.iter_all().chain(self.in_csr.iter_all()) {
             live_topology.insert(nbr.edge_id);
         }
+        let fallback_gid = self.owner_group_ids().first().copied().unwrap_or(0);
+        let edge_owner = &self.edge_owner;
         let properties = &self.properties;
         Ok(self.mvcc.reclaim_below(cutoff, |edge_id| {
-            !live_topology.contains(&edge_id) && !properties.contains_edge(edge_id)
+            let gid = edge_owner.get(&edge_id).unwrap_or(fallback_gid);
+            !live_topology.contains(&edge_id)
+                && !properties.contains_edge(gid, edge_id).unwrap_or(false)
         }))
     }
 
     pub fn compact_properties(&mut self, bound: Timestamp) {
-        let mut valid_edge_ids =
-            crate::edge::csr_shared::EdgeIdBitSet::with_max_id(self.next_edge_id.0);
-        for (edge_id, _pos) in self.properties.edge_mappings() {
-            // Authoritative visibility, not the tombstone table alone: a
-            // tombstone reclaimed by an earlier GC round must not resurrect
-            // its edge as live here.
-            if self.mvcc.is_edge_visible(edge_id, bound) {
-                valid_edge_ids.insert(edge_id);
+        // Per-group reclaim: each group's valid set is built from its
+        // own mappings and applied to its own store, so peak residency
+        // follows one group rather than the whole property table.
+        let mut reclaimed = 0usize;
+        for gid in self.owner_group_ids() {
+            let mappings = self.properties.edge_mappings_in_group(gid).unwrap_or_default();
+            let mut valid_edge_ids = crate::edge::csr_shared::EdgeIdBitSet::default();
+            for (edge_id, _pos) in mappings {
+                // Authoritative visibility, not the tombstone table alone: a
+                // tombstone reclaimed by an earlier GC round must not resurrect
+                // its edge as live here.
+                if self.mvcc.is_edge_visible(edge_id, bound) {
+                    valid_edge_ids.insert(edge_id);
+                }
             }
+            reclaimed += self
+                .properties
+                .reclaim_slots_in_group(gid, &valid_edge_ids, bound)
+                .unwrap_or(0);
         }
-
-        let reclaimed = self.properties.reclaim_slots(&valid_edge_ids, bound);
         if reclaimed > 0 {
             // Reclaimed rows span owner groups: trace every owner so the
             // shrunken row sets reach their shards instead of relying on

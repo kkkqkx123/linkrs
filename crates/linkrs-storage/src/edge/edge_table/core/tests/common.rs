@@ -32,7 +32,12 @@ pub(super) fn create_test_schema() -> EdgeSchema {
 /// Unified row space invariant: property mappings never outlive the
 /// authority, and every live edge owns a property row.
 pub(super) fn assert_row_space_unified(table: &EdgeTable) {
-    for edge_id in table.properties.edge_ids() {
+    let mut property_ids = Vec::new();
+    table
+        .properties
+        .for_each_edge_id(&mut |edge_id| property_ids.push(edge_id))
+        .expect("walk property edges");
+    for edge_id in property_ids {
         assert!(
             table.mvcc.edge_timestamps.contains_key(&edge_id),
             "orphan property mapping for {:?}",
@@ -42,7 +47,11 @@ pub(super) fn assert_row_space_unified(table: &EdgeTable) {
     for (edge_id, ts) in table.mvcc.edge_timestamps.iter() {
         if ts.delete_ts == Timestamp::MAX {
             assert!(
-                table.properties.get_row_for_edge(edge_id).is_some(),
+                table
+                    .properties
+                    .row_deleted_for_edge(table.property_owner_of(edge_id), edge_id)
+                    .expect("read property row state")
+                    .is_some(),
                 "live edge {:?} without property row",
                 edge_id
             );

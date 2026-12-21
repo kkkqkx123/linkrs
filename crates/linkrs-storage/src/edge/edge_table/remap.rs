@@ -265,6 +265,11 @@ impl EdgeStore {
         )?;
         self.config.node_group_bits = new_group_bits;
         let owner_stats = self.rebuild_owner_map_with_stats();
+        // Property rows keyed by edge id in the old global store
+        // followed remaps for free; per-group stores must physically
+        // move rows into their new owner's group before the audit.
+        self.properties
+            .redistribute_rows(&|edge_id| self.edge_owner.get(&edge_id))?;
         if let Some(stats) = &self.stats_manager {
             stats.add_value_with_amount(
                 linkrs_metrics::MetricType::EdgeRelocatedOrphans,
@@ -380,6 +385,11 @@ impl EdgeStore {
             self.build_property_index(pool_capacity)?;
         }
         let owner_stats = self.rebuild_owner_map_with_stats();
+        // Property rows keyed by edge id in the old global store
+        // followed remaps for free; per-group stores must physically
+        // move rows into their new owner's group before the audit.
+        self.properties
+            .redistribute_rows(&|edge_id| self.edge_owner.get(&edge_id))?;
         if let Some(metrics) = &self.stats_manager {
             metrics.add_value_with_amount(
                 linkrs_metrics::MetricType::EdgeRelocatedOrphans,

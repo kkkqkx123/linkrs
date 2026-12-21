@@ -999,6 +999,36 @@ mod tests {
     }
 
     #[test]
+    fn unpublished_cleanup_preserves_trees_when_no_manifest_validates() {
+        // Sequence zero with manifest files present means every
+        // manifest failed validation, not that nothing published.
+        // Cleanup must preserve the trees so recovery can fall back
+        // to them; with a real published sequence it removes only
+        // the unpublished tail above it.
+        let temp_dir = TempDir::new().expect("Failed to create temp dir");
+        let checkpoint_dir = temp_dir.path().join("checkpoint");
+        std::fs::create_dir_all(checkpoint_dir.join("manifests")).unwrap();
+        std::fs::write(
+            checkpoint_dir.join("manifests").join("manifest_00000000000000000003.postcard"),
+            b"not a valid manifest",
+        )
+        .unwrap();
+        for seq in [1u64, 3] {
+            let dir = checkpoint_dir.join(format!("checkpoint_{seq}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("table.data"), b"data").unwrap();
+        }
+        PersistenceCoordinator::cleanup_unpublished_checkpoints(&checkpoint_dir, 0)
+            .expect("cleanup with no valid manifest");
+        assert!(checkpoint_dir.join("checkpoint_1").exists());
+        assert!(checkpoint_dir.join("checkpoint_3").exists());
+        PersistenceCoordinator::cleanup_unpublished_checkpoints(&checkpoint_dir, 1)
+            .expect("cleanup above published sequence");
+        assert!(checkpoint_dir.join("checkpoint_1").exists());
+        assert!(!checkpoint_dir.join("checkpoint_3").exists());
+    }
+
+    #[test]
     fn every_checkpoint_crash_boundary_recovers_without_publishing_partial_state() {
         let fault_points = [
             PersistenceFaultPoint::CheckpointRedoBefore,

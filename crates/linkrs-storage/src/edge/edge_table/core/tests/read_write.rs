@@ -92,11 +92,17 @@ fn test_delete_marks_properties_deleted() {
 
     let dst_key = EdgeTable::edge_endpoint_key(1, 0);
     let nbr = table.out_csr.get_edge(0, dst_key, 100).unwrap();
-    let row_idx = table.properties.get_row_for_edge(nbr.edge_id).unwrap();
-    assert!(!table.properties.is_deleted_at_row(row_idx));
+    let gid = table.property_owner_of(nbr.edge_id);
+    assert_eq!(
+        table.properties.row_deleted_for_edge(gid, nbr.edge_id).unwrap(),
+        Some(false)
+    );
 
     assert!(table.delete_edge(0, 1, 0, 200).unwrap());
-    assert!(table.properties.is_deleted_at_row(row_idx));
+    assert_eq!(
+        table.properties.row_deleted_for_edge(gid, nbr.edge_id).unwrap(),
+        Some(true)
+    );
 }
 
 #[test]
@@ -110,14 +116,20 @@ fn test_revert_delete_restores_properties() {
 
     let dst_key = EdgeTable::edge_endpoint_key(1, 0);
     let nbr = table.out_csr.get_edge(0, dst_key, 100).unwrap();
-    let row_idx = table.properties.get_row_for_edge(nbr.edge_id).unwrap();
+    let gid = table.property_owner_of(nbr.edge_id);
 
     assert!(table.delete_edge(0, 1, 0, 200).unwrap());
-    assert!(table.properties.is_deleted_at_row(row_idx));
+    assert_eq!(
+        table.properties.row_deleted_for_edge(gid, nbr.edge_id).unwrap(),
+        Some(true)
+    );
 
     let reverted = table.revert_delete_edge(0, 1, 0, 250).unwrap();
     assert!(reverted);
-    assert!(!table.properties.is_deleted_at_row(row_idx));
+    assert_eq!(
+        table.properties.row_deleted_for_edge(gid, nbr.edge_id).unwrap(),
+        Some(false)
+    );
 
     let edge = table.get_edge(0, 1, 0, 250).unwrap();
     assert_eq!(
@@ -178,7 +190,11 @@ fn test_erase_edge_removes_all_copies_idempotently() {
     assert!(table.erase_edge(0, 1, 0, 100));
     assert!(table.mvcc.creation_ts_of(EdgeId(0)).is_none());
     assert!(!table.mvcc.is_edge_deleted(EdgeId(0)));
-    assert!(table.properties.get_row_for_edge(EdgeId(0)).is_none());
+    assert!(table
+        .properties
+        .row_deleted_for_edge(table.property_owner_of(EdgeId(0)), EdgeId(0))
+        .unwrap()
+        .is_none());
     assert!(table.get_edge(0, 1, 0, 100).is_none());
     // Replay is idempotent: the second erase finds nothing but still succeeds.
     assert!(!table.erase_edge(0, 1, 0, 100));
@@ -478,13 +494,13 @@ fn predicate_prune_stays_sound_across_stats_rebuild() {
     table
         .insert_edge(0, 1, 0, &[("weight".into(), Value::Double(5.0))], 100)
         .unwrap();
-    table.properties.refresh_column_stats();
+    table.properties.refresh_column_stats().expect("refresh stats");
     // Overwrite then rebuild: bounds must keep the old extreme so the
     // pre-rebuild snapshot still prunes soundly.
     table
         .update_edge_property(0, 1, 0, "weight", &Value::Double(100.0), 200)
         .unwrap();
-    table.properties.refresh_column_stats();
+    table.properties.refresh_column_stats().expect("refresh stats");
 
     let covering_old = ScanPredicate::ColumnRange {
         column: "weight".into(),
@@ -494,16 +510,16 @@ fn predicate_prune_stays_sound_across_stats_rebuild() {
         include_upper: true,
     };
     // Snapshot 150 sees 5.0: a shrinking rebuild would prune this away.
-    let old_hits = table.properties.filter_edge_ids_by_predicates(
-        std::slice::from_ref(&covering_old),
-        150,
-        None,
-    );
+    let old_hits = table
+        .properties
+        .filter_all_edge_ids(std::slice::from_ref(&covering_old), 150)
+        .expect("filter old hits");
     assert_eq!(old_hits.len(), 1);
     // Current snapshot sees 100.0: the old range matches nothing.
     let new_hits = table
         .properties
-        .filter_edge_ids_by_predicates(&[covering_old], 250, None);
+        .filter_all_edge_ids(&[covering_old], 250)
+        .expect("filter new hits");
     assert!(new_hits.is_empty());
 
     let covering_new = ScanPredicate::ColumnRange {
@@ -515,7 +531,8 @@ fn predicate_prune_stays_sound_across_stats_rebuild() {
     };
     let current = table
         .properties
-        .filter_edge_ids_by_predicates(&[covering_new], 250, None);
+        .filter_all_edge_ids(&[covering_new], 250)
+        .expect("filter current hits");
     assert_eq!(current.len(), 1);
 
     // Disjoint range exercises the early return with candidates too.
@@ -529,7 +546,13 @@ fn predicate_prune_stays_sound_across_stats_rebuild() {
     let edge_id = table.edge_id_of(0, 1, 0, 250).expect("edge id");
     assert!(table
         .properties
-        .filter_edge_ids_by_predicates(&[disjoint], 250, Some(&[edge_id]))
+        .filter_edge_ids_in_group(
+            table.property_owner_of(edge_id),
+            &[disjoint],
+            250,
+            Some(&[edge_id])
+        )
+        .expect("filter disjoint")
         .is_empty());
 }
 
@@ -552,7 +575,7 @@ fn chunk_zone_skip_matches_full_walk_across_chunks() {
             )
             .unwrap();
     }
-    table.properties.refresh_column_stats();
+    table.properties.refresh_column_stats().expect("refresh stats");
     let selective = ScanPredicate::ColumnRange {
         column: "weight".into(),
         lower: Some(Value::Double(2000.0)),
@@ -560,15 +583,21 @@ fn chunk_zone_skip_matches_full_walk_across_chunks() {
         include_lower: true,
         include_upper: true,
     };
-    let hits =
-        table
-            .properties
-            .filter_edge_ids_by_predicates(std::slice::from_ref(&selective), 150, None);
+    let hits = table
+        .properties
+        .filter_all_edge_ids(std::slice::from_ref(&selective), 150)
+        .expect("filter selective hits");
     assert_eq!(hits.len(), 101);
     for edge_id in &hits {
         let props = table
             .properties
-            .get_projected_physical_by_edge_id(*edge_id, 150, None)
+            .get_projected_physical_by_edge_id(
+                table.property_owner_of(*edge_id),
+                *edge_id,
+                150,
+                None,
+            )
+            .expect("read hit")
             .expect("hit owns a row");
         let (_, value) = props
             .iter()
@@ -580,11 +609,12 @@ fn chunk_zone_skip_matches_full_walk_across_chunks() {
         }
     }
     // The candidates path applies the same chunk skip with identical hits.
-    let all: Vec<EdgeId> = table.properties.edge_ids().collect();
-    let via_candidates =
-        table
-            .properties
-            .filter_edge_ids_by_predicates(&[selective], 150, Some(&all));
+    let mut all: Vec<EdgeId> = Vec::new();
+    table
+        .properties
+        .for_each_edge_id(&mut |edge_id| all.push(edge_id))
+        .expect("walk property edges");
+    let via_candidates = table.filter_edge_ids(&[selective], 150, Some(&all));
     assert_eq!(via_candidates, hits);
 }
 

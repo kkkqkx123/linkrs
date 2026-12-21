@@ -138,7 +138,9 @@ impl EdgeStore {
             }
 
             self.mvcc.record_edge_deletion(edge_id, ts);
-            let _ = self.properties.mark_deleted(edge_id, ts);
+            let _ = self
+                .properties
+                .mark_deleted(self.owner_gid_for(src, dst), edge_id, ts);
             self.update_property_index_on_delete(&edge_properties, src, dst, rank, ts);
             self.mark_properties_dirty();
             self.debug_assert_copies_consistent(edge_id);
@@ -238,7 +240,9 @@ impl EdgeStore {
         }
         let (edge_id, _) = first.expect("reported delete carries an id");
         self.mvcc.record_edge_deletion(edge_id, ts);
-        let _ = self.properties.mark_deleted(edge_id, ts);
+        let _ = self
+            .properties
+            .mark_deleted(self.owner_gid_for(src, dst), edge_id, ts);
         self.update_property_index_on_delete(&edge_properties, src, dst, rank, ts);
         self.mark_properties_dirty();
         self.debug_assert_copies_consistent(edge_id);
@@ -264,9 +268,9 @@ impl EdgeStore {
         if self.schema.has_in() {
             self.in_csr.rollback_insert(dst, edge_id);
         }
-        if let Some(row) = self.properties.remove_edge_mapping(edge_id) {
-            self.properties.release_row(row);
-        }
+        let _ = self
+            .properties
+            .remove_row_for_edge(self.owner_gid_for(src, dst), edge_id);
         self.mvcc.remove_edge_timestamps(edge_id);
         self.edge_owner.remove(&edge_id);
         if self.property_index.is_some() {
@@ -507,9 +511,9 @@ impl EdgeStore {
         if self.schema.has_in() {
             self.in_csr.rollback_insert(dst, edge_id);
         }
-        if let Some(row) = self.properties.remove_edge_mapping(edge_id) {
-            self.properties.release_row(row);
-        }
+        let _ = self
+            .properties
+            .remove_row_for_edge(self.owner_gid_for(src, dst), edge_id);
         self.mvcc.remove_edge_timestamps(edge_id);
         self.edge_owner.remove(&edge_id);
         if self.property_index.is_some() {
@@ -548,10 +552,17 @@ impl EdgeStore {
         edge_id: EdgeId,
     ) -> Vec<(Arc<str>, Value)> {
         if !self.is_bundled() {
-            return self
+            return match self
                 .properties
-                .latest_properties_by_edge_id(edge_id)
-                .unwrap_or_default();
+                .latest_properties_by_edge_id(self.owner_gid_for(src, dst), edge_id)
+            {
+                Ok(Some(props)) => props,
+                Ok(None) => Vec::new(),
+                Err(e) => {
+                    log::warn!("erased edge property read failed: {e}");
+                    Vec::new()
+                }
+            };
         }
         let lookup_src = if self.schema.has_out() { src } else { dst };
         self.bundled_index_pairs_for_erase(lookup_src, edge_id)

@@ -31,8 +31,10 @@ impl EdgeStore {
             let props = self.bundled_scan_properties(edge_id, query_ts, None);
             return predicates.iter().all(|p| p.matches(&props));
         }
+        let gid = self.property_owner_of(edge_id);
         self.properties
-            .matches_predicates_for_edge(edge_id, query_ts, predicates)
+            .matches_predicates_for_edge(gid, edge_id, query_ts, predicates)
+            .unwrap_or(false)
     }
 
     /// Predicate match on an already-visible edge.
@@ -50,8 +52,40 @@ impl EdgeStore {
             let props = self.bundled_scan_properties_assume_visible(edge_id, query_ts, None);
             return predicates.iter().all(|p| p.matches(&props));
         }
+        let gid = self.property_owner_of(edge_id);
         self.properties
-            .matches_predicates_for_edge(edge_id, query_ts, predicates)
+            .matches_predicates_for_edge(gid, edge_id, query_ts, predicates)
+            .unwrap_or(false)
+    }
+
+    /// Filter candidate ids through their owner groups' property
+    /// columns, preserving candidate order within each group hit set.
+    fn filter_candidate_ids(
+        &self,
+        predicates: &[ScanPredicate],
+        query_ts: Timestamp,
+        candidates: &[EdgeId],
+    ) -> Vec<EdgeId> {
+        let mut by_group: HashMap<u32, Vec<EdgeId>> = HashMap::new();
+        for edge_id in candidates {
+            by_group
+                .entry(self.property_owner_of(*edge_id))
+                .or_default()
+                .push(*edge_id);
+        }
+        let mut hits = Vec::new();
+        for (gid, ids) in by_group {
+            match self.properties.filter_edge_ids_in_group(
+                gid,
+                predicates,
+                query_ts,
+                Some(&ids),
+            ) {
+                Ok(group_hits) => hits.extend(group_hits),
+                Err(e) => log::warn!("property filter failed for group {gid}: {e}"),
+            }
+        }
+        hits
     }
 
     /// Filter edge ids by pushed predicates at the column-scan layer.
@@ -107,21 +141,18 @@ impl EdgeStore {
             return out;
         }
         if let Some(ids) = candidates {
-            let hits =
-                self.properties
-                    .filter_edge_ids_by_predicates(predicates, query_ts, Some(ids));
+            let hits = self.filter_candidate_ids(predicates, query_ts, ids);
             return self.visible_only(hits, query_ts);
         }
         if predicates.is_empty() {
             let hits = self
                 .properties
-                .filter_edge_ids_by_predicates(predicates, query_ts, None);
+                .filter_all_edge_ids(predicates, query_ts)
+                .unwrap_or_default();
             return self.visible_only(hits, query_ts);
         }
         if let Some(indexed) = self.index_candidate_edge_ids(predicates, query_ts) {
-            let hits =
-                self.properties
-                    .filter_edge_ids_by_predicates(predicates, query_ts, Some(&indexed));
+            let hits = self.filter_candidate_ids(predicates, query_ts, &indexed);
             return self.visible_only(hits, query_ts);
         }
         if self.property_index.is_some() && self.index_lag() > 0 {
@@ -142,21 +173,17 @@ impl EdgeStore {
             );
             let hits = self
                 .properties
-                .filter_edge_ids_by_predicates(predicates, query_ts, None);
+                .filter_all_edge_ids(predicates, query_ts)
+                .unwrap_or_default();
             return self.visible_only(hits, query_ts);
         }
         let survivors: Vec<EdgeId> = self
-            .properties
-            .edge_ids()
-            .filter(|edge_id| {
-                self.edge_owner
-                    .get(edge_id)
-                    .is_none_or(|owner| !pruned.contains(&owner))
-            })
+            .edge_owner
+            .iter()
+            .filter(|(_, owner)| !pruned.contains(owner))
+            .map(|(edge_id, _)| edge_id)
             .collect();
-        let hits =
-            self.properties
-                .filter_edge_ids_by_predicates(predicates, query_ts, Some(&survivors));
+        let hits = self.filter_candidate_ids(predicates, query_ts, &survivors);
         self.visible_only(hits, query_ts)
     }
 
@@ -304,11 +331,15 @@ impl EdgeStore {
             }
             if let Some(edges) = owned {
                 for edge_id in edges {
-                    if let Some(cells) = self.properties.get_projected_physical_by_edge_id(
-                        *edge_id,
-                        linkrs_core::types::MAX_TIMESTAMP,
-                        None,
-                    ) {
+                    if let Ok(Some(cells)) = self
+                        .properties
+                        .get_projected_physical_by_edge_id(
+                            group,
+                            *edge_id,
+                            linkrs_core::types::MAX_TIMESTAMP,
+                            None,
+                        )
+                    {
                         let cell_map: HashMap<&Arc<str>, &Option<Value>> =
                             cells.iter().map(|(name, value)| (name, value)).collect();
                         for name in &column_names {

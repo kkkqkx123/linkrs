@@ -247,12 +247,17 @@ fn truncated_properties_payload_is_rejected() {
     table
         .insert_edge(0, 1, 0, &[("weight".into(), Value::Double(1.0))], 100)
         .unwrap();
-    let payload = table.properties.dump();
+    let gid = table.property_owner_of(linkrs_core::types::EdgeId(0));
+    let payload = table
+        .properties
+        .with_group_store_mut(gid, |store| Ok(store.dump()))
+        .expect("dump group")
+        .expect("group present");
     assert!(!payload.is_empty());
     let mut reloaded = make_table();
     assert!(reloaded
         .properties
-        .load(&payload[..payload.len() / 2])
+        .with_group_store_mut(gid, |store| store.load(&payload[..payload.len() / 2]))
         .is_err());
 }
 

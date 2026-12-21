@@ -1389,9 +1389,10 @@ fn try_decode_edge_properties(
     if !store.is_visible(edge_id, ts) {
         return None;
     }
+    let gid = store.property_owner_of(edge_id);
     match store
         .properties
-        .try_get_projected_physical_by_edge_id(edge_id, ts, fetch)
+        .try_get_projected_physical_by_edge_id(gid, edge_id, ts, fetch)
     {
         Ok(None) => None,
         Ok(Some(cells)) => Some(Ok(cells

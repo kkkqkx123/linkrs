@@ -83,6 +83,20 @@ impl crate::engine::persistence_coordinator::PersistenceCoordinator {
         checkpoint_dir: &Path,
         latest_published_sequence: u64,
     ) -> StorageResult<()> {
+        // Sequence zero with manifest files present means every
+        // manifest failed validation — not that nothing was ever
+        // published. Deleting every checkpoint directory here would
+        // destroy the only recovery substrate (trees plus WAL)
+        // before the loader gets its chance to fall back. Preserve
+        // the trees and let the load path decide.
+        if latest_published_sequence == 0 {
+            let manifest_dir = checkpoint_dir.join("manifests");
+            if let Ok(mut entries) = std::fs::read_dir(&manifest_dir) {
+                if entries.any(|entry| entry.is_ok()) {
+                    return Ok(());
+                }
+            }
+        }
         for entry in std::fs::read_dir(checkpoint_dir)? {
             let path = entry?.path();
             if !path.is_dir() {
@@ -567,17 +581,49 @@ impl crate::engine::persistence_coordinator::PersistenceCoordinator {
             .load_latest()
             .map_err(StorageError::db_error)?;
         let Some(published_manifest) = published_manifest else {
+            // No manifest validates. Before failing closed, fall back
+            // to the newest checkpoint directory carrying readable,
+            // checksum-verified metadata: the trees plus retained WAL
+            // still reconstruct the database, and bricking the open
+            // (or letting startup cleanup delete the trees) would
+            // turn a manifest-only loss into total data loss.
             let manifest_dir = self.config.checkpoint_dir.join("manifests");
-            if manifest_dir.exists() {
-                if let Ok(mut entries) = std::fs::read_dir(&manifest_dir) {
-                    if entries.any(|e| e.is_ok()) {
-                        return Err(StorageError::deserialize_error(
-                            "Published manifest exists but failed validation. \
-                             Checkpoint files or manifests may be corrupted."
-                                .to_string(),
-                        ));
+            let manifests_exist = manifest_dir.exists()
+                && std::fs::read_dir(&manifest_dir)
+                    .map(|mut entries| entries.any(|e| e.is_ok()))
+                    .unwrap_or(false);
+            if manifests_exist {
+                let mut candidates: Vec<(u64, PathBuf)> = std::fs::read_dir(checkpoints_dir)?
+                    .filter_map(|entry| entry.ok())
+                    .filter_map(|entry| {
+                        let path = entry.path();
+                        if !path.is_dir() || !path.join("checkpoint.meta").is_file() {
+                            return None;
+                        }
+                        let name = path.file_name()?.to_string_lossy();
+                        let id: u64 = name
+                            .strip_prefix("checkpoint_")?
+                            .parse()
+                            .ok()?;
+                        Some((id, path))
+                    })
+                    .collect();
+                candidates.sort_by_key(|(id, _)| std::cmp::Reverse(*id));
+                if let Some((_, checkpoint_path)) = candidates.first() {
+                    let (info, files) = self.load_checkpoint_metadata(checkpoint_path)?;
+                    Self::verify_checkpoint_files(checkpoint_path, &files)?;
+                    load_data(checkpoint_path)?;
+                    if let Some(ref wal) = self.wal_manager {
+                        wal.read().set_checkpoint_seq(info.checkpoint_id)?;
+                        wal.read().set_recovery_baseline_lsn(info.lsn)?;
                     }
+                    return Ok(Some(info));
                 }
+                return Err(StorageError::deserialize_error(
+                    "Published manifest exists but failed validation. \
+                     Checkpoint files or manifests may be corrupted."
+                        .to_string(),
+                ));
             }
             return Ok(None);
         };

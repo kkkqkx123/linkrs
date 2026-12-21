@@ -179,6 +179,14 @@ impl EdgeStore {
         } else {
             HashSet::new()
         };
+        // Store-level group dirt joins the write set: routed property
+        // writes mark their group in the sharded store even when the
+        // topology traces above did not observe them.
+        for gid in self.properties.group_ids() {
+            if self.properties.is_group_dirty(gid) {
+                dirty_set.insert(gid);
+            }
+        }
         // Same fresh-directory completeness rule as timestamp shards:
         // a new checkpoint must carry property rows even when the
         // preceding save already cleared the dirty flags.
@@ -192,44 +200,27 @@ impl EdgeStore {
         }
         let mut dirty: Vec<u32> = dirty_set.into_iter().collect();
         dirty.sort_unstable();
-        if self.config.auto_encode_on_checkpoint {
-            let dirty_names: Vec<Arc<str>> = self.properties.dirty_column_names();
-            let scope: Option<Vec<Arc<str>>> = (!dirty_names.is_empty()).then_some(dirty_names);
-            let adapted = self
-                .properties
-                .adapt_encodings_for_checkpoint(scope.as_deref(), self.config.auto_encode_min_rows);
-            if adapted > 0 {
-                log::debug!(
-                    "flush_property_shards: adapted {} column encodings on checkpoint",
-                    adapted
-                );
-            }
+        // Inline forms hold no columnar rows anywhere: the flush is a
+        // dirt-clearing no-op, exactly as the eager global store behaved.
+        if self.properties.is_inline_stub() {
+            self.properties.clear_dirty_columns();
+            self.clear_property_column_dirt_for_groups(&dirty);
+            return Ok(0);
         }
-        self.properties.refresh_column_stats();
+        // Rows filed under owners that no longer exist converge into
+        // the fallback group before any shard is written, preserving
+        // the smallest-owner filing the eager merge applied.
         let owners = self.owner_group_ids();
+        let live: HashSet<u32> = owners.iter().copied().collect();
         let fallback = owners.first().copied();
-        let live: HashSet<u32> = owners.into_iter().collect();
-        // Group dirty owners only: the single owner-map pass files each row
-        // into its dirty shard slot, so grouping memory follows the dirty set
-        // rather than the table size. Clean groups reuse their files untouched.
-        let wanted: HashSet<u32> = dirty.iter().copied().collect();
-        let mut by_owner: HashMap<u32, Vec<linkrs_core::types::EdgeId>> = HashMap::new();
-        let mut fallback_hits = 0usize;
-        for edge_id in self.properties.edge_ids() {
-            let (gid, fell_back) =
-                Self::resolve_owner_gid(&edge_id, &self.edge_owner, &live, fallback);
-            fallback_hits += usize::from(fell_back);
-            if wanted.contains(&gid) {
-                by_owner.entry(gid).or_default().push(edge_id);
+        self.properties.absorb_orphan_groups(&live, fallback)?;
+        if let Some(fallback) = fallback {
+            if self.properties.is_group_dirty(fallback) && !dirty.contains(&fallback) {
+                dirty.push(fallback);
+                dirty.sort_unstable();
             }
         }
-        if fallback_hits > 0 {
-            log::debug!(
-                "flush_property_shards: {} property rows fell back to smallest owner",
-                fallback_hits
-            );
-        }
-        let schema: Vec<PropertySchema> = self.properties.property_schema().to_vec();
+        let schema: Vec<PropertySchema> = self.properties.property_schema();
         let dirty_columns: Vec<Arc<str>> = self.properties.dirty_column_names();
         // Per-group patch scopes, snapshotted before the write loop: groups
         // with a precise trace patch only their own columns, groups without
@@ -258,26 +249,65 @@ impl EdgeStore {
         for gid in &dirty {
             let gid = *gid;
             let path = props_group_path(dir, gid);
-            let edges = by_owner.get(&gid).cloned().unwrap_or_default();
+            let edges = self.properties.edge_ids_in_group(gid)?;
             if edges.is_empty() {
                 if path.exists() {
                     let _ = std::fs::remove_file(&path);
                 }
+                // Point the shell at the (now absent) target so a later
+                // materialization cannot resurrect rows from the old
+                // checkpoint's shard.
+                self.properties.set_group_shell_path(gid, path.clone());
+                self.properties.demote_group(gid);
                 continue;
             }
             let scope: &[Arc<str>] = group_scopes
                 .get(&gid)
                 .map(Vec::as_slice)
                 .unwrap_or(&dirty_columns);
+            let group_dirty = self.properties.is_group_dirty(gid);
+            // Clean shelled groups carry their shard bytes verbatim:
+            // no materialization, no re-encode, no row walk.
+            if !group_dirty && !topology_dirty.contains(&gid) {
+                if let Some(shell) = self.properties.group_shell_path(gid) {
+                    if shell != path {
+                        std::fs::copy(&shell, &path).map_err(|e| {
+                            linkrs_core::StorageError::io_error(format!(
+                                "copy clean property shard {} -> {}: {}",
+                                shell.display(),
+                                path.display(),
+                                e
+                            ))
+                        })?;
+                    }
+                    written += super::layout::file_bytes(&path);
+                    self.properties.mark_group_flushed(gid);
+                    self.properties.set_group_shell_path(gid, path);
+                    continue;
+                }
+            }
+            self.properties.refresh_group_stats(gid)?;
+            if self.config.auto_encode_on_checkpoint {
+                let scope_opt: Option<&[Arc<str>]> = (!scope.is_empty()).then_some(scope);
+                let adapted = self.properties.adapt_encodings_for_group(
+                    gid,
+                    scope_opt,
+                    self.config.auto_encode_min_rows,
+                )?;
+                if adapted > 0 {
+                    log::debug!(
+                        "flush_property_shards: adapted {} column encodings on checkpoint",
+                        adapted
+                    );
+                }
+            }
             if !topology_dirty.contains(&gid) && path.exists() && !scope.is_empty() {
-                let incremental = Self::flush_property_shard_incremental(
-                    &mut self.properties,
-                    &path,
-                    &schema,
-                    &edges,
-                    scope,
-                )
-                .unwrap_or(None);
+                let incremental = match self.properties.with_group_store_mut(gid, |live| {
+                    Self::flush_property_shard_incremental(live, &path, &schema, &edges, scope)
+                }) {
+                    Ok(Some(Some(bytes))) => Some(bytes),
+                    _ => None,
+                };
                 if let Some(bytes) = incremental {
                     super::super::persistence::write_pages_to_file_without_dir_sync(
                         &path,
@@ -287,37 +317,41 @@ impl EdgeStore {
                         edges.len() as u32,
                     )?;
                     written += super::layout::file_bytes(&path);
+                    self.properties.mark_group_flushed(gid);
+                    self.properties.set_group_shell_path(gid, path);
+                    self.properties.demote_group(gid);
                     continue;
                 }
             }
-            let mut shard = crate::edge::CsrWithProperties::new(schema.clone());
-            for edge_id in edges {
-                if let Some((create_ts, delete_ts, values)) = self.properties.export_row(edge_id) {
-                    let _ = shard.import_row(edge_id, create_ts, delete_ts, &values);
-                }
-            }
-            for column in schema.iter().map(|s| s.name.clone()).collect::<Vec<_>>() {
-                if let Some(enc) = self.properties.column_encoding_type(&column) {
-                    if enc != crate::encoding::EncodingType::None {
-                        let _ = shard.apply_encoding_to_column(&column, enc, FSST_MAX_SYMBOLS);
-                    }
-                }
-            }
-            shard.refresh_column_stats();
-            let mut payload = Vec::new();
-            super::super::persistence::serialize_property_shard(
-                &shard,
-                crate::persistence::section::EDGE_PROPS_SHARD,
-                &mut payload,
-            )?;
+            // Full rewrite from the materialized group store, whose
+            // dump already carries its encodings and statistics.
+            let payload = self
+                .properties
+                .with_group_store_mut(gid, |live| {
+                    let mut payload = Vec::new();
+                    super::super::persistence::serialize_property_shard(
+                        live,
+                        crate::persistence::section::EDGE_PROPS_SHARD,
+                        &mut payload,
+                    )?;
+                    Ok(payload)
+                })?
+                .ok_or_else(|| {
+                    linkrs_core::StorageError::invalid_operation(
+                        "property group missing at flush".to_string(),
+                    )
+                })?;
             super::super::persistence::write_pages_to_file_without_dir_sync(
                 &path,
                 &payload,
                 page_size,
                 level,
-                shard.row_count() as u32,
+                edges.len() as u32,
             )?;
             written += super::layout::file_bytes(&path);
+            self.properties.mark_group_flushed(gid);
+            self.properties.set_group_shell_path(gid, path);
+            self.properties.demote_group(gid);
         }
         self.properties.clear_dirty_columns();
         self.clear_property_column_dirt_for_groups(&dirty);
@@ -434,9 +468,8 @@ impl EdgeStore {
         dir: &Path,
         manifest: &crate::edge::node_group::TableShardManifest,
     ) -> StorageResult<()> {
+        use crate::edge::edge_table::property_store::ShardedPropertyStore;
         use crate::edge::property_schema::PropertySchema;
-        use linkrs_core::StorageError;
-        use std::io::Read as _;
         let prop_schemas: Vec<PropertySchema> = self
             .schema
             .properties
@@ -455,103 +488,37 @@ impl EdgeStore {
             self.schema.record_form,
             crate::edge::RecordForm::Pure | crate::edge::RecordForm::Bundled
         ) {
-            self.properties = crate::edge::CsrWithProperties::inline_stub(prop_schemas);
+            self.properties = ShardedPropertyStore::inline_stub(prop_schemas);
             return Ok(());
         }
-        self.properties = crate::edge::CsrWithProperties::new(prop_schemas.clone());
+        // Columnar load registers one shell per owner group and reads
+        // no property rows: shard headers are validated strictly
+        // (section id, declared length) exactly as the eager merge
+        // did, but payloads fault in only on first touch per group.
+        let mut store = ShardedPropertyStore::new(prop_schemas);
+        store.set_history_floor(self.mvcc.max_create_ts());
         let owners = self.owner_list_for_load(manifest);
-        let mut encodings: HashMap<Arc<str>, crate::encoding::EncodingType> = HashMap::new();
-        let mut prop_ids: HashMap<Arc<str>, i32> = HashMap::new();
+        let mut row_estimates: std::collections::HashMap<u32, usize> =
+            std::collections::HashMap::new();
+        let manifest_dirs = if self.schema.oe_strategy != crate::edge::EdgeStrategy::None {
+            &manifest.out_dirs
+        } else {
+            &manifest.in_dirs
+        };
+        for entry in manifest_dirs {
+            row_estimates.insert(entry.gid, entry.edge_count as usize);
+        }
         for gid in &owners {
             let path = props_group_path(dir, *gid);
-            if !path.exists() {
-                continue;
-            }
-            let (_file_header, mut cursor) =
-                crate::compression::PageWindowCursor::open(&path)?;
-            let mut header_buf = [0u8; crate::persistence::HEADER_SIZE];
-            cursor.read_exact(&mut header_buf)?;
-            {
-                let mut slice = &header_buf[..];
-                let sid = crate::persistence::read_header(&mut slice)?;
-                if sid != crate::persistence::section::EDGE_PROPS_SHARD {
-                    return Err(StorageError::deserialize_error(format!(
-                        "unexpected section id in props shard: expected {:#06x}, got {:#06x}",
-                        crate::persistence::section::EDGE_PROPS_SHARD,
-                        sid
-                    )));
-                }
-            }
-            let mut len_bytes = [0u8; 8];
-            cursor.read_exact(&mut len_bytes)?;
-            let len = u64::from_le_bytes(len_bytes) as usize;
-            if len as u64 != cursor.remaining() {
-                return Err(StorageError::deserialize_error(format!(
-                    "props shard length mismatch: declared {} payload bytes, remaining {}",
-                    len,
-                    cursor.remaining()
-                )));
-            }
-            let mut data = vec![0u8; len];
-            cursor.read_exact(&mut data)?;
-            if cursor.remaining() != 0 {
-                return Err(StorageError::deserialize_error(
-                    "unexpected trailing data in props shard".to_string(),
-                ));
-            }
-            let mut shard = crate::edge::CsrWithProperties::new(prop_schemas.clone());
-            shard.load(&data)?;
-            for column in shard
-                .property_schema()
-                .iter()
-                .map(|s| s.name.clone())
-                .collect::<Vec<_>>()
-            {
-                if let Some(enc) = shard.column_encoding_type(&column) {
-                    if enc != crate::encoding::EncodingType::None {
-                        encodings.entry(column.clone()).or_insert(enc);
-                    }
-                }
-                if let Some(id) = shard.prop_id_of(&column) {
-                    prop_ids.entry(column.clone()).or_insert(id);
-                }
-            }
-            for edge_id in shard.edge_ids().collect::<Vec<_>>() {
-                if let Some((create_ts, delete_ts, values)) = shard.export_row(edge_id) {
-                    // Cross-shard repeats must agree byte for byte: a repeat
-                    // with different stamps or values is damage and fails the
-                    // load instead of silently letting the first shard win.
-                    if let Some((prev_create, prev_delete, prev_values)) =
-                        self.properties.export_row(edge_id)
-                    {
-                        if prev_create != create_ts
-                            || prev_delete != delete_ts
-                            || prev_values != values
-                        {
-                            return Err(StorageError::deserialize_error(format!(
-                                "duplicate property shard entry for edge {:?}",
-                                edge_id
-                            )));
-                        }
-                        continue;
-                    }
-                    self.properties
-                        .import_row(edge_id, create_ts, delete_ts, &values)?;
-                    self.edge_owner.or_insert(edge_id, *gid);
-                }
+            let rows = row_estimates.get(gid).copied().unwrap_or(0);
+            if path.exists() {
+                ShardedPropertyStore::validate_shell(&path)?;
+                store.register_shell(*gid, path, rows);
+            } else {
+                store.register_empty_group(*gid, rows);
             }
         }
-        for (column, enc) in encodings {
-            if self.properties.has_property(&column) {
-                let _ = self
-                    .properties
-                    .apply_encoding_to_column(&column, enc, FSST_MAX_SYMBOLS);
-            }
-        }
-        self.properties.restore_prop_ids(&prop_ids);
-        self.properties.refresh_column_stats();
-        self.properties.clear_dirty_columns();
-        self.properties.recompute_history_floor();
+        self.properties = store;
         Ok(())
     }
 }

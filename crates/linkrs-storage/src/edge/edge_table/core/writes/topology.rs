@@ -289,9 +289,12 @@ impl EdgeStore {
                 return Err(e);
             }
             if !inline {
-                if let Err(e) = self
-                    .properties
-                    .insert_for_edge_at(edge_id, &converted[i], *ts)
+                if let Err(e) = self.properties.insert_for_edge_at(
+                    self.owner_gid_for(*src, *dst),
+                    edge_id,
+                    &converted[i],
+                    *ts,
+                )
                 {
                     for (j, (rsrc, rdst, rrank, _, rts)) in entries.iter().enumerate() {
                         self.erase_applied_insert(*rsrc, *rdst, *rrank, ids[j], *rts);
@@ -602,9 +605,12 @@ impl EdgeStore {
 
         self.mvcc.record_creation(edge_id, ts)?;
 
-        if let Err(e) = self
-            .properties
-            .insert_for_edge_at(edge_id, &converted_values, ts)
+        if let Err(e) = self.properties.insert_for_edge_at(
+            self.owner_gid_for(src, dst),
+            edge_id,
+            &converted_values,
+            ts,
+        )
         {
             self.mvcc.remove_edge_timestamps(edge_id);
             return Err(e);
@@ -616,9 +622,9 @@ impl EdgeStore {
         let has_in = self.schema.has_in();
         if has_out {
             if let Err(e) = self.out_csr.insert_edge(src, dst_key, edge_id, ts) {
-                if let Some(row) = self.properties.remove_edge_mapping(edge_id) {
-                    self.properties.release_row(row);
-                }
+                let _ = self
+                    .properties
+                    .remove_row_for_edge(self.owner_gid_for(src, dst), edge_id);
                 self.mvcc.remove_edge_timestamps(edge_id);
                 self.mark_properties_dirty();
                 self.debug_assert_copies_consistent(edge_id);
@@ -634,10 +640,15 @@ impl EdgeStore {
                 if has_out && !self.out_csr.rollback_insert(src, edge_id) {
                     let _ = self.out_csr.delete_edge(src, edge_id, ts);
                 }
-                if let Some(row) = self.properties.remove_edge_mapping(edge_id) {
-                    self.properties.release_row(row);
-                }
-                let _ = self.properties.mark_deleted(edge_id, ts);
+                let _ = self.properties.remove_row_for_edge(
+                    self.owner_gid_for(src, dst),
+                    edge_id,
+                );
+                let _ = self.properties.mark_deleted(
+                    self.owner_gid_for(src, dst),
+                    edge_id,
+                    ts,
+                );
                 self.mvcc.remove_edge_timestamps(edge_id);
                 self.mark_properties_dirty();
                 self.debug_assert_copies_consistent(edge_id);

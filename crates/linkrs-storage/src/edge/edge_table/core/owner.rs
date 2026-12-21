@@ -130,6 +130,19 @@ impl EdgeStore {
     /// Owner group for one edge write. Out groups own when out edges exist,
     /// otherwise in groups own. The owner decides which timestamp and
     /// property shard carries the edge with the same dirt as its topology.
+    /// Owning property group for one edge, for routing point access
+    /// into the sharded property store. Edges whose owner record is
+    /// gone (reclaimed groups) file under the smallest existing
+    /// owner, mirroring the flush fallback.
+    pub(crate) fn property_owner_of(&self, edge_id: EdgeId) -> u32 {
+        self.edge_owner.get(&edge_id).unwrap_or_else(|| {
+            self.owner_group_ids()
+                .first()
+                .copied()
+                .unwrap_or(0)
+        })
+    }
+
     pub(crate) fn owner_gid_for(&self, src: u32, dst: u32) -> u32 {
         if self.schema.has_out() {
             crate::edge::node_group::group_id_for(src, self.config.node_group_bits) as u32
@@ -187,7 +200,14 @@ impl EdgeStore {
             }
             edge_owner.or_insert(edge_id, fallback);
         });
-        for edge_id in self.properties.edge_ids() {
+        let mut property_ids = Vec::new();
+        if let Err(e) = self
+            .properties
+            .for_each_edge_id(&mut |edge_id| property_ids.push(edge_id))
+        {
+            log::warn!("owner rebuild could not walk property rows: {e}");
+        }
+        for edge_id in property_ids {
             self.edge_owner.or_insert(edge_id, fallback);
         }
         OwnerRebuildStats {

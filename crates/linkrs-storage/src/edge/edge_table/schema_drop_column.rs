@@ -17,6 +17,7 @@ use crate::edge::property_schema::PropertySchema;
 use crate::schema::ChangeDetails;
 use crate::types::StoragePropertyDef;
 use crate::vertex::column::Column;
+use std::collections::HashMap;
 
 /// Lifecycle state of one pending drop-column change.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,8 +37,11 @@ pub struct PendingDropColumn {
     pub cached_index: Option<usize>,
     pub schema_backup: PropertySchema,
     pub schema_def_backup: StoragePropertyDef,
-    pub column_backup: Column,
-    pub had_column_dirt: bool,
+    /// Per-group physical columns: the doomed column lives in every
+    /// owner group's store, so the snapshot (and abort restore) is
+    /// keyed by group id.
+    pub column_backup: HashMap<u32, Column>,
+    pub column_dirt_backup: HashMap<u32, bool>,
     pub state: PendingDropColumnState,
 }
 
@@ -83,14 +87,13 @@ impl EdgeStore {
             .iter()
             .position(|schema| &*schema.name == name)
             .ok_or_else(|| StorageError::column_not_found(name.to_string()))?;
-        let Some(column_backup) = self.properties.column_cloned(name) else {
+        let Some((column_backup, column_dirt_backup)) = self.properties.backup_column(name) else {
             return Err(StorageError::column_not_found(name.to_string()));
         };
         let schema_backup = self.properties.property_schema()[column_index].clone();
         let schema_def_backup = self.schema.properties[schema_index].clone();
         let name_key: Arc<str> = name.into();
         let cached_index = self.property_index_cache.get(&name_key).copied();
-        let had_column_dirt = self.properties.has_column_dirt(name);
         self.pending_drop_column = Some(PendingDropColumn {
             name: name.to_string(),
             schema_index,
@@ -98,7 +101,7 @@ impl EdgeStore {
             schema_backup,
             schema_def_backup,
             column_backup,
-            had_column_dirt,
+            column_dirt_backup,
             state: PendingDropColumnState::Prepared,
         });
         Ok(())
@@ -147,11 +150,11 @@ impl EdgeStore {
 
     /// Restore a drop publish that failed after mutating storage.
     fn restore_dropped_column(&mut self, pending: &PendingDropColumn) {
-        self.properties.restore_property_at(
+        self.properties.restore_dropped_column(
             pending.schema_index,
             pending.schema_backup.clone(),
-            pending.column_backup.clone(),
-            pending.had_column_dirt,
+            &pending.column_backup,
+            &pending.column_dirt_backup,
         );
         if pending.schema_index <= self.schema.properties.len() {
             self.schema

@@ -1,3 +1,4 @@
+use super::data::is_replayable_duplicate_text;
 use crate::edge::EdgeStrategy;
 use crate::engine::graph_storage::GraphStorageContext;
 use crate::engine::params::CreateEdgeTypeParams;
@@ -413,7 +414,7 @@ pub(crate) fn replay_add_vertex_prop(
                 added_props.push((prop.name.to_string(), prop.data_type));
             }
             Err(e) => {
-                if e.to_string().contains("already exists") {
+                if is_replayable_duplicate_text(&e.to_string()) {
                     ctx.data_store().with_vertex_tables_mut(|vertex_tables| {
                         if let Some(table) = vertex_tables.get(&redo.label) {
                             let change_details = crate::schema::ChangeDetails::PropertyAdded {
@@ -476,7 +477,7 @@ pub(crate) fn replay_add_edge_prop(
         match ctx.add_edge_property(redo.edge_label, prop.clone()) {
             Ok(()) => {}
             Err(e) => {
-                if e.to_string().contains("already exists") {
+                if is_replayable_duplicate_text(&e.to_string()) {
                     let key = ctx.data_store().with_edge_label_index(|edge_label_index| {
                         edge_label_index
                             .get(&redo.edge_label)

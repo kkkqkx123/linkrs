@@ -119,11 +119,25 @@ impl CsrWithProperties {
         data_type: DataType,
         nullable: bool,
     ) -> StorageResult<crate::types::PropertyId> {
+        let prop_id = self.next_prop_id;
+        self.add_property_with_id(name, data_type, nullable, prop_id)
+    }
+
+    /// Add a column under a caller-assigned stable identifier. The
+    /// sharded property store assigns one id table-wide and applies it
+    /// to every group so undo parameters keyed by id resolve in any
+    /// group. The allocator advances past the assigned id.
+    pub(crate) fn add_property_with_id(
+        &mut self,
+        name: String,
+        data_type: DataType,
+        nullable: bool,
+        prop_id: i32,
+    ) -> StorageResult<crate::types::PropertyId> {
         if self.has_property(&name) {
             return Err(StorageError::column_already_exists(name));
         }
-        let prop_id = self.next_prop_id;
-        self.next_prop_id = self.next_prop_id.saturating_add(1);
+        self.next_prop_id = self.next_prop_id.max(prop_id.saturating_add(1));
         let schema =
             PropertySchema::new(name.clone(), prop_id, data_type.clone()).nullable(nullable);
         self.property_schema.push(schema);

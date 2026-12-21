@@ -580,17 +580,13 @@ fn collect_storage_files(root: &Path) -> Result<Vec<StorageFileRef>, String> {
             if !path.is_file() {
                 continue;
             }
-            // Table redo logs live next to the snapshot but are not part
-            // of it: post-checkpoint commits append here and recovery
-            // replays them on top of the base. Inventorying them would
-            // invalidate every manifest on the first write after publish.
-            // Each log carries its own integrity gate (torn tails fail
-            // the load closed), so exclusion loses no damage detection.
-            if path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name == "edge_wal.bin")
-            {
+            // Derived files live next to the snapshot but are not part
+            // of it (see is_derived_sidecar): inventorying them would
+            // invalidate every manifest on the first open or write
+            // after publish. Each carries its own integrity gate at
+            // load (rebuild or discard on mismatch), so exclusion
+            // loses no damage detection for authoritative data.
+            if is_derived_sidecar(&path) {
                 continue;
             }
             let bytes = std::fs::read(&path).map_err(|error| error.to_string())?;
@@ -624,23 +620,68 @@ fn storage_files_checksum(files: &[StorageFileRef]) -> Result<u32, String> {
     Ok(crc32fast::hash(&bytes))
 }
 
+/// Files inside a published checkpoint tree that are derived caches
+/// or post-publish append logs, never authoritative snapshot content:
+///
+/// - `edge_wal.bin` table redo logs: commits append here after
+///   publish and recovery replays them over the base.
+/// - `timestamps.dense` (+ builder temp files): the dense timestamp
+///   sidecar is rebuilt into the tree on the first open that finds
+///   it missing; a corrupt copy is discarded and rebuilt from the
+///   timestamp shards, which are inventoried.
+/// - `id_indexer.disk` (+ temp files): the disk-tier id index is
+///   spilled into the tree on heap-fallback loads; a mismatched tier
+///   falls back to the inventoried baseline decode.
+/// - `*.snapshot`: vertex column eviction snapshots, written at
+///   checkpoint flush and rewritten as cache state evolves; the
+///   loader validates each against the inventoried column pages and
+///   discards mismatches.
+///
+/// Excluding them from both the recorded inventory and the live
+/// comparison keeps a manifest valid across opens that rebuild or
+/// rewrite caches inside its tree, while every authoritative file
+/// stays size- and checksum-verified.
+fn is_derived_sidecar(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    name == "edge_wal.bin"
+        || name == "timestamps.dense"
+        || name.starts_with("timestamps.dense.")
+        || name == "id_indexer.disk"
+        || name.starts_with("id_indexer.disk.")
+        || name.ends_with(".snapshot")
+}
+
 fn verify_storage_reference(reference: &StorageSnapshotRef) -> Result<(), String> {
     let actual = collect_storage_files(&reference.path)?;
-    if actual != reference.files {
+    // Manifests published before derived files were excluded recorded
+    // them in the inventory; filter the recorded side the same way so
+    // those manifests stay verifiable against their authoritative
+    // files.
+    let recorded: Vec<StorageFileRef> = reference
+        .files
+        .iter()
+        .filter(|file| !is_derived_sidecar(&file.path))
+        .cloned()
+        .collect();
+    if actual != recorded {
         return Err(format!(
             "Storage snapshot file list mismatch: {}",
             reference.path.display()
         ));
     }
     let size_bytes: u64 = actual.iter().map(|file| file.size_bytes).sum();
-    if size_bytes != reference.size_bytes {
+    let recorded_size: u64 = recorded.iter().map(|file| file.size_bytes).sum();
+    if size_bytes != recorded_size {
         return Err(format!(
             "Storage snapshot size mismatch: {}",
             reference.path.display()
         ));
     }
     let checksum = storage_files_checksum(&actual)?;
-    if checksum != reference.checksum {
+    let recorded_checksum = storage_files_checksum(&recorded)?;
+    if checksum != recorded_checksum {
         return Err(format!(
             "Storage snapshot checksum mismatch: {}",
             reference.path.display()
@@ -705,6 +746,51 @@ mod tests {
         assert_eq!(manifest.safe_lsn, CommitLsn::new(100));
         assert_eq!(manifest.storage_lsn, CommitLsn::new(100));
         assert_eq!(manifest.outbox_lsn, CommitLsn::new(100));
+    }
+
+    #[test]
+    fn derived_sidecars_do_not_invalidate_manifest() {
+        let temp_dir = TempDir::new().unwrap();
+        let snapshot_path = temp_dir.path().join("storage_snapshot");
+        std::fs::create_dir_all(snapshot_path.join("edges")).unwrap();
+        std::fs::write(snapshot_path.join("checkpoint.meta"), b"checkpoint").unwrap();
+        // Record derived files as a pre-exclusion manifest would have,
+        // then rebuild/rewrite them as a later open would.
+        let dense = snapshot_path.join("edges").join("timestamps.dense");
+        std::fs::write(&dense, b"dense-v1").unwrap();
+        let mut storage_ref =
+            CheckpointManifest::storage_snapshot_from_directory(&snapshot_path, 1, 100, 50)
+                .unwrap();
+        // Simulate a manifest published before derived files were
+        // excluded: its recorded inventory contains the dense file.
+        storage_ref.files.push(StorageFileRef {
+            path: PathBuf::from("edges").join("timestamps.dense"),
+            size_bytes: 8,
+            checksum: crc32fast::hash(b"dense-v1"),
+        });
+        storage_ref.files.sort_by(|a, b| a.path.cmp(&b.path));
+        storage_ref.size_bytes += 8;
+        let manifest = CheckpointManifest::new(
+            1,
+            CommitLsn::new(100),
+            storage_ref,
+            None,
+            Vec::new(),
+        )
+        .expect("checkpoint manifest should be created");
+        assert!(manifest.validate().is_ok());
+        std::fs::write(&dense, b"dense-v2-rebuilt").unwrap();
+        std::fs::write(snapshot_path.join("edges").join("timestamps.dense.tmp.42"), b"tmp").unwrap();
+        std::fs::write(snapshot_path.join("edges").join("id_indexer.disk"), b"tier").unwrap();
+        std::fs::write(snapshot_path.join("edges").join("name.snapshot"), b"cache").unwrap();
+        std::fs::write(snapshot_path.join("edges").join("edge_wal.bin"), b"redo").unwrap();
+        assert!(
+            manifest.validate().is_ok(),
+            "derived sidecars rebuilt after publish must not invalidate the manifest"
+        );
+        // Authoritative content stays verified.
+        std::fs::write(snapshot_path.join("checkpoint.meta"), b"tampered").unwrap();
+        assert!(manifest.validate().is_err());
     }
 
     #[test]

@@ -20,7 +20,13 @@ use linkrs_transaction::wal::{
 /// already-exists failure rendered with either separator spelling, so both
 /// spellings are accepted here instead of a single fragile substring.
 fn is_replayable_edge_duplicate(err: &UndoLogError) -> bool {
-    let text = err.to_string();
+    is_replayable_duplicate_text(&err.to_string())
+}
+
+/// Text form of the duplicate check for errors that render codes
+/// instead of sentences (`[vertex_already_exists]`) as often as they
+/// render spaced prose (`already exists`).
+pub(crate) fn is_replayable_duplicate_text(text: &str) -> bool {
     text.contains("already exists") || text.contains("already_exists")
 }
 
@@ -57,7 +63,7 @@ pub(crate) fn replay_insert_vertex(
 ) -> StorageResult<()> {
     ctx.data_store().with_vertex_tables_mut(|vertex_tables| {
         if let Err(e) = TransactionOps::add_vertex(vertex_tables, label, vid, properties, ts) {
-            if e.to_string().contains("already exists") {
+            if is_replayable_duplicate_text(&e.to_string()) {
                 return Ok(());
             }
             return Err(StorageError::db_error(format!(
@@ -437,6 +443,8 @@ mod tests {
         assert!(is_replayable_edge_duplicate(&underscored));
         let conflict = UndoLogError::UndoFailed("Write-write conflict: e".to_string());
         assert!(!is_replayable_edge_duplicate(&conflict));
+        assert!(is_replayable_duplicate_text("[vertex_already_exists] Int(1)"));
+        assert!(!is_replayable_duplicate_text("Write-write conflict: v"));
     }
 
     #[test]

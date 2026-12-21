@@ -59,7 +59,13 @@ impl EdgeStore {
     /// marks properties dirty to carry the choice to the next checkpoint.
     /// Returns the number of columns that received an encoding.
     pub fn encode_property_columns(&mut self) -> usize {
-        let encoded = self.properties.auto_encode_properties();
+        let encoded = match self.properties.auto_encode_properties() {
+            Ok(count) => count,
+            Err(e) => {
+                log::warn!("property auto-encode failed: {e}");
+                0
+            }
+        };
         if encoded > 0 {
             self.mark_properties_dirty();
         }
@@ -68,7 +74,9 @@ impl EdgeStore {
 
     /// Recompute persisted per-column statistics from current contents.
     pub fn refresh_property_stats(&mut self) {
-        self.properties.refresh_column_stats();
+        if let Err(e) = self.properties.refresh_column_stats() {
+            log::warn!("property stats refresh failed: {e}");
+        }
     }
 
     /// Rebuild schema change record during WAL recovery

@@ -371,7 +371,7 @@ impl EdgeStore {
         // observe. Version history is memory-only (checkpoints persist
         // current values), so reclamation never dirties the property file.
         if bound != Timestamp::MAX {
-            let removed = self.properties.gc_property_versions(bound);
+            let removed = self.properties.gc_property_versions(bound).unwrap_or(0);
             if removed > 0 {
                 maintenance_ran += 1;
             }

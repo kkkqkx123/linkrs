@@ -211,11 +211,18 @@ impl EdgeStore {
             }
             csr_ids.insert(nbr.edge_id);
         }
-        let orphan_mappings = self
-            .properties
-            .edge_ids()
-            .filter(|edge_id| !self.mvcc.edge_timestamps.contains_key(edge_id))
-            .count();
+        let mut orphan_mappings = 0usize;
+        {
+            let mvcc = &self.mvcc;
+            let mut count_orphan = |edge_id: linkrs_core::types::EdgeId| {
+                if !mvcc.edge_timestamps.contains_key(&edge_id) {
+                    orphan_mappings += 1;
+                }
+            };
+            if let Err(e) = self.properties.for_each_edge_id(&mut count_orphan) {
+                log::warn!("copy audit property walk failed: {e}");
+            }
+        }
         let live_orphans = self
             .mvcc
             .edge_timestamps
@@ -292,7 +299,7 @@ impl EdgeStore {
             }
         }
         if !self.properties.is_inline_stub() {
-            for edge_id in self.properties.edge_ids() {
+            let mut visit = |edge_id| {
                 let authority_deleted = self
                     .mvcc
                     .edge_timestamps
@@ -306,15 +313,19 @@ impl EdgeStore {
                         ));
                     }
                     Some(expected) => {
+                        let gid = self.property_owner_of(edge_id);
                         let row_deleted = self
                             .properties
-                            .get_row_for_edge(edge_id)
-                            .map(|row| self.properties.is_deleted_at_row(row));
+                            .row_deleted_for_edge(gid, edge_id)
+                            .unwrap_or(None);
                         if row_deleted != Some(expected) {
                             drift.push(format!("edge {:?} property deleted-state drift", edge_id));
                         }
                     }
                 }
+            };
+            if let Err(e) = self.properties.for_each_edge_id(&mut visit) {
+                drift.push(format!("property audit walk failed: {e}"));
             }
         }
         drift
@@ -603,23 +614,23 @@ mod tests {
         // stamp: the older row has no retained history below the floor.
         let err = loaded
             .properties
-            .try_get_projected_physical_by_edge_id(EdgeId(0), 150, None)
+            .try_get_projected_physical_by_edge_id(0, EdgeId(0), 150, None)
             .expect_err("pre-floor history must fail closed");
         assert!(err.to_string().contains("floor"));
         assert!(loaded
             .properties
-            .try_get_projected_physical_by_edge_id(EdgeId(0), 250, None)
+            .try_get_projected_physical_by_edge_id(0, EdgeId(0), 250, None)
             .expect("post-floor read serves")
             .is_some());
         let batch_err = loaded
             .properties
-            .try_get_projected_physical_batch_by_edge_ids(&[EdgeId(0), EdgeId(1)], 150, None)
+            .try_get_projected_physical_batch_by_edge_ids(0, &[EdgeId(0), EdgeId(1)], 150, None)
             .expect_err("pre-floor batch must fail closed");
         assert!(batch_err.to_string().contains("floor"));
         assert_eq!(
             loaded
                 .properties
-                .try_get_projected_physical_batch_by_edge_ids(&[EdgeId(0), EdgeId(1)], 250, None)
+                .try_get_projected_physical_batch_by_edge_ids(0, &[EdgeId(0), EdgeId(1)], 250, None)
                 .expect("post-floor batch serves")
                 .len(),
             2
@@ -714,7 +725,7 @@ mod tests {
             .unwrap();
         assert!(table.audit_copy_drift().is_empty());
 
-        assert!(table.properties.mark_deleted(EdgeId(0), 120));
+        assert!(table.properties.mark_deleted(0, EdgeId(0), 120).expect("mark deleted"));
         let drift = table.audit_copy_drift();
         assert!(
             !drift.is_empty(),
