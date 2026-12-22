@@ -158,6 +158,7 @@ impl GraphStoragePersistent {
         crate::edge::edge_table::config::set_default_template(
             crate::edge::edge_table::config::EdgeTableConfig {
                 max_mutable_csr_bytes: config.edge_max_mutable_csr_bytes,
+                property_clean_cache_bytes: config.resources.max_memory_bytes as usize,
                 ..Default::default()
             },
         );

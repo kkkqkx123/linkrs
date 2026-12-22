@@ -94,6 +94,11 @@ pub struct EdgeTableConfig {
     /// group scope. Below it merges stay region-scoped. Same tuning source
     /// and safety as the region threshold.
     pub group_merge_min_density: f32,
+    /// Byte bound for the clean materialized property-group cache.
+    /// Seeded from the configured memory budget so bulk writes under
+    /// a generous budget keep shards resident; tight budgets evict
+    /// clean groups back to their shells instead.
+    pub property_clean_cache_bytes: usize,
     /// Automatic maintenance: property compaction on the
     /// write path when the configured thresholds are exceeded.
     pub auto_maintenance: AutoMaintenanceConfig,
@@ -185,6 +190,7 @@ impl Default for EdgeTableConfig {
             auto_maintenance: AutoMaintenanceConfig::default(),
             record_form: RecordFormPreference::default(),
             auto_migrate_record_form: false,
+            property_clean_cache_bytes: 16 * 1024 * 1024,
             auto_encode_on_checkpoint: true,
             auto_encode_min_rows: 128,
             memory_intent: MemoryIntent::default(),

@@ -30,10 +30,10 @@ use crate::vertex::column::Column;
 /// Clean materialized groups retained past a touch. Dirty groups are
 /// pinned by correctness (their rows exist nowhere else until flush),
 /// so the bound applies to the clean read cache only.
-const CLEAN_GROUP_LIMIT: usize = 8;
+const DEFAULT_CLEAN_GROUP_LIMIT: usize = 8;
 /// Byte bound for the clean materialized cache, cross-checked against
 /// the group count bound on every materialization.
-const CLEAN_BYTES_LIMIT: usize = 16 * 1024 * 1024;
+const DEFAULT_CLEAN_BYTES_LIMIT: usize = 16 * 1024 * 1024;
 
 struct GroupState {
     shell_path: RwLock<Option<PathBuf>>,
@@ -76,6 +76,12 @@ pub(crate) struct ShardedPropertyStore {
     /// so metadata probes answer from the last materialized state
     /// instead of faulting a group back in.
     encodings: RwLock<HashMap<Arc<str>, crate::encoding::EncodingType>>,
+    /// Bounds for the clean materialized cache; seeded from the
+    /// configured memory budget at table creation so a generous
+    /// budget keeps bulk-write groups resident instead of evicting
+    /// and reloading shards per touch.
+    clean_group_limit: AtomicUsize,
+    clean_bytes_limit: AtomicUsize,
     tick: AtomicU64,
     next_prop_id: AtomicI32,
     /// Table-wide attribute history floor applied to every group at
@@ -106,6 +112,8 @@ impl ShardedPropertyStore {
             stub: None,
             groups: RwLock::new(BTreeMap::new()),
             encodings: RwLock::new(HashMap::new()),
+            clean_group_limit: AtomicUsize::new(DEFAULT_CLEAN_GROUP_LIMIT),
+            clean_bytes_limit: AtomicUsize::new(DEFAULT_CLEAN_BYTES_LIMIT),
             tick: AtomicU64::new(0),
             next_prop_id: AtomicI32::new(next_prop_id),
             history_floor: AtomicU64::new(0),
@@ -129,6 +137,8 @@ impl ShardedPropertyStore {
             stub: Some(RwLock::new(stub)),
             groups: RwLock::new(BTreeMap::new()),
             encodings: RwLock::new(HashMap::new()),
+            clean_group_limit: AtomicUsize::new(DEFAULT_CLEAN_GROUP_LIMIT),
+            clean_bytes_limit: AtomicUsize::new(DEFAULT_CLEAN_BYTES_LIMIT),
             tick: AtomicU64::new(0),
             next_prop_id: AtomicI32::new(next_prop_id),
             history_floor: AtomicU64::new(0),
@@ -385,9 +395,48 @@ impl ShardedPropertyStore {
 
     /// Evict least-recently-used clean materialized groups with a shell
     /// to fall back on, until the clean cache fits both bounds.
+    /// Seed the clean-cache bounds from the configured memory
+    /// budget. The group bound derives at roughly one group per
+    /// 2 MiB of budget so the byte bound is the binding constraint
+    /// at both bulk-load and tight-budget scales.
+    pub(crate) fn set_clean_cache_limits(&self, bytes: usize) {
+        let bytes = if bytes == 0 { usize::MAX / 4 } else { bytes };
+        self.clean_bytes_limit.store(bytes, Ordering::Relaxed);
+        self.clean_group_limit
+            .store((bytes / (2 * 1024 * 1024)).max(DEFAULT_CLEAN_GROUP_LIMIT), Ordering::Relaxed);
+    }
+
+    pub(crate) fn clean_cache_bytes(&self) -> usize {
+        self.clean_bytes_limit.load(Ordering::Relaxed)
+    }
+
     pub(crate) fn evict_clean(&self, except: Option<u32>) {
         if self.inline {
             return;
+        }
+        // Fast path: an atomic-only scan decides whether any eviction
+        // is needed, so the common under-limit touch never takes a
+        // group inner lock.
+        {
+            let groups = lock(&self.groups, "property groups poisoned");
+            let mut clean_count = 0usize;
+            let mut clean_bytes = 0usize;
+            for state in groups.values() {
+                if state.dirty.load(Ordering::Relaxed) {
+                    continue;
+                }
+                let bytes = state.bytes.load(Ordering::Relaxed);
+                if bytes == 0 {
+                    continue;
+                }
+                clean_count += 1;
+                clean_bytes = clean_bytes.saturating_add(bytes);
+            }
+            if clean_count <= self.clean_group_limit.load(Ordering::Relaxed)
+                && clean_bytes <= self.clean_bytes_limit.load(Ordering::Relaxed)
+            {
+                return;
+            }
         }
         loop {
             let groups = lock(&self.groups, "property groups poisoned").clone();
@@ -415,7 +464,9 @@ impl ShardedPropertyStore {
                     }
                 }
             }
-            if clean_count <= CLEAN_GROUP_LIMIT && clean_bytes <= CLEAN_BYTES_LIMIT {
+            if clean_count <= self.clean_group_limit.load(Ordering::Relaxed)
+                && clean_bytes <= self.clean_bytes_limit.load(Ordering::Relaxed)
+            {
                 return;
             }
             let Some((_, gid)) = victim else {
@@ -1758,10 +1809,12 @@ impl ShardedPropertyStore {
                 *lock_w(new_stub, "property stub poisoned") = src.clone();
             }
             cloned.set_history_floor(self.history_floor());
+            cloned.set_clean_cache_limits(self.clean_cache_bytes());
             return Ok(cloned);
         }
         let cloned = Self::new(self.schemas_snapshot());
         cloned.set_history_floor(self.history_floor());
+        cloned.set_clean_cache_limits(self.clean_cache_bytes());
         for gid in self.group_ids() {
             let Some(state) = self.group(gid) else {
                 continue;

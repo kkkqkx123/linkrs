@@ -318,6 +318,7 @@ impl EdgeStore {
                 crate::edge::edge_table::property_store::ShardedPropertyStore::new(prop_schemas)
             }
         };
+        properties_new.set_clean_cache_limits(self.properties.clean_cache_bytes());
         let mut owner_new = EdgeOwnerMap::new();
         let mut moved = 0u64;
 

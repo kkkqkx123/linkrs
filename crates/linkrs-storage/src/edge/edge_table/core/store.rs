@@ -133,6 +133,7 @@ impl EdgeStore {
             RecordForm::Pure | RecordForm::Bundled => ShardedPropertyStore::inline_stub(prop_schemas),
             RecordForm::Columnar => ShardedPropertyStore::new(prop_schemas),
         };
+        properties.set_clean_cache_limits(config.property_clean_cache_bytes);
 
         let label_id = schema.label_id;
         let label_name = schema.label_name.clone();
