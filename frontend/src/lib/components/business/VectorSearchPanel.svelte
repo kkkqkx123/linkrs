@@ -50,6 +50,41 @@
 	let manageError = $state<string | null>(null);
 	let managePayload = $state<unknown>(null);
 
+	// Point-level operations over the selected index.
+	let pointId = $state('');
+	let pointIdsText = $state('');
+	let scrollLimit = $state(10);
+	let scrollOffset = $state('');
+	let payloadText = $state('{}');
+	let payloadKeysText = $state('');
+
+	function splitList(raw: string): string[] {
+		return raw
+			.split(/[\s,]+/)
+			.map((item) => item.trim())
+			.filter(Boolean);
+	}
+
+	function parsePayloadObject(): Record<string, unknown> | null {
+		try {
+			const parsed = JSON.parse(payloadText);
+			if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed))
+				return null;
+			return parsed as Record<string, unknown>;
+		} catch {
+			return null;
+		}
+	}
+
+	function requirePayload(): Record<string, unknown> | null {
+		const payload = parsePayloadObject();
+		if (!payload) {
+			manageError = t('vector.invalidPayload');
+			return null;
+		}
+		return payload;
+	}
+
 	/** Column holding the similarity value, if the backend reports one. */
 	const scoreColumn = $derived(
 		columns.find((col) => /score|similarity|distance/i.test(col)) ?? null,
@@ -360,6 +395,147 @@
 				disabled={manageLoading || !rebuildId}
 			>
 				{t('vector.rebuildStatus')}
+			</button>
+		</div>
+		{#if manageError}
+			<p class="ui-error-text mt-2">{manageError}</p>
+		{/if}
+		{#if managePayload !== null}
+			<div class="mt-3">
+				<StructuredPayload payload={managePayload} />
+			</div>
+		{/if}
+	</section>
+
+	<section class="ui-card p-4 mt-4">
+		<h2 class="ui-section-title mb-3">{t('vector.pointOps')}</h2>
+		<div class="grid grid-cols-2 md:grid-cols-4 gap-2 text-sm mb-3">
+			<label class="ui-field">
+				{t('vector.pointId')}
+				<input class="ui-input ui-input-sm font-mono" bind:value={pointId} />
+			</label>
+			<label class="ui-field">
+				{t('vector.pointIds')}
+				<input class="ui-input ui-input-sm font-mono" bind:value={pointIdsText} />
+			</label>
+			<label class="ui-field">
+				{t('vector.scrollLimit')}
+				<input
+					type="number"
+					min="1"
+					class="ui-input ui-input-sm font-mono"
+					bind:value={scrollLimit}
+				/>
+			</label>
+			<label class="ui-field">
+				{t('vector.scrollOffset')}
+				<input class="ui-input ui-input-sm font-mono" bind:value={scrollOffset} />
+			</label>
+		</div>
+		<div class="grid md:grid-cols-2 gap-2 text-sm mb-3">
+			<label class="ui-field">
+				{t('vector.payload')}
+				<textarea class="ui-input ui-input-sm font-mono" rows="3" bind:value={payloadText}></textarea>
+			</label>
+			<label class="ui-field">
+				{t('vector.payloadKeys')}
+				<input class="ui-input ui-input-sm font-mono" bind:value={payloadKeysText} />
+			</label>
+		</div>
+		<div class="flex flex-wrap gap-2">
+			<button
+				class="ui-btn ui-btn-primary ui-btn-sm"
+				onclick={() =>
+					runManage(() =>
+						vectorService.getPoint(spaceId, tagName, fieldName, pointId.trim()),
+					)}
+				disabled={manageLoading || !pointId.trim()}
+			>
+				{t('vector.getPoint')}
+			</button>
+			<button
+				class="ui-btn ui-btn-soft ui-btn-sm"
+				onclick={() =>
+					runManage(() =>
+						vectorService.scroll({
+							space_id: spaceId,
+							tag_name: tagName,
+							field_name: fieldName,
+							limit: scrollLimit,
+							offset: scrollOffset.trim() || undefined,
+						}),
+					)}
+				disabled={manageLoading}
+			>
+				{t('vector.scroll')}
+			</button>
+			<button
+				class="ui-btn ui-btn-ghost ui-btn-sm"
+				onclick={() =>
+					runManage(() =>
+						vectorService.count(spaceId, tagName, fieldName),
+					)}
+				disabled={manageLoading}
+			>
+				{t('vector.count')}
+			</button>
+			<button
+				class="ui-btn ui-btn-primary ui-btn-sm"
+				onclick={() => {
+					const payload = requirePayload();
+					if (!payload) return;
+					void runManage(() =>
+						vectorService.setPayload({
+							space_id: spaceId,
+							tag_name: tagName,
+							field_name: fieldName,
+							point_ids: splitList(pointIdsText),
+							payload,
+						}),
+					);
+				}}
+				disabled={manageLoading || !pointIdsText.trim()}
+			>
+				{t('vector.setPayload')}
+			</button>
+			<button
+				class="ui-btn ui-btn-soft ui-btn-sm"
+				onclick={() => {
+					const payload = requirePayload();
+					if (!payload) return;
+					void runManage(() =>
+						vectorService.mergePayloadFields({
+							space_id: spaceId,
+							tag_name: tagName,
+							field_name: fieldName,
+							point_ids: splitList(pointIdsText),
+							payload,
+						}),
+					);
+				}}
+				disabled={manageLoading || !pointIdsText.trim()}
+			>
+				{t('vector.mergePayload')}
+			</button>
+			<button
+				class="ui-btn ui-btn-danger ui-btn-sm"
+				onclick={() =>
+					runManage(() =>
+						vectorService.deletePayload({
+							space_id: spaceId,
+							tag_name: tagName,
+							field_name: fieldName,
+							point_ids: splitList(pointIdsText),
+							keys: splitList(payloadKeysText),
+						}),
+					)}
+				disabled={
+					manageLoading ||
+					!pointIdsText.trim() ||
+					!payloadKeysText.trim()
+				}
+			>
+				{t('vector.deletePayload')}
 			</button>
 		</div>
 		{#if manageError}

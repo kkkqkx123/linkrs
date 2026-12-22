@@ -63,6 +63,7 @@ pub fn pager<V: 'static>(
                 .xsmall()
                 .ghost()
                 .disabled(!can_prev)
+                .accessibility_label(crate::i18n::t("common.prevPage", crate::i18n::locale(cx)))
                 .on_click(cx.listener(on_prev)),
         )
         .child(
@@ -77,6 +78,7 @@ pub fn pager<V: 'static>(
                 .xsmall()
                 .ghost()
                 .disabled(!can_next)
+                .accessibility_label(crate::i18n::t("common.nextPage", crate::i18n::locale(cx)))
                 .on_click(cx.listener(on_next)),
         )
         .child(div().flex_1())

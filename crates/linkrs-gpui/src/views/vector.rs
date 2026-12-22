@@ -705,8 +705,8 @@ impl gpui_kit::base::dock::Panel for VectorPanel {
 }
 
 impl gpui_kit::component::dock::Panel for VectorPanel {
-    fn tab_name(&self, _cx: &App) -> Option<SharedString> {
-        Some(Self::PANEL_NAME.into())
+    fn tab_name(&self, cx: &App) -> Option<SharedString> {
+        Some(crate::i18n::t("nav.vector", crate::i18n::locale(cx)).into())
     }
 }
 

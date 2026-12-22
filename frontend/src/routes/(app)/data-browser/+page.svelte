@@ -650,7 +650,7 @@
 			});
 		}
 		graphStore.openWorkbench();
-		goto('/console');
+		goto('/graph');
 	}
 
 	function viewRetrievalHitInGraph(row: Record<string, unknown>) {
@@ -665,7 +665,7 @@
 		});
 		graphStore.selectNode(id);
 		graphStore.openWorkbench();
-		goto('/console');
+		goto('/graph');
 	}
 </script>
 

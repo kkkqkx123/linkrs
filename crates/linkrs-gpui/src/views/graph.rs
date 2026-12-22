@@ -8,6 +8,7 @@ use gpui_kit::base::{Disableable as _, Selectable as _};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::list::ListItem;
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Icon, Sizable as _, WindowExt as _};
 use gpui_kit::{
@@ -22,6 +23,7 @@ use crate::components::{
     GraphModel,
 };
 use crate::i18n::t;
+use crate::services::graph_service::{GraphEdge, GraphNode};
 use crate::services::{connection_service, graph_service};
 use crate::state::AppState;
 
@@ -45,6 +47,14 @@ pub struct GraphPanel {
     /// Generation of the last console result import consumed; observed
     /// through the global state so sends from the console land on canvas.
     last_drop_generation: u64,
+    /// Raw graph data before tag filter and simplification, kept so view
+    /// controls and undo can rebuild the canvas.
+    graph_nodes: Vec<GraphNode>,
+    graph_edges: Vec<GraphEdge>,
+    history: Vec<(Vec<GraphNode>, Vec<GraphEdge>)>,
+    tag_filter: Option<String>,
+    simplify: bool,
+    scene_path: Entity<InputState>,
     focus_handle: gpui_kit::FocusHandle,
 }
 
@@ -71,6 +81,12 @@ impl GraphPanel {
             )
         });
         let model = GraphModel::new(store, hub, layout, cx);
+        let scene_path = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(t("graph.scenePath", crate::i18n::locale(cx)))
+        });
+        scene_path.update(cx, |field, cx| {
+            field.set_value("linkrs-graph.json", window, cx);
+        });
         let state = AppState::global(cx);
         let last_drop_generation = state.read(cx).graph_generation;
         cx.observe(&state, |this, _, cx| this.consume_graph_drop(cx))
@@ -86,8 +102,220 @@ impl GraphPanel {
             message: None,
             cursor_error: None,
             last_drop_generation,
+            graph_nodes: Vec::new(),
+            graph_edges: Vec::new(),
+            history: Vec::new(),
+            tag_filter: None,
+            simplify: false,
+            scene_path,
             focus_handle: cx.focus_handle(),
         }
+    }
+
+    /// Replace the raw graph while keeping a bounded undo history.
+    fn set_raw_graph(
+        &mut self,
+        nodes: Vec<GraphNode>,
+        edges: Vec<GraphEdge>,
+        remember: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if remember && (!self.graph_nodes.is_empty() || !self.graph_edges.is_empty()) {
+            self.history
+                .push((self.graph_nodes.clone(), self.graph_edges.clone()));
+            if self.history.len() > 20 {
+                self.history.remove(0);
+            }
+        }
+        self.graph_nodes = nodes;
+        self.graph_edges = edges;
+        self.apply_view(cx);
+    }
+
+    /// Push the stored raw graph through the tag filter and simplification
+    /// rules, then hand the visible subset to the canvas model.
+    fn apply_view(&mut self, cx: &mut Context<Self>) {
+        let mut nodes: Vec<GraphNode> = self
+            .graph_nodes
+            .iter()
+            .filter(|node| match &self.tag_filter {
+                Some(tag) => &node.tag == tag,
+                None => true,
+            })
+            .cloned()
+            .collect();
+        let mut edges: Vec<GraphEdge> = self
+            .graph_edges
+            .iter()
+            .filter(|edge| {
+                nodes.iter().any(|node| node.vid == edge.src)
+                    && nodes.iter().any(|node| node.vid == edge.dst)
+            })
+            .cloned()
+            .collect();
+        if self.simplify {
+            let mut degree: std::collections::HashMap<String, usize> =
+                std::collections::HashMap::new();
+            for edge in &edges {
+                *degree.entry(edge.src.clone()).or_insert(0) += 1;
+                *degree.entry(edge.dst.clone()).or_insert(0) += 1;
+            }
+            nodes.retain(|node| degree.get(&node.vid).copied().unwrap_or(0) >= 2);
+            edges.retain(|edge| {
+                nodes.iter().any(|node| node.vid == edge.src)
+                    && nodes.iter().any(|node| node.vid == edge.dst)
+            });
+        }
+        self.model.set_graph(&nodes, &edges, cx);
+    }
+
+    /// Restore the previous raw graph snapshot.
+    fn undo_expand(&mut self, cx: &mut Context<Self>) {
+        let Some((nodes, edges)) = self.history.pop() else {
+            self.message = Some(t("graph.nothingToUndo", crate::i18n::locale(cx)).into());
+            cx.notify();
+            return;
+        };
+        self.graph_nodes = nodes;
+        self.graph_edges = edges;
+        self.apply_view(cx);
+        self.message = None;
+        cx.notify();
+    }
+
+    /// Tags present in the raw graph for the filter menu.
+    fn graph_tags(&self) -> Vec<String> {
+        let mut tags: Vec<String> = Vec::new();
+        for node in &self.graph_nodes {
+            if !node.tag.is_empty() && !tags.contains(&node.tag) {
+                tags.push(node.tag.clone());
+            }
+        }
+        tags.sort();
+        tags
+    }
+
+    /// Serialize the raw graph model into the scene/export JSON shape.
+    fn graph_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "nodes": self.graph_nodes.iter().map(|node| serde_json::json!({
+                "vid": node.vid,
+                "tag": node.tag,
+                "properties": node.properties,
+            })).collect::<Vec<_>>(),
+            "edges": self.graph_edges.iter().map(|edge| serde_json::json!({
+                "src": edge.src,
+                "dst": edge.dst,
+                "edge_type": edge.edge_type,
+                "rank": edge.rank,
+            })).collect::<Vec<_>>(),
+        })
+    }
+
+    /// Write the current graph to the scene path and toast the result.
+    fn export_json(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let locale = crate::i18n::locale(cx);
+        let path = self.scene_path.read(cx).value().trim().to_string();
+        let path = if path.is_empty() {
+            "linkrs-graph.json".to_string()
+        } else {
+            path
+        };
+        let payload = serde_json::to_string_pretty(&self.graph_json()).unwrap_or_default();
+        match std::fs::write(&path, payload) {
+            Ok(()) => window.push_notification(
+                Notification::success(crate::i18n::tf("graph.exported", locale, &path)),
+                cx,
+            ),
+            Err(error) => window.push_notification(
+                Notification::error(error.to_string()).title(t("graph.exportJson", locale)),
+                cx,
+            ),
+        }
+    }
+
+    /// Load a previously exported scene file into the canvas.
+    fn load_scene(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let locale = crate::i18n::locale(cx);
+        let path = self.scene_path.read(cx).value().trim().to_string();
+        let path = if path.is_empty() {
+            "linkrs-graph.json".to_string()
+        } else {
+            path
+        };
+        let raw = match std::fs::read_to_string(&path) {
+            Ok(raw) => raw,
+            Err(error) => {
+                window.push_notification(
+                    Notification::error(error.to_string()).title(t("graph.loadScene", locale)),
+                    cx,
+                );
+                return;
+            }
+        };
+        let parsed: serde_json::Value = match serde_json::from_str(&raw) {
+            Ok(value) => value,
+            Err(error) => {
+                window.push_notification(
+                    Notification::error(error.to_string()).title(t("graph.loadScene", locale)),
+                    cx,
+                );
+                return;
+            }
+        };
+        let nodes: Vec<GraphNode> = parsed
+            .get("nodes")
+            .and_then(|value| value.as_array())
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| {
+                        Some(GraphNode {
+                            vid: item.get("vid")?.as_str()?.to_string(),
+                            tag: item
+                                .get("tag")
+                                .and_then(|value| value.as_str())
+                                .unwrap_or("")
+                                .to_string(),
+                            properties: item
+                                .get("properties")
+                                .cloned()
+                                .unwrap_or(serde_json::Value::Null),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let edges: Vec<GraphEdge> = parsed
+            .get("edges")
+            .and_then(|value| value.as_array())
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| {
+                        Some(GraphEdge {
+                            src: item.get("src")?.as_str()?.to_string(),
+                            dst: item.get("dst")?.as_str()?.to_string(),
+                            edge_type: item
+                                .get("edge_type")
+                                .and_then(|value| value.as_str())
+                                .unwrap_or("")
+                                .to_string(),
+                            rank: item
+                                .get("rank")
+                                .and_then(|value| value.as_i64())
+                                .unwrap_or(0),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        self.tag_filter = None;
+        self.simplify = false;
+        self.set_raw_graph(nodes, edges, true, cx);
+        self.message = None;
+        window.push_notification(Notification::success(t("graph.sceneLoaded", locale)), cx);
+        cx.notify();
     }
 
     /// Consume a console result import published after panel creation and
@@ -102,8 +330,7 @@ impl GraphPanel {
         };
         if let Some((generation, neighborhood)) = drop {
             self.last_drop_generation = generation;
-            self.model
-                .set_graph(&neighborhood.nodes, &neighborhood.edges, cx);
+            self.set_raw_graph(neighborhood.nodes, neighborhood.edges, true, cx);
             self.degree = None;
             self.message = None;
             cx.notify();
@@ -150,8 +377,7 @@ impl GraphPanel {
                 this.loading = false;
                 match outcome {
                     Ok(neighborhood) => {
-                        this.model
-                            .set_graph(&neighborhood.nodes, &neighborhood.edges, cx);
+                        this.set_raw_graph(neighborhood.nodes, neighborhood.edges, true, cx);
                         this.degree = degree;
                         if this.model.is_empty() {
                             this.message = Some(
@@ -236,7 +462,11 @@ impl GraphPanel {
             .child(div().flex_1().min_w_0().child(Input::new(&self.seed)))
             .children([1usize, 2, 3].into_iter().map(|candidate| {
                 Button::new(format!("graph-depth-{candidate}"))
-                    .label(format!("{candidate} hop"))
+                    .label(crate::i18n::tf(
+                        "graph.hopCount",
+                        crate::i18n::locale(cx),
+                        candidate,
+                    ))
                     .xsmall()
                     .selected(depth == candidate)
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -256,18 +486,23 @@ impl GraphPanel {
                         cx.notify();
                     }))
             }))
-            .children(GraphModel::layout_choices().iter().map(|(name, label)| {
-                let active = layout_name == *name;
-                Button::new(format!("graph-layout-{name}"))
-                    .label(*label)
-                    .xsmall()
-                    .ghost()
-                    .selected(active)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.model.set_layout(name, cx);
-                        cx.notify();
-                    }))
-            }))
+            .children(
+                GraphModel::layout_choices()
+                    .iter()
+                    .map(|(name, label_key)| {
+                        let active = layout_name == *name;
+                        let label = crate::i18n::t(label_key, crate::i18n::locale(cx));
+                        Button::new(format!("graph-layout-{name}"))
+                            .label(label)
+                            .xsmall()
+                            .ghost()
+                            .selected(active)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.model.set_layout(name, cx);
+                                cx.notify();
+                            }))
+                    }),
+            )
             .child(
                 Button::new("graph-expand")
                     .label(crate::i18n::t("graph.expand", crate::i18n::locale(cx)))
@@ -277,16 +512,101 @@ impl GraphPanel {
                     .disabled(self.loading)
                     .on_click(cx.listener(Self::expand)),
             )
+            .child(
+                Button::new("graph-undo")
+                    .icon(IconName::RotateCcw)
+                    .xsmall()
+                    .ghost()
+                    .disabled(self.history.is_empty())
+                    .accessibility_label(t("graph.undo", crate::i18n::locale(cx)))
+                    .on_click(cx.listener(|this, _, _, cx| this.undo_expand(cx))),
+            )
+            .child(
+                Button::new("graph-simplify")
+                    .label(crate::i18n::t("graph.simplify", crate::i18n::locale(cx)))
+                    .xsmall()
+                    .ghost()
+                    .selected(self.simplify)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.simplify = !this.simplify;
+                        this.apply_view(cx);
+                        cx.notify();
+                    })),
+            )
+            .child({
+                let view = cx.entity();
+                let current = self.tag_filter.clone();
+                let label = current.clone().unwrap_or_else(|| {
+                    crate::i18n::t("graph.allTags", crate::i18n::locale(cx)).to_string()
+                });
+                let tags = self.graph_tags();
+                let all_label =
+                    crate::i18n::t("graph.allTags", crate::i18n::locale(cx)).to_string();
+                Button::new("graph-tag-filter")
+                    .label(label)
+                    .icon(IconName::Tags)
+                    .xsmall()
+                    .ghost()
+                    .dropdown_menu(move |menu, _, _| {
+                        let all_view = view.clone();
+                        let menu = menu.item(
+                            PopupMenuItem::new(all_label.clone())
+                                .checked(current.is_none())
+                                .on_click(move |_, _, cx| {
+                                    all_view.update(cx, |this, cx| {
+                                        this.tag_filter = None;
+                                        this.apply_view(cx);
+                                        cx.notify();
+                                    });
+                                }),
+                        );
+                        tags.iter().fold(menu, |menu, tag| {
+                            let tag_view = view.clone();
+                            let tag_name = tag.clone();
+                            menu.item(
+                                PopupMenuItem::new(tag.clone())
+                                    .checked(current.as_deref() == Some(tag.as_str()))
+                                    .on_click(move |_, _, cx| {
+                                        let tag_name = tag_name.clone();
+                                        tag_view.update(cx, |this, cx| {
+                                            this.tag_filter = Some(tag_name);
+                                            this.apply_view(cx);
+                                            cx.notify();
+                                        });
+                                    }),
+                            )
+                        })
+                    })
+            })
+            .child(
+                Button::new("graph-export")
+                    .icon(IconName::Download)
+                    .xsmall()
+                    .ghost()
+                    .accessibility_label(t("graph.exportJson", crate::i18n::locale(cx)))
+                    .on_click(cx.listener(|this, _, window, cx| this.export_json(window, cx))),
+            )
+            .child(
+                Button::new("graph-load")
+                    .icon(IconName::FolderOpen)
+                    .xsmall()
+                    .ghost()
+                    .accessibility_label(t("graph.loadScene", crate::i18n::locale(cx)))
+                    .on_click(cx.listener(|this, _, window, cx| this.load_scene(window, cx))),
+            )
     }
 
     fn render_stats(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let nodes = self.model.node_count();
         let edges = self.model.edge_count();
+        let locale = crate::i18n::locale(cx);
         let degree = self
             .degree
-            .map(|(out, inn, both)| format!("out {out} · in {inn} · both {both}"))
-            .unwrap_or_else(|| "degree unknown".to_string());
+            .map(|(out, inn, both)| {
+                crate::i18n::tf_args("graph.degreeStats", locale, &[&out, &inn, &both])
+            })
+            .unwrap_or_else(|| crate::i18n::t("graph.degreeUnknown", locale).to_string());
         h_flex()
             .flex_shrink_0()
             .items_center()
@@ -304,13 +624,15 @@ impl GraphPanel {
                         nodes, edges
                     ))),
             )
-            .child(div().w(px(200.)).child(Input::new(&self.search)))
+            .child(div().w(px(160.)).child(Input::new(&self.search)))
+            .child(div().w(px(180.)).child(Input::new(&self.scene_path)))
             .child(div().flex_1())
             .child(
                 Button::new("graph-zoom-in")
                     .label("+")
                     .xsmall()
                     .ghost()
+                    .accessibility_label(crate::i18n::t("common.zoomIn", crate::i18n::locale(cx)))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.model.zoom_step(1.25);
                         cx.notify();
@@ -321,6 +643,7 @@ impl GraphPanel {
                     .label("−")
                     .xsmall()
                     .ghost()
+                    .accessibility_label(crate::i18n::t("common.zoomOut", crate::i18n::locale(cx)))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.model.zoom_step(0.8);
                         cx.notify();
@@ -466,8 +789,8 @@ impl gpui_kit::base::dock::Panel for GraphPanel {
 }
 
 impl gpui_kit::component::dock::Panel for GraphPanel {
-    fn tab_name(&self, _cx: &App) -> Option<SharedString> {
-        Some(Self::PANEL_NAME.into())
+    fn tab_name(&self, cx: &App) -> Option<SharedString> {
+        Some(crate::i18n::t("nav.graph", crate::i18n::locale(cx)).into())
     }
 }
 

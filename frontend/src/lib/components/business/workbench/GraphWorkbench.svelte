@@ -18,6 +18,10 @@
 	import type { GraphData, GraphStyleConfig, LayoutType } from '$types/graph';
 	import type cytoscape from 'cytoscape';
 
+	let { seedExplorer = false, framed = true }: { seedExplorer?: boolean; framed?: boolean } = $props();
+
+	let seedVid = $state('');
+	let nodeListOpen = $state(false);
 	let nodeLabelFields = $state<Record<string, string[]>>({});
 	let edgeLabelFields = $state<Record<string, string[]>>({});
 	let stylePanelOpen = $state(false);
@@ -416,6 +420,79 @@
 		cyInstance.center();
 	}
 
+	/** Load a seed vertex and its first-ring neighbors as a fresh canvas. */
+	async function expandSeed() {
+		const vid = seedVid.trim();
+		if (!vid) return;
+		const space = get(schemaStore).currentSpace;
+		if (!space) {
+			notificationStore.warning('notification.selectSpaceFirst');
+			return;
+		}
+		isExpanding = true;
+		try {
+			const detail = await graphService.vertices.get(vid, space);
+			const tagName = Object.keys(detail.tags)[0] ?? 'unknown';
+			const seedNode = {
+				id: String(detail.vid),
+				tag: tagName,
+				properties: detail.tags[tagName] ?? {},
+			};
+			const neighbors = await graphService.vertices.getNeighbors(vid, space);
+			const nodes = [
+				seedNode,
+				...neighbors.map((neighbor) => ({
+					id: neighbor.vid,
+					tag: neighbor.tag,
+					properties: neighbor.properties,
+				})),
+			];
+			const edges = neighbors.map((neighbor) => {
+				const source = neighbor.direction === 'OUT' ? seedNode.id : neighbor.vid;
+				const target = neighbor.direction === 'OUT' ? neighbor.vid : seedNode.id;
+				return {
+					id: makeEdgeId(
+						source,
+						target,
+						neighbor.edge_type,
+						neighbor.rank,
+					),
+					type: neighbor.edge_type,
+					source,
+					target,
+					rank: neighbor.rank,
+					properties: {},
+				};
+			});
+			expandedNodes.clear();
+			failedNodes.clear();
+			exploreStack.length = 0;
+			expandedNodes.add(seedNode.id);
+			graphStore.clearGraphData();
+			graphStore.setGraphData({ nodes, edges });
+			relayoutToken += 1;
+		} catch (err) {
+			notificationStore.error(
+				'notification.loadNeighborsFailed',
+				undefined,
+				err instanceof Error ? err.message : undefined,
+			);
+		} finally {
+			isExpanding = false;
+		}
+	}
+
+	function jumpToNode(id: string) {
+		graphStore.selectNode(id);
+		const node = graphData?.nodes.find((item) => item.id === id);
+		if (!node) return;
+		graphStore.showDetail(
+			{ id: node.id, tag: node.tag || 'unknown', properties: node.properties },
+			'node',
+		);
+		jumpToMatch(id);
+	}
+
 	function handleExportPng() {
 		if (!cyInstance) return;
 		const bg = getComputedStyle(document.documentElement)
@@ -482,7 +559,38 @@
 	}
 </script>
 
-<div class="ui-page">
+<div class={framed ? 'ui-page' : 'flex-1 min-h-0 flex flex-col gap-4'}>
+	{#if seedExplorer}
+		<div class="ui-card px-5 py-3 flex items-center gap-3 flex-wrap">
+			<span class="text-sm font-medium text-ink whitespace-nowrap">
+				{t('graph.seedLabel')}
+			</span>
+			<input
+				type="text"
+				class="ui-input ui-input-sm basis-56 shrink-0 font-mono"
+				placeholder={t('graph.seedPlaceholder')}
+				bind:value={seedVid}
+				onkeydown={(event) => {
+					if (event.key === 'Enter') void expandSeed();
+				}}
+				disabled={isExpanding}
+			/>
+			<button
+				class="ui-btn ui-btn-primary ui-btn-sm whitespace-nowrap"
+				onclick={expandSeed}
+				disabled={isExpanding || !seedVid.trim()}
+			>
+				{isExpanding ? t('graph.expanding') : t('graph.expandSeed')}
+			</button>
+			<button
+				class="ui-btn ui-btn-ghost ui-btn-sm whitespace-nowrap ml-auto"
+				onclick={() => (nodeListOpen = !nodeListOpen)}
+				disabled={!graphData}
+			>
+				{t('graph.nodeList')} ({graphData?.nodes.length ?? 0})
+			</button>
+		</div>
+	{/if}
 	<div class="ui-card px-5 py-3 flex items-center gap-3 flex-wrap">
 		<h2
 			class="ui-page-title text-base flex items-center gap-2 whitespace-nowrap"
@@ -911,6 +1019,21 @@
 						</ul>
 					</nav>
 				{/if}
+				{#if Object.keys(nodeStyles).length > 0}
+					<div
+						class="absolute top-2 right-2 flex flex-col gap-1 text-xs bg-surface/80 px-2 py-1 rounded-sm max-h-40 overflow-y-auto"
+					>
+						<span class="text-muted">{t('graph.legend')}</span>
+						{#each Object.entries(nodeStyles) as [tag, style] (tag)}
+							<span class="flex items-center gap-2 text-ink">
+								<svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true">
+									<circle cx="5" cy="5" r="5" fill={style.color} />
+								</svg>
+								{tag}
+							</span>
+						{/each}
+					</div>
+				{/if}
 				<div
 					class="absolute bottom-2 right-2 text-xs text-muted bg-surface/80 px-2 py-1 rounded-sm"
 				>
@@ -941,6 +1064,39 @@
 				</div>
 			{/if}
 		</div>
+
+		{#if nodeListOpen && graphData}
+			<nav
+				class="w-64 border-l border-line p-4 overflow-y-auto flex-shrink-0"
+				aria-label={t('graph.nodeList')}
+			>
+				<h2 class="text-sm font-semibold text-ink mb-2">
+					{t('graph.nodeList')}
+				</h2>
+				{#if graphData.nodes.length === 0}
+					<p class="text-xs text-muted">{t('graph.nodeListEmpty')}</p>
+				{:else}
+					<ul class="space-y-1">
+						{#each graphData.nodes as node (node.id)}
+							<li>
+								<button
+									type="button"
+									class="w-full text-left px-2 py-1 rounded-sm hover:bg-hover cursor-pointer"
+									onclick={() => jumpToNode(node.id)}
+								>
+									<span class="block truncate font-mono text-xs text-ink"
+										>{node.id}</span
+									>
+									<span class="block truncate text-xs text-muted"
+										>{node.tag}</span
+									>
+								</button>
+							</li>
+						{/each}
+					</ul>
+				{/if}
+			</nav>
+		{/if}
 
 		{#if detailPanelVisible && detailData}
 			<div class="w-80 border-l border-line p-5 overflow-y-auto flex-shrink-0">

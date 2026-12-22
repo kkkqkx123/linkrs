@@ -14,6 +14,7 @@ pub struct Session {
     pub connected: bool,
     pub roles: Vec<String>,
     pub display_role: Option<String>,
+    pub must_change_password: bool,
     pub variable_store: VariableStore,
 }
 
@@ -28,6 +29,7 @@ impl Session {
             connected: true,
             roles: Vec::new(),
             display_role: None,
+            must_change_password: false,
             variable_store: VariableStore::new(),
         }
     }
@@ -153,6 +155,10 @@ impl SessionManager {
             session_info.port,
         )
         .with_roles(session_info.roles, session_info.display_role);
+        let session = Session {
+            must_change_password: session_info.must_change_password,
+            ..session
+        };
 
         self.session = Some(session);
         Ok(())

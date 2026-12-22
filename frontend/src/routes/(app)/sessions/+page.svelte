@@ -17,6 +17,7 @@
 	import { DEFAULT_PAGE_SIZE } from '$config/pagination';
 	import { pageCountOf } from '$utils/pagination';
 	import { readInt, writeQuery } from '$utils/queryState';
+	import { sortRows, type SortState } from '$utils/tableSort';
 
 	const initialUrl = routePage.url;
 	let sessions = $state<SessionListItem[]>([]);
@@ -28,12 +29,28 @@
 	let pageSize = $state(readInt(initialUrl, 'pageSize', DEFAULT_PAGE_SIZE));
 	const SEARCH_DEBOUNCE_MS = 250;
 
+	// Session listing is server-paged and the endpoint has no sort parameter,
+	// so sorting orders the current page only.
+	let sort = $state<SortState | null>(null);
 	const currentPage = $derived(Math.min(page, pageCountOf(total, pageSize)));
+	const sortedSessions = $derived(
+		sortRows(
+			sessions,
+			sort,
+			(session, key) =>
+				(session as unknown as Record<string, unknown>)[key],
+		),
+	);
 	const columns = $derived([
-		{ key: 'id', header: 'ID' },
-		{ key: 'username', header: t('common.username'), mono: true },
-		{ key: 'space', header: t('users.space') },
-		{ key: 'graph', header: 'Graph' },
+		{ key: 'id', header: 'ID', sortable: true },
+		{
+			key: 'username',
+			header: t('common.username'),
+			mono: true,
+			sortable: true,
+		},
+		{ key: 'space', header: t('users.space'), sortable: true },
+		{ key: 'graph', header: 'Graph', sortable: true },
 		{ key: 'actions', header: t('common.actions') },
 	]);
 
@@ -159,7 +176,7 @@
 		/>
 		<DataTable
 			{columns}
-			rows={sessions}
+			rows={sortedSessions}
 			rowKey={(session) => session.session_id}
 			{total}
 			page={currentPage}
@@ -175,6 +192,8 @@
 			{loading}
 			error={listError}
 			emptyMessage={t('sessions.empty')}
+			{sort}
+			onSortChange={(next) => (sort = next)}
 		>
 			{#snippet cell(column, session)}
 				{#if column.key === 'id'}

@@ -114,9 +114,19 @@ export const monitoringHandlers: MockRegistry = {
 
 	'GET /v1/statistics/search': (() => searchStats()) satisfies MockEntry,
 
-	'GET /v1/statistics/freeze': { frozen: false } satisfies MockEntry,
+	'GET /v1/statistics/freeze': {
+		enabled: true,
+		freeze_count: 2,
+		last_freeze_duration_ms: 14,
+		current_delta_edges: 3,
+		total_frozen_edges: 128,
+		message: null,
+	} satisfies MockEntry,
 
-	'POST /v1/statistics/freeze': { triggered: true } satisfies MockEntry,
+	'POST /v1/statistics/freeze': {
+		status: 'triggered',
+		message: 'background freeze triggered',
+	} satisfies MockEntry,
 
 	'GET /v1/statistics/migration': { status: 'idle' } satisfies MockEntry,
 

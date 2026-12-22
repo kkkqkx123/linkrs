@@ -4,7 +4,7 @@ use gpui_kit::{
     SharedString, Stateful, StatefulInteractiveElement as _, Styled as _,
 };
 
-use crate::metrics::{PAGE_PAD_X, PAGE_PAD_Y};
+use crate::metrics::{CONTENT_MAX_W, PAGE_PAD_X, PAGE_PAD_Y};
 
 /// Panel header: 16px title, optional subtitle and trailing actions.
 pub fn panel_header(
@@ -42,14 +42,24 @@ pub fn panel_header(
         .children(actions)
 }
 
-/// Scrollable panel body with the page padding.
+/// Scrollable panel body with the page padding. Doc-style panels pass their
+/// content through [`page_column`] so wide windows keep a centered reading
+/// column instead of stretching cards across the whole viewport.
 pub fn page_body(id: &'static str, _cx: &App) -> Stateful<Div> {
     div()
         .id(id)
         .flex_1()
         .min_h_0()
         .w_full()
+        .flex()
+        .flex_col()
+        .items_center()
         .overflow_y_scroll()
         .px(px(PAGE_PAD_X))
         .py(px(PAGE_PAD_Y))
+}
+
+/// Content column capped at [`CONTENT_MAX_W`], centered by [`page_body`].
+pub fn page_column() -> Div {
+    div().w_full().max_w(px(CONTENT_MAX_W)).flex_shrink_0()
 }

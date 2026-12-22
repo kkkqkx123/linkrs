@@ -184,6 +184,13 @@
 		<h2 class="ui-section-title mb-3">{t('fulltext.manage')}</h2>
 		<div class="ui-toolbar">
 			<button
+				class="ui-btn ui-btn-soft ui-btn-sm"
+				onclick={() => runManage(() => fulltextService.indexes())}
+				disabled={manageLoading}
+			>
+				{manageLoading ? t('common.loading') : t('fulltext.list')}
+			</button>
+			<button
 				class="ui-btn ui-btn-primary ui-btn-sm"
 				onclick={() => runManage(() => fulltextService.inconsistent())}
 				disabled={manageLoading}

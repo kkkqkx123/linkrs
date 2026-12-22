@@ -87,3 +87,18 @@ if (typeof window !== 'undefined') {
 		sidebarCollapsed.set(!event.matches);
 	});
 }
+
+/** Keyboard shortcut help dialog, toggled from the palette or the `?` key. */
+export const shortcutHelpOpen = writable(false);
+
+export function openShortcutHelp(): void {
+	shortcutHelpOpen.set(true);
+}
+
+export function closeShortcutHelp(): void {
+	shortcutHelpOpen.set(false);
+}
+
+export function toggleShortcutHelp(): void {
+	shortcutHelpOpen.update((open) => !open);
+}

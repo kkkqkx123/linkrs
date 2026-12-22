@@ -9,6 +9,9 @@ pub struct SessionInfo {
     pub port: u16,
     pub roles: Vec<String>,
     pub display_role: Option<String>,
+    /// Whether the server requires the account to change its password before
+    /// normal use (default-credential accounts).
+    pub must_change_password: bool,
 }
 
 /// Configuration for client connections

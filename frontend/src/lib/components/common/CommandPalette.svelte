@@ -6,6 +6,7 @@
 	import {
 		closeCommandPalette,
 		commandPaletteOpen,
+		openShortcutHelp,
 		toggleDensity,
 	} from '$stores/ui';
 	import { canManageUsers } from '$stores/connection';
@@ -43,6 +44,11 @@
 				id: 'action.density',
 				label: () => t('palette.toggleDensity'),
 				run: () => toggleDensity(),
+			},
+			{
+				id: 'action.shortcuts',
+				label: () => t('palette.shortcuts'),
+				run: () => openShortcutHelp(),
 			},
 		);
 		return nav;

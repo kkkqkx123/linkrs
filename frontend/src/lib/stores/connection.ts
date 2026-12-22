@@ -290,6 +290,12 @@ function createConnectionStore() {
 			}
 		},
 		clearError: () => update((s) => ({ ...s, error: null })),
+		clearMustChangePassword: () =>
+			update((s) => {
+				const next = { ...s, mustChangePassword: false };
+				persist(next);
+				return next;
+			}),
 		loadSavedConnection: () => {
 			const savedConnection = storage.get<ConnectionInfo>(
 				STORAGE_KEYS.CONNECTION,

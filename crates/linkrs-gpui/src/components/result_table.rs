@@ -1,10 +1,12 @@
 use std::{cell::RefCell, rc::Rc};
 
 use gpui_kit::assets::IconName;
+use gpui_kit::base::Selectable as _;
 use gpui_kit::component::{
+    button::{Button, ButtonVariants as _},
     menu::PopupMenu,
     table::{Column, ColumnSort, TableDelegate, TableState},
-    ActiveTheme as _,
+    ActiveTheme as _, Sizable as _,
 };
 use gpui_kit::{
     actions, div, App, AppContext as _, Context, Entity, IntoElement, ParentElement as _,
@@ -26,6 +28,10 @@ pub struct QueryTableData {
     sort: Option<(usize, ColumnSort)>,
     /// Row highlighted by the last right click, consumed by copy actions.
     context_row: Option<usize>,
+    /// Whether the table leads with a checkbox column for batch actions.
+    selection_enabled: bool,
+    /// Selected row indices in the current table order.
+    selected: std::collections::BTreeSet<usize>,
 }
 
 impl QueryTableData {
@@ -50,6 +56,26 @@ impl QueryTableData {
 
     pub fn columns(&self) -> &[String] {
         &self.columns
+    }
+
+    /// Enable the leading checkbox column so callers can batch-process rows.
+    pub fn with_selection(mut self) -> Self {
+        self.selection_enabled = true;
+        self
+    }
+
+    pub fn selected_rows(&self) -> Vec<usize> {
+        self.selected.iter().copied().collect()
+    }
+
+    pub fn toggle_row(&mut self, row_ix: usize) {
+        if !self.selected.remove(&row_ix) {
+            self.selected.insert(row_ix);
+        }
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.selected.clear();
     }
 
     /// Build a snapshot from pre-normalized columns and rows (used by the
@@ -114,7 +140,8 @@ impl QueryTableDelegate {
 
 impl TableDelegate for QueryTableDelegate {
     fn columns_count(&self, _cx: &App) -> usize {
-        self.data.borrow().columns.len()
+        let data = self.data.borrow();
+        data.columns.len() + usize::from(data.selection_enabled)
     }
 
     fn rows_count(&self, _cx: &App) -> usize {
@@ -122,24 +149,33 @@ impl TableDelegate for QueryTableDelegate {
     }
 
     fn column(&self, col_ix: usize, _cx: &App) -> Column {
-        let name = self
-            .data
-            .borrow()
-            .columns
-            .get(col_ix)
-            .cloned()
-            .unwrap_or_default();
+        let data = self.data.borrow();
+        if data.selection_enabled && col_ix == 0 {
+            return Column::new("", "__select__");
+        }
+        let index = if data.selection_enabled {
+            col_ix - 1
+        } else {
+            col_ix
+        };
+        let name = data.columns.get(index).cloned().unwrap_or_default();
         Column::new(name.clone(), name).sortable()
     }
 
     fn perform_sort(
         &mut self,
-        col_ix: usize,
+        mut col_ix: usize,
         sort: ColumnSort,
         _window: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) {
         let mut data = self.data.borrow_mut();
+        if data.selection_enabled {
+            if col_ix == 0 {
+                return;
+            }
+            col_ix -= 1;
+        }
         match sort {
             ColumnSort::Default => {
                 data.sort = None;
@@ -179,10 +215,39 @@ impl TableDelegate for QueryTableDelegate {
         cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
         let data = self.data.borrow();
+        let selection_enabled = data.selection_enabled;
+        if selection_enabled && col_ix == 0 {
+            let selected = data.selected.contains(&row_ix);
+            drop(data);
+            let shared = self.data.clone();
+            let table = cx.entity();
+            return div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    Button::new(("table-select-row", row_ix))
+                        .label(if selected { "✓" } else { "" })
+                        .xsmall()
+                        .ghost()
+                        .selected(selected)
+                        .on_click(move |_, _, cx| {
+                            shared.borrow_mut().toggle_row(row_ix);
+                            table.update(cx, |_, cx| cx.notify());
+                        }),
+                )
+                .into_any_element();
+        }
+        let index = if selection_enabled {
+            col_ix - 1
+        } else {
+            col_ix
+        };
         let text = data
             .rows
             .get(row_ix)
-            .and_then(|cells| cells.get(col_ix))
+            .and_then(|cells| cells.get(index))
             .cloned()
             .unwrap_or_default();
         let is_null = text == "NULL";
@@ -199,14 +264,22 @@ impl TableDelegate for QueryTableDelegate {
                 cx.theme().foreground
             })
             .child(text)
+            .into_any_element()
     }
 
     fn cell_text(&self, row_ix: usize, col_ix: usize, _cx: &App) -> String {
-        self.data
-            .borrow()
-            .rows
+        let data = self.data.borrow();
+        if data.selection_enabled && col_ix == 0 {
+            return String::new();
+        }
+        let index = if data.selection_enabled {
+            col_ix - 1
+        } else {
+            col_ix
+        };
+        data.rows
             .get(row_ix)
-            .and_then(|cells| cells.get(col_ix))
+            .and_then(|cells| cells.get(index))
             .cloned()
             .unwrap_or_default()
     }
@@ -216,10 +289,11 @@ impl TableDelegate for QueryTableDelegate {
         row_ix: usize,
         menu: PopupMenu,
         _window: &mut Window,
-        _cx: &mut Context<TableState<Self>>,
+        cx: &mut Context<TableState<Self>>,
     ) -> PopupMenu {
         self.data.borrow_mut().context_row = Some(row_ix);
-        menu.menu("Copy row", Box::new(CopyRow))
+        let label = crate::i18n::t("common.copyRow", crate::i18n::locale(cx));
+        menu.menu(label, Box::new(CopyRow))
     }
 
     fn render_empty(
@@ -227,10 +301,11 @@ impl TableDelegate for QueryTableDelegate {
         _window: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
+        let locale = crate::i18n::locale(cx);
         empty_state(
             IconName::Inbox,
-            "No rows",
-            Some("Run a statement to see results here.".into()),
+            crate::i18n::t("common.noRows", locale),
+            Some(crate::i18n::t("console.emptyResultHint", locale).into()),
             cx,
         )
     }

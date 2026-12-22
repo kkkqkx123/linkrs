@@ -9,7 +9,7 @@ use gpui_kit::{
 use crate::connection::LoginView;
 use crate::i18n::t;
 use crate::state::{AppState, ConnectionStatus};
-use crate::views::MainWindow;
+use crate::views::{ChangePasswordView, MainWindow};
 
 /// Window root: swaps between the sign-in screen and the workspace as the
 /// global connection status goes live or drops. The title bar stays here so
@@ -17,6 +17,7 @@ use crate::views::MainWindow;
 pub struct Shell {
     login: Entity<LoginView>,
     main: Option<Entity<MainWindow>>,
+    change_password: Option<Entity<ChangePasswordView>>,
     /// Last console result import generation already switched to; tracks
     /// the global drop box so a send from the console opens the graph.
     last_graph_generation: u64,
@@ -34,6 +35,7 @@ impl Shell {
         let mut shell = Self {
             login,
             main: None,
+            change_password: None,
             last_graph_generation: 0,
             last_notice_generation: 0,
         };
@@ -42,23 +44,34 @@ impl Shell {
     }
 
     fn sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (status, generation, notice_generation, notice) = {
+        let (status, generation, notice_generation, notice, must_change_password) = {
             let state = AppState::global(cx).read(cx);
             (
                 state.status,
                 state.graph_generation,
                 state.notice_generation,
                 state.notice.clone(),
+                state.must_change_password,
             )
         };
         match status {
             ConnectionStatus::Connected | ConnectionStatus::Unhealthy => {
-                if self.main.is_none() {
-                    self.main = Some(cx.new(|cx| MainWindow::new(window, cx)));
+                if must_change_password {
+                    self.main = None;
+                    if self.change_password.is_none() {
+                        self.change_password =
+                            Some(cx.new(|cx| ChangePasswordView::new(window, cx)));
+                    }
+                } else {
+                    self.change_password = None;
+                    if self.main.is_none() {
+                        self.main = Some(cx.new(|cx| MainWindow::new(window, cx)));
+                    }
                 }
             }
             ConnectionStatus::Disconnected | ConnectionStatus::Connecting => {
                 self.main = None;
+                self.change_password = None;
             }
         }
         if generation != self.last_graph_generation {
@@ -100,9 +113,10 @@ impl Shell {
 
 impl Render for Shell {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let content = match self.main.clone() {
-            Some(main) => main.into_any_element(),
-            None => self.login.clone().into_any_element(),
+        let content = match (self.change_password.clone(), self.main.clone()) {
+            (Some(change), _) => change.into_any_element(),
+            (None, Some(main)) => main.into_any_element(),
+            (None, None) => self.login.clone().into_any_element(),
         };
 
         v_flex()

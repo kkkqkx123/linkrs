@@ -105,11 +105,7 @@ mod tests {
     fn multi_arg_templates_fill_in_order() {
         let single = tf_args("console.rowsMs", Locale::En, &[&3, &12]);
         assert_eq!(single, "3 rows · 12 ms");
-        let triple = tf_args(
-            "console.sentGraph",
-            Locale::En,
-            &[&1, &2, &" (truncated)"],
-        );
+        let triple = tf_args("console.sentGraph", Locale::En, &[&1, &2, &" (truncated)"]);
         assert_eq!(triple, "Sent 1 nodes and 2 edges to the graph (truncated)");
         // Single-arg helper keeps its behavior through the shared path.
         assert_eq!(tf("console.rowsMs", Locale::En, 3), "3 rows · {} ms");
@@ -126,6 +122,8 @@ mod tests {
             assert!(
                 [
                     "common",
+                    "overview",
+                    "passwordChange",
                     "language",
                     "login",
                     "nav",
@@ -189,7 +187,8 @@ mod tests {
     /// Chinese UI (CPU, JSON, EDGE, …). Every other `zh.json` value must carry
     /// at least one CJK glyph, otherwise the entry is an untranslated stub.
     const ACCEPTABLE_LATIN: &[&str] = &[
-        "csv", "cpu%>", "index", "cpu", "en", "unique", "tag", "qps", "edge", "er", "json",
+        "csv", "cpu%>", "index", "cpu", "en", "unique", "tag", "qps", "edge", "er", "json", "dba",
+        "—", "schema",
     ];
 
     fn has_cjk(s: &str) -> bool {
@@ -342,7 +341,8 @@ mod tests {
     /// inline `&[...]` length for `tf_args`). Returns `None` when the call does
     /// not match the expected shape (e.g. a dynamically built key).
     fn parse_call(bytes: &[u8], start: usize) -> Option<(String, usize)> {
-        let is_tf_args = bytes[start + 1] == b'f' && start + 2 < bytes.len() && bytes[start + 2] == b'_';
+        let is_tf_args =
+            bytes[start + 1] == b'f' && start + 2 < bytes.len() && bytes[start + 2] == b'_';
         let is_tf = !is_tf_args && bytes[start + 1] == b'f';
         let mut j = start;
         while j < bytes.len() && bytes[j] != b'(' {
@@ -543,8 +543,30 @@ mod tests {
                 i += 2;
                 continue;
             }
-            // String literal (normal or raw). Never scan inside it.
-            if c == b'"' || (c == b'r' && i + 1 < n && (bytes[i + 1] == b'"' || bytes[i + 1] == b'#')) {
+            // Skip char literals so a quote glyph (`'"'`) or an escaped quote
+            // (`'\\''`) does not look like the start of a string literal and
+            // desynchronize the rest of the file. Lifetimes (`'a`) fall through
+            // and advance by one byte.
+            if c == b'\'' {
+                if i + 1 < n && bytes[i + 1] == b'\\' {
+                    let mut j = i + 2;
+                    if j < n {
+                        j += 1;
+                    }
+                    if j < n && bytes[j] == b'\'' {
+                        i = j + 1;
+                        continue;
+                    }
+                } else if i + 2 < n && bytes[i + 2] == b'\'' {
+                    i += 3;
+                    continue;
+                }
+                i += 1;
+                continue;
+            }
+            if c == b'"'
+                || (c == b'r' && i + 1 < n && (bytes[i + 1] == b'"' || bytes[i + 1] == b'#'))
+            {
                 i = skip_string(bytes, i);
                 continue;
             }
@@ -568,8 +590,8 @@ mod tests {
                     0
                 };
                 if pat_len > 0 {
-                    let prev_ok = i == 0
-                        || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+                    let prev_ok =
+                        i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
                     if prev_ok {
                         if let Some((key, arg_count)) = parse_call(bytes, i) {
                             out.push((key, arg_count));
@@ -606,10 +628,7 @@ mod tests {
                             h += 1;
                         }
                         if h == hashes {
-                            return Some((
-                                String::from_utf8_lossy(&bytes[ks..j]).into_owned(),
-                                k,
-                            ));
+                            return Some((String::from_utf8_lossy(&bytes[ks..j]).into_owned(), k));
                         }
                     }
                     j += 1;
@@ -623,9 +642,7 @@ mod tests {
         while j < bytes.len() {
             match bytes[j] {
                 b'\\' => j += 2,
-                b'"' => {
-                    return Some((String::from_utf8_lossy(&bytes[ks..j]).into_owned(), j + 1))
-                }
+                b'"' => return Some((String::from_utf8_lossy(&bytes[ks..j]).into_owned(), j + 1)),
                 _ => j += 1,
             }
         }
@@ -658,7 +675,30 @@ mod tests {
                 i += 2;
                 continue;
             }
-            if c == b'"' || (c == b'r' && i + 1 < n && (bytes[i + 1] == b'"' || bytes[i + 1] == b'#')) {
+            // Skip char literals so a quote glyph (`'"'`) or an escaped quote
+            // (`'\\''`) does not look like the start of a string literal and
+            // desynchronize the rest of the file. Lifetimes (`'a`) fall through
+            // and advance by one byte.
+            if c == b'\'' {
+                if i + 1 < n && bytes[i + 1] == b'\\' {
+                    let mut j = i + 2;
+                    if j < n {
+                        j += 1;
+                    }
+                    if j < n && bytes[j] == b'\'' {
+                        i = j + 1;
+                        continue;
+                    }
+                } else if i + 2 < n && bytes[i + 2] == b'\'' {
+                    i += 3;
+                    continue;
+                }
+                i += 1;
+                continue;
+            }
+            if c == b'"'
+                || (c == b'r' && i + 1 < n && (bytes[i + 1] == b'"' || bytes[i + 1] == b'#'))
+            {
                 if let Some((text, end)) = read_string(bytes, i) {
                     if is_catalogue_key(&text) {
                         out.push(text);

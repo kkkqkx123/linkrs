@@ -9,6 +9,7 @@ use gpui_kit::base::Selectable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::list::ListItem;
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::tree::{tree, TreeEntry, TreeItem, TreeState};
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Icon, Sizable as _};
 use gpui_kit::{
@@ -21,8 +22,8 @@ use linkrs_client::ClientError;
 use linkrs_wire::schema::{EdgeTypeInfo, PropertyDef, SpaceInfo, TagInfo};
 
 use crate::components::{
-    empty_state, form_row, panel_header, render_canvas_frame, render_properties, skeleton_rows,
-    GraphModel,
+    can_next_page, can_prev_page, card, clamp_page, empty_state, form_row, page_count, pager,
+    panel_header, render_canvas_frame, render_properties, skeleton_rows, GraphModel,
 };
 use crate::services::graph_service::GraphNode;
 use crate::services::{connection_service, schema_service};
@@ -31,6 +32,36 @@ use crate::state::{AppState, Capability, ConnectionStatus};
 /// Prefix marking edge-type nodes in the schema ER view, mirroring the
 /// frontend schema graph convention.
 const EDGE_TYPE_NODE_PREFIX: &str = "__edge__";
+
+/// Rows per page for the schema list sections.
+const LIST_PAGE_SIZE: usize = 20;
+
+/// Data types offered by the per-row property type selector.
+const PROPERTY_TYPES: [&str; 16] = [
+    "BOOL",
+    "INT8",
+    "INT16",
+    "INT32",
+    "INT64",
+    "FLOAT",
+    "DOUBLE",
+    "STRING",
+    "DATE",
+    "TIME",
+    "DATETIME",
+    "TIMESTAMP",
+    "FIXED_STRING",
+    "GEOGRAPHY",
+    "DURATION",
+    "JSON",
+];
+
+/// One editable property definition row in the create-entry form.
+struct PropRow {
+    name: Entity<InputState>,
+    default_value: Entity<InputState>,
+    kind: usize,
+}
 
 /// Schema explorer panel: graph spaces of the connected server with the tag
 /// and edge-type fields of the session's current space, index management,
@@ -51,9 +82,11 @@ pub struct SchemaPanel {
     selected_index: Option<String>,
     space_name: Entity<InputState>,
     vid_type: Entity<InputState>,
+    partition_num: Entity<InputState>,
+    replica_factor: Entity<InputState>,
     create_tag_mode: bool,
     entry_name: Entity<InputState>,
-    entry_props: Entity<InputState>,
+    prop_rows: Vec<PropRow>,
     index_name: Entity<InputState>,
     index_entity: Entity<InputState>,
     index_fields: Entity<InputState>,
@@ -75,6 +108,10 @@ pub struct SchemaPanel {
     er_open: bool,
     er_search: Entity<InputState>,
     er_model: GraphModel,
+    spaces: Vec<SpaceInfo>,
+    list_search: Entity<InputState>,
+    list_page: usize,
+    list_total: usize,
 }
 
 /// Selected tree target for drop/alter actions.
@@ -94,17 +131,14 @@ enum PendingOp {
 }
 
 impl PendingOp {
-    fn label(&self) -> String {
+    fn label(&self, locale: crate::settings::Locale) -> String {
+        use crate::i18n::{tf, tf_args};
         match self {
-            Self::Space(space) => format!("Drop space {space}? This cannot be undone."),
-            Self::Tag { name, .. } => {
-                format!("Drop tag {name}? This cannot be undone.")
-            }
-            Self::Edge { name, .. } => {
-                format!("Drop edge type {name}? This cannot be undone.")
-            }
+            Self::Space(space) => tf("schema.confirmDropSpace", locale, space),
+            Self::Tag { name, .. } => tf("schema.confirmDropTag", locale, name),
+            Self::Edge { name, .. } => tf("schema.confirmDropEdge", locale, name),
             Self::Index { space, name } => {
-                format!("Drop index {name} in space {space}? This cannot be undone.")
+                tf_args("schema.confirmDropIndex", locale, &[space, name])
             }
         }
     }
@@ -128,13 +162,15 @@ impl SchemaPanel {
                 .placeholder(crate::i18n::t("schema.spaceNamePlaceholder", locale))
         });
         let vid_type = cx.new(|cx| InputState::new(window, cx).placeholder("INT64"));
+        let partition_num = cx.new(|cx| InputState::new(window, cx).placeholder("1"));
+        let replica_factor = cx.new(|cx| InputState::new(window, cx).placeholder("1"));
+        let list_search = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(crate::i18n::t("schema.listSearchPlaceholder", locale))
+        });
         let entry_name = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder(crate::i18n::t("schema.entryNamePlaceholder", locale))
-        });
-        let entry_props = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("[JSON properties, e.g. [{\"name\":\"age\",\"data_type\":\"INT64\"}]]")
         });
         let add_name = cx.new(|cx| {
             InputState::new(window, cx)
@@ -194,9 +230,11 @@ impl SchemaPanel {
             selected_index: None,
             space_name,
             vid_type,
+            partition_num,
+            replica_factor,
             create_tag_mode: true,
             entry_name,
-            entry_props,
+            prop_rows: Vec::new(),
             index_name,
             index_entity,
             index_fields,
@@ -216,7 +254,17 @@ impl SchemaPanel {
             er_open: false,
             er_search,
             er_model,
+            spaces: Vec::new(),
+            list_search,
+            list_page: 1,
+            list_total: 0,
         };
+        let list_search = panel.list_search.clone();
+        cx.observe(&list_search, |this, _, cx| {
+            this.list_page = 1;
+            this.rebuild_tree(cx);
+        })
+        .detach();
         let search = panel.er_search.clone();
         cx.observe(&search, |this, _, cx| this.refresh_er(cx))
             .detach();
@@ -321,24 +369,24 @@ impl SchemaPanel {
             }
         };
 
-        let (mut problem, tag_items) = match tags {
+        let mut problem = match tags {
             Ok(list) => {
                 self.tags = list;
-                (None, tag_items(&self.tags))
+                None
             }
             Err(error) => {
                 self.tags.clear();
-                unfold_error(&error)
+                unfold_error(&error).0
             }
         };
-        let (edge_problem, edge_items) = match edge_types {
+        let edge_problem = match edge_types {
             Ok(list) => {
                 self.edge_types = list;
-                (None, edge_items(&self.edge_types))
+                None
             }
             Err(error) => {
                 self.edge_types.clear();
-                unfold_error(&error)
+                unfold_error(&error).0
             }
         };
         problem = problem.or(edge_problem);
@@ -371,8 +419,62 @@ impl SchemaPanel {
         }
         self.message = problem.map(Into::into);
 
+        self.spaces = space_list;
+        self.rebuild_tree(cx);
+        self.refresh_er(cx);
+    }
+
+    /// Rebuild the tree from the cached space/schema lists, honoring the
+    /// search box and the current page window.
+    fn rebuild_tree(&mut self, cx: &mut Context<Self>) {
+        let query = self.list_search.read(cx).value().trim().to_lowercase();
+        let filtered_tags: Vec<TagInfo> = self
+            .tags
+            .iter()
+            .filter(|tag| {
+                query.is_empty()
+                    || tag.name.to_lowercase().contains(&query)
+                    || tag.fields.iter().any(|field| {
+                        field.name.to_lowercase().contains(&query)
+                            || field.data_type.to_lowercase().contains(&query)
+                    })
+            })
+            .cloned()
+            .collect();
+        let filtered_edges: Vec<EdgeTypeInfo> = self
+            .edge_types
+            .iter()
+            .filter(|edge| {
+                query.is_empty()
+                    || edge.name.to_lowercase().contains(&query)
+                    || edge.fields.iter().any(|field| {
+                        field.name.to_lowercase().contains(&query)
+                            || field.data_type.to_lowercase().contains(&query)
+                    })
+            })
+            .cloned()
+            .collect();
+        let total = filtered_tags.len() + filtered_edges.len();
+        self.list_total = total;
+        self.list_page = clamp_page(self.list_page, total as u64, LIST_PAGE_SIZE);
+        let start = (self.list_page.saturating_sub(1)) * LIST_PAGE_SIZE;
+        let page_tags: Vec<TagInfo> = if start < filtered_tags.len() {
+            filtered_tags[start..(start + LIST_PAGE_SIZE).min(filtered_tags.len())].to_vec()
+        } else {
+            Vec::new()
+        };
+        let edge_start = start.saturating_sub(filtered_tags.len());
+        let edge_take = LIST_PAGE_SIZE.saturating_sub(page_tags.len());
+        let page_edges: Vec<EdgeTypeInfo> = filtered_edges
+            .into_iter()
+            .skip(edge_start)
+            .take(edge_take)
+            .collect();
+        let tag_items = tag_items(&page_tags);
+        let edge_items = edge_items(&page_edges);
         let current = AppState::global(cx).read(cx).space.clone();
-        let items: Vec<TreeItem> = space_list
+        let items: Vec<TreeItem> = self
+            .spaces
             .iter()
             .map(|space| {
                 let id = format!("space:{}", space.name);
@@ -380,12 +482,23 @@ impl SchemaPanel {
                 let mut item = TreeItem::new(id.clone(), space.name.clone());
                 if is_current {
                     item = item.expanded(true).children([
-                        TreeItem::new(format!("{id}:tags"), format!("Tags ({})", tag_items.len()))
-                            .expanded(true)
-                            .children(tag_items.iter().cloned()),
+                        TreeItem::new(
+                            format!("{id}:tags"),
+                            crate::i18n::tf(
+                                "schema.tagsCount",
+                                crate::i18n::locale(cx),
+                                self.tags.len(),
+                            ),
+                        )
+                        .expanded(true)
+                        .children(tag_items.iter().cloned()),
                         TreeItem::new(
                             format!("{id}:edges"),
-                            format!("Edge types ({})", edge_items.len()),
+                            crate::i18n::tf(
+                                "schema.edgesCount",
+                                crate::i18n::locale(cx),
+                                self.edge_types.len(),
+                            ),
                         )
                         .expanded(true)
                         .children(edge_items.iter().cloned()),
@@ -394,13 +507,91 @@ impl SchemaPanel {
                 item
             })
             .collect();
-
         self.tree_state
             .update(cx, |tree, cx| tree.set_items(items, cx));
-        self.refresh_er(cx);
+        cx.notify();
     }
 
-    /// A row was clicked: spaces switch the session, tag/edge rows select
+    /// Move the schema list one page back or forward.
+    fn step_list_page(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let total = self.list_total as u64;
+        if forward && can_next_page(self.list_page, total, LIST_PAGE_SIZE) {
+            self.list_page += 1;
+            self.rebuild_tree(cx);
+        } else if !forward && can_prev_page(self.list_page) {
+            self.list_page -= 1;
+            self.rebuild_tree(cx);
+        }
+    }
+
+    /// Add an empty property definition row.
+    fn add_prop_row(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let locale = crate::i18n::locale(cx);
+        let name = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(crate::i18n::t("schema.fieldNamePlaceholder", locale))
+        });
+        let default_value = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(crate::i18n::t("schema.propertyDefault", locale))
+        });
+        self.prop_rows.push(PropRow {
+            name,
+            default_value,
+            kind: PROPERTY_TYPES
+                .iter()
+                .position(|kind| *kind == "STRING")
+                .unwrap_or(0),
+        });
+        cx.notify();
+    }
+
+    fn remove_prop_row(&mut self, index: usize, cx: &mut Context<Self>) {
+        if index < self.prop_rows.len() {
+            self.prop_rows.remove(index);
+        }
+        cx.notify();
+    }
+
+    /// Build property definitions from the row editor, decoding default
+    /// values as JSON when possible and as plain strings otherwise.
+    fn properties_from_rows(&self, cx: &App) -> Result<Vec<PropertyDef>, String> {
+        let locale = crate::i18n::locale(cx);
+        let mut properties = Vec::new();
+        for row in &self.prop_rows {
+            let name = row.name.read(cx).value().trim().to_string();
+            let default_raw = row.default_value.read(cx).value().trim().to_string();
+            if name.is_empty() {
+                if default_raw.is_empty() {
+                    continue;
+                }
+                return Err(crate::i18n::t("schema.propertyNameRequired", locale).to_string());
+            }
+            let data_type = PROPERTY_TYPES
+                .get(row.kind)
+                .copied()
+                .unwrap_or("STRING")
+                .to_string();
+            let default_value = if default_raw.is_empty() {
+                None
+            } else {
+                Some(
+                    serde_json::from_str(&default_raw)
+                        .unwrap_or(serde_json::Value::String(default_raw)),
+                )
+            };
+            properties.push(PropertyDef {
+                name,
+                data_type,
+                nullable: true,
+                default_value,
+                comment: None,
+            });
+        }
+        Ok(properties)
+    }
+
+    /// A row was clicked    /// A row was clicked: spaces switch the session, tag/edge rows select
     /// the target for drop/alter actions below the tree.
     fn activate(&mut self, id: &str, cx: &mut Context<Self>) {
         if let Some(space) = id.strip_prefix("space:") {
@@ -526,7 +717,25 @@ impl SchemaPanel {
         }
         let vid_type = Self::text(&self.vid_type, cx);
         let vid_type = (!vid_type.is_empty()).then_some(vid_type);
-        let task = schema_service::create_space(cx, &name, vid_type.as_deref(), None);
+        let partition_raw = Self::text(&self.partition_num, cx);
+        let replica_raw = Self::text(&self.replica_factor, cx);
+        let partition_num = partition_raw
+            .parse::<u32>()
+            .ok()
+            .filter(|value| *value > 0)
+            .unwrap_or(1);
+        let replica_factor = replica_raw
+            .parse::<u32>()
+            .ok()
+            .filter(|value| *value > 0)
+            .unwrap_or(1);
+        let task = schema_service::create_space(
+            cx,
+            &name,
+            vid_type.as_deref(),
+            partition_num,
+            replica_factor,
+        );
         self.run_write(
             window,
             cx,
@@ -567,8 +776,7 @@ impl SchemaPanel {
             self.deny("schema.entryNameRequired", cx);
             return;
         }
-        let raw = Self::text(&self.entry_props, cx);
-        let properties = match parse_properties(&raw) {
+        let properties = match self.properties_from_rows(cx) {
             Ok(properties) => properties,
             Err(message) => {
                 self.message = Some(message.into());
@@ -794,7 +1002,7 @@ impl SchemaPanel {
         self.message = None;
         cx.notify();
         let task = action.run(cx, &space, &label, is_edge, from, to);
-        let title = action.title(&label);
+        let title = action.title(&label, crate::i18n::locale(cx));
         cx.spawn_in(window, async move |this, window| {
             let outcome = task.await;
             _ = this.update_in(window, move |this, _window, cx| {
@@ -854,7 +1062,10 @@ impl SchemaPanel {
                             .small()
                             .ghost()
                             .selected(self.er_open)
-                            .accessibility_label("Read-only schema overview graph")
+                            .accessibility_label(crate::i18n::t(
+                                "schema.erGraphLabel",
+                                crate::i18n::locale(cx),
+                            ))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.er_open = true;
                                 this.refresh_er(cx);
@@ -866,6 +1077,10 @@ impl SchemaPanel {
                             .small()
                             .ghost()
                             .disabled(self.loading)
+                            .accessibility_label(crate::i18n::t(
+                                "common.refresh",
+                                crate::i18n::locale(cx),
+                            ))
                             .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
                     )
                     .into_any_element(),
@@ -949,13 +1164,14 @@ impl SchemaPanel {
                 div()
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
-                    .child(SharedString::from(format!(
-                        "Current: {}",
+                    .child(SharedString::from(crate::i18n::tf(
+                        "schema.currentSpace",
+                        crate::i18n::locale(cx),
                         if current.is_empty() {
-                            "none".to_string()
+                            crate::i18n::t("common.noneValue", crate::i18n::locale(cx)).to_string()
                         } else {
                             current
-                        }
+                        },
                     ))),
             )
             .child(form_row(
@@ -968,6 +1184,20 @@ impl SchemaPanel {
                 self.vid_type.clone(),
                 cx,
             ))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(div().flex_1().min_w_0().child(form_row(
+                        crate::i18n::t("schema.labelPartition", crate::i18n::locale(cx)),
+                        self.partition_num.clone(),
+                        cx,
+                    )))
+                    .child(div().flex_1().min_w_0().child(form_row(
+                        crate::i18n::t("schema.labelReplica", crate::i18n::locale(cx)),
+                        self.replica_factor.clone(),
+                        cx,
+                    ))),
+            )
             .child(
                 h_flex()
                     .gap_1()
@@ -1036,11 +1266,98 @@ impl SchemaPanel {
                 self.entry_name.clone(),
                 cx,
             ))
-            .child(form_row(
-                crate::i18n::t("schema.labelProperties", crate::i18n::locale(cx)),
-                self.entry_props.clone(),
-                cx,
-            ))
+            .child(
+                h_flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(crate::i18n::t(
+                                "schema.labelProperties",
+                                crate::i18n::locale(cx),
+                            )),
+                    )
+                    .child(
+                        Button::new("schema-add-property")
+                            .label(crate::i18n::t(
+                                "schema.addProperty",
+                                crate::i18n::locale(cx),
+                            ))
+                            .icon(IconName::Plus)
+                            .xsmall()
+                            .ghost()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.add_prop_row(window, cx);
+                            })),
+                    ),
+            )
+            .when(self.prop_rows.is_empty(), |section| {
+                section.child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(crate::i18n::t(
+                            "schema.noProperties",
+                            crate::i18n::locale(cx),
+                        )),
+                )
+            })
+            .children(self.prop_rows.iter().enumerate().map(|(ix, row)| {
+                let view = cx.entity();
+                let current_kind = row.kind;
+                let kind_label = PROPERTY_TYPES
+                    .get(current_kind)
+                    .copied()
+                    .unwrap_or("STRING");
+                h_flex()
+                    .items_center()
+                    .gap_1()
+                    .child(Input::new(&row.name).flex_1().small())
+                    .child(
+                        Button::new(("schema-prop-type", ix))
+                            .label(kind_label)
+                            .xsmall()
+                            .ghost()
+                            .dropdown_menu(move |menu, _, _| {
+                                PROPERTY_TYPES.iter().enumerate().fold(
+                                    menu,
+                                    |menu, (kind, label)| {
+                                        let view = view.clone();
+                                        menu.item(
+                                            PopupMenuItem::new(*label)
+                                                .checked(kind == current_kind)
+                                                .on_click(move |_, _, cx| {
+                                                    view.update(cx, |this, cx| {
+                                                        if let Some(row) =
+                                                            this.prop_rows.get_mut(ix)
+                                                        {
+                                                            row.kind = kind;
+                                                        }
+                                                        cx.notify();
+                                                    });
+                                                }),
+                                        )
+                                    },
+                                )
+                            }),
+                    )
+                    .child(Input::new(&row.default_value).w(px(96.)).small())
+                    .child(
+                        Button::new(("schema-prop-remove", ix))
+                            .icon(IconName::X)
+                            .xsmall()
+                            .ghost()
+                            .accessibility_label(crate::i18n::t(
+                                "common.remove",
+                                crate::i18n::locale(cx),
+                            ))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.remove_prop_row(ix, cx);
+                            })),
+                    )
+            }))
             .child(
                 h_flex()
                     .gap_1()
@@ -1079,7 +1396,11 @@ impl SchemaPanel {
                         div()
                             .text_xs()
                             .text_color(cx.theme().muted_foreground)
-                            .child(SharedString::from(format!("Selected: {label}"))),
+                            .child(SharedString::from(crate::i18n::tf(
+                                "schema.selectedLabel",
+                                crate::i18n::locale(cx),
+                                label,
+                            ))),
                     )
                 },
             )
@@ -1381,7 +1702,7 @@ impl SchemaPanel {
     fn render_pending(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let pending = self.pending.clone();
         v_flex().when_some(pending, |panel, op| {
-            let label = op.label();
+            let label = op.label(crate::i18n::locale(cx));
             panel.child(
                 h_flex()
                     .flex_shrink_0()
@@ -1438,11 +1759,12 @@ enum VersionAction {
 }
 
 impl VersionAction {
-    fn title(self, label: &str) -> String {
+    fn title(self, label: &str, locale: crate::settings::Locale) -> String {
+        use crate::i18n::tf;
         match self {
-            Self::History => format!("Version history: {label}"),
-            Self::Changes => format!("Schema changes: {label}"),
-            Self::Breaking => format!("Breaking changes: {label}"),
+            Self::History => tf("schema.versionHistoryTitle", locale, label),
+            Self::Changes => tf("schema.versionChangesTitle", locale, label),
+            Self::Breaking => tf("schema.versionBreakingTitle", locale, label),
         }
     }
 
@@ -1488,44 +1810,6 @@ fn index_label(item: &serde_json::Value) -> String {
         })
         .unwrap_or_default();
     format!("{name} [{kind}] ({fields}) {status}")
-}
-
-/// Parse the create-entry property input: empty means no properties,
-/// otherwise a JSON array of `{name, data_type, nullable?}` objects.
-fn parse_properties(raw: &str) -> Result<Vec<PropertyDef>, String> {
-    if raw.trim().is_empty() {
-        return Ok(Vec::new());
-    }
-    let items: Vec<serde_json::Value> =
-        serde_json::from_str(raw).map_err(|_| "Properties must be a JSON array.".to_string())?;
-    items
-        .into_iter()
-        .map(|item| {
-            let name = item
-                .get("name")
-                .and_then(|value| value.as_str())
-                .unwrap_or("")
-                .trim();
-            let data_type = item
-                .get("data_type")
-                .and_then(|value| value.as_str())
-                .unwrap_or("")
-                .trim();
-            if name.is_empty() || data_type.is_empty() {
-                return Err("Each property needs a name and a data_type.".to_string());
-            }
-            Ok(PropertyDef {
-                name: name.to_string(),
-                data_type: data_type.to_string(),
-                nullable: item
-                    .get("nullable")
-                    .and_then(|value| value.as_bool())
-                    .unwrap_or(true),
-                default_value: None,
-                comment: None,
-            })
-        })
-        .collect()
 }
 
 /// Tree rows for one tag with its field definitions.
@@ -1615,8 +1899,8 @@ impl gpui_kit::base::dock::Panel for SchemaPanel {
 }
 
 impl gpui_kit::component::dock::Panel for SchemaPanel {
-    fn tab_name(&self, _cx: &App) -> Option<SharedString> {
-        Some(Self::PANEL_NAME.into())
+    fn tab_name(&self, cx: &App) -> Option<SharedString> {
+        Some(crate::i18n::t("nav.schema", crate::i18n::locale(cx)).into())
     }
 }
 
@@ -1625,45 +1909,74 @@ impl SchemaPanel {
     fn render_tree(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let view = cx.entity();
         let loading_empty = self.loading && self.tree_state.read(cx).entry(0).is_none();
-        div()
+        let pages = page_count(self.list_total as u64, LIST_PAGE_SIZE);
+        let page = self.list_page.min(pages);
+        let locale = crate::i18n::locale(cx);
+        let pager_label = crate::i18n::tf_args("schema.listPage", locale, &[&page, &pages]);
+        v_flex()
             .flex_1()
             .min_w_0()
-            .p_1()
-            .when(loading_empty, |panel| panel.child(skeleton_rows(6, cx)))
-            .when(!loading_empty, |panel| {
-                panel.child(tree(
-                    &self.tree_state,
-                    move |ix, entry: &TreeEntry, _selected, _window, cx| {
-                        let view = view.clone();
-                        let item = entry.item();
-                        let id = item.id.clone();
-                        let label = item.label.clone();
-                        let icon = row_icon(&id);
-                        let depth = entry.depth();
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .px_2()
+                    .pt_2()
+                    .child(Input::new(&self.list_search)),
+            )
+            .child(
+                div()
+                    .id("schema-tree-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .p_1()
+                    .when(loading_empty, |panel| panel.child(skeleton_rows(6, cx)))
+                    .when(!loading_empty, |panel| {
+                        panel.child(tree(
+                            &self.tree_state,
+                            move |ix, entry: &TreeEntry, _selected, _window, cx| {
+                                let view = view.clone();
+                                let item = entry.item();
+                                let id = item.id.clone();
+                                let label = item.label.clone();
+                                let icon = row_icon(&id);
+                                let depth = entry.depth();
 
-                        view.update(cx, |_, cx| {
-                            ListItem::new(ix)
-                                .w_full()
-                                .pl(px(16.) * depth + px(8.))
-                                .pr_2()
-                                .rounded(cx.theme().radius)
-                                .child(
-                                    h_flex()
-                                        .gap_2()
-                                        .items_center()
-                                        .min_w_0()
+                                view.update(cx, |_, cx| {
+                                    ListItem::new(ix)
+                                        .w_full()
+                                        .pl(px(16.) * depth + px(8.))
+                                        .pr_2()
+                                        .rounded(cx.theme().radius)
                                         .child(
-                                            Icon::new(icon).text_color(cx.theme().muted_foreground),
+                                            h_flex()
+                                                .gap_2()
+                                                .items_center()
+                                                .min_w_0()
+                                                .child(
+                                                    Icon::new(icon)
+                                                        .text_color(cx.theme().muted_foreground),
+                                                )
+                                                .child(div().text_sm().min_w_0().child(label)),
                                         )
-                                        .child(div().text_sm().min_w_0().child(label)),
-                                )
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.activate(&id, cx);
-                                }))
-                        })
-                    },
-                ))
-            })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.activate(&id, cx);
+                                        }))
+                                })
+                            },
+                        ))
+                    }),
+            )
+            .child(pager(
+                "schema-list",
+                pager_label,
+                can_prev_page(page),
+                can_next_page(page, self.list_total as u64, LIST_PAGE_SIZE),
+                None,
+                |this, _, _, cx| this.step_list_page(false, cx),
+                |this, _, _, cx| this.step_list_page(true, cx),
+                cx,
+            ))
     }
 
     /// Read-only ER overview: tags and edge types as canvas nodes, search
@@ -1694,17 +2007,22 @@ impl SchemaPanel {
                     .items_center()
                     .gap_2()
                     .child(div().flex_1().min_w_0().child(Input::new(&self.er_search)))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(SharedString::from(format!("{count} nodes"))),
-                    )
+                    .child(div().text_xs().text_color(theme.muted_foreground).child(
+                        SharedString::from(crate::i18n::tf(
+                            "schema.nodeCount",
+                            crate::i18n::locale(cx),
+                            count,
+                        )),
+                    ))
                     .child(
                         Button::new("schema-er-zoom-in")
                             .label("+")
                             .xsmall()
                             .ghost()
+                            .accessibility_label(crate::i18n::t(
+                                "common.zoomIn",
+                                crate::i18n::locale(cx),
+                            ))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.er_model.zoom_step(1.25);
                                 cx.notify();
@@ -1715,6 +2033,10 @@ impl SchemaPanel {
                             .label("\u{2212}")
                             .xsmall()
                             .ghost()
+                            .accessibility_label(crate::i18n::t(
+                                "common.zoomOut",
+                                crate::i18n::locale(cx),
+                            ))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.er_model.zoom_step(0.8);
                                 cx.notify();
@@ -1732,6 +2054,39 @@ impl SchemaPanel {
                     ),
             )
             .child(body)
+            .when_some(self.selected_detail(cx), |panel, (title, payload)| {
+                panel.child(
+                    card(cx).flex_shrink_0().max_h(px(180.)).child(
+                        div()
+                            .id("schema-er-detail")
+                            .overflow_y_scroll()
+                            .child(render_properties(title.as_str(), None, &payload, cx)),
+                    ),
+                )
+            })
+    }
+
+    /// Field definitions of the selected tag or edge type for the ER detail
+    /// drawer; `None` when nothing is selected.
+    fn selected_detail(&self, cx: &App) -> Option<(String, serde_json::Value)> {
+        let locale = crate::i18n::locale(cx);
+        let target = self.selected.as_ref()?;
+        if target.is_edge {
+            let edge = self
+                .edge_types
+                .iter()
+                .find(|edge| edge.name == target.name)?;
+            Some((
+                format!("{}: {}", crate::i18n::t("schema.edge", locale), edge.name),
+                fields_json(&edge.fields),
+            ))
+        } else {
+            let tag = self.tags.iter().find(|tag| tag.name == target.name)?;
+            Some((
+                format!("{}: {}", crate::i18n::t("schema.tag", locale), tag.name),
+                fields_json(&tag.fields),
+            ))
+        }
     }
 
     /// Native canvas for the ER overview with point-select and wheel zoom.

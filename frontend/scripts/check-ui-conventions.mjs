@@ -16,10 +16,16 @@ const frontend = fileURLToPath(new URL('..', import.meta.url));
 const srcDir = join(frontend, 'src');
 const cssPath = join(srcDir, 'app.css');
 
+// Paraglide emits translated message modules into src/lib/paraglide (ignored
+// by git), so the generated tree is not hand-written source and is skipped by
+// every source scan below.
+const GENERATED_DIRS = new Set([join(frontend, 'src', 'lib', 'paraglide')]);
+
 function walk(dir) {
 	const out = [];
 	for (const entry of readdirSync(dir)) {
 		const full = join(dir, entry);
+		if (GENERATED_DIRS.has(full)) continue;
 		if (statSync(full).isDirectory()) out.push(...walk(full));
 		else if (entry.endsWith('.svelte')) out.push(full);
 	}
@@ -32,6 +38,7 @@ function walkSources(dir) {
 	const out = [];
 	for (const entry of readdirSync(dir)) {
 		const full = join(dir, entry);
+		if (GENERATED_DIRS.has(full)) continue;
 		if (statSync(full).isDirectory()) out.push(...walkSources(full));
 		else if (exts.some((ext) => entry.endsWith(ext))) out.push(full);
 	}

@@ -68,12 +68,12 @@ const MINIMAP_MARGIN: f32 = 12.0;
 /// Layout algorithms offered by the graph toolbar. Names match the
 /// compograph registry identifiers.
 const LAYOUT_CHOICES: &[(&str, &str)] = &[
-    ("force", "Force"),
-    ("circle", "Circle"),
-    ("grid", "Grid"),
-    ("concentric", "Concentric"),
-    ("breadthfirst", "Breadth-first"),
-    ("radial", "Radial"),
+    ("force", "graph.layoutForce"),
+    ("circle", "graph.layoutCircle"),
+    ("grid", "graph.layoutGrid"),
+    ("concentric", "graph.layoutConcentric"),
+    ("breadthfirst", "graph.layoutBreadthfirst"),
+    ("radial", "graph.layoutRadial"),
 ];
 
 /// Owned paint plans for one canvas frame.

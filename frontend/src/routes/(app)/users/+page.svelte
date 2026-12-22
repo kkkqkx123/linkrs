@@ -14,6 +14,7 @@
 	import { DEFAULT_PAGE_SIZE } from '$config/pagination';
 	import { pageCountOf, pageSlice } from '$utils/pagination';
 	import { readInt, writeQuery } from '$utils/queryState';
+	import { sortRows, type SortState } from '$utils/tableSort';
 
 	const initialUrl = routePage.url;
 	let users = $state<ManagedUser[]>([]);
@@ -37,6 +38,16 @@
 	let statusFilter = $state(initialUrl.searchParams.get('status') ?? '');
 	let page = $state(readInt(initialUrl, 'page', 1));
 	let pageSize = $state(readInt(initialUrl, 'pageSize', DEFAULT_PAGE_SIZE));
+	const initialSortKey = initialUrl.searchParams.get('sort');
+	let sort = $state<SortState | null>(
+		initialSortKey
+			? {
+					key: initialSortKey,
+					direction:
+						initialUrl.searchParams.get('dir') === 'desc' ? 'desc' : 'asc',
+				}
+			: null,
+	);
 
 	// Fixed ladders: deriving the options from the current page would make the
 	// filter list shrink to whatever this page happens to contain.
@@ -65,16 +76,29 @@
 			return matchesQuery && matchesRole && matchesStatus;
 		});
 	});
-	const view = $derived(
-		serverPaged
-			? { rows: users, total, page: Math.min(page, pageCountOf(total, pageSize)) }
-			: pageSlice(filtered, page, pageSize),
-	);
+	const view = $derived.by(() => {
+		const cellValue = (user: ManagedUser, key: string) =>
+			(user as unknown as Record<string, unknown>)[key];
+		if (serverPaged) {
+			return {
+				rows: sortRows(users, sort, cellValue),
+				total,
+				page: Math.min(page, pageCountOf(total, pageSize)),
+			};
+		}
+		const slice = pageSlice(filtered, page, pageSize);
+		return { ...slice, rows: sortRows(slice.rows, sort, cellValue) };
+	});
 	const columns = $derived([
-		{ key: 'username', header: t('common.username'), mono: true },
-		{ key: 'role', header: t('users.role') },
-		{ key: 'status', header: t('users.status') },
-		{ key: 'lastActive', header: t('users.lastActive') },
+		{
+			key: 'username',
+			header: t('common.username'),
+			mono: true,
+			sortable: true,
+		},
+		{ key: 'role', header: t('users.role'), sortable: true },
+		{ key: 'status', header: t('users.status'), sortable: true },
+		{ key: 'lastActive', header: t('users.lastActive'), sortable: true },
 		{ key: 'actions', header: t('common.actions') },
 	]);
 
@@ -87,6 +111,8 @@
 			q: query.trim() || null,
 			role: roleFilter || null,
 			status: statusFilter || null,
+			sort: sort?.key ?? null,
+			dir: sort ? sort.direction : null,
 		});
 		if (next.search === routePage.url.search) return;
 		void goto(`?${next.searchParams.toString()}`, {
@@ -399,6 +425,8 @@
 			{loading}
 			error={listError}
 			emptyMessage={t('users.empty')}
+			{sort}
+			onSortChange={(next) => (sort = next)}
 		>
 			{#snippet cell(column, user)}
 				{#if column.key === 'username'}

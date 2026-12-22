@@ -24,7 +24,10 @@ use gpui_kit::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::app::{Quit, ThemeDark, ThemeLight, ThemeSystem, ToggleDensity, TogglePalette};
+use crate::app::{
+    Quit, ThemeDark, ThemeLight, ThemeSystem, ToggleCloseToTray, ToggleDensity, TogglePalette,
+    ToggleTray,
+};
 use crate::design_tokens;
 use crate::i18n::{self, t};
 use crate::metrics::{PAGE_PAD_X, SIDEBAR_MAX, SIDEBAR_MIN, SIDEBAR_W, WIDE_LAYOUT_MIN_W};
@@ -34,12 +37,12 @@ use crate::state::{self, AppState, Capability, ConnectionStatus};
 use crate::theme;
 use crate::views::{
     BatchPanel, ConfigPanel, ConsolePanel, DataBrowserPanel, FulltextPanel, FunctionsPanel,
-    GraphPanel, MigrationPanel, MonitoringPanel, SchemaPanel, SessionsPanel, SyncPanel,
-    TransactionsPanel, TransferPanel, UsersPanel, VectorPanel,
+    GraphPanel, MigrationPanel, MonitoringPanel, OverviewPanel, SchemaPanel, SessionsPanel,
+    SyncPanel, TransactionsPanel, TransferPanel, UsersPanel, VectorPanel,
 };
 
 /// Bump when the default layout changes so stale persisted layouts reset.
-const MAIN_DOCK_VERSION: usize = 4;
+const MAIN_DOCK_VERSION: usize = 5;
 const MAIN_DOCK_ID: &str = "main-dock";
 /// Debounce window before a layout change is written to disk.
 const LAYOUT_SAVE_DELAY: Duration = Duration::from_secs(1);
@@ -54,6 +57,7 @@ struct NavEntry {
 
 /// Panel entities needed to build the default dock layout.
 struct DefaultLayoutPanels {
+    overview: Entity<OverviewPanel>,
     console: Entity<ConsolePanel>,
     schema: Entity<SchemaPanel>,
     data_browser: Entity<DataBrowserPanel>,
@@ -74,6 +78,7 @@ struct DefaultLayoutPanels {
 
 pub struct MainWindow {
     dock_area: Entity<DockArea>,
+    overview: Entity<OverviewPanel>,
     console: Entity<ConsolePanel>,
     schema: Entity<SchemaPanel>,
     data_browser: Entity<DataBrowserPanel>,
@@ -128,6 +133,7 @@ impl MainWindow {
             state.resize_panel(0, px(sidebar_width), window, cx);
         });
 
+        let overview = cx.new(|cx| OverviewPanel::new(window, cx));
         let console = cx.new(|cx| ConsolePanel::new(window, cx));
         let schema = cx.new(|cx| SchemaPanel::new(window, cx));
         let data_browser = cx.new(|cx| DataBrowserPanel::new(window, cx));
@@ -149,6 +155,10 @@ impl MainWindow {
         // The registry rebuilds panels when a persisted layout is restored;
         // handing it the live entities keeps panel identities stable across
         // restarts, so sidebar activation still selects the same tab.
+        register_panel(cx, OverviewPanel::PANEL_NAME, {
+            let overview = overview.clone();
+            move |_, _, _| panel_handle(overview.clone())
+        });
         register_panel(cx, ConsolePanel::PANEL_NAME, {
             let console = console.clone();
             move |_, _, _| panel_handle(console.clone())
@@ -216,6 +226,7 @@ impl MainWindow {
 
         if load_layout(&dock_area, window, cx).is_err() {
             let panels = DefaultLayoutPanels {
+                overview: overview.clone(),
                 console: console.clone(),
                 schema: schema.clone(),
                 data_browser: data_browser.clone(),
@@ -259,6 +270,7 @@ impl MainWindow {
 
         let mut window_state = Self {
             dock_area,
+            overview,
             console,
             schema,
             data_browser,
@@ -276,7 +288,7 @@ impl MainWindow {
             vector,
             fulltext,
             sidebar_state,
-            active_panel: ConsolePanel::PANEL_NAME,
+            active_panel: OverviewPanel::PANEL_NAME,
             theme_mode,
             density,
             sidebar_width,
@@ -344,6 +356,11 @@ impl MainWindow {
             }
         });
         cx.notify();
+    }
+
+    fn on_overview(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let panel = self.overview.clone();
+        self.activate_panel(panel, OverviewPanel::PANEL_NAME, window, cx);
     }
 
     fn on_console(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -463,6 +480,9 @@ impl MainWindow {
             return;
         };
         match panel.target {
+            PaletteTarget::Overview => {
+                self.activate_panel(self.overview.clone(), OverviewPanel::PANEL_NAME, window, cx)
+            }
             PaletteTarget::Console => {
                 self.activate_panel(self.console.clone(), ConsolePanel::PANEL_NAME, window, cx)
             }
@@ -753,6 +773,24 @@ impl MainWindow {
         self.apply_theme(ThemeModeSetting::System, window, cx);
     }
 
+    fn on_toggle_tray(&mut self, _: &ToggleTray, _: &mut Window, cx: &mut Context<Self>) {
+        let enabled = !settings::global(cx).tray_enabled;
+        settings::update(cx, |settings| settings.tray_enabled = enabled);
+        crate::tray::sync(cx);
+        cx.notify();
+    }
+
+    fn on_toggle_close_to_tray(
+        &mut self,
+        _: &ToggleCloseToTray,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let enabled = !settings::global(cx).close_to_tray;
+        settings::update(cx, |settings| settings.close_to_tray = enabled);
+        cx.notify();
+    }
+
     fn nav_item(&self, entry: NavEntry, active: bool, cx: &mut Context<Self>) -> SidebarMenuItem {
         let accent = design_tokens::color("--color-nav-accent", cx.theme().mode.is_dark());
         let clear = accent.opacity(0.0);
@@ -823,6 +861,15 @@ impl MainWindow {
             .child(
                 SidebarGroup::new(t("nav.query", locale)).child(
                     SidebarMenu::new().children([
+                        self.nav_item(
+                            NavEntry {
+                                label: "Overview",
+                                icon: IconName::LayoutDashboard,
+                            },
+                            active == OverviewPanel::PANEL_NAME,
+                            cx,
+                        )
+                        .on_click(cx.listener(Self::on_overview)),
                         self.nav_item(
                             NavEntry {
                                 label: crate::i18n::t(
@@ -1073,7 +1120,7 @@ impl MainWindow {
         let latency = self
             .latency_ms
             .map(|ms| format!("{ms} ms"))
-            .unwrap_or_else(|| "—".to_string());
+            .unwrap_or_else(|| t("common.emptyValue", locale).to_string());
         let density_label = match self.density {
             Density::Comfortable => t("header.densityComfortable", locale),
             Density::Dense => t("header.densityDense", locale),
@@ -1125,6 +1172,25 @@ impl MainWindow {
                     cx.notify();
                 }))
         };
+        let tray_enabled = settings::global(cx).tray_enabled;
+        let close_to_tray = settings::global(cx).close_to_tray;
+        let preferences_button = Button::new("header-preferences")
+            .icon(IconName::Settings)
+            .ghost()
+            .small()
+            .accessibility_label(t("tray.preferences", locale))
+            .dropdown_menu(move |menu, _, _| {
+                menu.menu_with_check(
+                    t("tray.trayIcon", locale),
+                    tray_enabled,
+                    Box::new(ToggleTray),
+                )
+                .menu_with_check(
+                    t("tray.closeToTray", locale),
+                    close_to_tray,
+                    Box::new(ToggleCloseToTray),
+                )
+            });
         let theme_button = {
             let button = Button::new("header-theme").icon(match self.theme_mode {
                 ThemeModeSetting::System => IconName::Monitor,
@@ -1197,6 +1263,7 @@ impl MainWindow {
             .child(density_button)
             .child(language_button)
             .child(theme_button)
+            .child(preferences_button)
             .child(div().w(px(1.)).h(px(20.)).bg(theme.border))
             .child(
                 h_flex()
@@ -1279,10 +1346,49 @@ impl MainWindow {
                     ))),
             )
     }
+
+    /// Consume a one-shot panel focus request published through global state
+    /// (used by overview shortcuts to reach sibling panels).
+    fn apply_panel_request(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let request = AppState::global(cx).read(cx).panel_request.clone();
+        let Some(name) = request else {
+            return;
+        };
+        AppState::global(cx).update(cx, |state, cx| {
+            state.panel_request = None;
+            cx.notify();
+        });
+        match name.as_ref() {
+            "Overview" => {
+                self.activate_panel(self.overview.clone(), OverviewPanel::PANEL_NAME, window, cx)
+            }
+            "Console" => {
+                self.activate_panel(self.console.clone(), ConsolePanel::PANEL_NAME, window, cx)
+            }
+            "Schema" => {
+                self.activate_panel(self.schema.clone(), SchemaPanel::PANEL_NAME, window, cx)
+            }
+            "DataBrowser" => self.activate_panel(
+                self.data_browser.clone(),
+                DataBrowserPanel::PANEL_NAME,
+                window,
+                cx,
+            ),
+            "Graph" => self.activate_panel(self.graph.clone(), GraphPanel::PANEL_NAME, window, cx),
+            "Monitoring" => self.activate_panel(
+                self.monitoring.clone(),
+                MonitoringPanel::PANEL_NAME,
+                window,
+                cx,
+            ),
+            _ => {}
+        }
+    }
 }
 
 impl Render for MainWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.apply_panel_request(window, cx);
         let narrow = f32::from(window.viewport_size().width) < WIDE_LAYOUT_MIN_W;
         let collapsed = self.sidebar_collapsed || narrow;
         v_flex()
@@ -1295,6 +1401,8 @@ impl Render for MainWindow {
             .on_action(cx.listener(Self::on_theme_system))
             .on_action(cx.listener(Self::on_toggle_palette))
             .on_action(cx.listener(Self::on_toggle_density))
+            .on_action(cx.listener(Self::on_toggle_tray))
+            .on_action(cx.listener(Self::on_toggle_close_to_tray))
             .child({
                 let content = v_flex()
                     .flex_1()
@@ -1358,6 +1466,7 @@ impl Render for MainWindow {
 /// Message key for a sidebar entry.
 fn nav_key(label: &'static str) -> &'static str {
     match label {
+        "Overview" => "nav.overview",
         "Console" => "nav.console",
         "Schema" => "nav.schema",
         "Data Browser" => "nav.dataBrowser",
@@ -1393,6 +1502,7 @@ fn palette_item(
 /// Palette jump target: one entry per dock panel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PaletteTarget {
+    Overview,
     Console,
     Schema,
     DataBrowser,
@@ -1423,6 +1533,7 @@ struct PalettePanel {
 fn palette_targets(manage_users: bool, manage_batch: bool) -> Vec<PaletteTarget> {
     use PaletteTarget::*;
     [
+        Overview,
         Console,
         Schema,
         DataBrowser,
@@ -1457,6 +1568,7 @@ fn palette_panels(manage_users: bool, manage_batch: bool, cx: &App) -> Vec<Palet
         .into_iter()
         .map(|target| {
             let (key, icon, keyword) = match target {
+                PaletteTarget::Overview => ("nav.overview", IconName::LayoutDashboard, "overview"),
                 PaletteTarget::Console => ("nav.console", IconName::Keyboard, "console"),
                 PaletteTarget::Schema => ("nav.schema", IconName::Database, "schema"),
                 PaletteTarget::DataBrowser => ("nav.dataBrowser", IconName::Table, "data"),
@@ -1538,6 +1650,7 @@ fn reset_default_layout(
     cx: &mut App,
 ) {
     let center = DockLayout::tabs()
+        .panel(panels.overview)
         .panel(panels.console)
         .panel(panels.schema)
         .panel(panels.data_browser)
@@ -1573,8 +1686,8 @@ mod tests {
     #[test]
     fn admin_sees_every_panel_in_stable_order() {
         let panels = targets(true, true);
-        assert_eq!(panels.len(), 16);
-        assert_eq!(panels[0], PaletteTarget::Console);
+        assert_eq!(panels.len(), 17);
+        assert_eq!(panels[0], PaletteTarget::Overview);
         assert!(panels.contains(&PaletteTarget::Users));
         assert!(panels.contains(&PaletteTarget::Sessions));
         assert!(panels.contains(&PaletteTarget::Batch));
@@ -1583,10 +1696,10 @@ mod tests {
     #[test]
     fn operator_loses_users_sessions_and_batch() {
         let panels = targets(false, false);
-        assert_eq!(panels.len(), 13);
+        assert_eq!(panels.len(), 14);
         assert!(!panels.contains(&PaletteTarget::Users));
         assert!(!panels.contains(&PaletteTarget::Sessions));
         assert!(!panels.contains(&PaletteTarget::Batch));
-        assert_eq!(panels[0], PaletteTarget::Console);
+        assert_eq!(panels[0], PaletteTarget::Overview);
     }
 }

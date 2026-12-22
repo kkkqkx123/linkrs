@@ -33,6 +33,10 @@ pub struct AppState {
     /// The generation makes repeated identical messages still observable.
     pub notice: Option<SharedString>,
     pub notice_generation: u64,
+    /// One-shot request to focus a dock panel by name (overview shortcuts).
+    pub panel_request: Option<SharedString>,
+    /// Whether the account must change its password before normal use.
+    pub must_change_password: bool,
 }
 
 pub struct AppStateGlobal(Entity<AppState>);
@@ -65,6 +69,8 @@ impl AppState {
             graph_generation: 0,
             notice: None,
             notice_generation: 0,
+            panel_request: None,
+            must_change_password: false,
         });
         cx.set_global(AppStateGlobal(entity));
     }
@@ -91,6 +97,7 @@ impl AppState {
         space: Option<SharedString>,
         session_id: Option<i64>,
         roles: Vec<String>,
+        must_change_password: bool,
         cx: &mut gpui_kit::Context<Self>,
     ) {
         self.status = ConnectionStatus::Connected;
@@ -98,6 +105,19 @@ impl AppState {
         self.space = space;
         self.session_id = session_id;
         self.roles = roles;
+        self.must_change_password = must_change_password;
+        cx.notify();
+    }
+
+    /// Clear the mandatory password change flag after a successful update.
+    pub fn clear_must_change_password(&mut self, cx: &mut gpui_kit::Context<Self>) {
+        self.must_change_password = false;
+        cx.notify();
+    }
+
+    /// Ask the main window to focus a panel by its stable panel name.
+    pub fn request_panel(&mut self, name: &str, cx: &mut gpui_kit::Context<Self>) {
+        self.panel_request = Some(SharedString::from(name.to_string()));
         cx.notify();
     }
 
@@ -107,6 +127,7 @@ impl AppState {
         self.space = None;
         self.session_id = None;
         self.roles.clear();
+        self.must_change_password = false;
         cx.notify();
     }
 
@@ -210,6 +231,8 @@ mod tests {
             graph_generation: 0,
             notice: None,
             notice_generation: 0,
+            panel_request: None,
+            must_change_password: false,
         }
     }
 

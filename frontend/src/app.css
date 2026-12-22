@@ -618,6 +618,27 @@
 	.ui-table tbody tr:last-child td {
 		border-bottom: 1px solid var(--color-border-light);
 	}
+	/* Sortable header trigger: the whole header cell stays clickable while the
+	   label keeps the regular-weight secondary tone of a plain header. */
+	.ui-table-sort {
+		display: inline-flex;
+		align-items: center;
+		gap: var(--size-1);
+		padding: 0;
+		border: 0;
+		background: transparent;
+		color: inherit;
+		font: inherit;
+		cursor: pointer;
+	}
+	.ui-table-sort:hover {
+		color: var(--color-text);
+	}
+	.ui-table-sort:focus-visible {
+		outline: 2px solid var(--color-primary);
+		outline-offset: 2px;
+		border-radius: var(--radius-xs);
+	}
 	/* In-table action buttons shrink to the inline 20px metric */
 	.ui-table .ui-btn {
 		min-height: var(--comp-height-xs);

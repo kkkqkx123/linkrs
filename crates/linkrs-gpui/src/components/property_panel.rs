@@ -111,12 +111,12 @@ pub fn render_properties(
                     .items_center()
                     .py_2()
                     .child(Icon::new(IconName::Inbox).text_color(theme.muted_foreground))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(SharedString::from("No properties")),
-                    ),
+                    .child(div().text_xs().text_color(theme.muted_foreground).child(
+                        SharedString::from(crate::i18n::t(
+                            "common.noProperties",
+                            crate::i18n::locale(cx),
+                        )),
+                    )),
             )
         })
         .children(rows.into_iter().enumerate().map(|(ix, row)| {
@@ -135,7 +135,7 @@ pub fn render_properties(
                                 "properties-{title}-{ix}-key"
                             ))),
                             row.key,
-                        ))
+                        )),
                 )
                 .child(
                     div()
@@ -148,7 +148,7 @@ pub fn render_properties(
                                 "properties-{title}-{ix}-value"
                             ))),
                             row.value,
-                        ))
+                        )),
                 )
         }))
 }
@@ -160,16 +160,23 @@ pub fn render_graph_selection(
     cx: &App,
 ) -> impl IntoElement {
     match title {
-        Some(title) => render_properties("Selection", Some(title), value, cx).into_any_element(),
+        Some(title) => render_properties(
+            crate::i18n::t("common.selection", crate::i18n::locale(cx)),
+            Some(title),
+            value,
+            cx,
+        )
+        .into_any_element(),
         None => v_flex()
             .p_3()
             .child(
                 div()
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
-                    .child(SharedString::from(
-                        "Select a node to inspect its properties.",
-                    )),
+                    .child(SharedString::from(crate::i18n::t(
+                        "common.selectNodeHint",
+                        crate::i18n::locale(cx),
+                    ))),
             )
             .into_any_element(),
     }

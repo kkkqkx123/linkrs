@@ -245,6 +245,7 @@ impl HttpClient {
             port: self.config.port,
             roles: login.roles,
             display_role: login.display_role,
+            must_change_password: login.must_change_password.unwrap_or(false),
         };
 
         {
@@ -1126,6 +1127,65 @@ impl HttpClient {
     }
 
     // ── Statistics ──
+
+    /// Subscribe to the monitoring snapshot stream (`GET /v1/statistics/stream`,
+    /// SSE). Each `snapshot` event carries an overview JSON payload; the
+    /// callback runs for every parsed snapshot until the stream ends or the
+    /// connection drops.
+    pub async fn stream_statistics<F>(
+        &self,
+        interval_ms: Option<u64>,
+        mut on_snapshot: F,
+    ) -> Result<()>
+    where
+        F: FnMut(serde_json::Value),
+    {
+        let url = format!("{}/statistics/stream", self.base_url);
+        let mut request = self
+            .authed(self.stream_inner.get(&url))
+            .header("Accept", "text/event-stream");
+        if let Some(ms) = interval_ms {
+            request = request.query(&[("interval_ms", ms.to_string())]);
+        }
+        let response = request.send().await?;
+        let response = Self::check_response(response, "Statistics stream failed").await?;
+        use futures::StreamExt;
+        let mut byte_stream = response.bytes_stream();
+        let mut line_buffer = String::new();
+        while let Some(chunk) = byte_stream.next().await {
+            let chunk = chunk?;
+            let text = String::from_utf8_lossy(&chunk);
+            for ch in text.chars() {
+                if ch == '\n' {
+                    Self::dispatch_statistics_line(&line_buffer, &mut on_snapshot);
+                    line_buffer.clear();
+                } else {
+                    line_buffer.push(ch);
+                }
+            }
+        }
+        if !line_buffer.is_empty() {
+            Self::dispatch_statistics_line(&line_buffer, &mut on_snapshot);
+        }
+        Ok(())
+    }
+
+    fn dispatch_statistics_line<F>(line: &str, on_snapshot: &mut F)
+    where
+        F: FnMut(serde_json::Value),
+    {
+        let line = line.trim();
+        let Some(payload) = line.strip_prefix("data:") else {
+            return;
+        };
+        let payload = payload.trim();
+        if payload.is_empty() || payload == "[DONE]" {
+            return;
+        }
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(payload) {
+            on_snapshot(value);
+        }
+    }
 
     /// Get session statistics
     pub async fn get_session_statistics(&self, session_id: i64) -> Result<SessionStatistics> {

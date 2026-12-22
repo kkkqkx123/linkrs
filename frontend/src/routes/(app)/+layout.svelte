@@ -5,17 +5,24 @@
 	import { page } from '$app/state';
 	import { t } from '$i18n';
 	import { isAuthenticated, connectionStore } from '$stores/connection';
-	import { applyRouteDensity, openCommandPalette } from '$stores/ui';
+	import {
+		applyRouteDensity,
+		openCommandPalette,
+		toggleShortcutHelp,
+	} from '$stores/ui';
 	import { pageLayout } from '$lib/config/navigation';
 	import LoadingScreen from '$components/common/LoadingScreen.svelte';
 	import CommandPalette from '$components/common/CommandPalette.svelte';
 	import Header from '$components/layout/Header.svelte';
 	import Sidebar from '$components/layout/Sidebar.svelte';
+	import ForcePasswordChange from '$components/layout/ForcePasswordChange.svelte';
+	import ShortcutHelpDialog from '$components/common/ShortcutHelpDialog.svelte';
 
 	let { children } = $props();
 
 	let checking = $state(true);
 	const authState = fromStore(isAuthenticated);
+	const connectionState = fromStore(connectionStore);
 
 	// Page layout mode comes from the navigation config (single source): canvas
 	// pages (graph, data browser, schema) fill the working area with a definite
@@ -45,17 +52,33 @@
 		checking = false;
 	});
 
-	/** Ctrl/Cmd+K opens the command palette from any page. */
+	/** Ctrl/Cmd+K opens the command palette; `?` outside inputs opens help. */
 	function handleGlobalKeydown(e: KeyboardEvent) {
 		if ((e.ctrlKey || e.metaKey) && (e.key === 'k' || e.key === 'K')) {
 			e.preventDefault();
 			openCommandPalette();
+			return;
 		}
+		if (e.key !== '?' || e.ctrlKey || e.metaKey || e.altKey) return;
+		const target = e.target as HTMLElement | null;
+		if (
+			target &&
+			(target.tagName === 'INPUT' ||
+				target.tagName === 'TEXTAREA' ||
+				target.tagName === 'SELECT' ||
+				target.isContentEditable)
+		) {
+			return;
+		}
+		e.preventDefault();
+		toggleShortcutHelp();
 	}
 </script>
 
 {#if checking}
 	<LoadingScreen />
+{:else if authState.current && connectionState.current.mustChangePassword}
+	<ForcePasswordChange />
 {:else if authState.current}
 	<div
 		class="flex h-dvh overflow-hidden bg-page transition-colors duration-300"
@@ -77,6 +100,7 @@
 		</div>
 	</div>
 	<CommandPalette />
+	<ShortcutHelpDialog />
 {:else}
 	<p class="p-6 text-sm text-muted">
 		{t('common.redirecting')}

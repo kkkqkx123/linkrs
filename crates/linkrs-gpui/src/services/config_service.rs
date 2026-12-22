@@ -40,6 +40,18 @@ pub fn update(
     })
 }
 
+/// Update several configuration items in one request, grouped by section.
+pub fn bulk_update(
+    cx: &App,
+    updates: serde_json::Value,
+) -> Task<Result<serde_json::Value, ClientError>> {
+    let manager = SessionStore::manager(cx);
+    runtime::spawn(cx, async move {
+        let client = manager.lock().await.client_clone();
+        client.bulk_update_config(updates).await
+    })
+}
+
 /// Reset one configuration item.
 pub fn reset(cx: &App, section: &str, key: &str) -> Task<Result<serde_json::Value, ClientError>> {
     let manager = SessionStore::manager(cx);

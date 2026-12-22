@@ -79,6 +79,26 @@ where
     })
 }
 
+/// Bridge a callback-style stream on the tokio runtime into a GPUI-friendly
+/// channel. `build` runs on the tokio runtime with a sender; values pushed to
+/// the sender arrive on the returned receiver. Returns `None` when no runtime
+/// is installed so callers can fall back to polling.
+pub fn spawn_stream<T, F>(
+    cx: &App,
+    build: impl FnOnce(tokio::sync::mpsc::UnboundedSender<T>) -> F,
+) -> Option<tokio::sync::mpsc::UnboundedReceiver<T>>
+where
+    T: Send + 'static,
+    F: Future<Output = ()> + Send + 'static,
+{
+    let runtime = cx
+        .try_global::<RuntimeGlobal>()
+        .and_then(|global| global.0.as_ref())?;
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    runtime.spawn(build(tx));
+    Some(rx)
+}
+
 /// Like [`spawn`], but returns a token that aborts the underlying request when
 /// cancelled. Dropping the gpui task alone does not stop the tokio future (see
 /// the abandon semantics above); callers that retire work early — for example

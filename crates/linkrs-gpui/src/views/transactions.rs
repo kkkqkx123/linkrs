@@ -2,24 +2,25 @@ use gpui_kit::assets::IconName;
 use gpui_kit::base::dock::PanelEvent;
 use gpui_kit::base::{Disableable as _, Selectable as _};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::InputState;
+use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Icon, Sizable as _, WindowExt as _};
 use gpui_kit::{
     div, prelude::FluentBuilder as _, px, App, AppContext as _, Context, ElementId, Entity,
-    EventEmitter,
-    Focusable, InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Window,
+    EventEmitter, Focusable, InteractiveElement as _, IntoElement, ParentElement as _, Render,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Window,
 };
 use linkrs_client::TransactionOptions;
 
 use crate::components::{
-    confirm, empty_state, form_row, panel_header, render_json_block, selectable_text,
-    selectable_text_with_id,
-    skeleton_rows,
+    can_next_page, can_prev_page, clamp_page, confirm, empty_state, form_row, page_count, pager,
+    panel_header, render_json_block, selectable_text, selectable_text_with_id, skeleton_rows,
 };
 use crate::i18n::{locale, t, tf};
 use crate::services::{connection_service, monitoring_service, transaction_service};
+
+/// Transaction rows shown per page.
+const TXN_PAGE_SIZE: usize = 10;
 
 /// Transaction management panel: explicit begin/commit/rollback, savepoint
 /// management plus the live transaction table with kill and outbox-retry.
@@ -29,6 +30,10 @@ pub struct TransactionsPanel {
     transactions: Vec<serde_json::Value>,
     savepoints: serde_json::Value,
     txn_id: Entity<InputState>,
+    owner_filter: Entity<InputState>,
+    status_filter: Entity<InputState>,
+    only_blocking: bool,
+    page: usize,
     savepoint_name: Entity<InputState>,
     savepoint_id: Entity<InputState>,
     read_only: bool,
@@ -43,11 +48,16 @@ impl TransactionsPanel {
 
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let state = crate::state::AppState::global(cx);
-        cx.observe(&state, |_, _, cx| cx.notify())
-            .detach();
+        cx.observe(&state, |_, _, cx| cx.notify()).detach();
         let locale = locale(cx);
         let txn_id = cx.new(|cx| {
             InputState::new(window, cx).placeholder(t("transactions.txnIdPlaceholder", locale))
+        });
+        let owner_filter = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(t("transactions.ownerFilter", locale))
+        });
+        let status_filter = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(t("transactions.statusFilter", locale))
         });
         let savepoint_name = cx.new(|cx| {
             InputState::new(window, cx)
@@ -63,6 +73,10 @@ impl TransactionsPanel {
             transactions: Vec::new(),
             savepoints: serde_json::Value::Null,
             txn_id,
+            owner_filter,
+            status_filter,
+            only_blocking: false,
+            page: 1,
             savepoint_name,
             savepoint_id,
             read_only: false,
@@ -415,6 +429,112 @@ impl TransactionsPanel {
         .detach();
     }
 
+    /// Transactions matching the owner/status text filters and the blocking
+    /// switch, in server order.
+    fn filtered_transactions(&self, cx: &App) -> Vec<serde_json::Value> {
+        let owner = self.owner_filter.read(cx).value().trim().to_lowercase();
+        let status = self.status_filter.read(cx).value().trim().to_lowercase();
+        self.transactions
+            .iter()
+            .filter(|txn| {
+                let txn_owner = txn
+                    .get("owner")
+                    .and_then(|value| value.as_str())
+                    .unwrap_or("")
+                    .to_lowercase();
+                let txn_state = txn
+                    .get("state")
+                    .and_then(|value| value.as_str())
+                    .unwrap_or("")
+                    .to_lowercase();
+                let matches_owner = owner.is_empty() || txn_owner.contains(&owner);
+                let matches_status = status.is_empty() || txn_state.contains(&status);
+                let matches_blocking = !self.only_blocking
+                    || txn
+                        .get("blocking_reason")
+                        .map(|value| !value.is_null())
+                        .unwrap_or(false);
+                matches_owner && matches_status && matches_blocking
+            })
+            .cloned()
+            .collect()
+    }
+
+    fn step_page(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let total = self.filtered_transactions(cx).len() as u64;
+        if forward && can_next_page(self.page, total, TXN_PAGE_SIZE) {
+            self.page += 1;
+        } else if !forward && can_prev_page(self.page) {
+            self.page -= 1;
+        }
+        cx.notify();
+    }
+
+    fn render_savepoints(
+        &self,
+        theme: &gpui_kit::component::Theme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let locale = locale(cx);
+        let rows = self.savepoints.as_array().cloned().unwrap_or_default();
+        if rows.is_empty() {
+            let fallback = self.savepoints.clone();
+            return v_flex()
+                .w_full()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(t("transactions.noSavepoints", locale)),
+                )
+                .child(render_json_block(&fallback, cx));
+        }
+        v_flex()
+            .w_full()
+            .children(rows.iter().enumerate().map(|(ix, row)| {
+                let empty = crate::i18n::t("common.emptyValue", locale);
+                let name = row
+                    .get("name")
+                    .and_then(|value| value.as_str())
+                    .unwrap_or(empty);
+                let id = row
+                    .get("savepoint_id")
+                    .or_else(|| row.get("id"))
+                    .map(|value| value.to_string())
+                    .unwrap_or_else(|| empty.to_string());
+                let state = row
+                    .get("state")
+                    .or_else(|| row.get("status"))
+                    .and_then(|value| value.as_str())
+                    .unwrap_or("");
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .gap_3()
+                    .py_1()
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(SharedString::from(format!("#{id}"))),
+                    )
+                    .child(div().flex_1().text_xs().text_color(theme.foreground).child(
+                        selectable_text_with_id(
+                            ElementId::NamedInteger("txn-savepoint".into(), ix as u64),
+                            SharedString::from(name.to_string()),
+                        ),
+                    ))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(SharedString::from(state.to_string())),
+                    )
+            }))
+    }
+
     fn render_explicit(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let read_only = self.read_only;
@@ -542,7 +662,7 @@ impl TransactionsPanel {
                             })),
                     ),
             )
-            .child(render_json_block(&self.savepoints, cx))
+            .child(self.render_savepoints(&theme, cx))
     }
 
     fn render_gauges(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -597,8 +717,8 @@ impl gpui_kit::base::dock::Panel for TransactionsPanel {
 }
 
 impl gpui_kit::component::dock::Panel for TransactionsPanel {
-    fn tab_name(&self, _cx: &App) -> Option<SharedString> {
-        Some(Self::PANEL_NAME.into())
+    fn tab_name(&self, cx: &App) -> Option<SharedString> {
+        Some(crate::i18n::t("nav.transactions", crate::i18n::locale(cx)).into())
     }
 }
 
@@ -628,6 +748,10 @@ impl Render for TransactionsPanel {
                                 .small()
                                 .ghost()
                                 .disabled(self.loading)
+                                .accessibility_label(crate::i18n::t(
+                                    "common.refresh",
+                                    crate::i18n::locale(cx),
+                                ))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.refresh(window, cx);
                                 })),
@@ -664,27 +788,59 @@ impl Render for TransactionsPanel {
                     })
                     .child(self.render_explicit(cx))
                     .child(self.render_gauges(cx))
-                    .child(
+                    .child({
+                        let filtered = self.filtered_transactions(cx);
+                        let total = filtered.len();
+                        let page = clamp_page(self.page, total as u64, TXN_PAGE_SIZE);
+                        let start = (page.saturating_sub(1)) * TXN_PAGE_SIZE;
+                        let page_rows: Vec<serde_json::Value> = filtered
+                            .into_iter()
+                            .skip(start)
+                            .take(TXN_PAGE_SIZE)
+                            .collect();
+                        let pages = page_count(total as u64, TXN_PAGE_SIZE);
+                        let label = crate::i18n::tf_args(
+                            "transactions.pageLabel",
+                            locale(cx),
+                            &[&page, &pages, &total],
+                        );
                         v_flex()
                             .flex_shrink_0()
                             .px_2()
                             .py_1()
-                            .child(div().text_sm().text_color(theme.foreground).child(
-                                SharedString::from(tf(
-                                    "transactions.activeCount",
-                                    locale(cx),
-                                    self.transactions.len(),
-                                )),
-                            ))
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .flex_wrap()
+                                    .child(div().w(px(150.)).child(Input::new(&self.owner_filter)))
+                                    .child(div().w(px(150.)).child(Input::new(&self.status_filter)))
+                                    .child(
+                                        Button::new("transactions-only-blocking")
+                                            .label(t("transactions.onlyBlocking", locale(cx)))
+                                            .xsmall()
+                                            .ghost()
+                                            .selected(self.only_blocking)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.only_blocking = !this.only_blocking;
+                                                this.page = 1;
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(div().text_sm().text_color(theme.foreground).child(
+                                        SharedString::from(tf(
+                                            "transactions.activeCount",
+                                            locale(cx),
+                                            total,
+                                        )),
+                                    )),
+                            )
                             .child(
                                 v_flex()
-                                    .children(
-                                        self.transactions
-                                            .iter()
-                                            .enumerate()
-                                            .map(|(ix, txn)| render_transaction_row(txn, ix, &theme, cx)),
-                                    )
-                                    .when(self.transactions.is_empty(), |list| {
+                                    .children(page_rows.iter().enumerate().map(|(ix, txn)| {
+                                        render_transaction_row(txn, ix, &theme, cx)
+                                    }))
+                                    .when(total == 0, |list| {
                                         list.child(empty_state(
                                             IconName::Inbox,
                                             t("transactions.emptyTitle", locale(cx)),
@@ -696,8 +852,18 @@ impl Render for TransactionsPanel {
                                             cx,
                                         ))
                                     }),
-                            ),
-                    ),
+                            )
+                            .child(pager(
+                                "txn-list",
+                                label,
+                                can_prev_page(page),
+                                can_next_page(page, total as u64, TXN_PAGE_SIZE),
+                                None,
+                                |this, _, _, cx| this.step_page(false, cx),
+                                |this, _, _, cx| this.step_page(true, cx),
+                                cx,
+                            ))
+                    }),
             )
     }
 }
@@ -713,14 +879,15 @@ fn render_transaction_row(
     let txn_id = txn
         .get("transaction_id")
         .and_then(serde_json::Value::as_u64);
+    let unknown = crate::i18n::t("common.unknown", locale);
     let state = txn
         .get("state")
         .and_then(|value| value.as_str())
-        .unwrap_or("?");
+        .unwrap_or(unknown);
     let owner = txn
         .get("owner")
         .and_then(|value| value.as_str())
-        .unwrap_or("unknown");
+        .unwrap_or(unknown);
     let elapsed = txn
         .get("elapsed_ms")
         .and_then(serde_json::Value::as_u64)
@@ -791,14 +958,9 @@ fn render_transaction_row(
                     .small()
                     .ghost()
                     .on_click(cx.listener(move |_, _, window, cx| {
-                        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(
-                            id.to_string(),
-                        ));
+                        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(id.to_string()));
                         window.push_notification(
-                            Notification::info(t(
-                                "common.copied",
-                                crate::i18n::locale(cx),
-                            )),
+                            Notification::info(t("common.copied", crate::i18n::locale(cx))),
                             cx,
                         );
                     })),

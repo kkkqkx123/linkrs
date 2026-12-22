@@ -12,6 +12,7 @@ import {
 	PlugZap,
 	Activity,
 	RefreshCw,
+	Share2,
 } from '@lucide/svelte';
 
 export interface MenuItem {
@@ -58,6 +59,14 @@ export const MENU_ITEMS: MenuItem[] = [
 		icon: Table,
 		label: 'sidebar.dataBrowser',
 		route: '/data-browser',
+		layout: 'canvas',
+		group: 'explore',
+	},
+	{
+		key: '/graph',
+		icon: Share2,
+		label: 'sidebar.graph',
+		route: '/graph',
 		layout: 'canvas',
 		group: 'explore',
 	},

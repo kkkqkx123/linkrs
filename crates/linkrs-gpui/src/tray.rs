@@ -36,7 +36,15 @@ pub(crate) fn init(cx: &mut App) {
         log::info!("tray icon disabled in settings");
         return;
     }
+    install(cx);
+}
 
+/// Install the native tray once. Calling it while a tray already exists is a
+/// no-op so toggling the preference never stacks duplicate icons.
+fn install(cx: &mut App) {
+    if cx.global::<TrayState>().tray.is_some() {
+        return;
+    }
     let mut options = TrayOptions::builder(TRAY_ID)
         .with_left_click(LeftClick::Action(Arc::new(ShowWindow)))
         .with_tooltip("Linkrs");
@@ -61,6 +69,17 @@ pub(crate) fn init(cx: &mut App) {
         }
         Err(err) => log::warn!("tray unavailable, continuing without it: {err}"),
     }
+}
+
+/// Reconcile the native tray with the saved preference: install it when the
+/// switch is turned on, remove it when turned off, then refresh the menu.
+pub(crate) fn sync(cx: &mut App) {
+    if settings::global(cx).tray_enabled {
+        install(cx);
+    } else {
+        shutdown(cx);
+    }
+    refresh_menu(cx);
 }
 
 /// Remember the live main window so the tray can restore it.

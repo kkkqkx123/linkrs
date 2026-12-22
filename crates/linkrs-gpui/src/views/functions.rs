@@ -11,8 +11,7 @@ use gpui_kit::{
 };
 
 use crate::components::{
-    confirm, empty_state, form_row, panel_header, render_json_block, selectable_text,
-    skeleton_rows,
+    confirm, empty_state, form_row, panel_header, render_json_block, selectable_text, skeleton_rows,
 };
 use crate::i18n::{locale, t, tf};
 use crate::services::{connection_service, function_service};
@@ -36,8 +35,7 @@ impl FunctionsPanel {
 
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let state = crate::state::AppState::global(cx);
-        cx.observe(&state, |_, _, cx| cx.notify())
-            .detach();
+        cx.observe(&state, |_, _, cx| cx.notify()).detach();
         let locale = locale(cx);
         let name = cx
             .new(|cx| InputState::new(window, cx).placeholder(t("functions.functionName", locale)));
@@ -185,8 +183,8 @@ impl gpui_kit::base::dock::Panel for FunctionsPanel {
 }
 
 impl gpui_kit::component::dock::Panel for FunctionsPanel {
-    fn tab_name(&self, _cx: &App) -> Option<SharedString> {
-        Some(Self::PANEL_NAME.into())
+    fn tab_name(&self, cx: &App) -> Option<SharedString> {
+        Some(crate::i18n::t("nav.functions", crate::i18n::locale(cx)).into())
     }
 }
 
@@ -213,6 +211,10 @@ impl Render for FunctionsPanel {
                                 .small()
                                 .ghost()
                                 .disabled(self.loading)
+                                .accessibility_label(crate::i18n::t(
+                                    "common.refresh",
+                                    crate::i18n::locale(cx),
+                                ))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.refresh(window, cx);
                                 })),

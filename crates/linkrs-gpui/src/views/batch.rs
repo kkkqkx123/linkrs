@@ -7,15 +7,14 @@ use gpui_kit::component::notification::Notification;
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Sizable as _, WindowExt as _};
 use gpui_kit::{
-    div, prelude::FluentBuilder as _, px, App, AppContext as _, ClickEvent, Context,
-    ElementId, Entity,
-    EventEmitter, Focusable, InteractiveElement as _, IntoElement, ParentElement as _, Render,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Window,
+    div, prelude::FluentBuilder as _, px, App, AppContext as _, ClickEvent, Context, ElementId,
+    Entity, EventEmitter, Focusable, InteractiveElement as _, IntoElement, ParentElement as _,
+    Render, SharedString, StatefulInteractiveElement as _, Styled as _, Window,
 };
 use linkrs_wire::batch::{BatchItem, BatchStatus, BatchStatusResponse, BatchType};
 
 use crate::components::{
-    form_row, panel_header, render_json_block, selectable_text, selectable_text_with_id,
+    form_row, kv_list, panel_header, render_json_block, selectable_text, selectable_text_with_id,
 };
 use crate::services::{batch_service, connection_service};
 
@@ -28,6 +27,9 @@ pub struct BatchPanel {
     batch_type: BatchType,
     items_text: Entity<InputState>,
     batch_id: Option<String>,
+    /// Every batch created in this panel session, for multi-select cancel.
+    batches: Vec<String>,
+    selected_batches: std::collections::BTreeSet<String>,
     status: Option<BatchStatusResponse>,
     auto_poll: bool,
     busy: bool,
@@ -41,8 +43,7 @@ impl BatchPanel {
 
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let state = crate::state::AppState::global(cx);
-        cx.observe(&state, |_, _, cx| cx.notify())
-            .detach();
+        cx.observe(&state, |_, _, cx| cx.notify()).detach();
         let locale = crate::i18n::locale(cx);
         let space_id = cx.new(|cx| {
             InputState::new(window, cx)
@@ -65,6 +66,8 @@ impl BatchPanel {
             batch_type: BatchType::Mixed,
             items_text,
             batch_id: None,
+            batches: Vec::new(),
+            selected_batches: std::collections::BTreeSet::new(),
             status: None,
             auto_poll: true,
             busy: false,
@@ -122,6 +125,9 @@ impl BatchPanel {
                 match outcome {
                     Ok(batch_id) => {
                         this.batch_id = Some(batch_id.clone());
+                        if !this.batches.contains(&batch_id) {
+                            this.batches.push(batch_id.clone());
+                        }
                         this.status = None;
                         this.message = Some(
                             crate::i18n::tf("batch.created", crate::i18n::locale(cx), &batch_id)
@@ -352,6 +358,35 @@ impl BatchPanel {
         .detach();
     }
 
+    /// Cancel every checked batch, then refresh the active one.
+    fn cancel_selected(&mut self, cx: &mut Context<Self>) {
+        let ids: Vec<String> = self.selected_batches.iter().cloned().collect();
+        if ids.is_empty() {
+            return;
+        }
+        let tasks: Vec<_> = ids.iter().map(|id| batch_service::cancel(cx, id)).collect();
+        let count = ids.len();
+        cx.spawn(async move |this, cx| {
+            let mut done = 0usize;
+            for task in tasks {
+                if task.await.is_ok() {
+                    done += 1;
+                }
+            }
+            this.update(cx, |this, cx| {
+                this.selected_batches.clear();
+                this.message = Some(
+                    crate::i18n::tf("batch.cancelledCount", crate::i18n::locale(cx), done).into(),
+                );
+                this.poll(cx);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        let _ = count;
+    }
+
     fn delete(&mut self, _: &ClickEvent, _window: &mut Window, cx: &mut Context<Self>) {
         let Some(batch_id) = self.batch_id.clone() else {
             return;
@@ -464,12 +499,15 @@ impl BatchPanel {
 
     fn render_status(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
-        let batch_id = self.batch_id.clone().unwrap_or_else(|| "—".to_string());
+        let empty = crate::i18n::t("common.emptyValue", crate::i18n::locale(cx));
+        let batch_id = self.batch_id.clone().unwrap_or_else(|| empty.to_string());
         let status_label = self
             .status
             .as_ref()
             .map(|status| status.status.to_string())
-            .unwrap_or_else(|| "unknown".to_string());
+            .unwrap_or_else(|| {
+                crate::i18n::t("common.unknown", crate::i18n::locale(cx)).to_string()
+            });
 
         v_flex()
             .gap_2()
@@ -480,19 +518,12 @@ impl BatchPanel {
                 h_flex()
                     .gap_2()
                     .items_center()
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(theme.foreground)
-                            .child(selectable_text_with_id(
-                                ElementId::Name("batch-status-title".into()),
-                                crate::i18n::tf(
-                                    "batch.title",
-                                    crate::i18n::locale(cx),
-                                    batch_id,
-                                ),
-                            ))
-                    )
+                    .child(div().text_sm().text_color(theme.foreground).child(
+                        selectable_text_with_id(
+                            ElementId::Name("batch-status-title".into()),
+                            crate::i18n::tf("batch.title", crate::i18n::locale(cx), batch_id),
+                        ),
+                    ))
                     .child(
                         div()
                             .px_2()
@@ -511,19 +542,14 @@ impl BatchPanel {
                     .gap_1()
                     .child(
                         Button::new("batch-copy-id")
-                            .label(crate::i18n::t(
-                                "batch.copyId",
-                                crate::i18n::locale(cx),
-                            ))
+                            .label(crate::i18n::t("batch.copyId", crate::i18n::locale(cx)))
                             .icon(IconName::ClipboardCopy)
                             .xsmall()
                             .ghost()
                             .disabled(self.batch_id.is_none())
                             .on_click(cx.listener(|this, _, window, cx| {
                                 if let Some(id) = this.batch_id.clone() {
-                                    cx.write_to_clipboard(
-                                        gpui_kit::ClipboardItem::new_string(id),
-                                    );
+                                    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(id));
                                     window.push_notification(
                                         Notification::info(crate::i18n::t(
                                             "common.copied",
@@ -573,6 +599,90 @@ impl BatchPanel {
                             })),
                     ),
             )
+            .when_some(
+                self.status.as_ref().map(|status| status.progress.clone()),
+                |panel, progress| {
+                    let locale = crate::i18n::locale(cx);
+                    panel.child(kv_list(
+                        vec![
+                            (
+                                crate::i18n::t("batch.total", locale).into(),
+                                SharedString::from(progress.total.to_string()),
+                            ),
+                            (
+                                crate::i18n::t("batch.processed", locale).into(),
+                                SharedString::from(progress.processed.to_string()),
+                            ),
+                            (
+                                crate::i18n::t("batch.succeeded", locale).into(),
+                                SharedString::from(progress.succeeded.to_string()),
+                            ),
+                            (
+                                crate::i18n::t("batch.failed", locale).into(),
+                                SharedString::from(progress.failed.to_string()),
+                            ),
+                            (
+                                crate::i18n::t("batch.buffered", locale).into(),
+                                SharedString::from(progress.buffered.to_string()),
+                            ),
+                        ],
+                        cx,
+                    ))
+                },
+            )
+            .when(!self.batches.is_empty(), |panel| {
+                let locale = crate::i18n::locale(cx);
+                panel.child(
+                    v_flex()
+                        .gap_1()
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child(crate::i18n::t("batch.knownTasks", locale)),
+                                )
+                                .child(
+                                    Button::new("batch-cancel-selected")
+                                        .label(crate::i18n::t("batch.cancelSelected", locale))
+                                        .xsmall()
+                                        .ghost()
+                                        .disabled(self.selected_batches.is_empty())
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.cancel_selected(cx);
+                                        })),
+                                ),
+                        )
+                        .children(self.batches.iter().enumerate().map(|(ix, id)| {
+                            let checked = self.selected_batches.contains(id);
+                            let id_click = id.clone();
+                            h_flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    Button::new(("batch-select", ix))
+                                        .label(if checked { "✓" } else { "" })
+                                        .xsmall()
+                                        .ghost()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if !this.selected_batches.remove(&id_click) {
+                                                this.selected_batches.insert(id_click.clone());
+                                            }
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.foreground)
+                                        .child(SharedString::from(id.clone())),
+                                )
+                        })),
+                )
+            })
             .when_some(self.status.clone(), |panel, status| {
                 let value = serde_json::to_value(&status).unwrap_or(serde_json::Value::Null);
                 panel.child(render_json_block(&value, cx))
@@ -595,8 +705,8 @@ impl gpui_kit::base::dock::Panel for BatchPanel {
 }
 
 impl gpui_kit::component::dock::Panel for BatchPanel {
-    fn tab_name(&self, _cx: &App) -> Option<SharedString> {
-        Some(Self::PANEL_NAME.into())
+    fn tab_name(&self, cx: &App) -> Option<SharedString> {
+        Some(crate::i18n::t("nav.batch", crate::i18n::locale(cx)).into())
     }
 }
 

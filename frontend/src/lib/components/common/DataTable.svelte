@@ -1,9 +1,10 @@
 <script lang="ts" generics="T">
 	import type { Snippet } from 'svelte';
-	import type { LucideIcon } from '@lucide/svelte';
+	import { ChevronDown, ChevronsUpDown, ChevronUp, type LucideIcon } from '@lucide/svelte';
 	import ListState from '$components/common/ListState.svelte';
 	import Pagination from '$components/common/Pagination.svelte';
 	import { formatCellValue } from '$utils/parseData';
+	import { toggleSort, type SortState } from '$utils/tableSort';
 
 	/** One table column; `key` is both the row field and the snippet switch. */
 	interface Column {
@@ -11,6 +12,7 @@
 		header: string;
 		mono?: boolean;
 		class?: string;
+		sortable?: boolean;
 	}
 
 	/**
@@ -46,6 +48,8 @@
 		onPageChange,
 		onPageSizeChange,
 		pageSizeOptions,
+		sort = null,
+		onSortChange,
 	}: {
 		columns: Column[];
 		rows: T[];
@@ -67,6 +71,8 @@
 		onPageChange?: (page: number) => void;
 		onPageSizeChange?: (pageSize: number) => void;
 		pageSizeOptions?: number[];
+		sort?: SortState | null;
+		onSortChange?: (sort: SortState) => void;
 	} = $props();
 
 	function valueOf(row: T, key: string): string {
@@ -98,8 +104,35 @@
 			<thead>
 				<tr>
 					{#each columns as column (column.key)}
-						<th>
-							{#if header}{@render header(column)}{:else}{column.header}{/if}
+						<th
+							aria-sort={sort && sort.key === column.key
+								? sort.direction === 'asc'
+									? 'ascending'
+									: 'descending'
+								: undefined}
+						>
+							{#if column.sortable && onSortChange}
+								<button
+									type="button"
+									class="ui-table-sort"
+									onclick={() => onSortChange(toggleSort(sort, column.key))}
+								>
+									{#if header}{@render header(column)}{:else}{column.header}{/if}
+									{#if sort && sort.key === column.key}
+										{#if sort.direction === 'asc'}
+											<ChevronUp size={14} />
+										{:else}
+											<ChevronDown size={14} />
+										{/if}
+									{:else}
+										<ChevronsUpDown size={14} />
+									{/if}
+								</button>
+							{:else if header}
+								{@render header(column)}
+							{:else}
+								{column.header}
+							{/if}
 						</th>
 					{/each}
 				</tr>

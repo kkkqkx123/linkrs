@@ -35,22 +35,27 @@ pub fn edge_types(cx: &App) -> Task<Result<Vec<EdgeTypeInfo>, ClientError>> {
     })
 }
 
-/// Create a new graph space.
+/// Create a new graph space through DDL so partition and replica layout are
+/// honoured, matching the web studio's `CREATE SPACE` statement.
 pub fn create_space(
     cx: &App,
     name: &str,
     vid_type: Option<&str>,
-    comment: Option<&str>,
+    partition_num: u32,
+    replica_factor: u32,
 ) -> Task<Result<(), ClientError>> {
     let manager = SessionStore::manager(cx);
-    let name = name.to_string();
-    let vid_type = vid_type.map(str::to_string);
-    let comment = comment.map(str::to_string);
+    let vid_type = vid_type.unwrap_or("INT64").to_string();
+    let statement = format!(
+        "CREATE SPACE IF NOT EXISTS {name} (vid_type = {vid_type}, partition_num = {partition_num}, replica_factor = {replica_factor})"
+    );
     runtime::spawn(cx, async move {
-        let client = manager.lock().await.client_clone();
-        client
-            .create_space(&name, vid_type.as_deref(), comment.as_deref())
-            .await
+        let guard = manager.lock().await;
+        let outcome = guard.execute_query(&statement).await?;
+        match outcome.error {
+            Some(info) => Err(ClientError::QueryError(info.message)),
+            None => Ok(()),
+        }
     })
 }
 

@@ -52,7 +52,7 @@ fn block(value: &Value, id: &str, depth: usize, cx: &App) -> AnyElement {
     match value {
         Value::Object(map) if !map.is_empty() => object_block(map, id, depth, cx),
         Value::Array(items) if !items.is_empty() => array_block(items, None, id, depth, cx),
-        Value::Null => muted("No data", cx),
+        Value::Null => muted(crate::i18n::t("common.noData", crate::i18n::locale(cx)), cx),
         _ => {
             let theme = cx.theme();
             div()
@@ -140,7 +140,10 @@ fn array_block(items: &[Value], key: Option<&str>, id: &str, depth: usize, cx: &
                     .collect(),
                 table_rows,
             )
-            .empty("No rows", None)
+            .empty(
+                crate::i18n::t("common.noRows", crate::i18n::locale(cx)),
+                None,
+            )
             .render(cx);
 
             return match key {

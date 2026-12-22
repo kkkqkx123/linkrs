@@ -11,8 +11,8 @@ use gpui_kit::{
 };
 
 use crate::components::{
-    card, card_body, card_head, confirm, empty_state, form_row, panel_header, render_json_block,
-    selectable_text, skeleton_rows,
+    can_next_page, can_prev_page, card, card_body, card_head, clamp_page, confirm, empty_state,
+    form_row, page_count, pager, panel_header, render_json_block, selectable_text, skeleton_rows,
 };
 use crate::i18n::{t, tf};
 use crate::services::{connection_service, sync_service};
@@ -21,6 +21,8 @@ use crate::services::{connection_service, sync_service};
 /// server-side single-page cap.
 const DEFAULT_LIMIT: usize = 100;
 const MAX_LIMIT: usize = 200;
+/// Rows per page in the dead-letter and degraded-range lists.
+const LIST_PAGE_SIZE: usize = 10;
 
 /// Parse a window size from the limit field, falling back to the default
 /// and clamping into the accepted range.
@@ -46,6 +48,8 @@ pub struct SyncPanel {
     message: Option<SharedString>,
     error: Option<SharedString>,
     loading: bool,
+    dead_page: usize,
+    degraded_page: usize,
     focus_handle: gpui_kit::FocusHandle,
 }
 
@@ -79,6 +83,8 @@ impl SyncPanel {
             message: None,
             error: None,
             loading: false,
+            dead_page: 1,
+            degraded_page: 1,
             focus_handle: cx.focus_handle(),
         };
         panel.refresh(window, cx);
@@ -256,6 +262,26 @@ impl SyncPanel {
         })
         .detach();
     }
+
+    fn step_dead_page(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let total = self.dead_letters.len() as u64;
+        if forward && can_next_page(self.dead_page, total, LIST_PAGE_SIZE) {
+            self.dead_page += 1;
+        } else if !forward && can_prev_page(self.dead_page) {
+            self.dead_page -= 1;
+        }
+        cx.notify();
+    }
+
+    fn step_degraded_page(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let total = self.degraded.len() as u64;
+        if forward && can_next_page(self.degraded_page, total, LIST_PAGE_SIZE) {
+            self.degraded_page += 1;
+        } else if !forward && can_prev_page(self.degraded_page) {
+            self.degraded_page -= 1;
+        }
+        cx.notify();
+    }
 }
 
 impl Focusable for SyncPanel {
@@ -273,8 +299,8 @@ impl gpui_kit::base::dock::Panel for SyncPanel {
 }
 
 impl gpui_kit::component::dock::Panel for SyncPanel {
-    fn tab_name(&self, _cx: &App) -> Option<SharedString> {
-        Some(Self::PANEL_NAME.into())
+    fn tab_name(&self, cx: &App) -> Option<SharedString> {
+        Some(crate::i18n::t("nav.sync", crate::i18n::locale(cx)).into())
     }
 }
 
@@ -331,6 +357,10 @@ impl Render for SyncPanel {
                                 .small()
                                 .ghost()
                                 .disabled(self.loading)
+                                .accessibility_label(crate::i18n::t(
+                                    "common.refresh",
+                                    crate::i18n::locale(cx),
+                                ))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.refresh(window, cx);
                                 })),
@@ -425,39 +455,103 @@ impl Render for SyncPanel {
                             .border_l_1()
                             .border_color(theme.border)
                             .overflow_y_scroll()
-                            .child(div().text_sm().text_color(theme.foreground).child(
-                                SharedString::from(tf(
-                                    "sync.deadLetters",
+                            .child({
+                                let total = self.dead_letters.len();
+                                let page = clamp_page(self.dead_page, total as u64, LIST_PAGE_SIZE);
+                                let pages = page_count(total as u64, LIST_PAGE_SIZE);
+                                let start = (page.saturating_sub(1)) * LIST_PAGE_SIZE;
+                                let rows: Vec<serde_json::Value> = self
+                                    .dead_letters
+                                    .iter()
+                                    .skip(start)
+                                    .take(LIST_PAGE_SIZE)
+                                    .cloned()
+                                    .collect();
+                                let label = crate::i18n::tf_args(
+                                    "sync.pageLabel",
                                     locale,
-                                    self.dead_letters.len(),
-                                )),
-                            ))
-                            .children(self.dead_letters.iter().enumerate().map(|(ix, row)| {
-                                render_row(row, ix, &theme, cx, "sync-dead", None)
-                            }))
-                            .when(self.loading && self.dead_letters.is_empty(), |list| {
-                                list.child(skeleton_rows(6, cx))
+                                    &[&page, &pages, &total],
+                                );
+                                v_flex()
+                                    .gap_1()
+                                    .child(div().text_sm().text_color(theme.foreground).child(
+                                        SharedString::from(tf("sync.deadLetters", locale, total)),
+                                    ))
+                                    .children(rows.iter().enumerate().map(|(ix, row)| {
+                                        render_row(row, ix, &theme, cx, "sync-dead", None)
+                                    }))
+                                    .when(self.loading && self.dead_letters.is_empty(), |list| {
+                                        list.child(skeleton_rows(6, cx))
+                                    })
+                                    .when(self.dead_letters.is_empty(), |list| {
+                                        list.child(empty_state(
+                                            IconName::Inbox,
+                                            t("sync.emptyTitle", locale),
+                                            Some(t("sync.emptyBody", locale).to_string().into()),
+                                            cx,
+                                        ))
+                                    })
+                                    .child(pager(
+                                        "sync-dead",
+                                        label,
+                                        can_prev_page(page),
+                                        can_next_page(page, total as u64, LIST_PAGE_SIZE),
+                                        None,
+                                        |this, _, _, cx| this.step_dead_page(false, cx),
+                                        |this, _, _, cx| this.step_dead_page(true, cx),
+                                        cx,
+                                    ))
                             })
-                            .when(self.dead_letters.is_empty(), |list| {
-                                list.child(empty_state(
-                                    IconName::Inbox,
-                                    t("sync.emptyTitle", locale),
-                                    Some(t("sync.emptyBody", locale).to_string().into()),
-                                    cx,
-                                ))
-                            })
-                            .child(div().text_sm().text_color(theme.foreground).child(
-                                SharedString::from(tf(
-                                    "sync.degradedRanges",
+                            .child({
+                                let total = self.degraded.len();
+                                let page =
+                                    clamp_page(self.degraded_page, total as u64, LIST_PAGE_SIZE);
+                                let pages = page_count(total as u64, LIST_PAGE_SIZE);
+                                let start = (page.saturating_sub(1)) * LIST_PAGE_SIZE;
+                                let rows: Vec<serde_json::Value> = self
+                                    .degraded
+                                    .iter()
+                                    .skip(start)
+                                    .take(LIST_PAGE_SIZE)
+                                    .cloned()
+                                    .collect();
+                                let label = crate::i18n::tf_args(
+                                    "sync.pageLabel",
                                     locale,
-                                    self.degraded.len(),
-                                )),
-                            ))
-                            .children(self.degraded.iter().enumerate().map(|(ix, row)| {
-                                let key = degraded_key(row);
-                                let confirm = (key.clone(), row.clone());
-                                render_row(row, ix, &theme, cx, "sync-degraded", Some(confirm))
-                            })),
+                                    &[&page, &pages, &total],
+                                );
+                                v_flex()
+                                    .gap_1()
+                                    .child(div().text_sm().text_color(theme.foreground).child(
+                                        SharedString::from(tf(
+                                            "sync.degradedRanges",
+                                            locale,
+                                            total,
+                                        )),
+                                    ))
+                                    .children(rows.iter().enumerate().map(|(ix, row)| {
+                                        let key = degraded_key(row);
+                                        let confirm = (key.clone(), row.clone());
+                                        render_row(
+                                            row,
+                                            ix,
+                                            &theme,
+                                            cx,
+                                            "sync-degraded",
+                                            Some(confirm),
+                                        )
+                                    }))
+                                    .child(pager(
+                                        "sync-degraded",
+                                        label,
+                                        can_prev_page(page),
+                                        can_next_page(page, total as u64, LIST_PAGE_SIZE),
+                                        None,
+                                        |this, _, _, cx| this.step_degraded_page(false, cx),
+                                        |this, _, _, cx| this.step_degraded_page(true, cx),
+                                        cx,
+                                    ))
+                            }),
                     ),
             )
     }

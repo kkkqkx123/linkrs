@@ -23,8 +23,7 @@ use linkrs_client::{ClientError, QueryErrorInfo};
 
 use crate::components::{
     empty_state, form_row, new_table_state, on_copy_row, render_json_block, selectable_text,
-    QueryTableData,
-    QueryTableDelegate,
+    QueryTableData, QueryTableDelegate,
 };
 use crate::i18n::{t, tf};
 use crate::runtime;
@@ -74,6 +73,12 @@ enum TabStatus {
 /// Query console panel: SQL editor, multi-statement execution with
 /// materialized/stream/auto routing, result tabs, CSV/JSON export,
 /// and the local query history.
+/// One editable key/value binding row in the parameter panel.
+struct BindingRow {
+    key: Entity<InputState>,
+    value: Entity<InputState>,
+}
+
 /// Parsed query parameters and session variables.
 #[derive(Clone, Debug)]
 struct ParsedBindings {
@@ -98,6 +103,10 @@ pub struct ConsolePanel {
     params_open: bool,
     params: Entity<InputState>,
     session_vars: Entity<InputState>,
+    /// Whether the parameter panel shows the raw JSON inputs instead of rows.
+    params_json_view: bool,
+    param_rows: Vec<BindingRow>,
+    var_rows: Vec<BindingRow>,
     params_error: Option<SharedString>,
     /// Execution path captured at run start for history recording.
     run_stream: bool,
@@ -177,6 +186,9 @@ impl ConsolePanel {
             params_open: false,
             params,
             session_vars,
+            params_json_view: false,
+            param_rows: Vec::new(),
+            var_rows: Vec::new(),
             params_error: None,
             run_stream: false,
             execution: settings::global(cx).execution_preference,
@@ -347,6 +359,7 @@ impl ConsolePanel {
         self.cursor_has_more = false;
         self.cursor_error = None;
         let preference = self.execution;
+        let locale = crate::i18n::locale(cx);
         let threshold = Self::auto_threshold_value(&self.auto_threshold, cx);
         settings::update(cx, |settings| {
             settings.execution_preference = preference;
@@ -378,10 +391,15 @@ impl ConsolePanel {
             if preference == ExecutionPreference::Auto {
                 if count > 1 {
                     stream = true;
-                    decision = Some(format!("auto \u{2192} stream ({count} statements)"));
+                    decision = Some(crate::i18n::tf(
+                        "console.autoStreamStatements",
+                        locale,
+                        count,
+                    ));
                 } else if bound {
                     stream = false;
-                    decision = Some("auto \u{2192} materialized (parameters bound)".to_string());
+                    decision =
+                        Some(crate::i18n::t("console.autoMaterializedBound", locale).to_string());
                 } else if count == 1 {
                     let validate_task = this.update_in(cx, |this, _, cx| {
                         query_service::validate(cx, &this.tabs[0].sql)
@@ -390,7 +408,7 @@ impl ConsolePanel {
                         Ok(task) => task.await,
                         Err(_) => Err(ClientError::NotConnected),
                     };
-                    let (choice, note) = auto_decision(&outcome, threshold);
+                    let (choice, note) = auto_decision(&outcome, threshold, locale);
                     stream = choice;
                     decision = Some(note);
                 }
@@ -603,33 +621,172 @@ impl ConsolePanel {
     /// Parse the parameter bindings: empty input means no bindings,
     /// otherwise a JSON object of name to value.
     fn parse_bindings(&self, cx: &App) -> Result<ParsedBindings, String> {
-        let parse = |field: &Entity<InputState>, what: &str| {
-            let raw = field.read(cx).value().trim().to_string();
-            if raw.is_empty() {
-                return Ok(std::collections::HashMap::new());
-            }
-            let value: serde_json::Value =
-                serde_json::from_str(&raw).map_err(|_| format!("{what} must be a JSON object."))?;
-            value
-                .as_object()
-                .map(|object| {
-                    object
-                        .iter()
-                        .map(|(key, item)| (key.clone(), item.clone()))
-                        .collect()
-                })
-                .ok_or_else(|| format!("{what} must be a JSON object."))
-        };
+        let locale = crate::i18n::locale(cx);
+        if self.params_json_view {
+            let parse = |field: &Entity<InputState>, what: &str| {
+                let raw = field.read(cx).value().trim().to_string();
+                if raw.is_empty() {
+                    return Ok(std::collections::HashMap::new());
+                }
+                let value: serde_json::Value = serde_json::from_str(&raw)
+                    .map_err(|_| format!("{what} must be a JSON object."))?;
+                value
+                    .as_object()
+                    .map(|object| {
+                        object
+                            .iter()
+                            .map(|(key, item)| (key.clone(), item.clone()))
+                            .collect()
+                    })
+                    .ok_or_else(|| format!("{what} must be a JSON object."))
+            };
+            return Ok(ParsedBindings {
+                parameters: parse(&self.params, t("console.parameters", locale))?,
+                session_variables: parse(&self.session_vars, t("console.sessionVars", locale))?,
+            });
+        }
         Ok(ParsedBindings {
-            parameters: parse(
-                &self.params,
-                t("console.parameters", crate::i18n::locale(cx)),
-            )?,
-            session_variables: parse(
-                &self.session_vars,
-                t("console.sessionVars", crate::i18n::locale(cx)),
-            )?,
+            parameters: self.rows_bindings(&self.param_rows, cx)?,
+            session_variables: self.rows_bindings(&self.var_rows, cx)?,
         })
+    }
+
+    /// Convert the editable rows into typed bindings. Empty keys are only
+    /// rejected when the row carries a value.
+    fn rows_bindings(
+        &self,
+        rows: &[BindingRow],
+        cx: &App,
+    ) -> Result<std::collections::HashMap<String, serde_json::Value>, String> {
+        let locale = crate::i18n::locale(cx);
+        let mut map = std::collections::HashMap::new();
+        for row in rows {
+            let key = row.key.read(cx).value().trim().to_string();
+            let raw = row.value.read(cx).value().trim().to_string();
+            if key.is_empty() {
+                if raw.is_empty() {
+                    continue;
+                }
+                return Err(t("console.bindingKeyRequired", locale).to_string());
+            }
+            let value = if raw.is_empty() {
+                serde_json::Value::Null
+            } else {
+                serde_json::from_str(&raw).unwrap_or(serde_json::Value::String(raw))
+            };
+            map.insert(key, value);
+        }
+        Ok(map)
+    }
+
+    /// Serialize the row editors back into their JSON text boxes.
+    fn rows_to_json(rows: &[BindingRow], cx: &App) -> String {
+        let mut map = serde_json::Map::new();
+        for row in rows {
+            let key = row.key.read(cx).value().trim().to_string();
+            if key.is_empty() {
+                continue;
+            }
+            let raw = row.value.read(cx).value().trim().to_string();
+            let value = if raw.is_empty() {
+                serde_json::Value::Null
+            } else {
+                serde_json::from_str(&raw).unwrap_or(serde_json::Value::String(raw))
+            };
+            map.insert(key, value);
+        }
+        serde_json::to_string_pretty(&serde_json::Value::Object(map)).unwrap_or_default()
+    }
+
+    /// Parse JSON text boxes into editable rows.
+    fn json_to_rows(
+        raw: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<Vec<BindingRow>, String> {
+        if raw.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+        let message =
+            crate::i18n::t("console.jsonObjectExpected", crate::i18n::locale(cx)).to_string();
+        let value: serde_json::Value = serde_json::from_str(raw).map_err(|_| message.clone())?;
+        let object = value.as_object().ok_or_else(|| message.clone())?;
+        let mut rows = Vec::new();
+        for (key, value) in object {
+            let text = match value {
+                serde_json::Value::String(text) => text.clone(),
+                other => serde_json::to_string(other).unwrap_or_default(),
+            };
+            let key_input = cx.new(|cx| InputState::new(window, cx));
+            key_input.update(cx, |field, cx| field.set_value(key.clone(), window, cx));
+            let value_input = cx.new(|cx| InputState::new(window, cx));
+            value_input.update(cx, |field, cx| field.set_value(text, window, cx));
+            rows.push(BindingRow {
+                key: key_input,
+                value: value_input,
+            });
+        }
+        Ok(rows)
+    }
+
+    /// Flip between row editing and raw JSON editing, converting in place.
+    fn toggle_bindings_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.params_json_view {
+            let params = Self::rows_to_json(&self.param_rows, cx);
+            let vars = Self::rows_to_json(&self.var_rows, cx);
+            self.params
+                .update(cx, |field, cx| field.set_value(params, window, cx));
+            self.session_vars
+                .update(cx, |field, cx| field.set_value(vars, window, cx));
+            self.params_json_view = false;
+            self.params_error = None;
+        } else {
+            let params_raw = self.params.read(cx).value().to_string();
+            let vars_raw = self.session_vars.read(cx).value().to_string();
+            match (
+                Self::json_to_rows(&params_raw, window, cx),
+                Self::json_to_rows(&vars_raw, window, cx),
+            ) {
+                (Ok(param_rows), Ok(var_rows)) => {
+                    self.param_rows = param_rows;
+                    self.var_rows = var_rows;
+                    self.params_json_view = true;
+                    self.params_error = None;
+                }
+                _ => {
+                    self.params_error =
+                        Some(t("console.invalidBindingsJson", crate::i18n::locale(cx)).into());
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn add_binding_row(&mut self, variables: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let locale = crate::i18n::locale(cx);
+        let key =
+            cx.new(|cx| InputState::new(window, cx).placeholder(t("console.parameterKey", locale)));
+        let value = cx
+            .new(|cx| InputState::new(window, cx).placeholder(t("console.parameterValue", locale)));
+        let row = BindingRow { key, value };
+        if variables {
+            self.var_rows.push(row);
+        } else {
+            self.param_rows.push(row);
+        }
+        cx.notify();
+    }
+
+    fn remove_binding_row(&mut self, variables: bool, index: usize, cx: &mut Context<Self>) {
+        let rows = if variables {
+            &mut self.var_rows
+        } else {
+            &mut self.param_rows
+        };
+        if index < rows.len() {
+            rows.remove(index);
+        }
+        cx.notify();
     }
 
     /// Statement targeted by single-statement actions: the non-empty
@@ -1473,29 +1630,158 @@ impl ConsolePanel {
             )
     }
 
-    fn render_params(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_params(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let params_error = self.params_error.clone();
         let locale = crate::i18n::locale(cx);
+        let theme = cx.theme().clone();
+        let json_view = self.params_json_view;
         v_flex()
             .flex_shrink_0()
             .gap_1()
             .px_2()
             .py_1()
             .border_b_1()
-            .border_color(cx.theme().border)
-            .child(form_row(
-                t("console.parameters", locale),
-                self.params.clone(),
-                cx,
-            ))
-            .child(form_row(
-                t("console.sessionVars", locale),
-                self.session_vars.clone(),
-                cx,
-            ))
-            .when_some(params_error, |panel, message| {
-                panel.child(div().text_xs().text_color(cx.theme().danger).child(selectable_text(message)))
+            .border_color(theme.border)
+            .child(
+                h_flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(t("console.bindings", locale)),
+                    )
+                    .child(
+                        Button::new("toggle-bindings-view")
+                            .label(if json_view {
+                                t("console.rowsView", locale)
+                            } else {
+                                t("console.jsonView", locale)
+                            })
+                            .icon(IconName::Braces)
+                            .xsmall()
+                            .ghost()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.toggle_bindings_view(window, cx);
+                            })),
+                    ),
+            )
+            .when(json_view, |panel| {
+                panel
+                    .child(form_row(
+                        t("console.parameters", locale),
+                        self.params.clone(),
+                        cx,
+                    ))
+                    .child(form_row(
+                        t("console.sessionVars", locale),
+                        self.session_vars.clone(),
+                        cx,
+                    ))
             })
+            .when(!json_view, |panel| {
+                panel
+                    .child(self.render_binding_rows(
+                        t("console.parameters", locale),
+                        false,
+                        window,
+                        cx,
+                    ))
+                    .child(self.render_binding_rows(
+                        t("console.sessionVars", locale),
+                        true,
+                        window,
+                        cx,
+                    ))
+            })
+            .when_some(params_error, |panel, message| {
+                panel.child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.danger)
+                        .child(selectable_text(message)),
+                )
+            })
+    }
+
+    /// One labelled binding section: header with add button, row list.
+    fn render_binding_rows(
+        &self,
+        title: &'static str,
+        variables: bool,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let locale = crate::i18n::locale(cx);
+        let theme = cx.theme().clone();
+        let rows = if variables {
+            &self.var_rows
+        } else {
+            &self.param_rows
+        };
+        v_flex()
+            .gap_1()
+            .child(
+                h_flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(title),
+                    )
+                    .child(
+                        Button::new(if variables {
+                            "add-var-row"
+                        } else {
+                            "add-param-row"
+                        })
+                        .label(if variables {
+                            t("console.addVar", locale)
+                        } else {
+                            t("console.addParam", locale)
+                        })
+                        .icon(IconName::Plus)
+                        .xsmall()
+                        .ghost()
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                this.add_binding_row(variables, window, cx);
+                            },
+                        )),
+                    ),
+            )
+            .when(rows.is_empty(), |section| {
+                section.child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(t("console.noBindings", locale)),
+                )
+            })
+            .children(rows.iter().enumerate().map(|(ix, row)| {
+                h_flex()
+                    .items_center()
+                    .gap_1()
+                    .child(Input::new(&row.key).w(px(180.)).small())
+                    .child(Input::new(&row.value).flex_1().small())
+                    .child(
+                        Button::new(if variables {
+                            ("remove-var-row", ix)
+                        } else {
+                            ("remove-param-row", ix)
+                        })
+                        .icon(IconName::X)
+                        .xsmall()
+                        .ghost()
+                        .accessibility_label(t("console.removeRow", locale))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.remove_binding_row(variables, ix, cx);
+                        })),
+                    )
+            }))
     }
 
     /// One history row: status icon, statement text (click loads), outcome
@@ -2215,13 +2501,13 @@ impl gpui_kit::base::dock::Panel for ConsolePanel {
 }
 
 impl gpui_kit::component::dock::Panel for ConsolePanel {
-    fn tab_name(&self, _cx: &App) -> Option<SharedString> {
-        Some(Self::PANEL_NAME.into())
+    fn tab_name(&self, cx: &App) -> Option<SharedString> {
+        Some(crate::i18n::t("nav.console", crate::i18n::locale(cx)).into())
     }
 }
 
 impl Render for ConsolePanel {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
 
         v_flex()
@@ -2235,7 +2521,7 @@ impl Render for ConsolePanel {
             .on_action(cx.listener(Self::on_copy_row))
             .child(self.render_toolbar(cx))
             .when(self.params_open, |panel| {
-                panel.child(self.render_params(cx))
+                panel.child(self.render_params(window, cx))
             })
             .when_some(self.cursor_error.clone(), |panel, message| {
                 panel.child(
@@ -2303,11 +2589,13 @@ fn script_may_change_schema(script: &str) -> bool {
 fn auto_decision(
     outcome: &Result<serde_json::Value, ClientError>,
     threshold: u64,
+    locale: crate::settings::Locale,
 ) -> (bool, String) {
+    use crate::i18n::{t, tf_args};
     match outcome {
         Err(_) => (
             false,
-            "auto \u{2192} materialized (validate failed)".to_string(),
+            t("console.autoMaterializedValidateFailed", locale).to_string(),
         ),
         Ok(payload) => {
             if !payload
@@ -2315,7 +2603,10 @@ fn auto_decision(
                 .and_then(|value| value.as_bool())
                 .unwrap_or(false)
             {
-                return (false, "auto \u{2192} materialized (invalid)".to_string());
+                return (
+                    false,
+                    t("console.autoMaterializedInvalid", locale).to_string(),
+                );
             }
             match payload
                 .get("estimated_rows")
@@ -2323,13 +2614,21 @@ fn auto_decision(
             {
                 Some(estimated) if estimated <= threshold => (
                     false,
-                    format!("auto \u{2192} materialized (est. {estimated} \u{2264} {threshold})"),
+                    tf_args(
+                        "console.autoMaterializedEstimate",
+                        locale,
+                        &[&estimated, &threshold],
+                    ),
                 ),
                 Some(estimated) => (
                     true,
-                    format!("auto \u{2192} stream (est. {estimated} > {threshold})"),
+                    tf_args(
+                        "console.autoStreamEstimate",
+                        locale,
+                        &[&estimated, &threshold],
+                    ),
                 ),
-                None => (true, "auto \u{2192} stream (no estimate)".to_string()),
+                None => (true, t("console.autoStreamNoEstimate", locale).to_string()),
             }
         }
     }
@@ -2402,21 +2701,21 @@ mod tests {
 
     #[test]
     fn auto_routes_by_estimate() {
-        let (stream, note) = auto_decision(&valid(Some(5)), 1000);
+        let (stream, note) = auto_decision(&valid(Some(5)), 1000, crate::settings::Locale::En);
         assert!(!stream);
         assert!(note.contains("materialized"));
-        let (stream, note) = auto_decision(&valid(Some(5000)), 1000);
+        let (stream, note) = auto_decision(&valid(Some(5000)), 1000, crate::settings::Locale::En);
         assert!(stream);
         assert!(note.contains("stream"));
-        let (stream, _) = auto_decision(&valid(None), 1000);
+        let (stream, _) = auto_decision(&valid(None), 1000, crate::settings::Locale::En);
         assert!(stream);
     }
 
     #[test]
     fn auto_falls_back_to_materialized() {
         let invalid = Ok(serde_json::json!({"valid": false, "estimated_rows": 99_999}));
-        assert!(!auto_decision(&invalid, 1000).0);
+        assert!(!auto_decision(&invalid, 1000, crate::settings::Locale::En).0);
         let failed: Result<serde_json::Value, ClientError> = Err(ClientError::NotConnected);
-        assert!(!auto_decision(&failed, 1000).0);
+        assert!(!auto_decision(&failed, 1000, crate::settings::Locale::En).0);
     }
 }

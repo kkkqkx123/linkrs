@@ -24,6 +24,7 @@ pub struct MigrationPanel {
     from_version: Entity<InputState>,
     to_version: Entity<InputState>,
     is_edge: bool,
+    expand_contract: bool,
     plan_json: Entity<InputState>,
     busy: bool,
     message: Option<SharedString>,
@@ -38,8 +39,7 @@ impl MigrationPanel {
 
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let state = crate::state::AppState::global(cx);
-        cx.observe(&state, |_, _, cx| cx.notify())
-            .detach();
+        cx.observe(&state, |_, _, cx| cx.notify()).detach();
         let locale = crate::i18n::locale(cx);
         let space = cx.new(|cx| {
             InputState::new(window, cx).placeholder(t("migration.spacePlaceholder", locale))
@@ -62,6 +62,7 @@ impl MigrationPanel {
             from_version,
             to_version,
             is_edge: false,
+            expand_contract: false,
             plan_json,
             busy: false,
             message: None,
@@ -101,10 +102,12 @@ impl MigrationPanel {
             return;
         }
         let is_edge = self.is_edge;
+        let expand_contract = self.expand_contract;
         self.busy = true;
         self.error = None;
         cx.notify();
-        let task = migration_service::create_plan(cx, &space, &label, from, to, is_edge, false);
+        let task =
+            migration_service::create_plan(cx, &space, &label, from, to, is_edge, expand_contract);
         cx.spawn_in(window, async move |this, window| {
             let outcome = task.await;
             _ = this.update_in(window, move |this, window, cx| {
@@ -308,8 +311,8 @@ impl gpui_kit::base::dock::Panel for MigrationPanel {
 }
 
 impl gpui_kit::component::dock::Panel for MigrationPanel {
-    fn tab_name(&self, _cx: &App) -> Option<SharedString> {
-        Some(Self::PANEL_NAME.into())
+    fn tab_name(&self, cx: &App) -> Option<SharedString> {
+        Some(crate::i18n::t("nav.migration", crate::i18n::locale(cx)).into())
     }
 }
 
@@ -415,6 +418,31 @@ impl Render for MigrationPanel {
                                                     })),
                                             ),
                                     )
+                                    .child(
+                                        h_flex()
+                                            .gap_1()
+                                            .items_center()
+                                            .child(
+                                                Button::new("migration-expand")
+                                                    .label(t("migration.expand", locale))
+                                                    .xsmall()
+                                                    .selected(!self.expand_contract)
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.expand_contract = false;
+                                                        cx.notify();
+                                                    })),
+                                            )
+                                            .child(
+                                                Button::new("migration-contract")
+                                                    .label(t("migration.contract", locale))
+                                                    .xsmall()
+                                                    .selected(self.expand_contract)
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.expand_contract = true;
+                                                        cx.notify();
+                                                    })),
+                                            ),
+                                    )
                                     .child(form_row(
                                         t("migration.planJson", locale),
                                         self.plan_json.clone(),
@@ -511,8 +539,71 @@ impl Render for MigrationPanel {
                                     output_title
                                 }),
                             ))
-                            .child(render_json_block(&output, cx)),
+                            .when_some(steps_of(&output), |panel, steps| {
+                                panel.child(v_flex().gap_1().children(steps.into_iter().map(
+                                    |(name, status)| {
+                                        h_flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .px_2()
+                                            .py_1()
+                                            .rounded(theme.radius)
+                                            .border_1()
+                                            .border_color(theme.border)
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .text_color(theme.foreground)
+                                                    .child(SharedString::from(name)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(theme.muted_foreground)
+                                                    .child(SharedString::from(status)),
+                                            )
+                                    },
+                                )))
+                            })
+                            .when(steps_of(&output).is_none(), |panel| {
+                                panel.child(render_json_block(&output, cx))
+                            }),
                     ),
             )
     }
+}
+
+/// Extract `(step, status)` pairs from a migration response that lists steps
+/// or progress events, so the result area can show them as cards.
+fn steps_of(output: &serde_json::Value) -> Option<Vec<(String, String)>> {
+    let items = output
+        .get("steps")
+        .or_else(|| output.get("events"))
+        .or_else(|| output.get("progress"))
+        .and_then(|value| value.as_array())?;
+    if items.is_empty() {
+        return None;
+    }
+    let rows: Vec<(String, String)> = items
+        .iter()
+        .map(|item| {
+            let name = item
+                .get("name")
+                .or_else(|| item.get("step"))
+                .or_else(|| item.get("stage"))
+                .or_else(|| item.get("operation"))
+                .and_then(|value| value.as_str())
+                .unwrap_or("step")
+                .to_string();
+            let status = item
+                .get("status")
+                .or_else(|| item.get("state"))
+                .or_else(|| item.get("result"))
+                .and_then(|value| value.as_str())
+                .unwrap_or("")
+                .to_string();
+            (name, status)
+        })
+        .collect();
+    Some(rows)
 }

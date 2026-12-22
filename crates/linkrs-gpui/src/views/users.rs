@@ -1,8 +1,9 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::base::dock::PanelEvent;
 use gpui_kit::base::Disableable as _;
+use gpui_kit::base::Selectable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::InputState;
+use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::table::{Column, ColumnSort, DataTable, TableDelegate, TableState};
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Sizable as _, WindowExt as _};
@@ -32,7 +33,7 @@ struct UserDelegate {
 
 impl TableDelegate for UserDelegate {
     fn columns_count(&self, _cx: &App) -> usize {
-        3
+        4
     }
 
     fn rows_count(&self, _cx: &App) -> usize {
@@ -44,7 +45,8 @@ impl TableDelegate for UserDelegate {
         match col_ix {
             0 => Column::new("username", t("users.columnUsername", locale)).sortable(),
             1 => Column::new("role", t("users.columnRole", locale)).sortable(),
-            _ => Column::new("status", t("users.columnStatus", locale)).sortable(),
+            2 => Column::new("status", t("users.columnStatus", locale)).sortable(),
+            _ => Column::new("lastActive", t("users.columnLastActive", locale)).sortable(),
         }
     }
 
@@ -67,9 +69,13 @@ impl TableDelegate for UserDelegate {
                     a.role.as_deref().unwrap_or(""),
                     b.role.as_deref().unwrap_or(""),
                 ),
-                _ => (
+                2 => (
                     a.status.as_deref().unwrap_or(""),
                     b.status.as_deref().unwrap_or(""),
+                ),
+                _ => (
+                    a.last_active.as_deref().unwrap_or(""),
+                    b.last_active.as_deref().unwrap_or(""),
                 ),
             };
             left.cmp(right)
@@ -98,15 +104,20 @@ impl TableDelegate for UserDelegate {
             .child(text)
     }
 
-    fn cell_text(&self, row_ix: usize, col_ix: usize, _cx: &App) -> String {
+    fn cell_text(&self, row_ix: usize, col_ix: usize, cx: &App) -> String {
         let data = self.data.borrow();
         let Some(user) = data.users.get(row_ix) else {
             return String::new();
         };
+        let empty = crate::i18n::t("common.emptyValue", crate::i18n::locale(cx));
         match col_ix {
             0 => user.username.clone(),
-            1 => user.role.clone().unwrap_or_else(|| "—".to_string()),
-            _ => user.status.clone().unwrap_or_else(|| "—".to_string()),
+            1 => user.role.clone().unwrap_or_else(|| empty.to_string()),
+            2 => user.status.clone().unwrap_or_else(|| empty.to_string()),
+            _ => user
+                .last_active
+                .clone()
+                .unwrap_or_else(|| empty.to_string()),
         }
     }
 }
@@ -117,6 +128,10 @@ impl TableDelegate for UserDelegate {
 pub struct UsersPanel {
     data: std::rc::Rc<std::cell::RefCell<UserTable>>,
     table: Entity<TableState<UserDelegate>>,
+    users_raw: Vec<UserListItem>,
+    search: Entity<InputState>,
+    role_filter: Option<String>,
+    status_filter: Option<String>,
     name: Entity<InputState>,
     password: Entity<InputState>,
     role: Entity<InputState>,
@@ -139,6 +154,10 @@ impl UsersPanel {
         cx.observe(&state, |_, _, cx| cx.notify()).detach();
         let data = std::rc::Rc::new(std::cell::RefCell::new(UserTable::default()));
         let table = cx.new(|cx| TableState::new(UserDelegate { data: data.clone() }, window, cx));
+        let search = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(t("users.searchPlaceholder", crate::i18n::locale(cx)))
+        });
         let name = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder(t("users.fieldUsername", crate::i18n::locale(cx)))
@@ -173,6 +192,10 @@ impl UsersPanel {
         let mut panel = Self {
             data,
             table,
+            users_raw: Vec::new(),
+            search,
+            role_filter: None,
+            status_filter: None,
             name,
             password,
             role,
@@ -186,8 +209,52 @@ impl UsersPanel {
             error: None,
             focus_handle: cx.focus_handle(),
         };
+        let search = panel.search.clone();
+        cx.observe(&search, |this, _, cx| this.apply_filters(cx))
+            .detach();
         panel.refresh(cx);
         panel
+    }
+
+    /// Filter the loaded users client-side by search text, role and status,
+    /// then refresh the table snapshot.
+    fn apply_filters(&mut self, cx: &mut Context<Self>) {
+        let locale = crate::i18n::locale(cx);
+        let query = self.search.read(cx).value().trim().to_lowercase();
+        let role_filter = self.role_filter.clone();
+        let status_filter = self.status_filter.clone();
+        let filtered: Vec<UserListItem> = self
+            .users_raw
+            .iter()
+            .filter(|user| {
+                let matches_query = query.is_empty()
+                    || user.username.to_lowercase().contains(&query)
+                    || user
+                        .role
+                        .as_deref()
+                        .unwrap_or("")
+                        .to_lowercase()
+                        .contains(&query);
+                let matches_role = role_filter.as_deref().is_none_or(|role| {
+                    user.role
+                        .as_deref()
+                        .unwrap_or("")
+                        .eq_ignore_ascii_case(role)
+                });
+                let matches_status = status_filter.as_deref().is_none_or(|status| {
+                    user.status
+                        .as_deref()
+                        .unwrap_or("")
+                        .eq_ignore_ascii_case(status)
+                });
+                matches_query && matches_role && matches_status
+            })
+            .cloned()
+            .collect();
+        let _ = locale;
+        self.data.borrow_mut().users = filtered;
+        self.table.update(cx, |_, cx| cx.notify());
+        cx.notify();
     }
 
     fn text(field: &Entity<InputState>, cx: &App) -> String {
@@ -208,9 +275,9 @@ impl UsersPanel {
                 match outcome {
                     Ok(response) => {
                         this.total = response.total;
-                        this.data.borrow_mut().users = response.users;
+                        this.users_raw = response.users;
                         this.error = None;
-                        this.table.update(cx, |_, cx| cx.notify());
+                        this.apply_filters(cx);
                     }
                     Err(error) => {
                         if connection_service::is_session_expired(&error) {
@@ -285,8 +352,8 @@ impl gpui_kit::base::dock::Panel for UsersPanel {
 }
 
 impl gpui_kit::component::dock::Panel for UsersPanel {
-    fn tab_name(&self, _cx: &App) -> Option<SharedString> {
-        Some(Self::PANEL_NAME.into())
+    fn tab_name(&self, cx: &App) -> Option<SharedString> {
+        Some(crate::i18n::t("nav.users", crate::i18n::locale(cx)).into())
     }
 }
 
@@ -320,6 +387,10 @@ impl Render for UsersPanel {
                                 .small()
                                 .ghost()
                                 .disabled(self.loading)
+                                .accessibility_label(crate::i18n::t(
+                                    "common.refresh",
+                                    crate::i18n::locale(cx),
+                                ))
                                 .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
                         )
                         .into_any_element(),
@@ -349,6 +420,73 @@ impl Render for UsersPanel {
                         v_flex()
                             .flex_1()
                             .min_w_0()
+                            .child(
+                                h_flex()
+                                    .flex_shrink_0()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_1()
+                                    .px_2()
+                                    .py_1()
+                                    .border_b_1()
+                                    .border_color(theme.border)
+                                    .child(div().w(px(180.)).child(Input::new(&self.search)))
+                                    .children(
+                                        [None, Some("ADMIN"), Some("DBA"), Some("USER")]
+                                            .into_iter()
+                                            .map(|candidate| {
+                                                let label = candidate.unwrap_or("ALL");
+                                                let active =
+                                                    self.role_filter.as_deref() == candidate;
+                                                Button::new(format!("users-role-filter-{label}"))
+                                                    .label(t(
+                                                        match candidate {
+                                                            None => "users.filterAllRole",
+                                                            Some("ADMIN") => "users.filterAdmin",
+                                                            Some("DBA") => "users.filterDba",
+                                                            _ => "users.filterUser",
+                                                        },
+                                                        locale,
+                                                    ))
+                                                    .xsmall()
+                                                    .ghost()
+                                                    .selected(active)
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.role_filter =
+                                                            candidate.map(str::to_string);
+                                                        this.apply_filters(cx);
+                                                    }))
+                                            }),
+                                    )
+                                    .children(
+                                        [None, Some("enabled"), Some("disabled")].into_iter().map(
+                                            |candidate| {
+                                                let label = candidate.unwrap_or("all");
+                                                let active =
+                                                    self.status_filter.as_deref() == candidate;
+                                                Button::new(format!("users-status-filter-{label}"))
+                                                    .label(t(
+                                                        match candidate {
+                                                            None => "users.filterAllStatus",
+                                                            Some("enabled") => {
+                                                                "users.filterEnabled"
+                                                            }
+                                                            _ => "users.filterDisabled",
+                                                        },
+                                                        locale,
+                                                    ))
+                                                    .xsmall()
+                                                    .ghost()
+                                                    .selected(active)
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.status_filter =
+                                                            candidate.map(str::to_string);
+                                                        this.apply_filters(cx);
+                                                    }))
+                                            },
+                                        ),
+                                    ),
+                            )
                             .child(
                                 div()
                                     .flex_1()

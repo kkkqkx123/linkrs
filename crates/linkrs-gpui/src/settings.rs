@@ -144,6 +144,30 @@ pub(crate) fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// One local maintenance audit record (threshold changes, manual freeze).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditEvent {
+    pub at_ms: u64,
+    pub kind: String,
+    pub summary: String,
+}
+
+/// Default CPU alert threshold in percent.
+fn default_cpu_limit() -> f64 {
+    80.0
+}
+/// Default memory alert threshold in percent.
+fn default_mem_limit() -> f64 {
+    80.0
+}
+/// Default slow-query threshold in milliseconds.
+fn default_slow_ms() -> f64 {
+    100.0
+}
+
+/// Cap on retained local audit records.
+const MAX_AUDIT_EVENTS: usize = 200;
+
 /// Window position and size in logical pixels.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct WindowGeometry {
@@ -151,6 +175,14 @@ pub struct WindowGeometry {
     pub y: f64,
     pub width: f64,
     pub height: f64,
+}
+
+/// One completed local export, listed in the transfer panel.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExportRecord {
+    pub at_ms: u64,
+    pub path: String,
+    pub bytes: u64,
 }
 
 /// Persisted application settings (`gpui.toml` under the system config dir).
@@ -186,6 +218,21 @@ pub struct Settings {
     /// Whether the slow-query threshold filters the slow list.
     #[serde(default = "threshold_enabled")]
     pub monitor_slow_enabled: bool,
+    /// CPU alert threshold in percent.
+    #[serde(default = "default_cpu_limit")]
+    pub monitor_cpu_limit: f64,
+    /// Memory alert threshold in percent.
+    #[serde(default = "default_mem_limit")]
+    pub monitor_mem_limit: f64,
+    /// Slow-query threshold in milliseconds.
+    #[serde(default = "default_slow_ms")]
+    pub monitor_slow_ms: f64,
+    /// Local maintenance audit records, newest first.
+    #[serde(default)]
+    pub audit_events: Vec<AuditEvent>,
+    /// Completed local exports, newest first.
+    #[serde(default)]
+    pub export_records: Vec<ExportRecord>,
     /// Table/card density preference.
     #[serde(default)]
     pub density: Density,
@@ -331,6 +378,37 @@ pub fn record_query(cx: &mut App, item: QueryHistoryItem) {
         settings.query_history.insert(0, item);
         settings.query_history.truncate(MAX_QUERY_HISTORY);
     });
+}
+
+/// Append one local audit record, keeping the newest entries first.
+pub fn append_audit(cx: &mut App, kind: &str, summary: impl Into<String>) {
+    let event = AuditEvent {
+        at_ms: now_ms(),
+        kind: kind.to_string(),
+        summary: summary.into(),
+    };
+    update(cx, |settings| {
+        settings.audit_events.insert(0, event);
+        settings.audit_events.truncate(MAX_AUDIT_EVENTS);
+    });
+}
+
+/// Append one local export record, keeping the newest entries first.
+pub fn record_export(cx: &mut App, path: &str, bytes: u64) {
+    let record = ExportRecord {
+        at_ms: now_ms(),
+        path: path.to_string(),
+        bytes,
+    };
+    update(cx, |settings| {
+        settings.export_records.insert(0, record);
+        settings.export_records.truncate(50);
+    });
+}
+
+/// Clear the local export record list.
+pub fn clear_exports(cx: &mut App) {
+    update(cx, |settings| settings.export_records.clear());
 }
 
 /// Drop all local query history entries.

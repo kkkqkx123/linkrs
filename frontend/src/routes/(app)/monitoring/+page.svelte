@@ -18,6 +18,8 @@
 	// Sync management moved to the dedicated /sync page.
 	import OpsPanel from '$components/business/monitoring/OpsPanel.svelte';
 	import OverviewCards from '$components/business/monitoring/OverviewCards.svelte';
+	import RunningQueriesPanel from '$components/business/monitoring/RunningQueriesPanel.svelte';
+	import FreezePanel from '$components/business/monitoring/FreezePanel.svelte';
 	import SystemPanel from '$components/business/monitoring/SystemPanel.svelte';
 	import QueryStatsPanel from '$components/business/monitoring/QueryStatsPanel.svelte';
 	import SlowQueryTable from '$components/business/monitoring/SlowQueryTable.svelte';
@@ -297,6 +299,12 @@
 		{cpuExceeded}
 		{memExceeded}
 	/>
+
+	<!-- Running queries and background freeze -->
+	<div class="grid md:grid-cols-2 gap-4">
+		<RunningQueriesPanel onAudit={logThreshold} />
+		<FreezePanel onAudit={logThreshold} />
+	</div>
 
 	<!-- Queries -->
 	<QueryStatsPanel {queries} {database} {patterns} {executors} />

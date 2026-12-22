@@ -4,14 +4,14 @@ use gpui_kit::base::{Disableable as _, Selectable as _};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::InputState;
 use gpui_kit::component::Sizable as _;
-use gpui_kit::component::{v_flex, ActiveTheme as _};
+use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _};
 use gpui_kit::{
     div, prelude::FluentBuilder as _, px, App, AppContext as _, ClickEvent, Context, Entity,
     EventEmitter, Focusable, InteractiveElement as _, IntoElement, ParentElement as _, Render,
     SharedString, StatefulInteractiveElement as _, Styled as _, Window,
 };
 
-use crate::components::{form_row, panel_header, render_json_block, selectable_text};
+use crate::components::{confirm, form_row, panel_header, render_json_block, selectable_text};
 use crate::services::{connection_service, transfer_service};
 
 /// Import/export panel: server-side multipart import with status polling and
@@ -39,17 +39,14 @@ impl TransferPanel {
 
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let state = crate::state::AppState::global(cx);
-        cx.observe(&state, |_, _, cx| cx.notify())
-            .detach();
+        cx.observe(&state, |_, _, cx| cx.notify()).detach();
         let locale = crate::i18n::locale(cx);
         let space = cx.new(|cx| {
             InputState::new(window, cx).placeholder(crate::i18n::t("transfer.space", locale))
         });
         let format = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(crate::i18n::t(
-                "transfer.formatPlaceholder",
-                locale,
-            ))
+            InputState::new(window, cx)
+                .placeholder(crate::i18n::t("transfer.formatPlaceholder", locale))
         });
         format.update(cx, |field, cx| {
             field.set_value("csv", window, cx);
@@ -250,17 +247,22 @@ impl TransferPanel {
                 match (bytes, path) {
                     (Ok(bytes), Ok(Ok(Some(path)))) => match std::fs::write(&path, &bytes) {
                         Ok(()) => {
+                            crate::settings::record_export(
+                                cx,
+                                &path.display().to_string(),
+                                bytes.len() as u64,
+                            );
                             this.export_result = serde_json::json!({
                                 "path": path.display().to_string(),
                                 "bytes": bytes.len(),
                             });
                             this.message = Some(
                                 crate::i18n::tf_args(
-                                "transfer.exported",
-                                crate::i18n::locale(cx),
-                                &[&bytes.len(), &path.display()],
-                            )
-                            .into(),
+                                    "transfer.exported",
+                                    crate::i18n::locale(cx),
+                                    &[&bytes.len(), &path.display()],
+                                )
+                                .into(),
                             );
                         }
                         Err(error) => {
@@ -310,6 +312,7 @@ impl TransferPanel {
                 this.busy = false;
                 match outcome {
                     Ok(bytes) => {
+                        crate::settings::record_export(cx, &save_path, bytes as u64);
                         this.export_result = serde_json::json!({
                             "path": save_path,
                             "bytes": bytes,
@@ -474,6 +477,133 @@ impl TransferPanel {
                 panel.child(render_json_block(&self.export_result, cx))
             })
     }
+
+    /// Local export history: newest first with path, time and size, plus a
+    /// confirmed clear action.
+    fn render_export_records(
+        &mut self,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let locale = crate::i18n::locale(cx);
+        let records = crate::settings::global(cx).export_records;
+        v_flex()
+            .gap_1()
+            .p_3()
+            .border_t_1()
+            .border_color(theme.border)
+            .child(
+                h_flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(theme.foreground)
+                            .child(crate::i18n::t("transfer.exportRecords", locale)),
+                    )
+                    .child(
+                        Button::new("transfer-clear-records")
+                            .label(crate::i18n::t("transfer.clearRecords", locale))
+                            .xsmall()
+                            .ghost()
+                            .disabled(records.is_empty())
+                            .on_click(cx.listener(move |_, _, window, cx| {
+                                let title = crate::i18n::t("transfer.clearRecordsTitle", locale)
+                                    .to_string();
+                                let description =
+                                    crate::i18n::t("transfer.clearRecordsConfirm", locale)
+                                        .to_string();
+                                let label =
+                                    crate::i18n::t("transfer.clearRecords", locale).to_string();
+                                confirm(window, cx, title, description, label, true, |_, cx| {
+                                    crate::settings::clear_exports(cx);
+                                });
+                            })),
+                    ),
+            )
+            .when(records.is_empty(), |panel| {
+                panel.child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(crate::i18n::t("transfer.noRecords", locale)),
+                )
+            })
+            .children(records.into_iter().map(|record| {
+                h_flex()
+                    .items_center()
+                    .gap_3()
+                    .py_1()
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .child(
+                        div()
+                            .w(px(150.))
+                            .flex_shrink_0()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(SharedString::from(format_timestamp(record.at_ms))),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_xs()
+                            .text_color(theme.foreground)
+                            .child(selectable_text(record.path)),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(SharedString::from(format_bytes(record.bytes))),
+                    )
+            }))
+    }
+}
+
+/// Format an epoch millisecond timestamp as UTC `YYYY-MM-DD HH:MM:SS`.
+fn format_timestamp(at_ms: u64) -> String {
+    let total_seconds = at_ms / 1000;
+    let days = (total_seconds / 86_400) as i64;
+    let seconds_of_day = total_seconds % 86_400;
+    let (year, month, day) = civil_from_days(days);
+    let hour = seconds_of_day / 3600;
+    let minute = (seconds_of_day % 3600) / 60;
+    let second = seconds_of_day % 60;
+    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}")
+}
+
+/// Convert days since the Unix epoch into a civil `(year, month, day)`.
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (if m <= 2 { y + 1 } else { y }, m as u32, d as u32)
+}
+
+/// Human-readable byte size.
+fn format_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["B", "KiB", "MiB", "GiB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
 }
 
 impl Focusable for TransferPanel {
@@ -491,13 +621,13 @@ impl gpui_kit::base::dock::Panel for TransferPanel {
 }
 
 impl gpui_kit::component::dock::Panel for TransferPanel {
-    fn tab_name(&self, _cx: &App) -> Option<SharedString> {
-        Some(Self::PANEL_NAME.into())
+    fn tab_name(&self, cx: &App) -> Option<SharedString> {
+        Some(crate::i18n::t("nav.transfer", crate::i18n::locale(cx)).into())
     }
 }
 
 impl Render for TransferPanel {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         v_flex()
             .id("transfer-panel")
@@ -540,7 +670,8 @@ impl Render for TransferPanel {
                     .min_h_0()
                     .overflow_y_scroll()
                     .child(self.render_import(cx))
-                    .child(self.render_export(cx)),
+                    .child(self.render_export(cx))
+                    .child(self.render_export_records(window, cx)),
             )
     }
 }

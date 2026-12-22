@@ -22,7 +22,9 @@ pub mod actions {
             ThemeDark,
             ThemeSystem,
             TogglePalette,
-            ToggleDensity
+            ToggleDensity,
+            ToggleTray,
+            ToggleCloseToTray
         ]
     );
 }

@@ -101,7 +101,7 @@ impl SimpleTable {
             id: id.into(),
             columns,
             rows,
-            empty_title: "No rows".into(),
+            empty_title: SharedString::default(),
             empty_hint: None,
         }
     }
@@ -169,6 +169,11 @@ impl SimpleTable {
         let cell_pad = if dense { 8. } else { 24. };
 
         if self.rows.is_empty() {
+            let title: SharedString = if self.empty_title.is_empty() {
+                crate::i18n::t("common.noRows", crate::i18n::locale(cx)).into()
+            } else {
+                self.empty_title.clone()
+            };
             return v_flex()
                 .flex_1()
                 .min_h(px(120.))
@@ -184,7 +189,7 @@ impl SimpleTable {
                     div()
                         .text_size(px(14.))
                         .font_weight(FontWeight::MEDIUM)
-                        .child(self.empty_title),
+                        .child(title),
                 )
                 .children(self.empty_hint.map(|hint| {
                     div()

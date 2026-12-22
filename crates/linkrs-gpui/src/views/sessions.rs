@@ -385,8 +385,8 @@ impl gpui_kit::base::dock::Panel for SessionsPanel {
 }
 
 impl gpui_kit::component::dock::Panel for SessionsPanel {
-    fn tab_name(&self, _cx: &App) -> Option<SharedString> {
-        Some(Self::PANEL_NAME.into())
+    fn tab_name(&self, cx: &App) -> Option<SharedString> {
+        Some(crate::i18n::t("nav.sessions", crate::i18n::locale(cx)).into())
     }
 }
 
@@ -481,6 +481,7 @@ impl Render for SessionsPanel {
                                 .small()
                                 .ghost()
                                 .disabled(self.loading)
+                                .accessibility_label(crate::i18n::t("common.refresh", crate::i18n::locale(cx)))
                                 .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
                         )
                         .into_any_element(),
@@ -530,6 +531,10 @@ impl Render for SessionsPanel {
                                             .small()
                                             .ghost()
                                             .disabled(self.loading)
+                                            .accessibility_label(crate::i18n::t(
+                                                "common.search",
+                                                crate::i18n::locale(cx),
+                                            ))
                                             .on_click(
                                                 cx.listener(|this, _, _, cx| this.refresh(cx)),
                                             ),
@@ -558,7 +563,7 @@ impl Render for SessionsPanel {
                                             let view = view.clone();
                                             let id = session_id(session);
                                             let selected = self.selected == id;
-                                            let label = session_label(session);
+                                            let label = session_label(session, locale);
                                             view.update(cx, |_, cx| {
                                                 ListItem::new(("session-entry", ix))
                                                     .selected(selected)
@@ -697,7 +702,7 @@ fn session_id(session: &serde_json::Value) -> Option<i64> {
 }
 
 /// One-line session summary.
-fn session_label(session: &serde_json::Value) -> String {
+fn session_label(session: &serde_json::Value, locale: crate::settings::Locale) -> String {
     let id = session_id(session)
         .map(|id| id.to_string())
         .unwrap_or_else(|| "?".to_string());
@@ -705,6 +710,6 @@ fn session_label(session: &serde_json::Value) -> String {
         .get("username")
         .or_else(|| session.get("user"))
         .and_then(|value| value.as_str())
-        .unwrap_or("unknown");
+        .unwrap_or_else(|| crate::i18n::t("common.unknown", locale));
     format!("{id} · {user}")
 }

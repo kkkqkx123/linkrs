@@ -4,7 +4,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::base::dock::PanelEvent;
 use gpui_kit::base::{Disableable as _, Selectable as _};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{Editor, EditorState, InputState};
+use gpui_kit::component::input::{Editor, EditorState, Input, InputState};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::table::{DataTable, TableState};
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Sizable as _, WindowExt as _};
@@ -20,7 +20,7 @@ use crate::components::{
     skeleton_rows, CopyRow, FilterControls, QueryTableData, QueryTableDelegate,
 };
 use crate::i18n::{t, tf};
-use crate::services::{connection_service, data_browser_service, schema_service};
+use crate::services::{connection_service, data_browser_service, graph_service, schema_service};
 use crate::state::AppState;
 
 /// Pending row edit with the properties snapshot used for conflict checks.
@@ -40,10 +40,10 @@ enum BrowseKind {
 }
 
 impl BrowseKind {
-    fn label(self) -> &'static str {
+    fn label(self, locale: crate::settings::Locale) -> &'static str {
         match self {
-            Self::Vertex => "Vertices",
-            Self::Edge => "Edges",
+            Self::Vertex => crate::i18n::t("dataBrowser.kindVertices", locale),
+            Self::Edge => crate::i18n::t("dataBrowser.kindEdges", locale),
         }
     }
 }
@@ -73,6 +73,7 @@ pub struct DataBrowserPanel {
     edit_editor: Entity<EditorState>,
     conflict: Option<SharedString>,
     allow_overwrite: bool,
+    filter_open: bool,
     create_open: bool,
     create_vid: Entity<InputState>,
     create_src: Entity<InputState>,
@@ -94,6 +95,7 @@ impl DataBrowserPanel {
         let last_space = state.read(cx).space.clone();
         cx.observe(&state, |this, _, cx| this.on_state_changed(cx))
             .detach();
+        cx.observe(&table, |_, _, cx| cx.notify()).detach();
         let mut panel = Self {
             kind: BrowseKind::Vertex,
             tags: Vec::new(),
@@ -115,6 +117,7 @@ impl DataBrowserPanel {
             edit_editor,
             conflict: None,
             allow_overwrite: false,
+            filter_open: false,
             create_open: false,
             create_vid: cx.new(|cx| InputState::new(window, cx)),
             create_src: cx.new(|cx| InputState::new(window, cx)),
@@ -242,7 +245,14 @@ impl DataBrowserPanel {
         let kind = self.kind;
         let selected = self.selected.clone();
         let offset = (self.page.saturating_sub(1)) * PAGE_SIZE;
-        let filter = FilterControls::validate_filter(&self.controls.filter_text(cx));
+        let filter = match self.controls.compile(cx) {
+            Ok(filter) => filter,
+            Err(message) => {
+                self.message = Some(message.into());
+                cx.notify();
+                return;
+            }
+        };
         let sort_raw = self.controls.sort_text(cx);
         let sort_by = if sort_raw.trim().is_empty() {
             None
@@ -315,7 +325,7 @@ impl DataBrowserPanel {
                 serde_json::to_string(&properties).unwrap_or_default(),
             ]);
         }
-        *self.data.borrow_mut() = QueryTableData::from_columns_rows(columns, rows);
+        *self.data.borrow_mut() = QueryTableData::from_columns_rows(columns, rows).with_selection();
         self.raw_rows = page.items;
         self.table.update(cx, |_, cx| cx.notify());
         cx.notify();
@@ -648,6 +658,213 @@ impl DataBrowserPanel {
         .detach();
     }
 
+    /// Payloads for every checked row in the table.
+    fn selected_payloads(&self, _cx: &App) -> Vec<serde_json::Value> {
+        let rows = self.data.borrow().selected_rows();
+        rows.into_iter()
+            .filter_map(|index| self.raw_rows.get(index).cloned())
+            .collect()
+    }
+
+    /// Confirm and delete every checked row, then reload the page.
+    fn delete_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let payloads = self.selected_payloads(cx);
+        if payloads.is_empty() {
+            self.message = Some(t("dataBrowser.noSelection", crate::i18n::locale(cx)).into());
+            cx.notify();
+            return;
+        }
+        let locale = crate::i18n::locale(cx);
+        let title = t("dataBrowser.deleteSelectedTitle", locale).to_string();
+        let description = tf("dataBrowser.deleteSelectedConfirm", locale, payloads.len());
+        let confirm_label = t("dataBrowser.delete", locale).to_string();
+        let view = cx.entity();
+        confirm(
+            window,
+            cx,
+            title,
+            description,
+            confirm_label,
+            true,
+            move |window, cx| {
+                let payloads = payloads.clone();
+                view.update(cx, |this, cx| {
+                    this.perform_batch_delete(payloads, window, cx);
+                });
+            },
+        );
+    }
+
+    fn perform_batch_delete(
+        &mut self,
+        payloads: Vec<serde_json::Value>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.writing {
+            return;
+        }
+        self.writing = true;
+        self.message = None;
+        cx.notify();
+        let kind = self.kind;
+        let total = payloads.len();
+        let mut tasks = Vec::new();
+        let mut skipped = 0usize;
+        for payload in payloads {
+            let (id, _, _) = data_browser_service::normalize_row(&payload);
+            match kind {
+                BrowseKind::Vertex => {
+                    tasks.push(data_browser_service::delete_vertex(cx, &id));
+                }
+                BrowseKind::Edge => {
+                    if let Some((edge_type, src, dst, rank)) =
+                        data_browser_service::edge_endpoints(&payload)
+                    {
+                        tasks.push(data_browser_service::delete_edge(
+                            cx, &edge_type, &src, &dst, rank,
+                        ));
+                    } else {
+                        skipped += 1;
+                    }
+                }
+            }
+        }
+        cx.spawn_in(window, async move |this, window| {
+            let mut done = 0usize;
+            let mut failure = None;
+            for task in tasks {
+                match task.await {
+                    Ok(()) => done += 1,
+                    Err(error) => {
+                        failure = Some(error);
+                        break;
+                    }
+                }
+            }
+            _ = this.update_in(window, move |this, _window, cx| {
+                this.writing = false;
+                match failure {
+                    Some(error) => {
+                        if connection_service::is_session_expired(&error) {
+                            connection_service::invalidate_session(cx);
+                        }
+                        this.message = Some(error.to_string().into());
+                    }
+                    None => {
+                        let locale = crate::i18n::locale(cx);
+                        let mut summary = tf("dataBrowser.bulkDeleted", locale, done);
+                        if skipped > 0 {
+                            summary.push_str(&format!(
+                                " ({})",
+                                tf("dataBrowser.bulkSkipped", locale, skipped)
+                            ));
+                        }
+                        this.message = Some(summary.into());
+                    }
+                }
+                let _ = total;
+                this.data.borrow_mut().clear_selection();
+                this.table.update(cx, |_, cx| cx.notify());
+                this.fetch(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Discard the local edit by reloading the server copy into the editor.
+    fn discard_conflict(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(target) = self.edit_target.clone() else {
+            return;
+        };
+        let task = if target.is_edge {
+            let Some((edge_type, src, dst, rank)) = target.endpoints.clone() else {
+                return;
+            };
+            data_browser_service::edge_detail(cx, &edge_type, &src, &dst, rank)
+        } else {
+            data_browser_service::vertex_detail(cx, &target.id)
+        };
+        cx.spawn_in(window, async move |this, window| {
+            let outcome = task.await;
+            _ = this.update_in(window, move |this, window, cx| {
+                match outcome {
+                    Ok(payload) => {
+                        let properties = data_browser_service::normalize_row(&payload).2;
+                        let text = serde_json::to_string_pretty(&properties).unwrap_or_default();
+                        this.edit_editor.update(cx, |editor, cx| {
+                            editor.set_value(text, window, cx);
+                        });
+                        if let Some(target) = this.edit_target.as_mut() {
+                            target.original = properties;
+                        }
+                        this.conflict = None;
+                        this.allow_overwrite = false;
+                        this.message = Some(
+                            t("dataBrowser.conflictDiscarded", crate::i18n::locale(cx)).into(),
+                        );
+                    }
+                    Err(error) => {
+                        this.message = Some(error.to_string().into());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Force the pending edit to overwrite the server copy (rebase).
+    fn rebase_conflict(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.allow_overwrite = true;
+        self.conflict = None;
+        self.save_edit(window, cx);
+    }
+
+    /// Expand the selected row into the graph panel via the global drop box.
+    fn open_selected_in_graph(&mut self, cx: &mut Context<Self>) {
+        let Some(payload) = self.selected_row(cx) else {
+            return;
+        };
+        let (id, _, _) = data_browser_service::normalize_row(&payload);
+        let seed = match self.kind {
+            BrowseKind::Vertex => id,
+            BrowseKind::Edge => data_browser_service::edge_endpoints(&payload)
+                .map(|(_, src, _, _)| src)
+                .unwrap_or(id),
+        };
+        let task = graph_service::expand_neighborhood(cx, &seed, 1, "both", None);
+        cx.spawn(async move |this, cx| {
+            let outcome = task.await;
+            _ = this.update(cx, |this, cx| {
+                match outcome {
+                    Ok(neighborhood) => {
+                        let nodes = neighborhood.nodes.len();
+                        let edges = neighborhood.edges.len();
+                        AppState::global(cx).update(cx, |state, cx| {
+                            state.push_graph_drop(neighborhood, cx);
+                        });
+                        let summary = crate::i18n::tf_args(
+                            "dataBrowser.sentGraph",
+                            crate::i18n::locale(cx),
+                            &[&nodes, &edges],
+                        );
+                        this.message = Some(summary.into());
+                    }
+                    Err(error) => {
+                        if connection_service::is_session_expired(&error) {
+                            connection_service::invalidate_session(cx);
+                        }
+                        this.message = Some(error.to_string().into());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     /// Delete the selected row behind an inline confirm step.
     fn delete_row(
         &mut self,
@@ -713,12 +930,12 @@ impl DataBrowserPanel {
         on_copy_row(&self.data, cx);
     }
 
-    fn page_label(&self) -> String {
+    fn page_label(&self, locale: crate::settings::Locale) -> String {
         let pages = page_count(self.total.max(0) as u64, PAGE_SIZE);
-        format!(
-            "Page {} of {pages} · {} total",
-            self.page,
-            self.total.max(0)
+        crate::i18n::tf_args(
+            "dataBrowser.pageLabel",
+            locale,
+            &[&self.page, &pages, &self.total.max(0)],
         )
     }
 
@@ -773,8 +990,8 @@ impl DataBrowserPanel {
         let writing = self.writing;
         let editing = self.edit_open;
         let creating = self.create_open;
-        let overwrite = self.allow_overwrite;
         let conflict = self.conflict.clone();
+        let has_conflict = conflict.is_some();
         let editor = self.edit_editor.clone();
         let create_editor = self.create_props.clone();
         let is_vertex = self.kind == BrowseKind::Vertex;
@@ -810,6 +1027,20 @@ impl DataBrowserPanel {
                             .py_1()
                             .border_t_1()
                             .border_color(cx.theme().border)
+                            .child(
+                                Button::new("browse-open-graph")
+                                    .label(crate::i18n::t(
+                                        "dataBrowser.openInGraph",
+                                        crate::i18n::locale(cx),
+                                    ))
+                                    .icon(IconName::Share2)
+                                    .xsmall()
+                                    .ghost()
+                                    .disabled(writing || empty)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.open_selected_in_graph(cx);
+                                    })),
+                            )
                             .child(
                                 Button::new("browse-edit")
                                     .label(crate::i18n::t(
@@ -904,23 +1135,49 @@ impl DataBrowserPanel {
                             .py_1()
                             .border_t_1()
                             .border_color(cx.theme().border)
-                            .child(
-                                Button::new("browse-edit-save")
-                                    .label(crate::i18n::t(
-                                        if overwrite {
-                                            "dataBrowser.overwrite"
-                                        } else {
-                                            "dataBrowser.save"
-                                        },
-                                        crate::i18n::locale(cx),
-                                    ))
-                                    .primary()
-                                    .xsmall()
-                                    .disabled(writing)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.save_edit(window, cx);
-                                    })),
-                            )
+                            .when(has_conflict, |footer| {
+                                footer
+                                    .child(
+                                        Button::new("browse-conflict-discard")
+                                            .label(crate::i18n::t(
+                                                "dataBrowser.conflictDiscard",
+                                                crate::i18n::locale(cx),
+                                            ))
+                                            .xsmall()
+                                            .ghost()
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.discard_conflict(window, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("browse-conflict-rebase")
+                                            .label(crate::i18n::t(
+                                                "dataBrowser.conflictRebase",
+                                                crate::i18n::locale(cx),
+                                            ))
+                                            .primary()
+                                            .xsmall()
+                                            .disabled(writing)
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.rebase_conflict(window, cx);
+                                            })),
+                                    )
+                            })
+                            .when(!has_conflict, |footer| {
+                                footer.child(
+                                    Button::new("browse-edit-save")
+                                        .label(crate::i18n::t(
+                                            "dataBrowser.save",
+                                            crate::i18n::locale(cx),
+                                        ))
+                                        .primary()
+                                        .xsmall()
+                                        .disabled(writing)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.save_edit(window, cx);
+                                        })),
+                                )
+                            })
                             .child(
                                 Button::new("browse-edit-cancel")
                                     .label(crate::i18n::t(
@@ -1084,7 +1341,7 @@ impl DataBrowserPanel {
             .border_color(cx.theme().border)
             .child(
                 Button::new("browse-vertices")
-                    .label(BrowseKind::Vertex.label())
+                    .label(BrowseKind::Vertex.label(crate::i18n::locale(cx)))
                     .small()
                     .selected(kind == BrowseKind::Vertex)
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -1093,7 +1350,7 @@ impl DataBrowserPanel {
             )
             .child(
                 Button::new("browse-edges")
-                    .label(BrowseKind::Edge.label())
+                    .label(BrowseKind::Edge.label(crate::i18n::locale(cx)))
                     .small()
                     .selected(kind == BrowseKind::Edge)
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -1113,7 +1370,153 @@ impl DataBrowserPanel {
                         this.open_create(window, cx);
                     })),
             )
+            .child(
+                Button::new("browse-filters")
+                    .label(t("dataBrowser.filters", crate::i18n::locale(cx)))
+                    .icon(IconName::ListFilter)
+                    .small()
+                    .ghost()
+                    .selected(self.filter_open)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.filter_open = !this.filter_open;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Button::new("browse-delete-selected")
+                    .label(t("dataBrowser.deleteSelected", crate::i18n::locale(cx)))
+                    .icon(IconName::CircleX)
+                    .small()
+                    .ghost()
+                    .disabled(self.writing || self.data.borrow().selected_rows().is_empty())
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.delete_selected(window, cx);
+                    })),
+            )
             .child(div().flex_1().min_w_0().child(self.controls.render(cx)))
+    }
+
+    /// Collapsible condition builder: AND/OR logic, operator cycling rows and
+    /// apply/clear actions that re-run the scan on the first page.
+    fn render_filters(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let locale = crate::i18n::locale(cx);
+        let theme = cx.theme().clone();
+        let logic_or = self.controls.logic_or;
+        let conditions = self.controls.conditions.len();
+        let error_text = self.controls.compile(cx).err();
+        v_flex()
+            .flex_shrink_0()
+            .gap_1()
+            .px_2()
+            .py_1()
+            .border_b_1()
+            .border_color(theme.border)
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        Button::new("filter-logic-and")
+                            .label(t("dataBrowser.logicAnd", locale))
+                            .xsmall()
+                            .selected(!logic_or)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.controls.logic_or = false;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("filter-logic-or")
+                            .label(t("dataBrowser.logicOr", locale))
+                            .xsmall()
+                            .selected(logic_or)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.controls.logic_or = true;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("filter-add")
+                            .label(t("dataBrowser.addCondition", locale))
+                            .icon(IconName::Plus)
+                            .xsmall()
+                            .ghost()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.controls.add_condition(window, cx);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("filter-clear")
+                            .label(t("dataBrowser.clearFilters", locale))
+                            .xsmall()
+                            .ghost()
+                            .disabled(conditions == 0)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.controls.clear_conditions();
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("filter-apply")
+                            .label(t("dataBrowser.applyFilters", locale))
+                            .icon(IconName::Check)
+                            .xsmall()
+                            .ghost()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.page = 1;
+                                this.fetch(cx);
+                            })),
+                    ),
+            )
+            .when(conditions == 0, |panel| {
+                panel.child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(t("dataBrowser.noConditions", locale)),
+                )
+            })
+            .children((0..conditions).map(|index| {
+                let operator = self.controls.conditions[index].operator;
+                let field = self.controls.conditions[index].field.clone();
+                let value = self.controls.conditions[index].value.clone();
+                h_flex()
+                    .items_center()
+                    .gap_1()
+                    .child(Input::new(&field).w(px(150.)).small())
+                    .child(
+                        Button::new(("filter-op", index))
+                            .label(t(operator.label_key(), locale))
+                            .xsmall()
+                            .ghost()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(row) = this.controls.conditions.get_mut(index) {
+                                    row.operator = row.operator.next();
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(Input::new(&value).flex_1().small())
+                    .child(
+                        Button::new(("filter-remove", index))
+                            .icon(IconName::X)
+                            .xsmall()
+                            .ghost()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.controls.remove_condition(index);
+                                cx.notify();
+                            })),
+                    )
+            }))
+            .when_some(error_text, |panel, message| {
+                panel.child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.danger)
+                        .child(SharedString::from(message)),
+                )
+            })
     }
 
     fn render_chips(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1166,7 +1569,7 @@ impl DataBrowserPanel {
             .into_any_element();
         pager(
             "browse",
-            self.page_label(),
+            self.page_label(crate::i18n::locale(cx)),
             can_prev,
             can_next,
             Some(trailing),
@@ -1192,8 +1595,8 @@ impl gpui_kit::base::dock::Panel for DataBrowserPanel {
 }
 
 impl gpui_kit::component::dock::Panel for DataBrowserPanel {
-    fn tab_name(&self, _cx: &App) -> Option<SharedString> {
-        Some(Self::PANEL_NAME.into())
+    fn tab_name(&self, cx: &App) -> Option<SharedString> {
+        Some(crate::i18n::t("nav.dataBrowser", crate::i18n::locale(cx)).into())
     }
 }
 
@@ -1202,11 +1605,11 @@ impl Render for DataBrowserPanel {
         let theme = cx.theme().clone();
         let table = self.table.clone();
         let empty = self.raw_rows.is_empty() && !self.loading;
-        let subtitle = SharedString::from(format!(
-            "{} · page {} · {} total",
-            self.kind.label(),
-            self.page,
-            self.total
+        let locale = crate::i18n::locale(cx);
+        let subtitle = SharedString::from(crate::i18n::tf_args(
+            "dataBrowser.subtitle",
+            locale,
+            &[&self.kind.label(locale), &self.page, &self.total],
         ));
         let actions = h_flex()
             .items_center()
@@ -1217,6 +1620,7 @@ impl Render for DataBrowserPanel {
                     .small()
                     .ghost()
                     .disabled(self.loading)
+                    .accessibility_label(crate::i18n::t("common.refresh", crate::i18n::locale(cx)))
                     .on_click(cx.listener(|this, _, _, cx| this.fetch(cx))),
             )
             .into_any_element();
@@ -1251,6 +1655,7 @@ impl Render for DataBrowserPanel {
                             .min_w_0()
                             .min_h_0()
                             .child(self.render_toolbar(cx))
+                            .when(self.filter_open, |card| card.child(self.render_filters(cx)))
                             .child(self.render_chips(cx))
                             .child(self.render_stats(cx))
                             .child(

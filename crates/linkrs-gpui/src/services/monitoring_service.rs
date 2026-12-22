@@ -4,6 +4,21 @@ use linkrs_client::ClientError;
 use crate::connection::SessionStore;
 use crate::runtime;
 
+/// Subscribe to the live statistics stream (`GET /v1/statistics/stream`, SSE).
+/// Returns `None` when the tokio runtime is unavailable so callers fall back
+/// to polling. Each channel item is one `snapshot` event payload.
+pub fn stream(cx: &App) -> Option<tokio::sync::mpsc::UnboundedReceiver<serde_json::Value>> {
+    let manager = SessionStore::manager(cx);
+    crate::runtime::spawn_stream(cx, |tx| async move {
+        let client = manager.lock().await.client_clone();
+        let _ = client
+            .stream_statistics(Some(2_000), move |value| {
+                let _ = tx.send(value);
+            })
+            .await;
+    })
+}
+
 /// Cross-subsystem overview (`GET /v1/statistics/overview`).
 pub fn overview(cx: &App) -> Task<Result<serde_json::Value, ClientError>> {
     let manager = SessionStore::manager(cx);

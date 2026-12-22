@@ -21,6 +21,7 @@ pub struct ConnectedProfile {
     pub space: Option<SharedString>,
     pub session_id: Option<i64>,
     pub roles: Vec<String>,
+    pub must_change_password: bool,
 }
 
 /// Connect (and authenticate) against `host:port`. Runs on the tokio runtime;
@@ -48,6 +49,7 @@ pub fn connect(
         let session = guard.session();
         let space = session.and_then(|s| s.current_space.clone());
         let session_id = session.map(|s| s.session_id);
+        let must_change_password = session.map(|s| s.must_change_password).unwrap_or(false);
         let (user_name, roles) = match me {
             Some(me) => (me.username, me.roles),
             None => (
@@ -62,6 +64,7 @@ pub fn connect(
             space: space.map(Into::into),
             session_id,
             roles,
+            must_change_password,
         })
     })
 }
@@ -85,6 +88,18 @@ pub fn switch_space(cx: &App, space: &str) -> Task<Result<(), ClientError>> {
     runtime::spawn(cx, async move {
         let mut guard = manager.lock().await;
         guard.switch_space(&space).await
+    })
+}
+
+/// Probe a candidate endpoint before sign-in: returns the public health
+/// payload (`status`, `version`, readiness checks). Does not require or
+/// create a session.
+pub fn probe(cx: &App, host: &str, port: u16) -> Task<Result<serde_json::Value, ClientError>> {
+    let host = host.to_string();
+    runtime::spawn(cx, async move {
+        let client = linkrs_client::HttpClient::new(&host, port)
+            .map_err(|error| ClientError::Other(error.to_string()))?;
+        client.health_detail().await
     })
 }
 
@@ -201,6 +216,7 @@ pub fn invalidate_session(cx: &mut App) {
                             profile.space,
                             profile.session_id,
                             profile.roles,
+                            profile.must_change_password,
                             cx,
                         );
                         // The old session (and any explicit transactions bound

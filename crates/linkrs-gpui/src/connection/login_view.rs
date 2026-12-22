@@ -41,6 +41,10 @@ pub struct LoginView {
     remember: bool,
     /// Endpoint whose password is currently known to be stored.
     remembered_endpoint: Option<LastConnection>,
+    /// Latest `/v1/health` payload for the endpoint in the form.
+    health: Option<serde_json::Value>,
+    health_error: Option<SharedString>,
+    probing: bool,
 }
 
 impl LoginView {
@@ -69,7 +73,7 @@ impl LoginView {
         });
         let password_field = cx.new(|cx| InputState::new(window, cx).masked(true));
 
-        let view = Self {
+        let mut view = Self {
             host: host_field,
             port: port_field,
             user: user_field,
@@ -80,11 +84,57 @@ impl LoginView {
             message: None,
             remember: false,
             remembered_endpoint: None,
+            health: None,
+            health_error: None,
+            probing: false,
         };
         cx.observe(&AppState::global(cx), |_, _, cx| cx.notify())
             .detach();
         view.prefill_remembered(window, cx);
+        view.probe(cx);
         view
+    }
+
+    /// Fetch the public health payload for the endpoint currently typed in
+    /// the form. Failures only update the health line and never block sign-in.
+    fn probe(&mut self, cx: &mut Context<Self>) {
+        if self.probing {
+            return;
+        }
+        let host = self.host.read(cx).value().trim().to_string();
+        let port = self
+            .port
+            .read(cx)
+            .value()
+            .trim()
+            .parse::<u16>()
+            .unwrap_or(DEFAULT_PORT);
+        let host = if host.is_empty() {
+            DEFAULT_HOST.to_string()
+        } else {
+            host
+        };
+        self.probing = true;
+        cx.notify();
+        let task = connection_service::probe(cx, &host, port);
+        cx.spawn(async move |this, cx| {
+            let outcome = task.await;
+            _ = this.update(cx, |this, cx| {
+                this.probing = false;
+                match outcome {
+                    Ok(payload) => {
+                        this.health = Some(payload);
+                        this.health_error = None;
+                    }
+                    Err(error) => {
+                        this.health = None;
+                        this.health_error = Some(error.to_string().into());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Silently prefill a remembered password for the last used endpoint.
@@ -204,6 +254,7 @@ impl LoginView {
                                 profile.space,
                                 profile.session_id,
                                 profile.roles,
+                                profile.must_change_password,
                                 cx,
                             );
                         });
@@ -315,6 +366,60 @@ impl LoginView {
         })
         .detach();
         cx.notify();
+    }
+
+    /// Compact endpoint health line: status/version from `/v1/health`,
+    /// otherwise a muted failure note. Always non-blocking for sign-in.
+    fn health_row(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let locale = AppState::global(cx).read(cx).locale;
+        let theme = cx.theme().clone();
+        let detail = self.health.as_ref().map(|payload| {
+            let status = payload
+                .get("status")
+                .and_then(|value| value.as_str())
+                .unwrap_or_else(|| crate::i18n::t("common.unknown", locale))
+                .to_string();
+            let version = payload
+                .get("version")
+                .and_then(|value| value.as_str())
+                .map(|value| format!("v{value}"))
+                .unwrap_or_else(|| crate::i18n::t("common.emptyValue", locale).to_string());
+            format!(
+                "{}: {status} · {}: {version}",
+                t("login.serverStatus", locale),
+                t("login.serverVersion", locale)
+            )
+        });
+        let text = match (&detail, &self.health_error) {
+            (Some(text), _) if self.probing => t("login.probing", locale).to_string(),
+            (Some(text), _) => text.clone(),
+            (None, Some(_)) => t("login.healthUnavailable", locale).to_string(),
+            (None, None) => t("login.probing", locale).to_string(),
+        };
+        let tone = match (&detail, &self.health_error) {
+            (Some(_), _) => theme.success,
+            (None, Some(_)) => theme.danger,
+            (None, None) => theme.muted_foreground,
+        };
+        let busy = self.probing;
+        h_flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(tone)
+                    .child(SharedString::from(text)),
+            )
+            .child(
+                Button::new("login-check-health")
+                    .label(t("login.checkHealth", locale))
+                    .xsmall()
+                    .ghost()
+                    .disabled(busy)
+                    .on_click(cx.listener(|this, _, _, cx| this.probe(cx))),
+            )
     }
 
     /// Remember-me checkbox with a forget action. The forget action only
@@ -434,6 +539,7 @@ impl Render for LoginView {
                     .child(self.form_row(t("login.port", locale), self.port.clone(), cx))
                     .child(self.form_row(t("login.user", locale), self.user.clone(), cx))
                     .child(self.form_row(t("login.password", locale), self.password.clone(), cx))
+                    .child(self.health_row(cx))
                     .child(self.remember_row(cx))
                     .when_some(self.message.clone(), |card, message| {
                         card.child(
