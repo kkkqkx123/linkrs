@@ -144,6 +144,19 @@ impl CsrShardSet {
         }
     }
 
+    /// Mark one group delete-dirty so the next checkpoint rewrites its
+    /// base instead of merging append logs. Recovery spill uses this:
+    /// the spilled base already carries every append op, so the flush
+    /// must rewrite rather than replay the sidecar onto it.
+    pub fn mark_group_deleted(&mut self, gid: usize) {
+        if let Some(shard) = self.shards.get_mut(&gid) {
+            shard.dirty.deleted = true;
+            for region in shard.regions.iter_mut() {
+                region.deleted = true;
+            }
+        }
+    }
+
     pub fn clear_group_dirty(&mut self, gid: usize) {
         if let Some(shard) = self.shards.get_mut(&gid) {
             shard.dirty = GroupDirty::default();

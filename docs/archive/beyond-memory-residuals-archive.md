@@ -127,3 +127,42 @@ Task 4 的采样定价对最大常驻部分完全失明，relief（驱逐、disc
 - 数据库：`/data/kkkqkx/linkrs/work/t1234-lj/db`，检查点 34，WAL 段 1..20。
 - 小规模确证：devs `/data/kkkqkx/linkrs/watch-{idle,dangling,dangling-trim,query2,checkpoint}.log`、
   `rssprobe-run4.log`；夹具 `/tmp/fixture-g/db`（20 万顶点/100 万边，导入 23.7s）。
+
+## 8. 剩余修复轮次实施记录（beyond-memory-remaining-fixes）
+
+按 docs/plan/beyond-memory-remaining-fixes.md 逐项实施，devs 实测如下。
+夹具 fixture-m（500 万顶点/500 万边，双向）与 fixture-m3（同基加 50 万尾边 WAL）。
+
+- 工具侧 wal_tail：改为 `scan_edges_by_type_paginated` 流式枚举后内存 HashSet
+  过滤，不再逐边 `get_edge` 随机探针。50 万尾边生成：扫描 500 万边约 72s，
+  过滤集合构建 <1s，COPY 落库约 10s，总计约 85s。尾边计数经新进程复验 550 万。
+- 恢复诊断：`LINKRS_RECOVERY_PHASES` 开关新增 resolve/insert 耗时分段、shell
+  物化耗时与缓存命中、进度行（每 5 万插）与阶段汇总；`LINKRS_PROBE_PHASES`
+  保持既有。解析单调时钟自动跳过已过条目，`resolve_ms` 与 `insert_ms` 分列。
+- 写背压节流：估算行数计算改为每 1024 插执行一次（此前每插全表扫描，
+  占恢复插入耗时约 98%）；500 万边重放打开从约 670s 降至约 35s（无尾巴基线）。
+- 恢复溢写：配置项 `recovery_spill_threshold_bytes`（种子为
+  max(2×预算, 64MB)），恢复窗口内脏组超过阈值时按写计数冷热顺序溢写为
+  派生 spill 文件（检查点清单排除、加载与冲刷时清扫），冲刷时吸收回退。
+  廉价触发（脏边数×160 或脏组数≥16）每 8 插检查，溢写量按组容量估算出清。
+  单测覆盖溢写保留性（插入后读回、重启读回、溢写文件清理）。
+  实测（64MB 预算、50 万尾边）：首次溢写前脏估算已达约 199MB，溢写将脏
+  估算压回约 130MB；但组堆约 7MB/组、单入口 shell 缓存导致随机尾巴
+  反复物化，打开耗时远超 240s，HWM 约 900MB 以上仍在爬升；
+  不溢写时打开 35s、HWM 2.16GB。加载期溢写更慢（>12 分钟未完成，
+  HWM 639MB），已回退为仅恢复窗口溢写。结论：512MB 与 240s 两门限在
+  当前组堆形态下不可兼得，按计划记录实测值、不改门限；溢写机制保留，
+  阈值种子待后续按组堆实际大小复议。
+- 批量删除/更新：删除与更新汇聚行在汇聚点经存储批量入口
+  （`batch_delete_edges`/`batch_update_vertices`/`batch_update_edges`）一次提交，
+  不再逐行提交（每行一次 fsync）。20k 边 DELETE EDGE 对照：旧二进制
+  19m31s 未完成（终止），新二进制 10m52s 完成；剩余耗时主要在存储层
+  按键前置探针（shell 组逐组解码），与执行器批处理无关。
+- 快照间隔配置：嵌入式 `DatabaseConfig.snapshot_interval`（含 builder）
+  贯通至持久化配置种子，默认与既有行为一致。
+- 解析链路：`resolve_target` 单点解析（别名分支与普通分支同语义），
+  `recover_with_applier` 严格两遍（1 遍解析/编号，2 遍仅应用）。
+
+回归（devs，debug）：linkrs-storage 库 1504 通过；linkrs-transaction 库
+313 通过；linkrs-query dml 235 通过；linkrs-api embedded 快照配置 1 通过；
+崩溃套件 generation_rebuild 1、split_crash_safe 3 通过。

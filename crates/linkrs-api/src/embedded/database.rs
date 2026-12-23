@@ -300,6 +300,9 @@ impl GraphDatabase<GraphStorage> {
             persistence_config.checkpoint_on_close = config.checkpoint_on_close;
             persistence_config.enable_snapshots = config.enable_snapshots;
             persistence_config.snapshot_retention_count = config.snapshot_retention_count;
+            if let Some(interval) = config.snapshot_interval {
+                persistence_config.snapshot_interval = interval;
+            }
             if let Some(threshold) = config.checkpoint_threshold_bytes {
                 persistence_config.checkpoint_threshold = threshold;
             }

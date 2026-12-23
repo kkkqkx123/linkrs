@@ -99,6 +99,13 @@ pub struct EdgeTableConfig {
     /// a generous budget keep shards resident; tight budgets evict
     /// clean groups back to their shells instead.
     pub property_clean_cache_bytes: usize,
+    /// Dirty-group spill threshold used only while recovery replay is
+    /// active: when resident dirty topology bytes exceed this bound,
+    /// the least-recently-touched dirty groups serialize to spill
+    /// files and demote to shells, so replay residency stays
+    /// proportional to the budget instead of the tail size. Zero
+    /// disables spilling entirely (the historical resident behavior).
+    pub recovery_spill_threshold_bytes: usize,
     /// Automatic maintenance: property compaction on the
     /// write path when the configured thresholds are exceeded.
     pub auto_maintenance: AutoMaintenanceConfig,
@@ -191,6 +198,7 @@ impl Default for EdgeTableConfig {
             record_form: RecordFormPreference::default(),
             auto_migrate_record_form: false,
             property_clean_cache_bytes: 16 * 1024 * 1024,
+            recovery_spill_threshold_bytes: 0,
             auto_encode_on_checkpoint: true,
             auto_encode_min_rows: 128,
             memory_intent: MemoryIntent::default(),

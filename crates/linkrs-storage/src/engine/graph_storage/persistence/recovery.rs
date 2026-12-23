@@ -49,11 +49,25 @@ fn finish_recovery(
 ) -> StorageResult<RecoveryStats> {
     let mut manager = RecoveryManager::new(config);
 
-    let stats = manager.recover_with_applier(ctx)?;
+    // Bound dirty-group residency for the replay window: a long tail
+    // touches nearly every group, and spilling keeps heap proportional
+    // to the budget (see edge table spill). Disarmed before the
+    // checkpoint below absorbs the spill images.
+    ctx.set_recovery_spill_active(true);
+    let replay_result = manager.recover_with_applier(ctx);
+    let deferred_result = replay_result.and_then(|stats| {
+        ctx.replay_deferred_edges()?;
+        Ok(stats)
+    });
+    ctx.set_recovery_spill_active(false);
+    let stats = deferred_result?;
     ctx.restore_auto_transaction_id(stats.max_transaction_id);
-
-    // Replay deferred edge operations (two-phase recovery)
-    ctx.replay_deferred_edges()?;
+    if crate::engine::transaction::recovery::data::recovery_phases_enabled() {
+        eprintln!(
+            "[recovery-phases] {}",
+            crate::engine::transaction::recovery::data::recovery_phase_snapshot()
+        );
+    }
 
     // Advance the WAL writer's LSN to the last replayed position so that
     // create_checkpoint records the correct LSN instead of the fresh WAL's 0.

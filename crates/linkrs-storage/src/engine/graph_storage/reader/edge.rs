@@ -23,6 +23,21 @@ use crate::engine::graph_storage::reader::ttl_filter::edge_is_expired;
 use crate::engine::graph_storage::reader::utils::*;
 
 use super::vertex::get_vertex_property_columns_with_handles_batch;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
+use std::time::Instant;
+
+/// Point-probe phase timing, env-gated by `LINKRS_PROBE_PHASES`:
+/// accumulates the schema-resolution segment here and prints it with
+/// the context-layer resolve/table segments every 10k probes.
+static PROBE_PHASES_ENABLED: OnceLock<bool> = OnceLock::new();
+static PROBE_SCHEMA_NS: AtomicU64 = AtomicU64::new(0);
+static PROBE_LOOKUP_NS: AtomicU64 = AtomicU64::new(0);
+static PROBE_CALLS: AtomicU64 = AtomicU64::new(0);
+
+fn probe_phases_enabled() -> bool {
+    *PROBE_PHASES_ENABLED.get_or_init(|| std::env::var("LINKRS_PROBE_PHASES").is_ok())
+}
 
 /// Existence-only reverse-CSR read for ordered destination scans.
 ///
@@ -137,6 +152,7 @@ fn get_edge_impl(
     rank: i64,
     projection: Option<&[Arc<str>]>,
 ) -> StorageResult<Option<Edge>> {
+    let probe_started = probe_phases_enabled().then(Instant::now);
     record_schema_read(ctx, space);
     let space_info = ctx
         .schema_manager()
@@ -180,6 +196,11 @@ fn get_edge_impl(
     // requested columns (`Some(&[])` is topology-only with zero property decode).
     // Query empty projection means all columns and never reaches the projected
     // branch; topology-only is requested explicitly by batch/cursor paths.
+    // A zero-property edge type without TTL has no columns to decode at
+    // all, so it takes the topology-only branch unconditionally.
+    if let Some(started) = probe_started {
+        PROBE_SCHEMA_NS.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
     let params = EdgeOperationParams {
         edge_label: edge_label_id,
         src_label: src_label_id,
@@ -188,10 +209,28 @@ fn get_edge_impl(
         dst_id: dst,
         rank,
     };
+    let topology_only_default = edge_info.properties.is_empty() && edge_info.ttl_col.is_none();
+    let lookup_started = probe_started;
     let record = match projection {
         Some(projection) => ctx.get_edge_projected(&params, ts, Some(projection)),
+        None if topology_only_default => ctx.get_edge_projected(&params, ts, Some(&[])),
         None => ctx.get_edge(&params, ts),
     };
+    if let Some(started) = lookup_started {
+        PROBE_LOOKUP_NS.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        let calls = PROBE_CALLS.fetch_add(1, Ordering::Relaxed) + 1;
+        if calls % 10_000 == 0 {
+            let (resolve_ns, table_ns) =
+                crate::engine::graph_storage::context::probe_phase_stats();
+            eprintln!(
+                "[probe-phases] calls={calls} schema_ms={} lookup_ms={} resolve_ms={} table_ms={}",
+                PROBE_SCHEMA_NS.load(Ordering::Relaxed) / 1_000_000,
+                PROBE_LOOKUP_NS.load(Ordering::Relaxed) / 1_000_000,
+                resolve_ns / 1_000_000,
+                table_ns / 1_000_000,
+            );
+        }
+    }
     if let Some(record) = record {
         let edge = edge_record_to_edge_with_projection(record, edge_type, src, dst, projection);
         if edge_is_expired(&edge_info, &edge) {

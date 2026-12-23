@@ -1,6 +1,26 @@
 use std::collections::HashMap;
-use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::Instant;
+
+/// Point-probe phase timing (resolve vs table probe), env-gated by
+/// `LINKRS_PROBE_PHASES` and reported from the reader layer.
+static PROBE_ENABLED: OnceLock<bool> = OnceLock::new();
+static PROBE_RESOLVE_NS: AtomicU64 = AtomicU64::new(0);
+static PROBE_TABLE_NS: AtomicU64 = AtomicU64::new(0);
+
+fn probe_timing() -> Option<Instant> {
+    let enabled = *PROBE_ENABLED.get_or_init(|| std::env::var("LINKRS_PROBE_PHASES").is_ok());
+    enabled.then(Instant::now)
+}
+
+/// Cumulative (endpoint-resolve, table-probe) nanoseconds.
+pub(crate) fn probe_phase_stats() -> (u64, u64) {
+    (
+        PROBE_RESOLVE_NS.load(Ordering::Relaxed),
+        PROBE_TABLE_NS.load(Ordering::Relaxed),
+    )
+}
 
 use parking_lot::RwLock;
 
@@ -613,7 +633,13 @@ impl GraphStorageContext {
             return None;
         }
 
-        let (src_internal, dst_internal, key) = self.resolve_edge_endpoints(params, ts, false)?;
+        let probe_t0 = probe_timing();
+        let resolved = self.resolve_edge_endpoints(params, ts, false);
+        if let Some(started) = probe_t0 {
+            PROBE_RESOLVE_NS.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
+        let (src_internal, dst_internal, key) = resolved?;
+        let probe_table_t0 = probe_timing();
 
         // Pending-aware recheck of the point lookup: the plain timestamp
         // predicate inside `get_edge` cannot see slot states, so a foreign
@@ -638,7 +664,7 @@ impl GraphStorageContext {
         // Scatter-gather point lookup: the catalog lock covers only the
         // handle collection inside `with_single_edge_table`, and the fused
         // row scan plus gate recheck run under the single table lock alone.
-        self.persistent
+        let found = self.persistent
             .data_store
             .with_single_edge_table(&key, |table| {
                 Ok(
@@ -653,7 +679,11 @@ impl GraphStorageContext {
                 )
             })
             .ok()
-            .flatten()
+            .flatten();
+        if let Some(started) = probe_table_t0 {
+            PROBE_TABLE_NS.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
+        found
     }
 
     /// Projected point lookup: same pending-aware recheck as `get_edge`
@@ -673,7 +703,13 @@ impl GraphStorageContext {
         {
             return None;
         }
-        let (src_internal, dst_internal, key) = self.resolve_edge_endpoints(params, ts, false)?;
+        let probe_t0 = probe_timing();
+        let resolved = self.resolve_edge_endpoints(params, ts, false);
+        if let Some(started) = probe_t0 {
+            PROBE_RESOLVE_NS.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
+        let (src_internal, dst_internal, key) = resolved?;
+        let probe_table_t0 = probe_timing();
         let own_write = self
             .operation_context
             .as_ref()
@@ -684,7 +720,7 @@ impl GraphStorageContext {
         // and the recheck below reuses that id with no second scan and no
         // second lock acquisition. One snapshot closes the lock-to-lock race
         // window, so the old retry loop collapses to a single pass.
-        self.persistent
+        let found = self.persistent
             .data_store
             .with_single_edge_table(&key, |table| {
                 Ok(
@@ -706,7 +742,11 @@ impl GraphStorageContext {
                 )
             })
             .ok()
-            .flatten()
+            .flatten();
+        if let Some(started) = probe_table_t0 {
+            PROBE_TABLE_NS.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
+        found
     }
 
     pub fn delete_edge(&self, params: &EdgeOperationParams, ts: Timestamp) -> StorageResult<bool> {

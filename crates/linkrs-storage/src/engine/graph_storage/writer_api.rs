@@ -141,6 +141,48 @@ impl StorageWriter for GraphStorage {
         Ok(result)
     }
 
+    fn batch_update_vertices(
+        &mut self,
+        space: &str,
+        vertices: Vec<Vertex>,
+        replace: bool,
+    ) -> Result<usize, StorageError> {
+        self.ctx
+            .check_write_admission_weighted(vertices.len() as u64)?;
+        let mut updated = 0usize;
+        for vertex in vertices {
+            if replace {
+                writer::update_vertex_replace(&self.ctx, space, vertex)?;
+            } else {
+                writer::update_vertex(&self.ctx, space, vertex)?;
+            }
+            updated += 1;
+        }
+        self.commit_auto_if_needed()?;
+        Ok(updated)
+    }
+
+    fn batch_update_edges(
+        &mut self,
+        space: &str,
+        edges: Vec<Edge>,
+        replace: bool,
+    ) -> Result<usize, StorageError> {
+        self.ctx
+            .check_write_admission_weighted(edges.len() as u64)?;
+        let mut updated = 0usize;
+        for edge in edges {
+            if replace {
+                writer::update_edge_replace(&self.ctx, space, edge)?;
+            } else {
+                writer::update_edge(&self.ctx, space, edge)?;
+            }
+            updated += 1;
+        }
+        self.commit_auto_if_needed()?;
+        Ok(updated)
+    }
+
     fn insert_vertex_data(
         &mut self,
         space: &str,

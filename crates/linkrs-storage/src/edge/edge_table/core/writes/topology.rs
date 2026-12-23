@@ -59,8 +59,22 @@ impl EdgeStore {
         // per-step compensation branches here.
         let mut batch = EdgeStagingBatch::new();
         batch.stage_insert(src, dst, rank, property_values, ts);
-        self.commit_staging_batch_with_sync(batch, wal_sync)
-            .map(|_| ())
+        let result = self.commit_staging_batch_with_sync(batch, wal_sync).map(|_| ());
+        if self.spill_applies() {
+            // Replay path: bound resident dirty groups so a long tail
+            // cannot grow memory with the tail size. The groups this
+            // insert just touched stay resident until the next check.
+            // Duplicate-failed inserts still count: replay residency
+            // comes from materialized groups, not from commit success.
+            let exclude_out = self.out_csr.group_of(src);
+            let exclude_in = self.in_csr.group_of(dst);
+            match self.enforce_recovery_spill_limit(exclude_out, exclude_in) {
+                Ok(()) => {}
+                Err(error) if result.is_ok() => return Err(error),
+                Err(_) => {}
+            }
+        }
+        result
     }
 
     /// Commit many inserts of one edge type in a single staging batch.

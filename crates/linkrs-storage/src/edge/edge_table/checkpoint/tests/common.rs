@@ -24,6 +24,26 @@ pub(super) fn make_table() -> EdgeStore {
     EdgeStore::with_config(schema, EdgeTableConfig::default()).unwrap()
 }
 
+pub(super) fn make_spill_table(threshold_bytes: usize) -> EdgeStore {
+    let schema = EdgeSchema {
+        label_id: 0,
+        label_name: "knows".into(),
+        src_label: 0,
+        dst_label: 0,
+        properties: vec![],
+        oe_strategy: EdgeStrategy::Multiple,
+        ie_strategy: EdgeStrategy::Multiple,
+        schema_version: 1,
+        record_form: RecordForm::default(),
+    };
+    let config = EdgeTableConfig {
+        node_group_bits: 8,
+        recovery_spill_threshold_bytes: threshold_bytes,
+        ..EdgeTableConfig::default()
+    };
+    EdgeStore::with_config(schema, config).expect("spill test table should construct")
+}
+
 pub(super) fn make_bounded_table(bound: usize) -> EdgeStore {
     let schema = EdgeSchema {
         label_id: 0,

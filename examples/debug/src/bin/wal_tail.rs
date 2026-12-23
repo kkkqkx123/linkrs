@@ -13,7 +13,6 @@ use std::time::{Duration, Instant};
 
 use linkrs::api::embedded::{DatabaseConfig, GraphDatabase, SyncMode};
 use linkrs::storage::GraphStorage;
-use linkrs_core::types::VertexId;
 use linkrs_storage::StorageReader;
 
 fn env_u64(name: &str, default: u64) -> u64 {
@@ -64,8 +63,10 @@ fn main() {
         .with_checkpoint_on_close(false);
     let database = GraphDatabase::<GraphStorage>::open_with_config(config)
         .unwrap_or_else(|e| panic!("open {db}: {e}"));
+    let space = std::env::var("WAL_TAIL_SPACE").unwrap_or_else(|_| "algo".to_string());
+    let edge_type = std::env::var("WAL_TAIL_EDGE_TYPE").unwrap_or_else(|_| "knows".to_string());
     let session = database.session().expect("session");
-    session.execute("USE algo").expect("USE algo");
+    session.execute(&format!("USE {space}")).expect("USE space");
     assert!(nv <= i64::MAX as u64, "WAL_TAIL_VERTICES exceeds i64 range");
     assert!(nv <= (1u64 << 32), "WAL_TAIL_VERTICES exceeds dedupe key range");
 
@@ -73,50 +74,76 @@ fn main() {
     // pairs already present so the single COPY statement cannot reject
     // the batch on a single-strategy duplicate. Generation continues
     // past the requested count until enough fresh pairs exist.
+    //
+    // Existence filtering reads the whole edge type back through
+    // sequential paginated scans into an in-memory set: random point
+    // probes against shelled groups re-decode a group per probe and
+    // measured ~100 probes/s on the M fixture, while the scan streams
+    // each group once. The set holds one (src, dst) pair per existing
+    // edge, sized for the fixture the tool targets.
+    let mut existing: HashSet<(i64, i64)> = HashSet::new();
+    {
+        let storage = database.storage();
+        const PAGE: usize = 250_000;
+        let mut offset = 0usize;
+        loop {
+            let page = storage
+                .scan_edges_by_type_paginated(&space, &edge_type, offset, PAGE)
+                .unwrap_or_else(|e| panic!("scan existing edges at offset {offset}: {e}"));
+            let fetched = page.len();
+            for edge in &page {
+                let src = edge.src.as_int64().unwrap_or_else(|| {
+                    panic!("existing edge src {} is not an int64 vertex id", edge.src)
+                });
+                let dst = edge.dst.as_int64().unwrap_or_else(|| {
+                    panic!("existing edge dst {} is not an int64 vertex id", edge.dst)
+                });
+                existing.insert((src, dst));
+            }
+            offset += fetched;
+            eprintln!(
+                "[wal-tail] scan progress offset={offset} existing={} elapsed={:?}",
+                existing.len(),
+                t0.elapsed()
+            );
+            if fetched < PAGE {
+                break;
+            }
+        }
+    }
     let mut rng = SplitMix64 { state: seed };
-    let mut seen: HashSet<u64> = HashSet::with_capacity(count as usize);
+    let mut seen: HashSet<(i64, i64)> = HashSet::with_capacity(count as usize);
     let mut fresh: Vec<(u64, u64)> = Vec::with_capacity(count as usize);
     let mut skipped_existing: u64 = 0;
     let mut attempts: u64 = 0;
     let max_attempts = count.saturating_mul(20).max(1);
-    {
-        let storage = database.storage();
-        while (fresh.len() as u64) < count {
-            if attempts >= max_attempts {
-                panic!(
-                    "generated {attempts} pairs but only {} fresh edges exist in range",
-                    fresh.len()
-                );
-            }
-            attempts += 1;
-            if attempts % 50_000 == 0 {
-                eprintln!(
-                    "[wal-tail] filter progress attempts={attempts} fresh={} skipped_existing={skipped_existing} elapsed={:?}",
-                    fresh.len(),
-                    t0.elapsed()
-                );
-            }
-            let src = rng.next_u64() % nv;
-            let dst = (src + 1 + rng.next_u64() % (nv - 1)) % nv;
-            let key = (src << 32) | dst;
-            if !seen.insert(key) {
-                continue;
-            }
-            let src_id = VertexId::try_from_int64(src as i64).expect("vertex id within i64 range");
-            let dst_id = VertexId::try_from_int64(dst as i64).expect("vertex id within i64 range");
-            match storage.get_edge("algo", &src_id, &dst_id, "knows", 0) {
-                Ok(Some(_)) => skipped_existing += 1,
-                Ok(None) => fresh.push((src, dst)),
-                Err(e) => {
-                    if e.to_string().contains("capacity_exceeded") {
-                        eprintln!("[wal-tail] fatal capacity refusal during filter: {e}");
-                        std::process::exit(1);
-                    }
-                    panic!("existence probe failed for {src}->{dst}: {e}");
-                }
-            }
+    while (fresh.len() as u64) < count {
+        if attempts >= max_attempts {
+            panic!(
+                "generated {attempts} pairs but only {} fresh edges exist in range",
+                fresh.len()
+            );
+        }
+        attempts += 1;
+        if attempts % 50_000 == 0 {
+            eprintln!(
+                "[wal-tail] filter progress attempts={attempts} fresh={} skipped_existing={skipped_existing} elapsed={:?}",
+                fresh.len(),
+                t0.elapsed()
+            );
+        }
+        let src = rng.next_u64() % nv;
+        let dst = (src + 1 + rng.next_u64() % (nv - 1)) % nv;
+        if !seen.insert((src as i64, dst as i64)) {
+            continue;
+        }
+        if existing.contains(&(src as i64, dst as i64)) {
+            skipped_existing += 1;
+        } else {
+            fresh.push((src, dst));
         }
     }
+    drop(existing);
     eprintln!(
         "[wal-tail] generated {} fresh edges ({} already present, {} attempts) in {:?}",
         fresh.len(),
@@ -142,7 +169,7 @@ fn main() {
     // checkpoint/flush triggers and the WAL hard cap far above this
     // run, so the bulk session's final checkpoint is not due and the
     // tail survives only in WAL.
-    let stmt = format!("COPY EDGE knows FROM '{csv_path}' WITH (HEADER false, DELIMITER ',')");
+    let stmt = format!("COPY EDGE {edge_type} FROM '{csv_path}' WITH (HEADER false, DELIMITER ',')");
     match session.execute(&stmt) {
         Ok(_) => {
             eprintln!(

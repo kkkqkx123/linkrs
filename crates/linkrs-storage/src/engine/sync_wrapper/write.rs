@@ -243,6 +243,70 @@ impl<S: StorageClient + 'static> StorageWriter for SyncWrapper<S> {
         Ok(deleted)
     }
 
+    fn batch_update_vertices(
+        &mut self,
+        space: &str,
+        vertices: Vec<Vertex>,
+        replace: bool,
+    ) -> Result<usize, StorageError> {
+        // Snapshot every target before the batch lands so the sync
+        // replay below mirrors the per-row update wrappers exactly.
+        let mut old_vertices: Vec<Vertex> = Vec::with_capacity(vertices.len());
+        for vertex in &vertices {
+            old_vertices.push(
+                self.inner
+                    .get_vertex(space, &vertex.tag.name, &vertex.vid)?
+                    .ok_or_else(|| StorageError::node_not_found(vertex.vid))?,
+            );
+        }
+        let result =
+            StorageWriter::batch_update_vertices(&mut self.inner, space, vertices.clone(), replace);
+        if result.is_ok() {
+            for (old_vertex, vertex) in old_vertices.iter().zip(vertices.iter()) {
+                let sync_result = if replace {
+                    self.sync_replace_vertex(space, old_vertex, vertex)
+                } else {
+                    self.sync_update_vertex(space, old_vertex, vertex)
+                };
+                if let Err(error) = sync_result {
+                    return Err(self.reject_staged_write(error));
+                }
+            }
+        }
+        let updated = result?;
+        self.commit_auto_transaction()?;
+        Ok(updated)
+    }
+
+    fn batch_update_edges(
+        &mut self,
+        space: &str,
+        edges: Vec<Edge>,
+        replace: bool,
+    ) -> Result<usize, StorageError> {
+        let result =
+            StorageWriter::batch_update_edges(&mut self.inner, space, edges.clone(), replace);
+        if result.is_ok() {
+            for edge in &edges {
+                if let Err(error) = self.sync_delete_edge(
+                    space,
+                    &edge.src,
+                    &edge.dst,
+                    &edge.edge_type,
+                    edge.ranking,
+                ) {
+                    return Err(self.reject_staged_write(error));
+                }
+                if let Err(error) = self.sync_insert_edge(space, edge) {
+                    return Err(self.reject_staged_write(error));
+                }
+            }
+        }
+        let updated = result?;
+        self.commit_auto_transaction()?;
+        Ok(updated)
+    }
+
     fn insert_vertex_data(
         &mut self,
         space: &str,

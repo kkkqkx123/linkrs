@@ -94,6 +94,75 @@ fn test_batch_delete_edges() {
         .assert_edge_count("KNOWS", 1);
 }
 
+#[test]
+fn test_batch_delete_vertices_with_edge_cascades() {
+    TestScenario::new()
+        .expect("Failed to create test scenario")
+        .setup_space("test_space")
+        .exec_ddl("CREATE TAG Person(id INT, name STRING)")
+        .exec_ddl("CREATE EDGE KNOWS(since DATE)")
+        .exec_dml("INSERT VERTEX Person(name) VALUES 1:('A'), 2:('B'), 3:('C'), 4:('D')")
+        .exec_dml("INSERT EDGE KNOWS(since) VALUES 1 -> 2:('2024-01-01'), 1 -> 3:('2024-01-02'), 2 -> 3:('2024-01-03')")
+        .assert_success()
+        .assert_vertex_count("Person", 4)
+        .assert_edge_count("KNOWS", 3)
+        .exec_dml("DELETE VERTEX Person FROM 1, 2 WITH EDGE")
+        .assert_success()
+        .assert_vertex_count("Person", 2)
+        .assert_edge_count("KNOWS", 0);
+}
+
+#[test]
+fn test_pipe_batch_delete_vertices_with_edge() {
+    TestScenario::new()
+        .expect("Failed to create test scenario")
+        .setup_space("test_space")
+        .exec_ddl("CREATE TAG Person(id INT, name STRING, age INT)")
+        .exec_ddl("CREATE EDGE KNOWS(since DATE)")
+        .exec_dml("INSERT VERTEX Person(name, age) VALUES 1:('A', 20), 2:('B', 30), 3:('C', 40), 4:('D', 10)")
+        .exec_dml("INSERT EDGE KNOWS(since) VALUES 1 -> 2:('2024-01-01'), 2 -> 3:('2024-01-02'), 4 -> 3:('2024-01-03')")
+        .assert_success()
+        .exec_dml(r#"MATCH (v:Person) WHERE v.age >= 30 | DELETE VERTEX Person FROM v WITH EDGE"#)
+        .assert_success()
+        .assert_vertex_count("Person", 2)
+        .assert_edge_count("KNOWS", 0);
+}
+
+#[test]
+fn test_batch_update_missing_vertex_zero_change() {
+    let mut expected = std::collections::HashMap::new();
+    expected.insert("age", linkrs_core::Value::Int(30));
+    TestScenario::new()
+        .expect("Failed to create test scenario")
+        .setup_space("test_space")
+        .exec_ddl("CREATE TAG Person(id INT, name STRING, age INT)")
+        .exec_dml("INSERT VERTEX Person(name, age) VALUES 1:('A', 30), 2:('B', 25)")
+        .assert_success()
+        .exec_dml("UPDATE 1, 999 ON Person SET age = 99")
+        .assert_error()
+        .assert_vertex_props(1, "Person", expected);
+}
+
+#[test]
+fn test_batch_update_vertices_and_edges() {
+    let mut expected = std::collections::HashMap::new();
+    expected.insert("age", linkrs_core::Value::Int(31));
+    TestScenario::new()
+        .expect("Failed to create test scenario")
+        .setup_space("test_space")
+        .exec_ddl("CREATE TAG Person(id INT, name STRING, age INT)")
+        .exec_ddl("CREATE EDGE KNOWS(since INT)")
+        .exec_dml("INSERT VERTEX Person(name, age) VALUES 1:('A', 30), 2:('B', 25)")
+        .exec_dml("INSERT EDGE KNOWS(since) VALUES 1 -> 2:(2024)")
+        .assert_success()
+        .exec_dml("UPDATE 1 ON Person SET age = 31")
+        .assert_success()
+        .assert_vertex_props(1, "Person", expected)
+        .exec_dml("UPDATE EDGE 1 -> 2 OF KNOWS SET since = 2025")
+        .assert_success()
+        .assert_edge_exists(1, 2, "KNOWS");
+}
+
 // ==================== Complex DML Workflow Tests ====================
 
 #[test]

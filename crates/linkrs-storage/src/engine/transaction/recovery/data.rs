@@ -12,6 +12,78 @@ use linkrs_core::{StorageError, StorageResult, Value};
 use linkrs_transaction::wal::{
     DeleteEdgeRedo, DeleteVertexPropsRedo, InsertEdgeRedo, UpdateEdgePropRedo,
 };
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
+use std::time::Instant;
+
+/// Recovery phase diagnostics, env-gated like the copy-phase timers:
+/// endpoint resolution time, edge-insert apply time and applied edge
+/// insert count. Zero cost when `LINKRS_RECOVERY_PHASES` is unset.
+static PHASES_ENABLED: OnceLock<bool> = OnceLock::new();
+static RESOLVE_NS: AtomicU64 = AtomicU64::new(0);
+static INSERT_NS: AtomicU64 = AtomicU64::new(0);
+static INSERT_OPS: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn recovery_phases_enabled() -> bool {
+    *PHASES_ENABLED.get_or_init(|| std::env::var("LINKRS_RECOVERY_PHASES").is_ok())
+}
+
+fn record_phase(counter: &AtomicU64, started: Instant) {
+    if recovery_phases_enabled() {
+        counter.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+}
+
+/// One-line summary of the recovery counters plus shell materialize
+/// and spill totals, for the finish-of-replay log line.
+pub(crate) fn recovery_phase_snapshot() -> String {
+    let (materialize_calls, materialize_hits) = crate::edge::node_group::shell::materialize_stats();
+    let (spill_groups, spill_bytes) = crate::edge::edge_table::core::spill::spill_stats();
+    format!(
+        "edge_inserts={} resolve_ms={} insert_ms={} shell_materialize={} shell_cache_hits={} spill_groups={} spill_freed_bytes={}",
+        INSERT_OPS.load(Ordering::Relaxed),
+        RESOLVE_NS.load(Ordering::Relaxed) / 1_000_000,
+        INSERT_NS.load(Ordering::Relaxed) / 1_000_000,
+        materialize_calls,
+        materialize_hits,
+        spill_groups,
+        spill_bytes,
+    )
+}
+
+/// Endpoints resolved once per replayed edge operation: both vertex
+/// internal ids plus their owning labels.
+struct ResolvedEndpoints {
+    src_internal: u32,
+    dst_internal: u32,
+    actual_src_label: LabelId,
+    actual_dst_label: LabelId,
+}
+
+fn resolve_replay_endpoints(
+    ctx: &GraphStorageContext,
+    src_label: LabelId,
+    src_vid: VertexId,
+    dst_label: LabelId,
+    dst_vid: VertexId,
+    ts: Timestamp,
+) -> Option<ResolvedEndpoints> {
+    let started = Instant::now();
+    let resolved = ctx.data_store().with_vertex_tables(|vertex_tables| {
+        let (actual_src_label, src_internal) =
+            resolve_endpoint(ctx, vertex_tables, src_label, src_vid, ts)?;
+        let (actual_dst_label, dst_internal) =
+            resolve_endpoint(ctx, vertex_tables, dst_label, dst_vid, ts)?;
+        Some(ResolvedEndpoints {
+            src_internal,
+            dst_internal,
+            actual_src_label,
+            actual_dst_label,
+        })
+    });
+    record_phase(&RESOLVE_NS, started);
+    resolved
+}
 
 /// Whether an edge-insert replay failure is a benign duplicate.
 ///
@@ -83,17 +155,21 @@ pub(crate) fn replay_insert_edge(
     redo: &InsertEdgeRedo,
     ts: Timestamp,
 ) -> StorageResult<()> {
-    let endpoints_exist = ctx.data_store().with_vertex_tables(|vertex_tables| {
-        resolve_endpoint(ctx, vertex_tables, redo.src_label, redo.src_vid, ts).is_some()
-            && resolve_endpoint(ctx, vertex_tables, redo.dst_label, redo.dst_vid, ts).is_some()
-    });
-
-    if !endpoints_exist {
+    // Single endpoint resolution shared by the defer check and the
+    // insert itself: under a tight budget each extra resolution is a
+    // fresh vertex-chunk decode.
+    let Some(resolved) = resolve_replay_endpoints(
+        ctx,
+        redo.src_label,
+        redo.src_vid,
+        redo.dst_label,
+        redo.dst_vid,
+        ts,
+    ) else {
         ctx.defer_edge_insert(redo.clone(), ts);
         return Ok(());
-    }
-
-    ctx.do_replay_insert_edge(redo, ts)
+    };
+    ctx.do_replay_insert_edge_resolved(redo, ts, resolved)
 }
 
 pub(crate) fn replay_delete_edge(
@@ -101,17 +177,18 @@ pub(crate) fn replay_delete_edge(
     redo: &DeleteEdgeRedo,
     ts: Timestamp,
 ) -> StorageResult<()> {
-    let endpoints_exist = ctx.data_store().with_vertex_tables(|vertex_tables| {
-        resolve_endpoint(ctx, vertex_tables, redo.src_label, redo.src_vid, ts).is_some()
-            && resolve_endpoint(ctx, vertex_tables, redo.dst_label, redo.dst_vid, ts).is_some()
-    });
-
-    if !endpoints_exist {
+    let Some(resolved) = resolve_replay_endpoints(
+        ctx,
+        redo.src_label,
+        redo.src_vid,
+        redo.dst_label,
+        redo.dst_vid,
+        ts,
+    ) else {
         ctx.defer_edge_delete(redo.clone(), ts);
         return Ok(());
-    }
-
-    ctx.do_replay_delete_edge(redo, ts)
+    };
+    ctx.do_replay_delete_edge_resolved(redo, ts, resolved)
 }
 
 pub(crate) fn replay_update_vertex_prop(
@@ -259,33 +336,35 @@ impl GraphStorageContext {
         redo: &InsertEdgeRedo,
         ts: Timestamp,
     ) -> StorageResult<()> {
-        let (src_internal, dst_internal, actual_src_label, actual_dst_label) =
-            self.data_store().with_vertex_tables(
-                |vertex_tables| -> StorageResult<(u32, u32, LabelId, LabelId)> {
-                    let (actual_src_label, src_internal) =
-                        resolve_endpoint(self, vertex_tables, redo.src_label, redo.src_vid, ts)
-                            .ok_or_else(|| {
-                                StorageError::db_error(format!(
-                                    "Source vertex not found during recovery: label={}, vid={:?}",
-                                    redo.src_label, redo.src_vid
-                                ))
-                            })?;
-                    let (actual_dst_label, dst_internal) =
-                        resolve_endpoint(self, vertex_tables, redo.dst_label, redo.dst_vid, ts)
-                            .ok_or_else(|| {
-                                StorageError::db_error(format!(
-                            "Destination vertex not found during recovery: label={}, vid={:?}",
-                            redo.dst_label, redo.dst_vid
-                        ))
-                            })?;
-                    Ok((
-                        src_internal,
-                        dst_internal,
-                        actual_src_label,
-                        actual_dst_label,
-                    ))
-                },
-            )?;
+        let resolved = resolve_replay_endpoints(
+            self,
+            redo.src_label,
+            redo.src_vid,
+            redo.dst_label,
+            redo.dst_vid,
+            ts,
+        )
+        .ok_or_else(|| {
+            StorageError::db_error(format!(
+                "Source or destination vertex not found during recovery: src={:?} dst={:?}",
+                redo.src_vid, redo.dst_vid
+            ))
+        })?;
+        self.do_replay_insert_edge_resolved(redo, ts, resolved)
+    }
+
+    pub(crate) fn do_replay_insert_edge_resolved(
+        &self,
+        redo: &InsertEdgeRedo,
+        ts: Timestamp,
+        resolved: ResolvedEndpoints,
+    ) -> StorageResult<()> {
+        let ResolvedEndpoints {
+            src_internal,
+            dst_internal,
+            actual_src_label,
+            actual_dst_label,
+        } = resolved;
 
         self.ensure_edge_table_for_restore(crate::engine::data_store::EdgeTableKey::new(
             actual_src_label,
@@ -302,6 +381,7 @@ impl GraphStorageContext {
             rank: redo.rank,
         };
 
+        let started = Instant::now();
         {
             let mut catalog = self.data_store().catalog_write_set();
 
@@ -320,7 +400,40 @@ impl GraphStorageContext {
                 }
             }
         }
+        record_phase(&INSERT_NS, started);
+        let ops = INSERT_OPS.fetch_add(1, Ordering::Relaxed) + 1;
+        if recovery_phases_enabled() && ops % 50_000 == 0 {
+            eprintln!("[recovery-progress] {}", recovery_phase_snapshot());
+        }
 
+        self.mark_edge_modified(redo.edge_label);
+        Ok(())
+    }
+
+    pub(crate) fn do_replay_delete_edge_resolved(
+        &self,
+        redo: &DeleteEdgeRedo,
+        ts: Timestamp,
+        resolved: ResolvedEndpoints,
+    ) -> StorageResult<()> {
+        let ResolvedEndpoints {
+            src_internal,
+            dst_internal,
+            actual_src_label,
+            actual_dst_label,
+        } = resolved;
+        let key = crate::engine::data_store::EdgeTableKey::new(
+            actual_src_label,
+            actual_dst_label,
+            redo.edge_label,
+        );
+        let arc = self
+            .data_store()
+            .with_edge_tables(|tables| tables.get(&key).cloned());
+        if let Some(arc) = arc {
+            let mut table = arc.write();
+            let _ = table.delete_edge(src_internal, dst_internal, redo.rank, ts)?;
+        }
         self.mark_edge_modified(redo.edge_label);
         Ok(())
     }
@@ -374,6 +487,18 @@ impl GraphStorageContext {
 
         self.mark_edge_modified(redo.edge_label);
         Ok(())
+    }
+
+    /// Arm or disarm dirty-group spilling on every edge table. The
+    /// recovery orchestration enables it around WAL replay and
+    /// disables it before the post-replay checkpoint.
+    pub(crate) fn set_recovery_spill_active(&self, active: bool) {
+        crate::edge::edge_table::core::spill::set_recovery_spill_global(active);
+        self.data_store().with_edge_tables(|tables| {
+            for table in tables.values() {
+                table.write().set_recovery_spill_active(active);
+            }
+        });
     }
 
     pub(crate) fn replay_vertex_index_update(

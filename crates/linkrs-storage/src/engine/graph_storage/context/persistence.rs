@@ -180,6 +180,28 @@ impl GraphStorageContext {
         if let Some(stats) = self.persistent.stats_manager.as_ref() {
             table.set_stats_manager(stats.clone());
         }
+        // Tables created lazily during replay never passed through the
+        // checkpoint loader, so their wal_dir is still unset; point it
+        // at the published checkpoint's table directory, the same home
+        // the loader would have recorded, so derived spill files and
+        // the table log land beside the base shards they belong to.
+        if let Some(work_dir) = self.work_dir().as_ref() {
+            let manifest_manager = linkrs_sync::checkpoint_manifest::CheckpointManifestManager::new(
+                work_dir.join("checkpoint").join("manifests"),
+            );
+            if let Ok(Some(manifest)) = manifest_manager.load_latest() {
+                let table_dir = manifest
+                    .storage_snapshot
+                    .path
+                    .join("data")
+                    .join("edges")
+                    .join(format!(
+                        "{}_{}_{}",
+                        key.src_label, key.dst_label, key.edge_label
+                    ));
+                table.wal_dir = Some(table_dir);
+            }
+        }
         self.persistent
             .data_store
             .insert_edge_partition_if_missing(key, table)

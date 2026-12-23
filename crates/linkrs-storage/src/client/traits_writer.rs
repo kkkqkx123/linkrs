@@ -80,6 +80,49 @@ pub trait StorageWriter: Send + Sync + std::fmt::Debug {
         space: &str,
         deletes: &[EdgeDeleteKey],
     ) -> Result<usize, StorageError>;
+    /// Apply many vertex updates under one auto-commit settle. The
+    /// default implementation (per-row delegation) preserves semantics
+    /// for stores without a native batch path; engine implementations
+    /// override to pay one commit for the whole batch. `replace`
+    /// selects row replacement over property merge, exactly like the
+    /// single-row pair. Callers prevalidate existence so a failure
+    /// surfaces before any row of the batch is written.
+    fn batch_update_vertices(
+        &mut self,
+        space: &str,
+        vertices: Vec<Vertex>,
+        replace: bool,
+    ) -> Result<usize, StorageError> {
+        let mut updated = 0usize;
+        for vertex in vertices {
+            if replace {
+                self.update_vertex_replace(space, vertex)?;
+            } else {
+                self.update_vertex(space, vertex)?;
+            }
+            updated += 1;
+        }
+        Ok(updated)
+    }
+    /// Apply many edge updates under one auto-commit settle; see
+    /// [`Self::batch_update_vertices`] for the contract.
+    fn batch_update_edges(
+        &mut self,
+        space: &str,
+        edges: Vec<Edge>,
+        replace: bool,
+    ) -> Result<usize, StorageError> {
+        let mut updated = 0usize;
+        for edge in edges {
+            if replace {
+                self.update_edge_replace(space, edge)?;
+            } else {
+                self.update_edge(space, edge)?;
+            }
+            updated += 1;
+        }
+        Ok(updated)
+    }
 
     fn insert_vertex_data(
         &mut self,

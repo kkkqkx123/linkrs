@@ -336,18 +336,26 @@ impl EdgeStore {
     }
 
     /// Record mutable CSR pressure without performing maintenance on the write path.
+    ///
+    /// The full estimate walks every group's overflow index, so the
+    /// write path re-measures only every 1024 committed writes and
+    /// otherwise replays the cached verdict: pressure is advisory
+    /// (it arms background maintenance), and a per-insert full scan
+    /// made long replays quadratic in table size.
     pub fn check_and_apply_write_backpressure(&mut self, _current_ts: Timestamp) -> bool {
         if self.config.max_mutable_csr_bytes == 0 {
             return false; // Backpressure disabled
         }
-
-        let mutable_size = self.estimate_memory_usage();
-
-        if mutable_size > self.config.max_mutable_csr_bytes {
-            return true;
+        let total_writes: u64 = self.group_write_counts.values().sum();
+        if self.last_pressure_check_writes > 0
+            && total_writes.saturating_sub(self.last_pressure_check_writes) < 1024
+        {
+            return self.cached_mutable_pressure;
         }
-
-        false
+        self.last_pressure_check_writes = total_writes;
+        self.cached_mutable_pressure =
+            self.estimate_memory_usage() > self.config.max_mutable_csr_bytes;
+        self.cached_mutable_pressure
     }
 
     pub fn needs_background_maintenance(&self) -> bool {

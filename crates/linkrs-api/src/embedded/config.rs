@@ -51,6 +51,10 @@ pub struct DatabaseConfig {
     pub enable_snapshots: bool,
     /// Maximum number of snapshot copies to retain when snapshots are enabled.
     pub snapshot_retention_count: usize,
+    /// Interval between snapshot copies. Unset keeps the engine default
+    /// (3600s); setting it overrides the persistence snapshot cadence
+    /// without changing any other checkpoint timing.
+    pub snapshot_interval: Option<Duration>,
     /// Vector subsystem configuration.
     pub vector: VectorConfig,
     /// Query-internal parallel execution settings. Defaults keep embedded
@@ -185,6 +189,7 @@ impl DatabaseConfig {
             checkpoint_on_close: false,
             enable_snapshots: true,
             snapshot_retention_count: 10,
+            snapshot_interval: None,
             vector: VectorConfig::default(),
             parallel: ParallelConfig::default(),
             ordered_existence_batch_limit: 16,
@@ -210,6 +215,7 @@ impl DatabaseConfig {
             checkpoint_on_close: false,
             enable_snapshots: true,
             snapshot_retention_count: 10,
+            snapshot_interval: None,
             vector: VectorConfig::default(),
             parallel: ParallelConfig::default(),
             ordered_existence_batch_limit: 16,
@@ -266,6 +272,13 @@ impl DatabaseConfig {
     /// Maximum number of snapshot copies to retain.
     pub fn with_snapshot_retention(mut self, count: usize) -> Self {
         self.snapshot_retention_count = count.max(1);
+        self
+    }
+
+    /// Override the snapshot copy interval. Applies on next open; unset
+    /// keeps the engine default cadence.
+    pub fn with_snapshot_interval(mut self, interval: Duration) -> Self {
+        self.snapshot_interval = Some(interval);
         self
     }
 
@@ -390,6 +403,14 @@ mod tests {
         assert_eq!(config.default_timeout, Duration::from_secs(30));
         assert!(!config.checkpoint_on_close);
         assert!(config.enable_snapshots);
+        assert_eq!(config.snapshot_retention_count, 10);
+        assert_eq!(config.snapshot_interval, None);
+    }
+
+    #[test]
+    fn test_snapshot_interval_override() {
+        let config = DatabaseConfig::file("/tmp/test.db").with_snapshot_interval(Duration::from_secs(120));
+        assert_eq!(config.snapshot_interval, Some(Duration::from_secs(120)));
         assert_eq!(config.snapshot_retention_count, 10);
     }
 

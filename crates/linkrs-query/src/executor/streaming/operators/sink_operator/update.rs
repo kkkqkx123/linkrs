@@ -1,4 +1,78 @@
+use std::collections::HashSet;
+
 use super::*;
+
+/// Accumulation bound shared with the insert/delete sinks. Rows are
+/// prevalidated and fully merged in the executor, then land through one
+/// storage batch call (one auto-commit settle) per flush instead of one
+/// settle per row. A repeated key flushes the pending queues first so
+/// the later row observes the earlier row's write, exactly like the
+/// per-row path did.
+const UPDATE_BATCH_LIMIT: usize = 65_536;
+
+#[allow(clippy::too_many_arguments)]
+fn flush_pending_vertex_updates(
+    writer: &mut dyn QueryStorage,
+    space_name: &str,
+    inserts: &mut Vec<Vertex>,
+    updates: &mut Vec<Vertex>,
+    insert_keys: &mut HashSet<(String, VertexId)>,
+    update_keys: &mut HashSet<(String, VertexId)>,
+    replace_properties: bool,
+    rows_updated: &mut u64,
+) -> Result<(), QueryError> {
+    if !inserts.is_empty() {
+        let drained = std::mem::take(inserts);
+        let count = drained.len() as u64;
+        StorageWriter::batch_insert_vertices(writer, space_name, drained)
+            .map_err(|e| QueryError::execution(e.to_string()))?;
+        *rows_updated += count;
+        insert_keys.clear();
+    }
+    if !updates.is_empty() {
+        let drained = std::mem::take(updates);
+        let updated = StorageWriter::batch_update_vertices(
+            writer,
+            space_name,
+            drained,
+            replace_properties,
+        )
+        .map_err(|e| QueryError::execution(e.to_string()))?;
+        *rows_updated += updated as u64;
+        update_keys.clear();
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn flush_pending_edge_updates(
+    writer: &mut dyn QueryStorage,
+    space_name: &str,
+    inserts: &mut Vec<Edge>,
+    updates: &mut Vec<Edge>,
+    insert_keys: &mut HashSet<(VertexId, VertexId, String, i64)>,
+    update_keys: &mut HashSet<(VertexId, VertexId, String, i64)>,
+    replace_properties: bool,
+    rows_updated: &mut u64,
+) -> Result<(), QueryError> {
+    if !inserts.is_empty() {
+        let drained = std::mem::take(inserts);
+        let count = drained.len() as u64;
+        StorageWriter::batch_insert_edges(writer, space_name, drained)
+            .map_err(|e| QueryError::execution(e.to_string()))?;
+        *rows_updated += count;
+        insert_keys.clear();
+    }
+    if !updates.is_empty() {
+        let drained = std::mem::take(updates);
+        let updated =
+            StorageWriter::batch_update_edges(writer, space_name, drained, replace_properties)
+                .map_err(|e| QueryError::execution(e.to_string()))?;
+        *rows_updated += updated as u64;
+        update_keys.clear();
+    }
+    Ok(())
+}
 
 pub(super) fn handle_update_vertices(
     op: &mut SinkOperator,
@@ -25,6 +99,11 @@ pub(super) fn handle_update_vertices(
         return Ok(None);
     }
 
+    let replace_properties = *replace_properties;
+    let mut inserts: Vec<Vertex> = Vec::new();
+    let mut pending_updates: Vec<Vertex> = Vec::new();
+    let mut insert_keys: HashSet<(String, VertexId)> = HashSet::new();
+    let mut update_keys: HashSet<(String, VertexId)> = HashSet::new();
     while let Some(mut chunk) = input.advance()? {
         chunk.normalize_for_opaque("Sink");
         if let Some(rt) = op.runtime.as_ref() {
@@ -53,6 +132,21 @@ pub(super) fn handle_update_vertices(
                         "UPDATE vertex requires a tag qualifier".to_string(),
                     ));
                 }
+                // A repeated key must observe the pending write it
+                // follows: land both queues before reading current state.
+                let key = (tag_name.clone(), vid);
+                if insert_keys.contains(&key) || update_keys.contains(&key) {
+                    flush_pending_vertex_updates(
+                        &mut *writer,
+                        space_name,
+                        &mut inserts,
+                        &mut pending_updates,
+                        &mut insert_keys,
+                        &mut update_keys,
+                        replace_properties,
+                        rows_updated,
+                    )?;
+                }
                 let existing = writer
                     .get_vertex(space_name, tag_name, &vid)
                     .map_err(|e| QueryError::execution(e.to_string()))?;
@@ -61,11 +155,21 @@ pub(super) fn handle_update_vertices(
                     None => {
                         if *is_upsert {
                             let props =
-                                eval_update_props(updates, *replace_properties, &mut context)?;
-                            let vertex = Vertex::new(vid, Tag::new(tag_name.clone(), props));
-                            StorageWriter::insert_vertex(&mut *writer, space_name, vertex)
-                                .map_err(|e| QueryError::execution(e.to_string()))?;
-                            *rows_updated += 1;
+                                eval_update_props(updates, replace_properties, &mut context)?;
+                            inserts.push(Vertex::new(vid, Tag::new(tag_name.clone(), props)));
+                            insert_keys.insert(key);
+                            if inserts.len() + pending_updates.len() >= UPDATE_BATCH_LIMIT {
+                                flush_pending_vertex_updates(
+                                    &mut *writer,
+                                    space_name,
+                                    &mut inserts,
+                                    &mut pending_updates,
+                                    &mut insert_keys,
+                                    &mut update_keys,
+                                    replace_properties,
+                                    rows_updated,
+                                )?;
+                            }
                         } else {
                             return Err(QueryError::execution(format!(
                                 "Vertex not found: {}",
@@ -87,8 +191,8 @@ pub(super) fn handle_update_vertices(
                         continue;
                     }
                 }
-                let props = eval_update_props(updates, *replace_properties, &mut context)?;
-                let tag = if *replace_properties {
+                let props = eval_update_props(updates, replace_properties, &mut context)?;
+                let tag = if replace_properties {
                     Tag::new(existing.tag.name.clone(), props)
                 } else if *tag_name == existing.tag.name {
                     let mut merged = existing.tag.properties.clone();
@@ -99,18 +203,39 @@ pub(super) fn handle_update_vertices(
                 } else {
                     Tag::new(tag_name.clone(), props)
                 };
-                let vertex = Vertex::new(vid, tag);
-                if *replace_properties {
-                    StorageWriter::update_vertex_replace(&mut *writer, space_name, vertex)
-                        .map_err(|e| QueryError::execution(e.to_string()))?;
-                } else {
-                    StorageWriter::update_vertex(&mut *writer, space_name, vertex)
-                        .map_err(|e| QueryError::execution(e.to_string()))?;
+                pending_updates.push(Vertex::new(vid, tag));
+                update_keys.insert(key);
+                if inserts.len() + pending_updates.len() >= UPDATE_BATCH_LIMIT {
+                    flush_pending_vertex_updates(
+                        &mut *writer,
+                        space_name,
+                        &mut inserts,
+                        &mut pending_updates,
+                        &mut insert_keys,
+                        &mut update_keys,
+                        replace_properties,
+                        rows_updated,
+                    )?;
                 }
-                *rows_updated += 1;
             }
         } else {
             *rows_updated += chunk.rows.len() as u64;
+        }
+    }
+
+    if let Some(storage_lock) = storage {
+        if !inserts.is_empty() || !pending_updates.is_empty() {
+            let mut writer = storage_lock.write();
+            flush_pending_vertex_updates(
+                &mut *writer,
+                space_name,
+                &mut inserts,
+                &mut pending_updates,
+                &mut insert_keys,
+                &mut update_keys,
+                replace_properties,
+                rows_updated,
+            )?;
         }
     }
 
@@ -150,6 +275,11 @@ pub(super) fn handle_update_edges(
         return Ok(None);
     }
 
+    let replace_properties = *replace_properties;
+    let mut inserts: Vec<Edge> = Vec::new();
+    let mut pending_updates: Vec<Edge> = Vec::new();
+    let mut insert_keys: HashSet<(VertexId, VertexId, String, i64)> = HashSet::new();
+    let mut update_keys: HashSet<(VertexId, VertexId, String, i64)> = HashSet::new();
     while let Some(mut chunk) = input.advance()? {
         chunk.normalize_for_opaque("Sink");
         if let Some(rt) = op.runtime.as_ref() {
@@ -182,53 +312,96 @@ pub(super) fn handle_update_edges(
                     QueryError::execution(format!("Invalid edge destination id: {}", e))
                 })?;
                 let rank = resolve_edge_rank(&context, rank_col, &src_val, &dst_val)?;
-                {
-                    let existing = writer
-                        .get_edge(space_name, &src, &dst, edge_type, rank)
-                        .map_err(|e| QueryError::execution(e.to_string()))?;
-                    let existing = match existing {
-                        Some(edge) => edge,
-                        None => {
-                            if *is_upsert {
-                                let props =
-                                    eval_update_props(updates, *replace_properties, &mut context)?;
-                                let edge = Edge::new(src, dst, edge_type.clone(), rank, props);
-                                StorageWriter::insert_edge(&mut *writer, space_name, edge)
-                                    .map_err(|e| QueryError::execution(e.to_string()))?;
-                                *rows_updated += 1;
-                            } else {
-                                return Err(QueryError::execution(format!(
-                                    "Edge not found: {} -> {} of {}",
-                                    src, dst, edge_type
-                                )));
+                let key = (src, dst, edge_type.clone(), rank);
+                if insert_keys.contains(&key) || update_keys.contains(&key) {
+                    flush_pending_edge_updates(
+                        &mut *writer,
+                        space_name,
+                        &mut inserts,
+                        &mut pending_updates,
+                        &mut insert_keys,
+                        &mut update_keys,
+                        replace_properties,
+                        rows_updated,
+                    )?;
+                }
+                let existing = writer
+                    .get_edge(space_name, &src, &dst, edge_type, rank)
+                    .map_err(|e| QueryError::execution(e.to_string()))?;
+                let existing = match existing {
+                    Some(edge) => edge,
+                    None => {
+                        if *is_upsert {
+                            let props =
+                                eval_update_props(updates, replace_properties, &mut context)?;
+                            inserts.push(Edge::new(src, dst, edge_type.clone(), rank, props));
+                            insert_keys.insert(key);
+                            if inserts.len() + pending_updates.len() >= UPDATE_BATCH_LIMIT {
+                                flush_pending_edge_updates(
+                                    &mut *writer,
+                                    space_name,
+                                    &mut inserts,
+                                    &mut pending_updates,
+                                    &mut insert_keys,
+                                    &mut update_keys,
+                                    replace_properties,
+                                    rows_updated,
+                                )?;
                             }
-                            continue;
+                        } else {
+                            return Err(QueryError::execution(format!(
+                                "Edge not found: {} -> {} of {}",
+                                src, dst, edge_type
+                            )));
                         }
-                    };
-                    for (k, v) in &existing.props {
-                        context.set_variable(k.to_string(), v.clone());
+                        continue;
                     }
-                    if let Some(cond) = condition {
-                        let keep = eval_expr(cond, &mut context)?;
-                        if !condition_matches(&keep) {
-                            continue;
-                        }
+                };
+                for (k, v) in &existing.props {
+                    context.set_variable(k.to_string(), v.clone());
+                }
+                if let Some(cond) = condition {
+                    let keep = eval_expr(cond, &mut context)?;
+                    if !condition_matches(&keep) {
+                        continue;
                     }
-                    let props = eval_update_props(updates, *replace_properties, &mut context)?;
-                    let mut edge = Edge::new_empty(src, dst, edge_type.clone(), rank);
-                    edge.props = props;
-                    if *replace_properties {
-                        StorageWriter::update_edge_replace(&mut *writer, space_name, edge)
-                            .map_err(|e| QueryError::execution(e.to_string()))?;
-                    } else {
-                        StorageWriter::update_edge(&mut *writer, space_name, edge)
-                            .map_err(|e| QueryError::execution(e.to_string()))?;
-                    }
-                    *rows_updated += 1;
+                }
+                let props = eval_update_props(updates, replace_properties, &mut context)?;
+                let mut edge = Edge::new_empty(src, dst, edge_type.clone(), rank);
+                edge.props = props;
+                pending_updates.push(edge);
+                update_keys.insert(key);
+                if inserts.len() + pending_updates.len() >= UPDATE_BATCH_LIMIT {
+                    flush_pending_edge_updates(
+                        &mut *writer,
+                        space_name,
+                        &mut inserts,
+                        &mut pending_updates,
+                        &mut insert_keys,
+                        &mut update_keys,
+                        replace_properties,
+                        rows_updated,
+                    )?;
                 }
             }
         } else {
             *rows_updated += chunk.rows.len() as u64;
+        }
+    }
+
+    if let Some(storage_lock) = storage {
+        if !inserts.is_empty() || !pending_updates.is_empty() {
+            let mut writer = storage_lock.write();
+            flush_pending_edge_updates(
+                &mut *writer,
+                space_name,
+                &mut inserts,
+                &mut pending_updates,
+                &mut insert_keys,
+                &mut update_keys,
+                replace_properties,
+                rows_updated,
+            )?;
         }
     }
 

@@ -10,7 +10,7 @@ mod compact;
 mod ops;
 #[cfg(test)]
 mod ops_test;
-mod recovery;
+pub(crate) mod recovery;
 pub mod undo;
 
 pub use linkrs_core::types::{StagedWriteMark, UndoTarget};

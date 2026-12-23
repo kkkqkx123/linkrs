@@ -22,6 +22,11 @@ impl EdgeStore {
     /// property shards, then the owner map last. The owner map derives from
     /// topology, so it must never be rebuilt before the rows it points at.
     pub(crate) fn load_incremental(&mut self, dir: &Path) -> StorageResult<()> {
+        // Derived spill images from an interrupted recovery window:
+        // discard them; checkpoint plus WAL replay rebuilds the state.
+        Self::cleanup_spill_files_in_dir(dir);
+        self.spill_dir = Some(dir.to_path_buf());
+        self.spilled_files.clear();
         let manifest_file = manifest_path(dir);
         if !manifest_file.exists() {
             return Err(StorageError::io_error(format!(

@@ -525,6 +525,8 @@ impl<S: StorageClient> StorageWriter for MetricsStorage<S> {
         fn update_edge_replace(&mut self, space: &str, edge: Edge) -> Result<(), StorageError>;
         fn batch_insert_edges(&mut self, space: &str, edges: Vec<Edge>) -> Result<(), StorageError>;
         fn batch_delete_edges(&mut self, space: &str, deletes: &[EdgeDeleteKey]) -> Result<usize, StorageError>;
+        fn batch_update_vertices(&mut self, space: &str, vertices: Vec<Vertex>, replace: bool) -> Result<usize, StorageError>;
+        fn batch_update_edges(&mut self, space: &str, edges: Vec<Edge>, replace: bool) -> Result<usize, StorageError>;
         fn insert_vertex_data(&mut self, space: &str, info: &InsertVertexInfo) -> Result<bool, StorageError>;
         fn insert_edge_data(&mut self, space: &str, info: &InsertEdgeInfo) -> Result<bool, StorageError>;
         fn delete_vertex_data(&mut self, space: &str, tag: &str, vertex_id: &str) -> Result<bool, StorageError>;

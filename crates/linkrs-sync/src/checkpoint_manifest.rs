@@ -632,6 +632,9 @@ fn storage_files_checksum(files: &[StorageFileRef]) -> Result<u32, String> {
 /// - `id_indexer.disk` (+ temp files): the disk-tier id index is
 ///   spilled into the tree on heap-fallback loads; a mismatched tier
 ///   falls back to the inventoried baseline decode.
+/// - `spill_*.spill`: recovery dirty-group spill images, rewritten
+///   during WAL replay and absorbed by the next checkpoint flush;
+///   a crash leaves them behind for the load-time sweep.
 /// - `*.snapshot`: vertex column eviction snapshots, written at
 ///   checkpoint flush and rewritten as cache state evolves; the
 ///   loader validates each against the inventoried column pages and
@@ -646,6 +649,7 @@ fn is_derived_sidecar(path: &Path) -> bool {
         return false;
     };
     name == "edge_wal.bin"
+        || (name.starts_with("spill_") && name.ends_with(".spill"))
         || name == "timestamps.dense"
         || name.starts_with("timestamps.dense.")
         || name == "id_indexer.disk"

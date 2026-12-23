@@ -105,6 +105,9 @@ impl EdgeStore {
             manifest: &manifest,
         })?;
         flushed_bytes += in_bytes;
+        // Spilled groups were materialized from their spill images and
+        // written as bases above; the images are derived state now.
+        self.sweep_spilled_files();
         let kind = if out_rebalanced || in_rebalanced {
             EdgeCheckpointKind::Rebalance
         } else {

@@ -18,6 +18,20 @@ use linkrs_core::{StorageError, StorageResult};
 
 use super::super::{CsrBase, CsrVariant, MutableCsrTrait, INVALID_EDGE_ID};
 use super::{CsrShardSet, GroupDirEntry, TableShardManifest};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static MATERIALIZE_CALLS: AtomicU64 = AtomicU64::new(0);
+static MATERIALIZE_CACHE_HITS: AtomicU64 = AtomicU64::new(0);
+
+/// Cumulative shell materialization counters for recovery diagnostics:
+/// materializations attempted and served from the single-entry read
+/// cache the probing read just filled.
+pub(crate) fn materialize_stats() -> (u64, u64) {
+    (
+        MATERIALIZE_CALLS.load(Ordering::Relaxed),
+        MATERIALIZE_CACHE_HITS.load(Ordering::Relaxed),
+    )
+}
 
 /// Locator of one persisted group that has not been decoded yet.
 #[derive(Debug, Clone)]
@@ -214,7 +228,26 @@ impl CsrShardSet {
             shard.shell = None;
             shard.mapped = None;
         } else {
-            let variant = self.load_shell_variant(&shell)?;
+            MATERIALIZE_CALLS.fetch_add(1, Ordering::Relaxed);
+            // A probing read may have just decoded this exact group
+            // into the single-entry cache; consume that decode instead
+            // of reading the base a second time for the write.
+            let cached = {
+                let mut cache = self.shell_cache.write();
+                match cache.as_ref() {
+                    Some((cached_gid, _)) if *cached_gid == gid => {
+                        cache.take().map(|(_, variant)| variant)
+                    }
+                    _ => None,
+                }
+            };
+            let variant = match cached {
+                Some(variant) => {
+                    MATERIALIZE_CACHE_HITS.fetch_add(1, Ordering::Relaxed);
+                    variant
+                }
+                None => self.load_shell_variant(&shell)?,
+            };
             let shard = self.shards.get_mut(&gid).expect("shell group exists");
             shard.variant = variant;
             shard.shell = None;

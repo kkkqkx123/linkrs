@@ -101,6 +101,10 @@ pub struct EdgeStore {
     /// Committed write counts by owner group for hotspot observability.
     /// Bounded by the group count; the write-hot path only increments.
     pub(crate) group_write_counts: HashMap<u32, u64>,
+    /// Cached write-backpressure verdict plus the committed-write total
+    /// it was measured at; the write path re-measures sparsely.
+    pub(crate) cached_mutable_pressure: bool,
+    pub(crate) last_pressure_check_writes: u64,
     /// Relaxed width and access profile for record-form decisions.
     ///
     /// Totals only, merged with relaxed atomics so the write path pays one
@@ -161,6 +165,19 @@ pub struct EdgeStore {
     /// truncate it after the new snapshot is durable. `None` before the first
     /// checkpoint, when redo has no home yet.
     pub(crate) wal_dir: Option<std::path::PathBuf>,
+    /// Whether recovery replay currently owns this table: dirty-group
+    /// spilling to derived spill files is armed only inside this window.
+    pub(crate) recovery_spill_active: bool,
+    /// Directory recorded at load for spill files written while
+    /// `wal_dir` is still unset (checkpoint load replays table WAL
+    /// with the log appends suppressed, hence no wal directory yet).
+    pub(crate) spill_dir: Option<std::path::PathBuf>,
+    /// Spill files written by the current recovery window. Derived
+    /// state: swept after the checkpoint flush that absorbs them and
+    /// on the next load, never part of a published manifest.
+    pub(crate) spilled_files: Vec<std::path::PathBuf>,
+    /// Throttle counter for spill-limit checks on the insert path.
+    pub(crate) spill_check_counter: u64,
     /// Table-level property fallback rewrites since creation.
     ///
     /// Counts checkpoints where property dirt carried no group trace and every
@@ -275,6 +292,7 @@ impl EdgeStore {
 
 pub(crate) mod index;
 mod maintenance;
+pub(crate) mod spill;
 pub use maintenance::{
     DirectionMigrationStats, DirectionNarrowingSuggestion, DirectionUsageSnapshot,
     EdgeStorageBreakdown,

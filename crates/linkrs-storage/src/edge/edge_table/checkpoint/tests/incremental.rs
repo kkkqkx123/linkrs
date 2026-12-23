@@ -1,4 +1,4 @@
-use super::common::{make_bounded_table, make_table};
+use super::common::{make_bounded_table, make_spill_table, make_table};
 use crate::edge::edge_table::checkpoint::{
     out_append_file, out_group_file, props_group_file, ts_group_file,
 };
@@ -715,4 +715,74 @@ fn carryover_skips_live_log_and_scratch_files() {
     assert!(!next.path().join("edge_wal.bin").exists());
     assert!(!next.path().join("stale.tmp").exists());
     assert!(next.path().join(out_group_file(0)).exists());
+}
+
+#[test]
+fn recovery_spill_bounds_dirty_residency_and_flush_absorbs() {
+    let threshold = 8 * 1024usize;
+    let mut table = make_spill_table(threshold);
+    for i in 0..8000u32 {
+        table.insert_edge(i, i + 1, 0, &[], 100).unwrap();
+    }
+    let dir = tempfile::tempdir().expect("temporary edge table directory");
+    table
+        .flush(
+            dir.path(),
+            crate::compression::CompressionType::Zstd { level: 3 },
+        )
+        .expect("baseline flush should succeed");
+
+    // Reopen as shells, then replay a tail under the spill window.
+    let mut loaded = make_spill_table(threshold);
+    loaded.load(dir.path()).expect("load should succeed");
+    loaded.set_recovery_spill_active(true);
+    for i in 0..4000u32 {
+        loaded
+            .insert_edge(i, 500_000 + i, 0, &[], 110)
+            .unwrap();
+    }
+    loaded.set_recovery_spill_active(false);
+
+    let dirty = loaded.dirty_heap_bytes();
+    assert!(
+        dirty <= threshold + 1024 * 1024,
+        "dirty residency {dirty} must stay near the {threshold} spill threshold"
+    );
+    let spill_files: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .flatten()
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("spill_")
+        })
+        .collect();
+    assert!(!spill_files.is_empty(), "tail replay must spill some groups");
+    assert!(loaded.has_edge(0, 1, 0, 200));
+    assert!(loaded.has_edge(3999, 503_999, 0, 200));
+
+    // The checkpoint flush absorbs spill images and sweeps them.
+    let dir2 = tempfile::tempdir().expect("second checkpoint dir");
+    loaded
+        .flush(
+            dir2.path(),
+            crate::compression::CompressionType::Zstd { level: 3 },
+        )
+        .expect("absorbing flush should succeed");
+    for entry in std::fs::read_dir(dir.path()).unwrap().flatten() {
+        assert!(
+            !entry.file_name().to_string_lossy().starts_with("spill_"),
+            "spill file {} must be swept after flush",
+            entry.path().display()
+        );
+    }
+    let mut reloaded = make_spill_table(threshold);
+    reloaded.load(dir2.path()).expect("reload should succeed");
+    {
+        use crate::edge::CsrBase;
+        assert_eq!(reloaded.out_csr.edge_count(), 12_000);
+    }
+    assert!(reloaded.has_edge(0, 1, 0, 200));
+    assert!(reloaded.has_edge(3999, 503_999, 0, 200));
 }
