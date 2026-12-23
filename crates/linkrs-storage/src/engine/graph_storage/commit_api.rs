@@ -51,7 +51,7 @@ impl crate::StorageCommitOps for GraphStorage {
         })?;
 
         let parser = ParallelWalParser::new()
-            .with_recovery_mode(WalRecoveryMode::default())
+            .with_recovery_mode(WalRecoveryMode::SkipCorruption)
             .with_verify_checksum(true);
         // Fast path: the materialization frontier already covers the
         // whole WAL, so there is nothing to project. Without this, a
@@ -78,7 +78,7 @@ impl crate::StorageCommitOps for GraphStorage {
         let mut failure: Option<StorageError> = None;
         let stream_result = stream_committed_batches(
             &paths.wal_dir(),
-            WalRecoveryMode::default(),
+            WalRecoveryMode::SkipCorruption,
             true,
             &mut |batch| {
                 if batch.intents.is_empty() {

@@ -169,6 +169,12 @@ pub(crate) struct CommitBatchScanner {
     pub(crate) valid_commits: usize,
     pub(crate) last_valid_commit_lsn: Lsn,
     pub(crate) first_invalid: Option<String>,
+    /// LSN of the entry that first marked the stream invalid.
+    pub(crate) first_invalid_lsn: Option<Lsn>,
+    /// Valid commits folded after the first invalid batch. Zero means
+    /// the invalid batch sits at the tail (torn last write), which
+    /// recovery tolerates by replaying only the consistent prefix.
+    pub(crate) valid_commits_after_invalid: usize,
     pub(crate) max_transaction_id: u64,
     pub(crate) consistent_max_ts: Timestamp,
     hasher: Hasher,
@@ -188,6 +194,8 @@ impl CommitBatchScanner {
             valid_commits: 0,
             last_valid_commit_lsn: Lsn::ZERO,
             first_invalid: None,
+            first_invalid_lsn: None,
+            valid_commits_after_invalid: 0,
             max_transaction_id: 0,
             consistent_max_ts: 0,
             hasher: Hasher::new(),
@@ -209,9 +217,10 @@ impl CommitBatchScanner {
         self.retain_intents = retain;
     }
 
-    fn mark_invalid(&mut self, reason: String) {
+    fn mark_invalid(&mut self, reason: String, lsn: Lsn) {
         if self.first_invalid.is_none() {
             self.first_invalid = Some(reason);
+            self.first_invalid_lsn = Some(lsn);
         }
     }
 
@@ -234,7 +243,7 @@ impl CommitBatchScanner {
         let op = match WalOpType::try_from(entry.header.op_type) {
             Ok(op) => op,
             Err(error) => {
-                self.mark_invalid(format!("invalid WAL operation: {}", error));
+                self.mark_invalid(format!("invalid WAL operation: {}", error), entry.lsn);
                 self.reset_pending();
                 return None;
             }
@@ -252,11 +261,17 @@ impl CommitBatchScanner {
                         self.max_transaction_id =
                             self.max_transaction_id.max(abort.transaction_id.as_u64());
                         if let Err(error) = abort.validate() {
-                            self.mark_invalid(format!("invalid transaction abort: {}", error));
+                            self.mark_invalid(
+                                format!("invalid transaction abort: {}", error),
+                                entry.lsn,
+                            );
                         }
                     }
                     Err(error) => {
-                        self.mark_invalid(format!("invalid transaction abort: {}", error));
+                        self.mark_invalid(
+                            format!("invalid transaction abort: {}", error),
+                            entry.lsn,
+                        );
                     }
                 }
                 self.reset_pending();
@@ -309,6 +324,9 @@ impl CommitBatchScanner {
                         match invalid {
                             None => {
                                 self.valid_commits += 1;
+                                if self.first_invalid.is_some() {
+                                    self.valid_commits_after_invalid += 1;
+                                }
                                 self.last_valid_commit_lsn = entry.lsn;
                                 self.consistent_max_ts =
                                     self.consistent_max_ts.max(self.pending_max_ts);
@@ -320,11 +338,14 @@ impl CommitBatchScanner {
                                     intents,
                                 });
                             }
-                            Some(reason) => self.mark_invalid(reason),
+                            Some(reason) => self.mark_invalid(reason, entry.lsn),
                         }
                     }
                     Err(error) => {
-                        self.mark_invalid(format!("invalid transaction commit: {}", error));
+                        self.mark_invalid(
+                            format!("invalid transaction commit: {}", error),
+                            entry.lsn,
+                        );
                     }
                 }
                 self.reset_pending();
@@ -379,7 +400,11 @@ impl CommitBatchScanner {
 /// retaining redo entries. The callback receives each valid batch
 /// (intents sorted by sequence) and may stop the stream by returning
 /// false. The first invalid batch fails the stream, matching the
-/// collector's whole-stream error.
+/// collector's whole-stream error — unless `recovery_mode` is
+/// [`WalRecoveryMode::SkipCorruption`], where the stream stops at the
+/// invalid batch and returns success with the validated prefix: the
+/// callback has already received every batch before it, which is
+/// exactly the consistent prefix recovery replays.
 pub fn stream_committed_batches(
     wal_dir: &Path,
     recovery_mode: WalRecoveryMode,
@@ -405,18 +430,23 @@ pub fn stream_committed_batches(
         true
     });
     match invalid {
-        Some(reason) => Err(WalError::Corrupted(format!(
-            "invalid committed WAL batch: {}",
-            reason
-        ))),
-        None => stats,
+        Some(reason) if recovery_mode != WalRecoveryMode::SkipCorruption => {
+            Err(WalError::Corrupted(format!(
+                "invalid committed WAL batch: {}",
+                reason
+            )))
+        }
+        _ => stats,
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{batch_checksum, TransactionWalEntry};
-    use linkrs_core::wal::WalOpType;
+    use super::{batch_checksum, CommitBatchScanner, TransactionWalEntry};
+    use crate::wal::parser::ParsedWalEntry;
+    use linkrs_core::types::TransactionId;
+    use linkrs_core::wal::types::{Lsn, RecordType, WalHeader};
+    use linkrs_core::wal::{TransactionCommit, WalOpType, WAL_SYNC_WIRE_VERSION};
 
     #[test]
     fn checksum_covers_operation_timestamp_and_payload() {
@@ -431,5 +461,89 @@ mod tests {
         let mut changed = entry;
         changed.timestamp = 11;
         assert_ne!(checksum, batch_checksum(&[changed]));
+    }
+
+    fn parsed_entry(op: WalOpType, timestamp: u64, payload: Vec<u8>, lsn: u64) -> ParsedWalEntry {
+        ParsedWalEntry {
+            header: WalHeader {
+                length: payload.len() as u32,
+                op_type: op as u8,
+                is_update: false,
+                record_type: RecordType::Full,
+                flags: 0,
+                timestamp,
+                lsn,
+                prev_lsn: 0,
+                checksum: 0,
+            },
+            payload,
+            checksum_valid: true,
+            offset: 0,
+            lsn: Lsn::new(lsn),
+            prev_lsn: Lsn::ZERO,
+            file_start_lsn: Lsn::ZERO,
+        }
+    }
+
+    fn commit_entry(tx: u64, checksum: u32, entry_count: u32, lsn: u64) -> ParsedWalEntry {
+        let commit = TransactionCommit {
+            wire_version: WAL_SYNC_WIRE_VERSION,
+            transaction_id: TransactionId::from(tx),
+            intent_count: 0,
+            batch_checksum: checksum,
+            first_sequence: 0,
+            entry_count,
+        };
+        let payload = postcard::to_allocvec(&commit).expect("commit payload encodes");
+        parsed_entry(WalOpType::TransactionCommit, 15, payload, lsn)
+    }
+
+    fn valid_batch(
+        scanner: &mut CommitBatchScanner,
+        tx: u64,
+        redo_payload: &[u8],
+        redo_lsn: u64,
+        commit_lsn: u64,
+    ) {
+        let redo = TransactionWalEntry::new(WalOpType::InsertVertex, 10, redo_payload.to_vec());
+        let checksum = batch_checksum(std::slice::from_ref(&redo));
+        scanner.observe(&parsed_entry(
+            WalOpType::InsertVertex,
+            10,
+            redo_payload.to_vec(),
+            redo_lsn,
+        ));
+        let outcome = scanner.observe(&commit_entry(tx, checksum, 1, commit_lsn));
+        assert!(outcome.is_some(), "batch must fold as a valid commit");
+    }
+
+    #[test]
+    fn torn_tail_batch_is_classified_at_tail() {
+        let mut scanner = CommitBatchScanner::new();
+        valid_batch(&mut scanner, 1, &[1, 2, 3], 100, 200);
+        assert_eq!(scanner.valid_commits, 1);
+        assert!(scanner.first_invalid.is_none());
+
+        // Torn tail: redo present, commit folds with a wrong checksum
+        // and nothing valid follows.
+        scanner.observe(&parsed_entry(WalOpType::InsertVertex, 20, vec![9], 300));
+        let outcome = scanner.observe(&commit_entry(2, 0xdead_beef, 1, 400));
+        assert!(outcome.is_none());
+        assert!(scanner.first_invalid.is_some());
+        assert_eq!(scanner.first_invalid_lsn, Some(Lsn::new(400)));
+        assert_eq!(scanner.valid_commits_after_invalid, 0);
+        assert_eq!(scanner.last_valid_commit_lsn, Lsn::new(200));
+    }
+
+    #[test]
+    fn invalid_batch_followed_by_valid_commit_is_mid_stream() {
+        let mut scanner = CommitBatchScanner::new();
+        scanner.observe(&parsed_entry(WalOpType::InsertVertex, 20, vec![9], 100));
+        scanner.observe(&commit_entry(1, 0xdead_beef, 1, 200));
+        assert!(scanner.first_invalid.is_some());
+
+        valid_batch(&mut scanner, 2, &[4, 5], 300, 400);
+        assert_eq!(scanner.valid_commits, 1);
+        assert_eq!(scanner.valid_commits_after_invalid, 1);
     }
 }

@@ -73,6 +73,10 @@ pub struct DatabaseConfig {
     /// default; bulk import stretches this so time alone cannot trigger
     /// an intermediate full rewrite either.
     pub auto_checkpoint_interval: Option<Duration>,
+    /// Interval between automatic shard flushes. Unset keeps the
+    /// engine default (60s); bulk generation stretches this so the
+    /// time-based flush leg cannot rewrite dirty shards per window.
+    pub auto_flush_interval: Option<Duration>,
     /// Hard cap on WAL bytes that forces a checkpoint even inside a bulk
     /// session. Unset keeps the engine default (100MB); bulk import raises
     /// this far above the run's total WAL so the forced checkpoint never
@@ -188,6 +192,7 @@ impl DatabaseConfig {
             memory_budget_mb: None,
             checkpoint_threshold_bytes: None,
             auto_checkpoint_interval: None,
+            auto_flush_interval: None,
             max_wal_bytes: None,
         }
     }
@@ -212,6 +217,7 @@ impl DatabaseConfig {
             memory_budget_mb: None,
             checkpoint_threshold_bytes: None,
             auto_checkpoint_interval: None,
+            auto_flush_interval: None,
             max_wal_bytes: None,
         }
     }
@@ -297,6 +303,12 @@ impl DatabaseConfig {
     /// Override the interval between automatic checkpoints. Applies on next open.
     pub fn with_auto_checkpoint_interval(mut self, interval: Duration) -> Self {
         self.auto_checkpoint_interval = Some(interval);
+        self
+    }
+
+    /// Override the interval between automatic shard flushes. Applies on next open.
+    pub fn with_auto_flush_interval(mut self, interval: Duration) -> Self {
+        self.auto_flush_interval = Some(interval);
         self
     }
 

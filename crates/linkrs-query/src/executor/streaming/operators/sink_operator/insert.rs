@@ -24,6 +24,9 @@ pub(super) fn handle_insert_vertices(
         return Ok(None);
     }
 
+    // Same accumulation rationale as handle_insert_edges: flush per
+    // chunk would re-read every touched shard per chunk.
+    let mut batch: Vec<Vertex> = Vec::new();
     while let Some(mut chunk) = input.advance()? {
         chunk.normalize_for_opaque("Sink");
         if let Some(rt) = op.runtime.as_ref() {
@@ -33,7 +36,6 @@ pub(super) fn handle_insert_vertices(
             let mut writer = storage_lock.write();
             let layout = chunk.get_layout();
             let params = op.runtime.as_ref().and_then(|rt| rt.parameter_values());
-
             for row in &chunk.rows {
                 let mut context = row_context(row.clone(), layout.clone(), params.clone());
 
@@ -66,12 +68,34 @@ pub(super) fn handle_insert_vertices(
                 }
 
                 let vertex = Vertex::new(vid, Tag::new(tag.clone(), props));
-                StorageWriter::insert_vertex(&mut *writer, space_name, vertex)
-                    .map_err(|e| QueryError::execution(e.to_string()))?;
-                *rows_inserted += 1;
+                if *if_not_exists {
+                    StorageWriter::insert_vertex(&mut *writer, space_name, vertex)
+                        .map_err(|e| QueryError::execution(e.to_string()))?;
+                    *rows_inserted += 1;
+                } else {
+                    batch.push(vertex);
+                    if batch.len() >= 65_536 {
+                        let count = batch.len() as u64;
+                        let drained = std::mem::take(&mut batch);
+                        StorageWriter::batch_insert_vertices(&mut *writer, space_name, drained)
+                            .map_err(|e| QueryError::execution(e.to_string()))?;
+                        *rows_inserted += count;
+                    }
+                }
             }
         } else {
             *rows_inserted += chunk.rows.len() as u64;
+        }
+    }
+
+    if !batch.is_empty() {
+        if let Some(storage_lock) = storage {
+            let mut writer = storage_lock.write();
+            let count = batch.len() as u64;
+            let drained = std::mem::take(&mut batch);
+            StorageWriter::batch_insert_vertices(&mut *writer, space_name, drained)
+                .map_err(|e| QueryError::execution(e.to_string()))?;
+            *rows_inserted += count;
         }
     }
 
@@ -109,6 +133,15 @@ pub(super) fn handle_insert_edges(
         return Ok(None);
     }
 
+    // Without the if-not-exists guard edges accumulate across input
+    // chunks and land through the batch insert (one staging commit
+    // per shard per flush) instead of per-edge single inserts with a
+    // log fsync each. Flushing per chunk would re-read every touched
+    // shard per chunk; accumulating to a large batch amortizes the
+    // shard read-modify-write over the whole statement. Duplicates
+    // in a single-strategy batch still reject the flush, and the
+    // statement transaction abort undoes earlier flushes.
+    let mut batch: Vec<Edge> = Vec::new();
     while let Some(mut chunk) = input.advance()? {
         chunk.normalize_for_opaque("Sink");
         if let Some(rt) = op.runtime.as_ref() {
@@ -118,7 +151,6 @@ pub(super) fn handle_insert_edges(
             let mut writer = storage_lock.write();
             let layout = chunk.get_layout();
             let params = op.runtime.as_ref().and_then(|rt| rt.parameter_values());
-
             for row in &chunk.rows {
                 let mut context = row_context(row.clone(), layout.clone(), params.clone());
                 let src_val = context
@@ -153,12 +185,34 @@ pub(super) fn handle_insert_edges(
                     props.insert(prop_name.as_str().into(), val);
                 }
                 let edge = Edge::new(src, dst, edge_type.clone(), rank, props);
-                StorageWriter::insert_edge(&mut *writer, space_name, edge)
-                    .map_err(|e| QueryError::execution(e.to_string()))?;
-                *rows_inserted += 1;
+                if *if_not_exists {
+                    StorageWriter::insert_edge(&mut *writer, space_name, edge)
+                        .map_err(|e| QueryError::execution(e.to_string()))?;
+                    *rows_inserted += 1;
+                } else {
+                    batch.push(edge);
+                    if batch.len() >= 65_536 {
+                        let count = batch.len() as u64;
+                        let drained = std::mem::take(&mut batch);
+                        StorageWriter::batch_insert_edges(&mut *writer, space_name, drained)
+                            .map_err(|e| QueryError::execution(e.to_string()))?;
+                        *rows_inserted += count;
+                    }
+                }
             }
         } else {
             *rows_inserted += chunk.rows.len() as u64;
+        }
+    }
+
+    if !batch.is_empty() {
+        if let Some(storage_lock) = storage {
+            let mut writer = storage_lock.write();
+            let count = batch.len() as u64;
+            let drained = std::mem::take(&mut batch);
+            StorageWriter::batch_insert_edges(&mut *writer, space_name, drained)
+                .map_err(|e| QueryError::execution(e.to_string()))?;
+            *rows_inserted += count;
         }
     }
 

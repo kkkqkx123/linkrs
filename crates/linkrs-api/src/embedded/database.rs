@@ -306,6 +306,9 @@ impl GraphDatabase<GraphStorage> {
             if let Some(interval) = config.auto_checkpoint_interval {
                 persistence_config.auto_checkpoint_interval = interval;
             }
+            if let Some(interval) = config.auto_flush_interval {
+                persistence_config.auto_flush_interval = interval;
+            }
             if let Some(cap) = config.max_wal_bytes {
                 persistence_config.max_wal_size = cap;
             }

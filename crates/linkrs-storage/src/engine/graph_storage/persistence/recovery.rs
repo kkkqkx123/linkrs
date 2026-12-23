@@ -105,7 +105,7 @@ pub(crate) fn needs_recovery(ctx: &GraphStorageContext) -> bool {
                 .unwrap_or(Lsn::ZERO);
 
             match ParallelWalParser::new()
-                .with_recovery_mode(WalRecoveryMode::default())
+                .with_recovery_mode(WalRecoveryMode::SkipCorruption)
                 .last_lsn_in_dir(&wal_dir)
             {
                 Ok(last_lsn) => {

@@ -554,6 +554,16 @@ impl crate::engine::persistence_coordinator::PersistenceCoordinator {
             log::warn!("Checkpoint retention failed: {error}");
         }
 
+        // Sweep stale temporary trees from failed or interrupted
+        // attempts. Checkpoint creation is serialized by the
+        // checkpoint-dir lock, so any .tmp tree present after a
+        // successful publish belongs to a dead attempt, never to a
+        // live one; without this sweep failed attempts accumulate
+        // one directory per sequence forever.
+        if let Err(error) = Self::cleanup_temporary_checkpoints(&self.config.checkpoint_dir) {
+            log::warn!("Stale checkpoint temp cleanup failed: {error}");
+        }
+
         log::info!(
             "Checkpoint {} completed in {:?}",
             checkpoint.seq,

@@ -7,6 +7,7 @@
 //! applier's own state, independent of WAL size.
 
 use crate::wal::{Lsn, ParallelWalParser, ParsedWalEntry, RecoveryResult, WalOpType};
+use linkrs_core::wal::types::WalRecoveryMode;
 use linkrs_core::{StorageError, StorageResult};
 
 use super::config::{RecoveryConfig, RecoveryStats};
@@ -45,8 +46,14 @@ impl RecoveryManager {
         self.stats = RecoveryStats::default();
         self.stats.last_lsn = self.config.start_lsn.unwrap_or(Lsn::ZERO);
 
+        // Record-level corruption is skipped, never fatal here: the
+        // commit-batch scanner below is the integrity gate (checksum,
+        // counts, contiguity per batch). Aborting the stream on the
+        // first torn record would reject recoverable tails left by a
+        // writer killed mid-write, which the scanner classification
+        // distinguishes from mid-stream corruption.
         let parser = ParallelWalParser::new()
-            .with_recovery_mode(self.config.recovery_mode)
+            .with_recovery_mode(WalRecoveryMode::SkipCorruption)
             .with_verify_checksum(self.config.verify_checksum);
 
         // Pass 1: validate commit batches and fold watermarks without
@@ -65,10 +72,27 @@ impl RecoveryManager {
         self.stats.max_transaction_id = scan.max_transaction_id;
 
         if let Some(reason) = &scan.first_invalid {
-            return Err(StorageError::wal_error(format!(
-                "Failed to validate committed WAL batches: {}",
-                reason
-            )));
+            if scan.valid_commits_after_invalid > 0 {
+                return Err(StorageError::wal_error(format!(
+                    "Failed to validate committed WAL batches: {}",
+                    reason
+                )));
+            }
+            // Torn tail: a writer killed mid-batch (or power loss
+            // under a relaxed sync policy) can leave a final batch
+            // whose commit record does not fold cleanly while every
+            // earlier batch is intact. No valid commit follows the
+            // invalid one, so replay stops at the last valid commit
+            // (mode selection below) and the garbage tail is simply
+            // never applied; the writer resumes in a fresh segment.
+            log::warn!(
+                "WAL tail torn at LSN {:?}: {}; replaying {} valid commits up to LSN {:?}",
+                scan.first_invalid_lsn,
+                reason,
+                scan.valid_commits,
+                scan.last_valid_commit_lsn
+            );
+            self.stats.errors_encountered += 1;
         }
         let mode = if !scan.has_envelope {
             ReplayMode::Direct

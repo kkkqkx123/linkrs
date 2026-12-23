@@ -148,9 +148,13 @@ impl GraphStoragePersistent {
         Ok(Self::from_validated_config(config))
     }
 
-    pub(crate) fn from_validated_config(config: PropertyGraphConfig) -> Self {
-        // Seed the edge-table creation template so tables built through
-        // `EdgeStore::new` inherit the configured write backpressure.
+    /// Seed process-wide engine templates from the validated budget:
+    /// page-frame soft budget and the edge-table creation template
+    /// (write backpressure plus property clean-cache bounds). Every
+    /// construction path must run this before any table is created,
+    /// or file-backed opens silently fall back to test-scale defaults
+    /// regardless of the configured memory budget.
+    fn seed_engine_templates(config: &PropertyGraphConfig) {
         crate::engine::page_frames::set_soft_budget(
             (config.resources.max_memory_bytes as f64 * config.resources.memory_soft_ratio).round()
                 as u64,
@@ -162,6 +166,10 @@ impl GraphStoragePersistent {
                 ..Default::default()
             },
         );
+    }
+
+    pub(crate) fn from_validated_config(config: PropertyGraphConfig) -> Self {
+        Self::seed_engine_templates(&config);
         let resource_accounting = Self::new_resource_accounting(&config);
         let cache_manager = CacheManager::new(
             config.enable_cache,
@@ -275,6 +283,7 @@ impl GraphStoragePersistent {
     ) -> linkrs_core::StorageResult<Self> {
         let property_graph_config = config.property_graph_config.clone();
         property_graph_config.validate()?;
+        Self::seed_engine_templates(&property_graph_config);
         let (
             data_store,
             cache_manager,

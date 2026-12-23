@@ -399,6 +399,7 @@ fn cmd_copy(args: &[String]) {
         .with_checkpoint_on_close(true)
         .with_checkpoint_threshold_bytes(checkpoint_threshold_bytes)
         .with_auto_checkpoint_interval(Duration::from_secs(24 * 3600))
+        .with_auto_flush_interval(Duration::from_secs(24 * 3600))
         .with_max_wal_bytes(100 * 1024 * 1024 * 1024)
         .with_snapshots(false);
     if let Some(budget_mb) = opt_memory_budget_mb(args) {

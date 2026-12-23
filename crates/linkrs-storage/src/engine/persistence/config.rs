@@ -91,6 +91,14 @@ impl PersistenceConfig {
             enable_wal: true,
             sync_policy: Some(SyncPolicy::EveryWrite),
             property_graph_config: PropertyGraphConfig::default(),
+            // Production work dirs must not inherit the 10KB test-scale
+            // threshold: at any real write rate that rewrites every
+            // dirty shard per small WAL window (random writes dirty
+            // every group, so cost is O(database) per window). The
+            // max_wal_size hard cap still bounds WAL growth, and the
+            // checkpoint interval bounds time-based staleness.
+            checkpoint_threshold: 16 * 1024 * 1024,
+            auto_flush_interval: Duration::from_secs(300),
             ..Default::default()
         }
     }

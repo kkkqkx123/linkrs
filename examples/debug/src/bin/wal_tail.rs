@@ -1,15 +1,20 @@
 //! Append an uncheckpointed WAL tail to a fixture database: open without
-//! checkpoint-on-close and without the checkpoint scheduler, insert
-//! WAL_TAIL_COUNT deterministic edges (batched, with per-edge fallback
-//! for batches that collide with existing edges), then exit. The
-//! reopen path must replay exactly this tail.
+//! checkpoint-on-close and without checkpoint/flush triggers, generate
+//! WAL_TAIL_COUNT deterministic new edges (deduplicated within the run
+//! and filtered against edges already present), load them through one
+//! COPY statement (the bulk batch path), then exit without a checkpoint.
+//! The reopen path must replay exactly this tail.
 //! Env: WATCH_DB, WAL_TAIL_COUNT (500000), WAL_TAIL_VERTICES (500000),
-//! WAL_TAIL_SEED (424242), WAL_TAIL_BATCH (1000), WAL_TAIL_BUDGET_MB (8192).
+//! WAL_TAIL_SEED (424242), WAL_TAIL_BUDGET_MB (8192).
 
+use std::collections::HashSet;
+use std::io::Write as _;
 use std::time::{Duration, Instant};
 
-use linkrs::api::embedded::{DatabaseConfig, GraphDatabase};
+use linkrs::api::embedded::{DatabaseConfig, GraphDatabase, SyncMode};
 use linkrs::storage::GraphStorage;
+use linkrs_core::types::VertexId;
+use linkrs_storage::StorageReader;
 
 fn env_u64(name: &str, default: u64) -> u64 {
     std::env::var(name)
@@ -37,7 +42,6 @@ fn main() {
     let count = env_u64("WAL_TAIL_COUNT", 500_000);
     let nv = env_u64("WAL_TAIL_VERTICES", 500_000);
     let seed = env_u64("WAL_TAIL_SEED", 424_242);
-    let batch = env_u64("WAL_TAIL_BATCH", 1_000).max(1) as usize;
     assert!(nv >= 2, "WAL_TAIL_VERTICES must be >= 2");
 
     let t0 = Instant::now();
@@ -50,71 +54,112 @@ fn main() {
         .with_snapshots(false)
         .with_memory_budget_mb(budget_mb)
         .with_auto_checkpoint_interval(Duration::from_secs(24 * 3600))
+        .with_auto_flush_interval(Duration::from_secs(24 * 3600))
+        .with_checkpoint_threshold_bytes(u64::MAX / 4)
+        .with_max_wal_bytes(u64::MAX / 4)
+        // Fixture generation is regenerable: per-commit fsyncs would
+        // otherwise dominate the whole run (each batched commit waits
+        // on journal commit for both WAL streams).
+        .with_sync_mode(SyncMode::Off)
         .with_checkpoint_on_close(false);
     let database = GraphDatabase::<GraphStorage>::open_with_config(config)
         .unwrap_or_else(|e| panic!("open {db}: {e}"));
     let session = database.session().expect("session");
     session.execute("USE algo").expect("USE algo");
+    assert!(nv <= i64::MAX as u64, "WAL_TAIL_VERTICES exceeds i64 range");
+    assert!(nv <= (1u64 << 32), "WAL_TAIL_VERTICES exceeds dedupe key range");
 
+    // Generate the full tail up front: dedupe within the run, then drop
+    // pairs already present so the single COPY statement cannot reject
+    // the batch on a single-strategy duplicate. Generation continues
+    // past the requested count until enough fresh pairs exist.
     let mut rng = SplitMix64 { state: seed };
-    let mut inserted: u64 = 0;
-    let mut skipped: u64 = 0;
-    let mut fatal = false;
-    while inserted < count && !fatal {
-        let take = batch.min((count - inserted) as usize);
-        let mut pairs: Vec<(u64, u64)> = Vec::with_capacity(take);
-        for _ in 0..take {
+    let mut seen: HashSet<u64> = HashSet::with_capacity(count as usize);
+    let mut fresh: Vec<(u64, u64)> = Vec::with_capacity(count as usize);
+    let mut skipped_existing: u64 = 0;
+    let mut attempts: u64 = 0;
+    let max_attempts = count.saturating_mul(20).max(1);
+    {
+        let storage = database.storage();
+        while (fresh.len() as u64) < count {
+            if attempts >= max_attempts {
+                panic!(
+                    "generated {attempts} pairs but only {} fresh edges exist in range",
+                    fresh.len()
+                );
+            }
+            attempts += 1;
+            if attempts % 50_000 == 0 {
+                eprintln!(
+                    "[wal-tail] filter progress attempts={attempts} fresh={} skipped_existing={skipped_existing} elapsed={:?}",
+                    fresh.len(),
+                    t0.elapsed()
+                );
+            }
             let src = rng.next_u64() % nv;
             let dst = (src + 1 + rng.next_u64() % (nv - 1)) % nv;
-            pairs.push((src, dst));
-        }
-        let mut stmt = String::from("INSERT EDGE knows VALUES ");
-        for (i, (src, dst)) in pairs.iter().enumerate() {
-            if i > 0 {
-                stmt.push_str(", ");
+            let key = (src << 32) | dst;
+            if !seen.insert(key) {
+                continue;
             }
-            stmt.push_str(&format!("{src}->{dst}"));
-        }
-        match session.execute(&stmt) {
-            Ok(_) => inserted += take as u64,
-            Err(e) if e.to_string().contains("capacity_exceeded") => {
-                eprintln!("[wal-tail] fatal capacity refusal at {inserted}: {e}");
-                fatal = true;
-            }
-            Err(e) => {
-                // One duplicate (or any per-edge refusal) fails the
-                // whole statement; fall back to per-edge inserts for
-                // this batch so progress is measured in landed rows.
-                eprintln!("[wal-tail] batch at {inserted} rejected ({e}); per-edge fallback");
-                for (src, dst) in &pairs {
-                    match session.execute(&format!("INSERT EDGE knows VALUES {src}->{dst}")) {
-                        Ok(_) => inserted += 1,
-                        Err(e) if e.to_string().contains("capacity_exceeded") => {
-                            eprintln!("[wal-tail] fatal capacity refusal: {e}");
-                            fatal = true;
-                            break;
-                        }
-                        Err(e) => {
-                            skipped += 1;
-                            if skipped <= 5 {
-                                eprintln!("[wal-tail] skip {src}->{dst}: {e}");
-                            }
-                        }
+            let src_id = VertexId::try_from_int64(src as i64).expect("vertex id within i64 range");
+            let dst_id = VertexId::try_from_int64(dst as i64).expect("vertex id within i64 range");
+            match storage.get_edge("algo", &src_id, &dst_id, "knows", 0) {
+                Ok(Some(_)) => skipped_existing += 1,
+                Ok(None) => fresh.push((src, dst)),
+                Err(e) => {
+                    if e.to_string().contains("capacity_exceeded") {
+                        eprintln!("[wal-tail] fatal capacity refusal during filter: {e}");
+                        std::process::exit(1);
                     }
+                    panic!("existence probe failed for {src}->{dst}: {e}");
                 }
             }
         }
-        if inserted % 50_000 < take as u64 {
-            eprintln!(
-                "[wal-tail] inserted={inserted}/{count} skipped={skipped} elapsed={:?}",
-                t0.elapsed()
-            );
-        }
     }
     eprintln!(
-        "[wal-tail] done inserted={inserted} skipped={skipped} fatal={fatal} in {:?}",
+        "[wal-tail] generated {} fresh edges ({} already present, {} attempts) in {:?}",
+        fresh.len(),
+        skipped_existing,
+        attempts,
         t0.elapsed()
     );
+
+    let csv_path = std::env::var("WAL_TAIL_CSV")
+        .unwrap_or_else(|_| std::env::temp_dir().join("linkrs-wal-tail.csv").display().to_string());
+    {
+        let mut file = std::fs::File::create(&csv_path)
+            .unwrap_or_else(|e| panic!("create {csv_path}: {e}"));
+        let mut buf = std::io::BufWriter::new(&mut file);
+        for (src, dst) in &fresh {
+            writeln!(buf, "{src},{dst}").expect("write tail csv");
+        }
+        buf.flush().expect("flush tail csv");
+    }
+
+    // One COPY statement: the bulk batch path groups edges by shard and
+    // commits each shard once for the whole tail. The open config holds
+    // checkpoint/flush triggers and the WAL hard cap far above this
+    // run, so the bulk session's final checkpoint is not due and the
+    // tail survives only in WAL.
+    let stmt = format!("COPY EDGE knows FROM '{csv_path}' WITH (HEADER false, DELIMITER ',')");
+    match session.execute(&stmt) {
+        Ok(_) => {
+            eprintln!(
+                "[wal-tail] copy landed {} edges in {:?}",
+                fresh.len(),
+                t0.elapsed()
+            );
+            let _ = std::fs::remove_file(&csv_path);
+        }
+        Err(e) => {
+            eprintln!("[wal-tail] COPY failed ({e}); csv kept at {csv_path}");
+            std::process::exit(1);
+        }
+    }
+    let inserted = fresh.len() as u64;
+    let skipped = skipped_existing;
+    let fatal = false;
     // Deliberately no checkpoint: the tail must survive only in WAL and
     // be replayed by the next open.
     drop(session);

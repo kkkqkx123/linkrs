@@ -9,4 +9,5 @@ edition = "2021"
 libc = "0.2"
 linkrs = { path = "../..", features = ["embedded"] }
 linkrs-core = { path = "../../crates/linkrs-core" }
+linkrs-storage = { path = "../../crates/linkrs-storage" }
 linkrs-transaction = { path = "../../crates/linkrs-transaction" }
