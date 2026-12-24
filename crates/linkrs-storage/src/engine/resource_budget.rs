@@ -452,6 +452,13 @@ impl MemoryAccounting {
 
     /// Record freed bytes for one relief-chain step. Contributions stay
     /// distinguishable per evictor in the snapshot.
+    /// Count one write-admission refusal decided by the admission
+    /// gate itself (as opposed to a failed reservation). Keeps the
+    /// hard-limit rejection ledger complete for diagnostics.
+    pub fn record_admission_refusal(&self) {
+        self.hard_limit_rejections.fetch_add(1, Ordering::Relaxed);
+    }
+
     pub fn record_relief(&self, step: ReliefStep, freed_bytes: u64) {
         if freed_bytes == 0 {
             return;

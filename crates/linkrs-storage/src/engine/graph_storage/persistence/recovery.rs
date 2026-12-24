@@ -47,26 +47,42 @@ fn finish_recovery(
     ctx: &GraphStorageContext,
     config: RecoveryConfig,
 ) -> StorageResult<RecoveryStats> {
-    // Tail-size estimate for adaptive spill: WAL bytes past the
+    // Tail-size estimate for adaptive spill: WAL entries past the
     // checkpoint frontier decide whether the replay spills at all.
     // Small tails stay resident (baseline speed); only a tail whose
     // resident heap would dwarf the budget enables adaptive spilling,
     // and the spill layer disarms again if rematerialization thrash
-    // proves unbounded. Unknown size assumes a large tail.
-    let tail_bytes = estimate_recovery_tail_bytes(ctx, config.start_lsn);
+    // proves unbounded. Unknown size assumes a large tail. The probe
+    // result is shared with the `needs_recovery` check that ran just
+    // before, so the directory streams once, not twice.
+    let tail_entries = estimate_recovery_tail_entries(ctx, config.start_lsn);
+    let phases = crate::engine::transaction::recovery::data::recovery_phases_enabled();
+    if phases {
+        eprintln!(
+            "[recovery-stage] before_replay tail_entries={} registered_bytes={}",
+            tail_entries,
+            ctx.used_storage_size()
+        );
+    }
     let mut manager = RecoveryManager::new(config);
 
     // Bound dirty-group residency for the replay window: a long tail
     // touches nearly every group, and spilling keeps heap proportional
     // to the budget (see edge table spill). Disarmed before the
     // checkpoint below absorbs the spill images.
-    ctx.set_recovery_spill_active(true, tail_bytes);
+    ctx.set_recovery_spill_active(true, tail_entries);
     let replay_result = manager.recover_with_applier(ctx);
     let deferred_result = replay_result.and_then(|stats| {
         ctx.replay_deferred_edges()?;
         Ok(stats)
     });
     ctx.set_recovery_spill_active(false, 0);
+    if phases {
+        eprintln!(
+            "[recovery-stage] after_replay registered_bytes={}",
+            ctx.used_storage_size()
+        );
+    }
     let stats = deferred_result?;
     ctx.restore_auto_transaction_id(stats.max_transaction_id);
     if crate::engine::transaction::recovery::data::recovery_phases_enabled() {
@@ -109,6 +125,24 @@ fn finish_recovery(
     ctx.version_manager()
         .init_ts(ctx.version_manager().read_timestamp());
 
+    if phases {
+        // Refreshing the snapshot folds the open transient into the
+        // accounting peak, so the stage profile and the peak ledger
+        // agree on what the open actually held.
+        let snapshot = ctx.refresh_snapshot_totals_for_open();
+        eprintln!(
+            "[recovery-stage] after_checkpoint registered_bytes={} peak_bytes={}",
+            snapshot.total_current_bytes, snapshot.total_peak_bytes
+        );
+    }
+
+    // Land the transient open ledger on its steady state before the
+    // first write is admitted: clean residency accumulated while
+    // loading and replaying (decoded shells, property clean groups,
+    // column chunks, pinned pages) evicts now instead of leaving the
+    // freshly opened database write-refused until idle relief runs.
+    ctx.relieve_after_open();
+
     // Replaying the WAL changed the physical layout; invalidate cached
     // plans that assumed the pre-recovery layout.
     ctx.bump_layout_version();
@@ -116,21 +150,77 @@ fn finish_recovery(
     Ok(stats)
 }
 
-/// WAL bytes above the checkpoint frontier: last LSN minus the
-/// recovery start LSN, both cumulative byte offsets. Header streaming
-/// (`last_lsn_in_dir`) prices the probe without parsing entries.
-fn estimate_recovery_tail_bytes(ctx: &GraphStorageContext, start_lsn: Option<Lsn>) -> u64 {
+/// One-entry tail probe cache: `(wal_dir, frontier_lsn, last_lsn,
+/// tail_entries)`. Single-node opens probe the WAL dir once inside
+/// `needs_recovery` and the spill estimate reuses the same numbers
+/// instead of streaming the whole directory a second time. The
+/// entry is single-use within one open sequence: the estimate
+/// consumes it and a negative `needs_recovery` verdict clears it,
+/// so a later close/reopen of the same directory in this process
+/// always probes the WAL as it stands then.
+static TAIL_PROBE_CACHE: std::sync::Mutex<Option<(PathBuf, u64, Lsn, u64)>> =
+    std::sync::Mutex::new(None);
+
+fn probe_recovery_tail(wal_dir: &Path, frontier: Lsn) -> Option<(Lsn, u64)> {
+    if let Ok(cache) = TAIL_PROBE_CACHE.lock() {
+        if let Some((dir, cached_frontier, last_lsn, entries)) = cache.as_ref() {
+            if dir == wal_dir && *cached_frontier == frontier.as_u64() {
+                return Some((*last_lsn, *entries));
+            }
+        }
+    }
+    let probed = ParallelWalParser::new()
+        .with_recovery_mode(WalRecoveryMode::SkipCorruption)
+        .tail_probe_in_dir(wal_dir, frontier)
+        .ok()?;
+    if let Ok(mut cache) = TAIL_PROBE_CACHE.lock() {
+        *cache = Some((wal_dir.to_path_buf(), frontier.as_u64(), probed.0, probed.1));
+    }
+    Some(probed)
+}
+
+fn take_cached_tail_probe(wal_dir: &Path, frontier: Lsn) -> Option<(Lsn, u64)> {
+    let Ok(mut cache) = TAIL_PROBE_CACHE.lock() else {
+        return None;
+    };
+    let taken = cache.take();
+    taken.and_then(|(dir, cached_frontier, last_lsn, entries)| {
+        if dir == wal_dir && cached_frontier == frontier.as_u64() {
+            Some((last_lsn, entries))
+        } else {
+            None
+        }
+    })
+}
+
+fn clear_cached_tail_probe() {
+    if let Ok(mut cache) = TAIL_PROBE_CACHE.lock() {
+        *cache = None;
+    }
+}
+
+/// WAL entries above the checkpoint frontier, from the shared probe.
+/// A failed probe assumes a large tail so adaptive spilling arms
+/// rather than running an unbounded resident replay.
+fn estimate_recovery_tail_entries(ctx: &GraphStorageContext, start_lsn: Option<Lsn>) -> u64 {
     let Some((wal_dir, _, _)) = persistence_dirs(ctx) else {
         return 0;
     };
-    match ParallelWalParser::new()
-        .with_recovery_mode(WalRecoveryMode::SkipCorruption)
-        .last_lsn_in_dir(&wal_dir)
-    {
-        Ok(last) => last
-            .as_u64()
-            .saturating_sub(start_lsn.map(|lsn| lsn.as_u64()).unwrap_or(0)),
-        Err(_) => u64::MAX / 4,
+    let frontier = start_lsn.unwrap_or(Lsn::ZERO);
+    // Consume the `needs_recovery` probe when present; the entry
+    // must not outlive this open sequence.
+    if let Some((_, entries)) = take_cached_tail_probe(&wal_dir, frontier) {
+        return entries;
+    }
+    match probe_recovery_tail(&wal_dir, frontier) {
+        Some((_, entries)) => {
+            clear_cached_tail_probe();
+            entries
+        }
+        None => {
+            clear_cached_tail_probe();
+            u64::MAX / 4
+        }
     }
 }
 
@@ -143,14 +233,19 @@ pub(crate) fn needs_recovery(ctx: &GraphStorageContext) -> bool {
                 .map(|info| info.lsn)
                 .unwrap_or(Lsn::ZERO);
 
-            match ParallelWalParser::new()
-                .with_recovery_mode(WalRecoveryMode::SkipCorruption)
-                .last_lsn_in_dir(&wal_dir)
-            {
-                Ok(last_lsn) => {
-                    return last_lsn > latest_checkpoint_lsn;
+            match probe_recovery_tail(&wal_dir, latest_checkpoint_lsn) {
+                Some((last_lsn, _)) => {
+                    let needed = last_lsn > latest_checkpoint_lsn;
+                    if !needed {
+                        // No recovery will consume this probe;
+                        // clear it so a later open in this process
+                        // re-probes the directory as it then stands.
+                        clear_cached_tail_probe();
+                    }
+                    return needed;
                 }
-                Err(_) => {
+                None => {
+                    clear_cached_tail_probe();
                     return true;
                 }
             }

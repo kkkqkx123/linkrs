@@ -20,9 +20,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 /// lazily by the replay applier included) spill under the same
 /// window without depending on instance-arming order.
 static RECOVERY_SPILL_GLOBAL: AtomicBool = AtomicBool::new(false);
-/// Estimated WAL tail bytes above the checkpoint frontier for the
-/// current replay window, set at arm time by recovery orchestration.
-static RECOVERY_TAIL_BYTES: AtomicU64 = AtomicU64::new(0);
+/// Estimated WAL tail entries above the checkpoint frontier for the
+/// current replay window, set at arm time by recovery orchestration
+/// from the same probe that answered `needs_recovery`.
+static RECOVERY_TAIL_ENTRIES: AtomicU64 = AtomicU64::new(0);
 /// Adaptive spill was disarmed mid-window after rematerialization
 /// thrash proved spilling costs more time than the residency it
 /// saves; the rest of the window runs resident like the no-spill
@@ -39,14 +40,14 @@ static SPILL_REMAT: AtomicU64 = AtomicU64::new(0);
 /// the replay.
 const SPILL_REMATTERIALIZE_LIMIT: u64 = 256;
 
-pub(crate) fn set_recovery_spill_global(active: bool, tail_bytes: u64) {
+pub(crate) fn set_recovery_spill_global(active: bool, tail_entries: u64) {
     RECOVERY_SPILL_GLOBAL.store(active, Ordering::Relaxed);
     if active {
-        RECOVERY_TAIL_BYTES.store(tail_bytes, Ordering::Relaxed);
+        RECOVERY_TAIL_ENTRIES.store(tail_entries, Ordering::Relaxed);
         SPILL_ADAPTIVE_DISABLED.store(false, Ordering::Relaxed);
         SPILL_REMAT.store(0, Ordering::Relaxed);
     } else {
-        RECOVERY_TAIL_BYTES.store(0, Ordering::Relaxed);
+        RECOVERY_TAIL_ENTRIES.store(0, Ordering::Relaxed);
         SPILL_ADAPTIVE_DISABLED.store(false, Ordering::Relaxed);
     }
 }
@@ -60,21 +61,30 @@ pub(crate) fn note_spill_rematerialization() {
     }
 }
 
+/// Heap allowance per replayed tail entry, calibrated from measured
+/// group residency: a fully touched mutable group holds about 7 MiB
+/// of capacity-driven heap for roughly 14k capacity rows across its
+/// two legs, i.e. about 512 bytes of resident heap per tail entry
+/// amortized over both directions. The allowance is deliberately
+/// flat: at this scale the touched-group count saturates long before
+/// the entry count does, so a linear entry term is an upper-bound
+/// shape for the resident heap a tail can demand.
+pub(crate) const TAIL_ENTRY_HEAP_ALLOWANCE: u64 = 512;
+
 /// Effective spill threshold for one table in the current window.
 ///
 /// An explicit configured threshold always wins. The default seed is
 /// zero, which leaves the decision to tail-size adaptation: spill
-/// only when the estimated no-spill dirty heap (tail bytes times the
-/// conservative per-edge heap allowance ratio) exceeds a ceiling of
-/// eight budgets, floored at 128 MiB. Small and medium tails never
-/// spill and replay at baseline speed; only a tail whose resident
-/// form would dwarf the budget pays rematerialization, and the
-/// rematerialization guard disarms adaptation if that proves
-/// unbounded anyway.
+/// only when the estimated no-spill dirty heap (tail entries times
+/// [`TAIL_ENTRY_HEAP_ALLOWANCE`]) exceeds a ceiling of eight budgets,
+/// floored at 128 MiB. Small and medium tails never spill and replay
+/// at baseline speed; only a tail whose resident form would dwarf
+/// the budget pays rematerialization, and the rematerialization
+/// guard disarms adaptation if that proves unbounded anyway.
 pub(crate) fn effective_spill_threshold(
     explicit: usize,
     budget_hint_bytes: usize,
-    tail_bytes: u64,
+    tail_entries: u64,
     adaptive_disabled: bool,
 ) -> usize {
     if explicit > 0 {
@@ -86,7 +96,8 @@ pub(crate) fn effective_spill_threshold(
     let ceiling = budget_hint_bytes
         .saturating_mul(8)
         .max(128 * 1024 * 1024);
-    let estimated_heap = (tail_bytes.saturating_mul(5) / 2) as usize;
+    let estimated_heap = tail_entries
+        .saturating_mul(TAIL_ENTRY_HEAP_ALLOWANCE) as usize;
     if estimated_heap <= ceiling {
         0
     } else {
@@ -214,17 +225,20 @@ impl EdgeStore {
 
     /// Spill dirty groups until resident dirty bytes fit the recovery
     /// threshold. `exclude_out`/`exclude_in` name the groups the
-    /// triggering insert just touched; they stay resident for the
+    /// triggering write just touched; they stay resident for the
     /// next check so back-to-back writes to one group never reload it
     /// mid-flight. The cheap edge-count estimate gates checks every
-    /// 8 inserts (materializing a handful of groups between checks
-    /// must stay a bounded local overshoot, not a full-table peak);
-    /// a triggered pass spills coldest-first until the measured
-    /// dirty bytes fit.
+    /// 8 staging commits (materializing a handful of groups between
+    /// checks must stay a bounded local overshoot, not a full-table
+    /// peak); a triggered pass spills coldest-first until the
+    /// measured dirty bytes fit. Called from the staging commit
+    /// layer so inserts, deletes and batches all pass through the
+    /// same gate, plus the direct property-update and bulk-import
+    /// paths that bypass staging.
     pub(crate) fn enforce_recovery_spill_limit(
         &mut self,
-        exclude_out: Option<usize>,
-        exclude_in: Option<usize>,
+        exclude_out: &[usize],
+        exclude_in: &[usize],
     ) -> StorageResult<()> {
         if !self.spill_applies() {
             return Ok(());
@@ -233,7 +247,7 @@ impl EdgeStore {
         let threshold = effective_spill_threshold(
             explicit,
             self.config.property_clean_cache_bytes,
-            RECOVERY_TAIL_BYTES.load(Ordering::Relaxed),
+            RECOVERY_TAIL_ENTRIES.load(Ordering::Relaxed),
             SPILL_ADAPTIVE_DISABLED.load(Ordering::Relaxed),
         );
         if threshold == 0 {
@@ -269,14 +283,14 @@ impl EdgeStore {
         // them minimizes rematerialization thrash on random tails.
         let mut candidates: Vec<(u64, bool, usize)> = Vec::new();
         for gid in self.out_csr.existing_group_ids() {
-            if Some(gid) == exclude_out || !self.spillable(true, gid) {
+            if exclude_out.contains(&gid) || !self.spillable(true, gid) {
                 continue;
             }
             let writes = self.group_write_counts.get(&(gid as u32)).copied().unwrap_or(0);
             candidates.push((writes, true, gid));
         }
         for gid in self.in_csr.existing_group_ids() {
-            if Some(gid) == exclude_in || !self.spillable(false, gid) {
+            if exclude_in.contains(&gid) || !self.spillable(false, gid) {
                 continue;
             }
             let writes = self.group_write_counts.get(&(gid as u32)).copied().unwrap_or(0);
@@ -438,10 +452,11 @@ mod tests {
 
     #[test]
     fn small_tail_stays_resident() {
-        // 64 MiB budget, 10 MiB tail: estimated heap far below the
+        // 64 MiB budget, 10k-entry tail: estimated heap (10k entries
+        // at the calibrated allowance) sits far below the
         // eight-budget ceiling, so adaptive spilling stays off.
         assert_eq!(
-            effective_spill_threshold(0, 64 * 1024 * 1024, 10 * 1024 * 1024, false),
+            effective_spill_threshold(0, 64 * 1024 * 1024, 10_000, false),
             0
         );
     }
@@ -452,6 +467,21 @@ mod tests {
         assert_eq!(
             effective_spill_threshold(0, budget, 1 << 30, false),
             budget.saturating_mul(8).max(128 * 1024 * 1024)
+        );
+    }
+
+    #[test]
+    fn tail_near_ceiling_flips_at_calibrated_allowance() {
+        // 64 MiB budget: ceiling is 512 MiB. At 512 B/entry the flip
+        // sits at 1M entries: 500k (the measured resident-fast tail)
+        // stays resident, 2M arms spilling at the ceiling.
+        let budget = 64 * 1024 * 1024usize;
+        let ceiling = budget.saturating_mul(8).max(128 * 1024 * 1024);
+        assert_eq!(effective_spill_threshold(0, budget, 500_000, false), 0);
+        assert_eq!(effective_spill_threshold(0, budget, 2_000_000, false), ceiling);
+        assert_eq!(
+            effective_spill_threshold(0, budget, (ceiling as u64) / 512 + 1, false),
+            ceiling
         );
     }
 

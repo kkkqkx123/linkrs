@@ -151,17 +151,15 @@ impl EdgeStore {
                 ));
             }
         };
-        if let Some(dir) = self.wal_dir.clone() {
-            super::wal::append_ops(
-                &dir,
-                &[super::wal::EdgeWalOp::SchemaAdd {
-                    name: name.clone(),
-                    data_type: data_type.clone(),
-                    nullable,
-                    default: default_value.clone(),
-                }],
-            )?;
-        }
+        self.append_table_wal(
+            &[super::wal::EdgeWalOp::SchemaAdd {
+                name: name.clone(),
+                data_type: data_type.clone(),
+                nullable,
+                default: default_value.clone(),
+            }],
+            true,
+        )?;
         let prop_def = StoragePropertyDef::new(name.clone().into(), data_type.clone());
         let new_idx = self.schema.properties.len();
         self.schema.properties.push(prop_def);

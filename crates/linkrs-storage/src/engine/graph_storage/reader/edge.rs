@@ -211,10 +211,13 @@ fn get_edge_impl(
     };
     let topology_only_default = edge_info.properties.is_empty() && edge_info.ttl_col.is_none();
     let lookup_started = probe_started;
+    // Fallible point lookup: a corrupt shell base surfaces as an
+    // error on this already-fallible channel instead of an
+    // isolated miss or a panic in the shell cache.
     let record = match projection {
-        Some(projection) => ctx.get_edge_projected(&params, ts, Some(projection)),
-        None if topology_only_default => ctx.get_edge_projected(&params, ts, Some(&[])),
-        None => ctx.get_edge(&params, ts),
+        Some(projection) => ctx.try_get_edge_projected(&params, ts, Some(projection))?,
+        None if topology_only_default => ctx.try_get_edge_projected(&params, ts, Some(&[]))?,
+        None => ctx.try_get_edge(&params, ts)?,
     };
     if let Some(started) = lookup_started {
         PROBE_LOOKUP_NS.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);

@@ -325,6 +325,33 @@ impl EdgeStore {
         total
     }
 
+    /// Evict clean decoded residency under memory pressure: decoded
+    /// shell caches shrink to their process-wide share (or empty
+    /// when `empty_caches` is set, the hard-limit path) and clean
+    /// property groups drop past a zero limit for this pass, with
+    /// the configured property limit restored afterward. Dirty
+    /// groups are never touched: shells and property shells reload
+    /// from their persisted bases on the next touch. Returns the
+    /// estimated heap bytes freed across both mechanisms.
+    pub(crate) fn relieve_clean_caches(&mut self, empty_caches: bool) -> usize {
+        let mut freed = 0usize;
+        if empty_caches {
+            freed += self.out_csr.evict_shell_cache_to(0);
+            freed += self.in_csr.evict_shell_cache_to(0);
+        } else {
+            freed += self.out_csr.shrink_shell_cache_to_share();
+            freed += self.in_csr.shrink_shell_cache_to_share();
+        }
+        // Property clean groups: force the zero-limit eviction pass,
+        // then restore the configured clean-cache limit so ordinary
+        // reads keep their working set.
+        let limit = self.properties.clean_cache_bytes();
+        self.properties.set_clean_cache_limits(0);
+        self.properties.evict_clean(None);
+        self.properties.set_clean_cache_limits(limit);
+        freed
+    }
+
     /// Estimate memory usage based on edge count and CSR strategy.
     ///
     /// Write-path fast path: counts plus per-shard sizes only, never a

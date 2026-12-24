@@ -190,7 +190,14 @@ impl PersistenceCoordinator {
                 if path.is_dir() {
                     visit(root, &path, reuse, entries)?;
                 } else if path.is_file() {
-                    if path.file_name().is_some_and(|name| name == "edge_wal.bin") {
+                    // Derived sidecars (eviction snapshots, dense
+                    // timestamp and id-tier caches, spill images,
+                    // table redo logs) are rewritten or pruned
+                    // between opens by design; inventorying them
+                    // would let a routine prune brick the next open
+                    // when verification reads a now-missing file.
+                    // Authoritative files stay fully inventoried.
+                    if linkrs_sync::checkpoint_manifest::is_derived_sidecar(&path) {
                         continue;
                     }
                     let relative = path.strip_prefix(root).map_err(|error| {
@@ -240,8 +247,32 @@ impl PersistenceCoordinator {
                 )));
             }
             let path = checkpoint_dir.join(&entry.path);
-            let bytes = std::fs::read(&path)?;
+            // Derived sidecars recorded by older inventories may
+            // legitimately be gone (pruned tampered caches) or
+            // rewritten (eviction snapshots) since publish: they
+            // are discardable caches guarded at their own load
+            // sites, never a reason to refuse the open. Only
+            // authoritative files fail verification.
+            let derived = linkrs_sync::checkpoint_manifest::is_derived_sidecar(&entry.path);
+            let bytes = match std::fs::read(&path) {
+                Ok(bytes) => bytes,
+                Err(error) if derived && error.kind() == std::io::ErrorKind::NotFound => {
+                    log::warn!(
+                        "derived checkpoint sidecar {} recorded in inventory is missing; discarding cache, opening anyway",
+                        path.display()
+                    );
+                    continue;
+                }
+                Err(error) => return Err(error.into()),
+            };
             if bytes.len() as u64 != entry.size || crc32fast::hash(&bytes) != entry.checksum {
+                if derived {
+                    log::warn!(
+                        "derived checkpoint sidecar {} changed since publish; discarding cache, opening anyway",
+                        path.display()
+                    );
+                    continue;
+                }
                 return Err(StorageError::deserialize_error(format!(
                     "Checkpoint file verification failed: {}",
                     entry.path.display()
@@ -371,5 +402,70 @@ impl PersistenceCoordinator {
             },
             files,
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A checkpoint.meta written before derived sidecars were
+    /// excluded from the inventory lists `{column}.snapshot`
+    /// files that a later open legitimately pruned. Verification
+    /// must discard the missing cache and pass; a missing
+    /// authoritative file still refuses.
+    #[test]
+    fn verify_tolerates_missing_derived_sidecar_but_not_authoritative() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("columns.bin"), b"authoritative").unwrap();
+        let authoritative = CheckpointFileEntry {
+            path: PathBuf::from("columns.bin"),
+            size: 13,
+            checksum: crc32fast::hash(b"authoritative"),
+        };
+        let missing_snapshot = CheckpointFileEntry {
+            path: PathBuf::from("data/vertices/label_1/shard_0/id.snapshot"),
+            size: 499_982,
+            checksum: 558_161_692,
+        };
+        PersistenceCoordinator::verify_checkpoint_files(
+            dir.path(),
+            &[authoritative.clone(), missing_snapshot.clone()],
+        )
+        .expect("missing derived sidecar must not refuse the open");
+
+        // Rewritten derived sidecar (checksum drift) also discards.
+        let snapshot_path = dir.path().join(&missing_snapshot.path);
+        std::fs::create_dir_all(snapshot_path.parent().unwrap()).unwrap();
+        std::fs::write(&snapshot_path, b"rewritten cache").unwrap();
+        PersistenceCoordinator::verify_checkpoint_files(
+            dir.path(),
+            &[authoritative.clone(), missing_snapshot.clone()],
+        )
+        .expect("changed derived sidecar must not refuse the open");
+
+        // Authoritative damage still refuses.
+        std::fs::remove_file(dir.path().join("columns.bin")).unwrap();
+        assert!(
+            PersistenceCoordinator::verify_checkpoint_files(
+                dir.path(),
+                &[authoritative, missing_snapshot],
+            )
+            .is_err(),
+            "missing authoritative file must refuse verification"
+        );
+    }
+
+    #[test]
+    fn collect_skips_derived_sidecars() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("columns.bin"), b"data").unwrap();
+        std::fs::write(dir.path().join("name.snapshot"), b"cache").unwrap();
+        std::fs::write(dir.path().join("timestamps.dense"), b"cache").unwrap();
+        std::fs::write(dir.path().join("edge_wal.bin"), b"redo").unwrap();
+        let entries =
+            PersistenceCoordinator::collect_checkpoint_files(dir.path()).expect("collect");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].path, PathBuf::from("columns.bin"));
     }
 }

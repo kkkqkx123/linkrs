@@ -180,10 +180,18 @@ impl EdgeStore {
         self.pending_rename_column = None;
         self.wal_dir = None;
         let wal_ops = super::super::wal::read_ops(dir)?;
+        // The post-replay audit only earns its full-table walk when
+        // replay actually changed state; an empty log leaves the
+        // load audit above as the verdict for this load.
+        let replayed_any = !wal_ops.is_empty();
         for op in wal_ops {
             self.replay_one_wal_op(op)?;
         }
-        let (orphan_mappings, orphan_csr_rows, live_orphans) = self.copy_audit();
+        let (orphan_mappings, orphan_csr_rows, live_orphans) = if replayed_any {
+            self.copy_audit()
+        } else {
+            (0, 0, 0)
+        };
         if orphan_mappings + orphan_csr_rows + live_orphans > 0 {
             // Storage-side refusal after WAL replay, same division as the
             // load audit above: replay damage refuses the open, never counts

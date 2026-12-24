@@ -75,6 +75,13 @@ pub trait StorageWriter: Send + Sync + std::fmt::Debug {
         rank: i64,
     ) -> Result<(), StorageError>;
     fn batch_insert_edges(&mut self, space: &str, edges: Vec<Edge>) -> Result<(), StorageError>;
+    /// Delete many edges under one auto-commit settle. Implementations
+    /// may apply keys grouped by edge type and internal source
+    /// endpoint rather than in caller order, so write timestamps are
+    /// allocated in apply order and, on failure, the subset already
+    /// applied is a prefix of the grouped order — not necessarily a
+    /// prefix of the caller's slice. Callers must not rely on
+    /// caller-order application or on caller-order failure prefixes.
     fn batch_delete_edges(
         &mut self,
         space: &str,
@@ -105,7 +112,13 @@ pub trait StorageWriter: Send + Sync + std::fmt::Debug {
         Ok(updated)
     }
     /// Apply many edge updates under one auto-commit settle; see
-    /// [`Self::batch_update_vertices`] for the contract.
+    /// [`Self::batch_update_vertices`] for the contract. Like
+    /// [`Self::batch_delete_edges`], rows may be applied grouped by
+    /// edge type and internal source endpoint instead of caller
+    /// order: timestamps follow apply order, and on failure an
+    /// unspecified subset (a prefix in grouped order) may already
+    /// be applied. Duplicate keys for one endpoint keep caller
+    /// relative order.
     fn batch_update_edges(
         &mut self,
         space: &str,

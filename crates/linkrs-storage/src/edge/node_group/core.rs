@@ -33,6 +33,7 @@ impl CsrShardSet {
         }
         // Central single-plus-inline rule lives with the schema helpers.
         super::super::validate_strategy_form(strategy, record_form)?;
+        super::shell::register_shell_cache_consumer();
         let mut set = Self {
             strategy,
             group_bits,

@@ -629,8 +629,20 @@ impl GraphStorageContext {
     }
 
     pub fn get_edge(&self, params: &EdgeOperationParams, ts: Timestamp) -> Option<EdgeRecord> {
+        self.try_get_edge(params, ts).ok().flatten()
+    }
+
+    /// Fallible point lookup: a corrupt shell base on the probed
+    /// table surfaces as an error instead of an isolated miss.
+    /// Closed storage and unresolved endpoints keep the plain
+    /// `Ok(None)` miss semantics of [`Self::get_edge`].
+    pub fn try_get_edge(
+        &self,
+        params: &EdgeOperationParams,
+        ts: Timestamp,
+    ) -> StorageResult<Option<EdgeRecord>> {
         if !self.persistent.is_open.load(Ordering::Acquire) {
-            return None;
+            return Ok(None);
         }
 
         let probe_t0 = probe_timing();
@@ -638,7 +650,9 @@ impl GraphStorageContext {
         if let Some(started) = probe_t0 {
             PROBE_RESOLVE_NS.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }
-        let (src_internal, dst_internal, key) = resolved?;
+        let Some((src_internal, dst_internal, key)) = resolved else {
+            return Ok(None);
+        };
         let probe_table_t0 = probe_timing();
 
         // Pending-aware recheck of the point lookup: the plain timestamp
@@ -664,26 +678,43 @@ impl GraphStorageContext {
         // Scatter-gather point lookup: the catalog lock covers only the
         // handle collection inside `with_single_edge_table`, and the fused
         // row scan plus gate recheck run under the single table lock alone.
-        let found = self.persistent
+        let found = self
+            .persistent
             .data_store
             .with_single_edge_table(&key, |table| {
-                Ok(
-                    match table.get_edge_with_id(src_internal, dst_internal, params.rank, ts) {
-                        Some((record, edge_id))
-                            if table.mvcc.is_edge_visible_with_gate(edge_id, ts, &gate) =>
-                        {
-                            Some(record)
-                        }
-                        _ => None,
-                    },
-                )
-            })
-            .ok()
-            .flatten();
+                let probed =
+                    table.try_get_edge_with_id(src_internal, dst_internal, params.rank, ts)?;
+                Ok(match probed {
+                    Some((record, edge_id))
+                        if table.mvcc.is_edge_visible_with_gate(edge_id, ts, &gate) =>
+                    {
+                        Some(record)
+                    }
+                    _ => None,
+                })
+            })?;
         if let Some(started) = probe_table_t0 {
             PROBE_TABLE_NS.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }
-        found
+        Ok(found)
+    }
+
+    /// Resolve one external endpoint to its internal row id under
+    /// an explicit label, for batch ordering: callers sorting probes
+    /// by node group need internal ids (string-id spaces sort
+    /// externally in an order unrelated to group ranges). Missing
+    /// endpoints resolve to `None`; the caller decides the fallback.
+    pub(crate) fn internal_id_of_label(
+        &self,
+        label: LabelId,
+        vid: &VertexId,
+        ts: Timestamp,
+    ) -> Option<u32> {
+        self.persistent
+            .data_store
+            .with_vertex_tables(|vertex_tables| {
+                self.resolve_endpoint_id(vertex_tables, label, *vid, ts, false)
+            })
     }
 
     /// Projected point lookup: same pending-aware recheck as `get_edge`
@@ -696,19 +727,33 @@ impl GraphStorageContext {
         ts: Timestamp,
         projection: Option<&[Arc<str>]>,
     ) -> Option<EdgeRecord> {
+        self.try_get_edge_projected(params, ts, projection)
+            .ok()
+            .flatten()
+    }
+
+    /// Fallible form of [`Self::get_edge_projected`].
+    pub fn try_get_edge_projected(
+        &self,
+        params: &EdgeOperationParams,
+        ts: Timestamp,
+        projection: Option<&[Arc<str>]>,
+    ) -> StorageResult<Option<EdgeRecord>> {
         if !self
             .persistent
             .is_open
             .load(std::sync::atomic::Ordering::Acquire)
         {
-            return None;
+            return Ok(None);
         }
         let probe_t0 = probe_timing();
         let resolved = self.resolve_edge_endpoints(params, ts, false);
         if let Some(started) = probe_t0 {
             PROBE_RESOLVE_NS.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }
-        let (src_internal, dst_internal, key) = resolved?;
+        let Some((src_internal, dst_internal, key)) = resolved else {
+            return Ok(None);
+        };
         let probe_table_t0 = probe_timing();
         let own_write = self
             .operation_context
@@ -720,33 +765,31 @@ impl GraphStorageContext {
         // and the recheck below reuses that id with no second scan and no
         // second lock acquisition. One snapshot closes the lock-to-lock race
         // window, so the old retry loop collapses to a single pass.
-        let found = self.persistent
+        let found = self
+            .persistent
             .data_store
             .with_single_edge_table(&key, |table| {
-                Ok(
-                    match table.get_edge_projected_with_id(
-                        src_internal,
-                        dst_internal,
-                        params.rank,
-                        ts,
-                        &gate,
-                        projection,
-                    ) {
-                        Some((record, edge_id))
-                            if table.mvcc.is_edge_visible_with_gate(edge_id, ts, &gate) =>
-                        {
-                            Some(record)
-                        }
-                        _ => None,
-                    },
-                )
-            })
-            .ok()
-            .flatten();
+                let probed = table.try_get_edge_projected_with_id(
+                    src_internal,
+                    dst_internal,
+                    params.rank,
+                    ts,
+                    &gate,
+                    projection,
+                )?;
+                Ok(match probed {
+                    Some((record, edge_id))
+                        if table.mvcc.is_edge_visible_with_gate(edge_id, ts, &gate) =>
+                    {
+                        Some(record)
+                    }
+                    _ => None,
+                })
+            })?;
         if let Some(started) = probe_table_t0 {
             PROBE_TABLE_NS.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }
-        found
+        Ok(found)
     }
 
     pub fn delete_edge(&self, params: &EdgeOperationParams, ts: Timestamp) -> StorageResult<bool> {

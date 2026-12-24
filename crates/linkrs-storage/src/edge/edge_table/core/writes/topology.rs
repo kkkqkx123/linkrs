@@ -17,6 +17,30 @@ impl EdgeStore {
         Ok(())
     }
 
+    /// Append redo to this table's log unless the recovery replay
+    /// window is active. During replay the transaction WAL already
+    /// durably holds every operation being applied, and the
+    /// post-replay checkpoint truncates this log once its snapshot is
+    /// durable, so a per-row append (let alone a per-row fsync) is a
+    /// redundant durability point: a crash mid-replay simply replays
+    /// the transaction WAL again on the next open. Skipping the
+    /// append keeps replay CPU-bound on slow disks instead of
+    /// fsync-bound. Outside the window the append honors `sync`
+    /// exactly as before.
+    pub(crate) fn append_table_wal(
+        &self,
+        ops: &[crate::edge::edge_table::wal::EdgeWalOp],
+        sync: bool,
+    ) -> StorageResult<()> {
+        if self.spill_applies() {
+            return Ok(());
+        }
+        if let Some(dir) = &self.wal_dir {
+            crate::edge::edge_table::wal::append_ops_with_sync(dir, ops, sync)?;
+        }
+        Ok(())
+    }
+
     /// `wal_sync = false` defers the table-log fsync to the transaction
     /// commit point; callers pass false only for explicit-transaction
     /// staging, where uncommitted redo needs no durability barrier.
@@ -59,22 +83,10 @@ impl EdgeStore {
         // per-step compensation branches here.
         let mut batch = EdgeStagingBatch::new();
         batch.stage_insert(src, dst, rank, property_values, ts);
-        let result = self.commit_staging_batch_with_sync(batch, wal_sync).map(|_| ());
-        if self.spill_applies() {
-            // Replay path: bound resident dirty groups so a long tail
-            // cannot grow memory with the tail size. The groups this
-            // insert just touched stay resident until the next check.
-            // Duplicate-failed inserts still count: replay residency
-            // comes from materialized groups, not from commit success.
-            let exclude_out = self.out_csr.group_of(src);
-            let exclude_in = self.in_csr.group_of(dst);
-            match self.enforce_recovery_spill_limit(exclude_out, exclude_in) {
-                Ok(()) => {}
-                Err(error) if result.is_ok() => return Err(error),
-                Err(_) => {}
-            }
-        }
-        result
+        // Recovery spill enforcement lives in the staging commit:
+        // this single-insert path funnels through it like every
+        // other commit shape.
+        self.commit_staging_batch_with_sync(batch, wal_sync).map(|_| ())
     }
 
     /// Commit many inserts of one edge type in a single staging batch.
@@ -197,7 +209,7 @@ impl EdgeStore {
         for (_, _, _, property_values, _) in entries {
             converted.push(self.convert_property_values(property_values)?);
         }
-        if let Some(dir) = self.wal_dir.clone() {
+        {
             let ops: Vec<crate::edge::edge_table::wal::EdgeWalOp> = entries
                 .iter()
                 .map(|(src, dst, rank, property_values, ts)| {
@@ -213,7 +225,7 @@ impl EdgeStore {
                     }
                 })
                 .collect();
-            crate::edge::edge_table::wal::append_ops(&dir, &ops)?;
+            self.append_table_wal(&ops, true)?;
         }
         let mut by_src: Vec<u32> = entries.iter().map(|(src, _, _, _, _)| *src).collect();
         by_src.sort_unstable();
@@ -410,7 +422,7 @@ impl EdgeStore {
         for (_, _, _, property_values, _) in entries {
             inline_values.push(self.convert_bundled_value(property_values)?);
         }
-        if let Some(dir) = self.wal_dir.clone() {
+        {
             let ops: Vec<crate::edge::edge_table::wal::EdgeWalOp> = entries
                 .iter()
                 .map(|(src, dst, rank, property_values, ts)| {
@@ -426,7 +438,7 @@ impl EdgeStore {
                     }
                 })
                 .collect();
-            crate::edge::edge_table::wal::append_ops(&dir, &ops)?;
+            self.append_table_wal(&ops, true)?;
         }
         let mut by_src: Vec<u32> = entries.iter().map(|(src, _, _, _, _)| *src).collect();
         by_src.sort_unstable();

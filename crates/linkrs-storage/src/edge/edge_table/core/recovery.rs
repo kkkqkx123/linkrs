@@ -284,6 +284,14 @@ impl EdgeStore {
     /// comparison so maintenance-time drift fails loudly instead of
     /// continuing silently.
     pub fn audit_copy_drift(&self) -> Vec<String> {
+        self.audit_copy_drift_counted().0
+    }
+
+    /// Single-pass form of [`Self::audit_copy_drift`]: the drift
+    /// report and the orphan counters come from one `copy_audit`
+    /// walk, so reporting callers never pay two full-table audits
+    /// (each with its own sorted id columns) for one verdict.
+    pub(crate) fn audit_copy_drift_counted(&self) -> (Vec<String>, (usize, usize, usize)) {
         let mut drift = Vec::new();
         let (orphan_mappings, orphan_csr_rows, live_orphans) = self.copy_audit();
         if orphan_mappings > 0 {
@@ -349,7 +357,7 @@ impl EdgeStore {
                 drift.push(format!("property audit walk failed: {e}"));
             }
         }
-        drift
+        (drift, (orphan_mappings, orphan_csr_rows, live_orphans))
     }
 
     /// On-demand authority-versus-projection audit with metric emission.
@@ -361,9 +369,9 @@ impl EdgeStore {
     /// state. Callers are manual diagnostics and tests; maintenance passes
     /// only refresh lag gauges and never run this full-table walk on a timer.
     pub fn audit_and_report(&self) -> Vec<String> {
-        let drift = self.audit_copy_drift();
+        let (drift, (orphan_mappings, orphan_csr_rows, live_orphans)) =
+            self.audit_copy_drift_counted();
         if let Some(stats) = &self.stats_manager {
-            let (orphan_mappings, orphan_csr_rows, live_orphans) = self.copy_audit();
             stats.add_value_with_amount(
                 linkrs_metrics::MetricType::EdgeOrphanMappings,
                 orphan_mappings as u64,
@@ -720,6 +728,71 @@ mod tests {
             stats.get_value(MetricType::ImportDroppedRows).unwrap_or(0),
             0
         );
+    }
+
+    #[test]
+    fn replay_window_skips_table_wal_append_and_sync() {
+        // During transaction-WAL replay the table log append (and
+        // its per-row fsync) is redundant: the transaction WAL is
+        // the durable source and the post-replay checkpoint
+        // truncates this log. The window flag must leave the file
+        // untouched for inserts and property updates alike, and
+        // normal appends must resume the moment it disarms.
+        let mut table = audit_table();
+        let dir = tempfile::tempdir().expect("temporary edge table directory");
+        table
+            .flush(
+                dir.path(),
+                crate::compression::CompressionType::Zstd { level: 3 },
+            )
+            .expect("flush succeeds");
+        let wal_path = dir.path().join("edge_wal.bin");
+        table
+            .insert_edge(0, 1, 0, &[("weight".into(), Value::Double(1.0))], 100)
+            .unwrap();
+        let appended = std::fs::metadata(&wal_path)
+            .expect("normal insert appends to the table log")
+            .len();
+        assert!(appended > 0);
+
+        table.set_recovery_spill_active(true);
+        table
+            .insert_edge(0, 2, 0, &[("weight".into(), Value::Double(2.0))], 100)
+            .unwrap();
+        table
+            .update_edge_property(0, 1, 0, "weight", &Value::Double(9.0), 110)
+            .unwrap();
+        table.set_recovery_spill_active(false);
+        assert_eq!(
+            std::fs::metadata(&wal_path).expect("table log readable").len(),
+            appended,
+            "replay window must not grow the table log"
+        );
+        assert!(table.has_edge(0, 2, 0, 200));
+
+        table
+            .insert_edge(0, 3, 0, &[("weight".into(), Value::Double(3.0))], 120)
+            .unwrap();
+        assert!(
+            std::fs::metadata(&wal_path).expect("table log readable").len() > appended,
+            "normal appends resume after the window disarms"
+        );
+    }
+
+    #[test]
+    fn batch_existence_reports_live_deleted_and_missing() {
+        let mut table = audit_table();
+        table
+            .insert_edge(0, 1, 0, &[("weight".into(), Value::Double(1.0))], 100)
+            .unwrap();
+        table
+            .insert_edge(0, 2, 0, &[("weight".into(), Value::Double(2.0))], 100)
+            .unwrap();
+        table.delete_edge(0, 2, 0, 150).unwrap();
+        let exists = table
+            .edges_exist_batch(&[(0, 1, 0), (0, 2, 0), (1, 2, 0), (0, 1, 7)], 200)
+            .expect("batch existence succeeds");
+        assert_eq!(exists, vec![true, false, false, false]);
     }
 
     #[test]

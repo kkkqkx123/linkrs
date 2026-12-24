@@ -242,10 +242,33 @@ impl ShellCache {
     fn resident_bytes(&self) -> usize {
         self.bytes
     }
+
+    /// Evict least-recently used entries until resident bytes fit
+    /// `budget` (0 evicts everything). Returns evicted variants for
+    /// the caller to drop outside the cache lock, and the estimated
+    /// heap bytes they held. Unlike [`Self::put`], an explicit
+    /// shrink may drop the most-recent entry too: relief actively
+    /// emptying the cache must be able to reach zero.
+    fn evict_to(&mut self, budget: usize) -> (Vec<CsrVariant>, usize) {
+        let mut evicted = Vec::new();
+        let mut freed = 0usize;
+        while self.bytes > budget {
+            let Some(lru) = self.order.pop_front() else {
+                break;
+            };
+            if let Some((variant, entry_bytes)) = self.entries.remove(&lru) {
+                self.bytes = self.bytes.saturating_sub(entry_bytes);
+                freed = freed.saturating_add(entry_bytes);
+                evicted.push(variant);
+            }
+        }
+        (evicted, freed)
+    }
 }
 
 impl Clone for CsrShardSet {
     fn clone(&self) -> Self {
+        shell::register_shell_cache_consumer();
         Self {
             strategy: self.strategy,
             group_bits: self.group_bits,
@@ -256,6 +279,12 @@ impl Clone for CsrShardSet {
             shell_cache: parking_lot::RwLock::new(ShellCache::default()),
             shell_cache_budget: self.shell_cache_budget,
         }
+    }
+}
+
+impl Drop for CsrShardSet {
+    fn drop(&mut self) {
+        shell::unregister_shell_cache_consumer();
     }
 }
 

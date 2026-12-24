@@ -116,14 +116,12 @@ impl EdgeStore {
         let pending = self.pending_drop_column.clone().ok_or_else(|| {
             StorageError::invalid_operation("no pending drop-column change to publish".to_string())
         })?;
-        if let Some(dir) = self.wal_dir.clone() {
-            super::wal::append_ops(
-                &dir,
-                &[super::wal::EdgeWalOp::SchemaDrop {
-                    name: pending.name.clone(),
-                }],
-            )?;
-        }
+        self.append_table_wal(
+            &[super::wal::EdgeWalOp::SchemaDrop {
+                name: pending.name.clone(),
+            }],
+            true,
+        )?;
         self.properties.remove_property(&pending.name)?;
         self.schema.properties.remove(pending.schema_index);
         let drop_key: Arc<str> = Arc::from(pending.name.as_str());

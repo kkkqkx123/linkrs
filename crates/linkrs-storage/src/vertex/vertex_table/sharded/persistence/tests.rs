@@ -1138,6 +1138,83 @@ fn pinned_sidecar_corruption_still_opens_with_discard() {
 }
 
 #[test]
+fn pinned_sidecar_missing_still_opens() {
+    // The kill-window shape: a flush pinned the sidecar, then the
+    // file vanished (sweep, partial copy, or a kill between pin and
+    // publish). The pin alone must never refuse the open.
+    let dir = unique_dir("snap-pinned-missing");
+    let _ = std::fs::remove_dir_all(&dir);
+    let schema = crate::vertex::VertexSchema {
+        label_id: 1,
+        label_name: "person".into(),
+        properties: vec![
+            crate::types::StoragePropertyDef::new("name".into(), DataType::String),
+            crate::types::StoragePropertyDef::new("group".into(), DataType::String),
+        ],
+        primary_key_index: 0,
+        schema_version: 1,
+    };
+    let table = ShardedVertexTable::with_config(1, "t".into(), schema, 1);
+    let ts: Timestamp = 10;
+    for i in 0..5000 {
+        let id = format!("v{i:05}");
+        table
+            .insert(
+                &id,
+                &[
+                    ("name".into(), Value::from(id.clone())),
+                    ("group".into(), Value::from("same")),
+                ],
+                ts,
+            )
+            .unwrap();
+    }
+    table
+        .flush_with_epoch(
+            &dir,
+            CompressionType::Zstd { level: 0 },
+            46,
+            CommitKind::Full,
+            None,
+        )
+        .unwrap();
+    table.force_encode_evict_for_test("group");
+    let _ = table.evict_cold_chunks(u64::MAX);
+    table
+        .flush_with_epoch(
+            &dir,
+            CompressionType::Zstd { level: 0 },
+            47,
+            CommitKind::Full,
+            None,
+        )
+        .unwrap();
+    let manifest = ShardedVertexTable::read_commit_manifest(&dir)
+        .unwrap()
+        .expect("commit manifest present");
+    assert!(
+        !manifest.sidecars.is_empty(),
+        "evicted flush must pin sidecars"
+    );
+    let victim = dir.join(&manifest.sidecars[0].file);
+    std::fs::remove_file(&victim).unwrap();
+    let reload_schema = crate::vertex::VertexSchema {
+        label_id: 1,
+        label_name: "person".into(),
+        properties: vec![
+            crate::types::StoragePropertyDef::new("name".into(), DataType::String),
+            crate::types::StoragePropertyDef::new("group".into(), DataType::String),
+        ],
+        primary_key_index: 0,
+        schema_version: 1,
+    };
+    let reloaded = ShardedVertexTable::with_config(1, "t".into(), reload_schema, 1);
+    reloaded.load(&dir).unwrap();
+    assert!(reloaded.get_internal_id("v00042", ts).is_some());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn strict_open_reports_shard_damage_class() {
     let dir = unique_dir("strict-shard-damage");
     let _ = std::fs::remove_dir_all(&dir);

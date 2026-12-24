@@ -1037,12 +1037,16 @@ impl ColumnStore {
         let mut outcome = SnapshotLoadOutcome::default();
         for col in columns.iter() {
             let path = dir.join(format!("{}.snapshot", col.name));
-            if !path.exists() {
-                continue;
-            }
             let mapped = match open_snapshot_sidecar(&path) {
                 Ok(mapped) => mapped,
                 Err(e) => {
+                    // A sidecar swept or rewritten between the
+                    // existence check and this open is simply absent:
+                    // derived cache, never a corrupt verdict and
+                    // never an open failure.
+                    if !path.exists() {
+                        continue;
+                    }
                     log::warn!(
                         "discarding corrupt snapshot sidecar for {} at {}: {}; keeping chunks resident",
                         col.name,

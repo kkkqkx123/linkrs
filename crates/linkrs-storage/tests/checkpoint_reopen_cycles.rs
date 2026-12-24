@@ -223,6 +223,53 @@ fn dangling_newest_manifest_falls_back_to_surviving_checkpoint() {
     assert!(!dangling.exists(), "dangling manifest must be swept at load");
 }
 
+/// Replay-window shape: checkpoint, then a transaction-WAL tail
+/// (insert plus delete) with no further checkpoint, then reopen.
+/// Replay applies the tail without appending to the table log;
+/// the counts after reopen must match the tail exactly, including
+/// when the first reopen performs the recovery checkpoint and a
+/// second reopen loads it.
+#[test]
+fn wal_tail_edge_replay_restores_exact_counts() {
+    let temp_dir = common::create_test_workdir();
+    let dir = temp_dir.path();
+    {
+        let mut storage = common::create_persistent_storage(dir);
+        common_setup_with_edges(&mut storage);
+        storage.save_to_disk().unwrap();
+        storage.create_checkpoint().unwrap();
+        // Tail: one new reverse edge, one delete of the
+        // checkpointed edge. No checkpoint after the tail.
+        let tail = common::create_knows_edge(2, 1, 2021);
+        storage.insert_edge("test_space", tail).expect("insert tail edge");
+        storage
+            .delete_edge(
+                "test_space",
+                &VertexId::try_from_int64(1).expect("vertex id"),
+                &VertexId::try_from_int64(2).expect("vertex id"),
+                "KNOWS",
+                0,
+            )
+            .expect("delete checkpointed edge in tail");
+    }
+    for round in 0..2 {
+        let storage = common::open_persistent_storage(dir);
+        let src = VertexId::try_from_int64(1).expect("vertex id");
+        let dst = VertexId::try_from_int64(2).expect("vertex id");
+        let tail_edge = storage
+            .get_edge("test_space", &dst, &src, "KNOWS", 0)
+            .expect("read tail edge");
+        assert!(tail_edge.is_some(), "round {round}: tail insert must replay");
+        let checkpointed = storage
+            .get_edge("test_space", &src, &dst, "KNOWS", 0)
+            .expect("read checkpointed edge");
+        assert!(
+            checkpointed.is_none(),
+            "round {round}: tail delete must replay over the checkpoint"
+        );
+    }
+}
+
 fn common_setup_with_edges(storage: &mut linkrs_storage::GraphStorage) {
     common::setup_basic_schema(storage);
     common::insert_test_data(storage, "test_space");

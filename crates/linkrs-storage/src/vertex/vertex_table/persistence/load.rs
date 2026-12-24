@@ -414,8 +414,7 @@ impl VertexTable {
             // rather than silently dropping time-travel reads.
             if let Some(dir) = dir.as_deref() {
                 let sidecar = dir.join(format!("{name}.versions"));
-                if sidecar.exists() {
-                    Self::load_version_chain_sidecar(&self.columns, &sidecar, name)?;
+                if Self::load_version_chain_sidecar(&self.columns, &sidecar, name)? {
                     chains_restored = true;
                 }
             }
@@ -549,24 +548,41 @@ impl VertexTable {
     /// `.versions` sidecar: parse the index over a mapping and install
     /// segment references plus visibility stamps. Segment bodies stay
     /// unread until a history read or covering write touches the chunk.
+    /// Returns whether chains were restored. A sidecar that vanished
+    /// between the caller's check and this open (concurrent sweep)
+    /// reads as absent — no persisted history — instead of failing
+    /// the open over a derived-adjacent race; a present-but-corrupt
+    /// sidecar still fails closed below.
     fn load_version_chain_sidecar(
         columns: &crate::vertex::column::ColumnStore,
         sidecar: &Path,
         name: &str,
-    ) -> StorageResult<()> {
-        let file = crate::vertex::column::chain_sidecar::ChainSidecarFile::parse(sidecar)
-            .map_err(|e| {
-                StorageError::deserialize_error(format!(
+    ) -> StorageResult<bool> {
+        if !sidecar.exists() {
+            return Ok(false);
+        }
+        let file = match crate::vertex::column::chain_sidecar::ChainSidecarFile::parse(sidecar) {
+            Ok(file) => file,
+            Err(e) => {
+                if !sidecar.exists() {
+                    log::warn!(
+                        "version-chain sidecar for {name} vanished during load at {}: treating as no persisted history",
+                        sidecar.display()
+                    );
+                    return Ok(false);
+                }
+                return Err(StorageError::deserialize_error(format!(
                     "version-chain sidecar for {name} corrupt: {e}"
-                ))
-            })?;
+                )));
+            }
+        };
         let col = columns.get_column(name).ok_or_else(|| {
             StorageError::deserialize_error(format!(
                 "version-chain sidecar for {name} names a missing column"
             ))
         })?;
         col.install_version_chain_segments(std::sync::Arc::new(file))?;
-        Ok(())
+        Ok(true)
     }
 
     /// Decode one chunk record at its directory start and append it to the

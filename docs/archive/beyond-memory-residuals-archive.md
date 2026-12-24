@@ -214,3 +214,106 @@ VmHWM 只记录不设门限，门限为打开完成后稳态登记常驻（heap 
   顶点列派生快照 id.snapshot 重写中，published 检查点树缺该派生文件，
   下次打开在快照加载处以 ENOENT 失败（load_evict_snapshots 本应缺失
   静默，但存在竞态或清单钉住路径），与清单悬挂问题同类，建议单独立项。
+  该脆弱点本轮已确证根因并修复，见第 10.5 节。
+
+## 10. 跟进轮次基线复测（当前基线，2026-12-24）
+
+按 docs/plan/beyond-memory-followup-analysis.md（P0-1 至 P3、N5）实施
+后的当前基线。代码身份：HEAD 6656944f（update beyond mem 4）加工作区
+未提交跟进改动 36 文件（1618 增 / 274 删，含本文档与计划文档第 7 节
+实施记录）；经 scp 同步至 devs 源码树编译（cargo -j4、离线），本地与
+devs 的 rustc 均为 1.100.1（20ddd0171 2026-11-25）。
+
+### 10.1 测试条件
+
+- 执行机 devs：Ubuntu 18.04.5、内核 4.15、2×Xeon E5-2667 v3（32 逻辑
+  CPU，支持 AVX2）、31GB 内存、/data 9.1TB（机器规格详见
+  docs/dev/devs/README.md）。该机为共享机（常驻他人服务，构建与基准
+  互斥），墙钟含环境噪声，CPU 界指标（insert/resolve 毫秒）优先用于
+  归因。
+- 夹具 fixture-m3：5,000,000 顶点、检查点 5,000,000 边、WAL 尾
+  500,000 边（探针实测条目 500,006），整库 868MB。每轮以 cp -a 全新
+  副本开测（开测会发布恢复检查点并改写树结构，原夹具从不直接开测）：
+  一份在 /dev/shm（tmpfs 16GB），一份在 /data 磁盘。基线环境 sdb
+  单次同步 26ms 在 devs 无同类盘，故两类介质各测一次打开墙钟；/data
+  盘同步延迟未单独测量，以回放 insert_ms 的 CPU 界证明无逐行同步。
+- 预算与门限：内存预算 64MB；打开 ≤240s；稳态登记（heap 类别总和
+  与 mapped 采样取大）≤512MB；打开后立即写可用；边计数精确；
+  VmHWM 只记录。稳态采样窗为打开完成后 ≥50s（open_watch 口径）。
+- 工具：examples/debug 的 open_watch（release 构建，WATCH_MODE=idle、
+  WATCH_SECS=65~70、WATCH_BUDGET_MB=64、WATCH_STEADY_LIMIT_MB=512，
+  LINKRS_RECOVERY_PHASES=1 开阶段剖分）与 batch_delete_timing
+  （DEL_COUNT=20000、DEL_BUDGET_MB=64、DEL_SEED=424242；全表扫描
+  收集后确定性乱序，一次批量删除并验证抽样键消失）。
+
+### 10.2 实测结果
+
+| 指标 | tmpfs 副本 | /data 盘副本 | 第 9 节基线对照 |
+|---|---|---|---|
+| 打开耗时（含回放与恢复检查点） | 27.8s | 28.5s | 44.9s（tmpfs） |
+| 回放分段 | insert 8.95s，resolve 1.08s | insert 8.63s，resolve 1.07s | insert 20.0s，resolve 1.3s |
+| shell 物化 / 缓存命中 | 246 / 131 | 246 / 131 | 246 / — |
+| 溢写组数 | 0 | 0 | 0 |
+| 阶段登记 | 加载后 1.51GB，回放后 2.48GB，恢复检查点后 2.57GB（峰值入账同值） | 1.51GB / 2.48GB / 2.57GB | 无阶段数据 |
+| 稳态登记常驻 | 244MB，通过 | 180MB，通过 | 307MB，通过 |
+| 稳态 VmRSS | 509MB | 443MB | 572MB |
+| 未登记差额（分配器滞留等） | 约 266MB | 约 265MB | 266MB |
+| VmHWM（只记录） | 2.33GB | 2.32GB | 2.33GB |
+| 打开后立即 20k 批量删除（64MB） | 成功，10.6s，拒绝计数 0 | 未测（同副本已用于打开复测） | 64MB 下被准入拒绝，未测 |
+| 连续二次打开 | 均成功（9.2s、9.2s） | 均成功 | — |
+
+说明：批量删除 10.6s 的条件是打开后立即执行且壳缓存为冷（此前刚做
+5,000,000 边全表扫描收集，耗时 50.3s），与第 9 节 1.59s（8GB 预算、
+稳态后执行）条件不同，不可直接比；本轮关键结论是 64MB 紧预算下删除
+不再被准入拒绝（第 9 节该项为被拒）。全量边计数 5,500,000 本轮未在
+夹具上重跑计数查询，精确性由尾巴条目数（500,006）、回放插入计数
+（500,000）与新增集成测试 wal_tail_edge_replay_restores_exact_counts
+覆盖；进程级 kill 中点矩阵沿用第 9 节结论（本轮未重跑杀进程矩阵）。
+
+### 10.3 回归测试（devs，debug 构建）
+
+- linkrs-storage 库 1516 通过，含新增：回放窗口跳过表 WAL 追加、批量
+  存在性、壳缓存按需驱逐、溢写阈值校准翻转点、pinned 侧车缺失仍打开、
+  checkpoint.meta 派生侧车缺失容忍与收集排除。
+- linkrs-sync 库 44 通过，含整库重定位迁移用例；悬挂清单用例期望随
+  load_latest 内联清扫更新。
+- linkrs-transaction 库 313 通过。
+- 集成：checkpoint_reopen_cycles 5（含新增 wal_tail 尾巴重开计数）、
+  wal_recovery 7、persistence_recovery 5 全过。
+- cargo check 通过：根 crate linkrs、linkrs-query、linkrs-api、
+  linkrs-storage、linkrs-sync。
+
+### 10.4 本轮确证与处置（N7 及两处新教训）
+
+- N7 根因确证：第 9 节记录的 id.snapshot ENOENT 砖化并非 stat-then-open
+  竞态，而是 checkpoint.meta 清单登记了派生文件
+  data/vertices/label_1/shard_0/id.snapshot（499,982 字节）；上一开的
+  分片加载中 prune_tampered_sidecars 删除该文件后，下一开的
+  verify_checkpoint_files 以 fs::read 的 ? 直接传播 ENOENT 拒绝打开
+  （strace 唯一失败点：columns.bin 读取后打开 id.snapshot）。修复：
+  派生侧车在 checkpoint.meta 收集时不再入清单，在校验时缺失或漂移只
+  告警丢弃（权威文件仍严格失败）；分片侧快照/版本链侧车的
+  stat-then-open 竞态亦改为缺失静默。修复后连续二次打开通过。
+- 共享探针缓存教训：needs_recovery 与溢写估算共享尾巴探针缓存若跨
+  同进程开/闭周期存活，会返回陈旧 last_lsn 使整库不恢复（由
+  hard_band_still_rejects_after_budget_shrink 用例精确定位）；改为
+  单次使用语义（估算消费、负判定清除）。
+- 副本污染观察（未修，仅记录）：tmpfs 副本经一轮批量删除会话后，
+  再开测稳态登记停在 1.87GB 不回落，而全新副本同口径为 244MB 通过。
+  疑与检查点树同活树硬链接文件在会话内被改写、或版本链 sidecar
+  恢复后列 chunk 不可驱逐有关；原夹具未受影响（所有开测均在副本）。
+  复测副本已删除释放空间，该观察建议后续单独立项核查硬链接树的
+  变更隔离。
+
+### 10.5 证据索引
+
+- devs 日志：openwatch-followup-tmpfs.log、openwatch-followup-data.log、
+  batchdel-followup-tmpfs.log、test-followup2.log、test-followup3.log、
+  test-followup4.log、check-followup-final.log、build-tools-followup.log，
+  均在 /data/kkkqkx/linkrs/ 下。
+- 阶段剖分原始行（tmpfs 全新副本）：before_replay
+  tail_entries=500006 registered_bytes=1509217326；after_replay
+  registered_bytes=2475287162；after_checkpoint
+  registered_bytes=2571340666 peak_bytes=2571340666；稳态
+  registered=244117kB（门限 524288kB，PASS）。
+- 夹具：/data/kkkqkx/linkrs/fixture-m3/db（原始件，本轮未直接开测）。

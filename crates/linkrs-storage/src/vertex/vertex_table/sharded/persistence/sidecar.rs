@@ -117,18 +117,30 @@ pub(crate) fn prune_tampered_sidecars(dir: &Path, sidecars: &[SnapshotSidecarRec
     let mut pruned = 0usize;
     for record in sidecars {
         let full = dir.join(&record.file);
-        if !full.exists() {
-            continue;
-        }
-        let valid = match std::fs::read(&full) {
-            Ok(payload) => {
-                let mut hasher = crc32fast::Hasher::new();
-                hasher.update(&payload);
-                payload.len() as u64 == record.bytes
-                    && hasher.finalize() == record.checksum
-                    && crate::vertex::column::chunk_residency::open_snapshot_sidecar(&full).is_ok()
+        let payload = match std::fs::read(&full) {
+            Ok(payload) => payload,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                // Absent (never written, or swept after the pin was
+                // recorded): kept resident, nothing to prune.
+                continue;
             }
-            Err(_) => false,
+            Err(_) => {
+                log::warn!(
+                    "pruning unreadable snapshot sidecar {}: discarding cache, keeping chunks resident",
+                    full.display(),
+                );
+                if std::fs::remove_file(&full).is_ok() {
+                    pruned += 1;
+                }
+                continue;
+            }
+        };
+        let valid = {
+            let mut hasher = crc32fast::Hasher::new();
+            hasher.update(&payload);
+            payload.len() as u64 == record.bytes
+                && hasher.finalize() == record.checksum
+                && crate::vertex::column::chunk_residency::open_snapshot_sidecar(&full).is_ok()
         };
         if !valid {
             log::warn!(
@@ -137,7 +149,7 @@ pub(crate) fn prune_tampered_sidecars(dir: &Path, sidecars: &[SnapshotSidecarRec
             );
             if std::fs::remove_file(&full).is_ok() {
                 pruned += 1;
-            } else {
+            } else if full.exists() {
                 log::warn!("cannot prune tampered snapshot sidecar {}", full.display(),);
             }
         }

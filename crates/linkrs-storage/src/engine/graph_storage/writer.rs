@@ -8,7 +8,8 @@ pub(crate) mod vertex_batch;
 pub(crate) mod vertex_delete;
 
 pub(crate) use batch::{
-    batch_delete_edges, batch_insert_edges, chunk_edges_for_commit, RECOMMENDED_BATCH_CHUNK_EDGES,
+    batch_delete_edges, batch_insert_edges, chunk_edges_for_commit, sort_edges_by_internal_endpoint,
+    RECOMMENDED_BATCH_CHUNK_EDGES,
 };
 pub(crate) use data::{
     delete_edge_data, delete_vertex_data, insert_edge_data, insert_vertex_data, update_data,

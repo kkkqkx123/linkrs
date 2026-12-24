@@ -40,7 +40,7 @@ pub(crate) fn recovery_phase_snapshot() -> String {
     let (materialize_calls, materialize_hits) = crate::edge::node_group::shell::materialize_stats();
     let (spill_groups, spill_bytes) = crate::edge::edge_table::core::spill::spill_stats();
     format!(
-        "edge_inserts={} resolve_ms={} insert_ms={} shell_materialize={} shell_cache_hits={} spill_groups={} spill_freed_bytes={}",
+        "edge_inserts={} resolve_ms={} insert_ms={} shell_materialize={} shell_cache_hits={} spill_groups={} spill_freed_bytes={} shell_load_failures={}",
         INSERT_OPS.load(Ordering::Relaxed),
         RESOLVE_NS.load(Ordering::Relaxed) / 1_000_000,
         INSERT_NS.load(Ordering::Relaxed) / 1_000_000,
@@ -48,6 +48,7 @@ pub(crate) fn recovery_phase_snapshot() -> String {
         materialize_hits,
         spill_groups,
         spill_bytes,
+        crate::edge::node_group::shell::shell_load_failure_count(),
     )
 }
 

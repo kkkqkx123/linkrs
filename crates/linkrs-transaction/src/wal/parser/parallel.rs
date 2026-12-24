@@ -161,6 +161,26 @@ impl ParallelWalParser {
         Ok(stats.last_lsn)
     }
 
+    /// One streaming probe returning the highest entry LSN and the
+    /// count of entries strictly above `after_lsn`. Recovery
+    /// orchestration probes once here (inside `needs_recovery`) and
+    /// reuses both numbers for its tail-size estimate instead of
+    /// paying a second full stream pass over the same directory.
+    pub fn tail_probe_in_dir(
+        &self,
+        wal_dir: &Path,
+        after_lsn: linkrs_core::wal::types::Lsn,
+    ) -> WalResult<(linkrs_core::wal::types::Lsn, u64)> {
+        let mut tail_entries = 0u64;
+        let stats = self.for_each_entry(wal_dir, false, &mut |entry| {
+            if entry.lsn > after_lsn {
+                tail_entries += 1;
+            }
+            true
+        })?;
+        Ok((stats.last_lsn, tail_entries))
+    }
+
     /// Parse a single WAL file with shared discovery and byte scan.
     fn parse_file(
         path: &Path,

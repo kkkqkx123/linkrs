@@ -287,8 +287,54 @@ impl CheckpointManifest {
         Ok(computed == expected)
     }
 
+    /// Rewrite every stored path relative to the checkpoint root
+    /// (the parent of the manifests directory) and recompute the
+    /// checksum over the relative form. Published manifests then
+    /// survive a whole-database copy to a new location: the loader
+    /// re-anchors the same relative paths under the new root
+    /// instead of reading files at the generating machine's
+    /// absolute paths.
+    pub fn relativize_paths(&mut self, checkpoint_root: &Path) -> Result<(), String> {
+        if !checkpoint_root.is_absolute() {
+            return Ok(());
+        }
+        self.storage_snapshot.path =
+            relative_path_from(checkpoint_root, &self.storage_snapshot.path);
+        if let Some(outbox) = &mut self.outbox_snapshot {
+            outbox.path = relative_path_from(checkpoint_root, &outbox.path);
+        }
+        for reference in &mut self.index_manifests {
+            reference.path = relative_path_from(checkpoint_root, &reference.path);
+        }
+        self.manifest_checksum = self.compute_checksum()?;
+        Ok(())
+    }
+
+    /// Re-anchor every stored path under the current checkpoint
+    /// root. Relative paths (the published form) join directly.
+    /// Absolute paths from manifests published before relativization
+    /// are re-anchored when the matching suffix exists under the
+    /// current root (whole-database copy), and kept as-is otherwise
+    /// so an unmoved database still validates at its original
+    /// location. Call only after checksum verification: the
+    /// resolution changes in-memory paths, never the stored bytes.
+    pub fn resolve_paths(&mut self, checkpoint_root: &Path) {
+        self.storage_snapshot.path =
+            resolve_stored_path(checkpoint_root, &self.storage_snapshot.path);
+        if let Some(outbox) = &mut self.outbox_snapshot {
+            outbox.path = resolve_stored_path(checkpoint_root, &outbox.path);
+        }
+        for reference in &mut self.index_manifests {
+            reference.path = resolve_stored_path(checkpoint_root, &reference.path);
+        }
+    }
+
     /// Validate the manifest structure and references
     pub fn validate(&self) -> Result<(), String> {
+        self.validate_inner(true)
+    }
+
+    fn validate_inner(&self, check_checksum: bool) -> Result<(), String> {
         if self.format_version != Self::CURRENT_FORMAT_VERSION
             && self.format_version != Self::CURRENT_FORMAT_VERSION - 1
         {
@@ -298,7 +344,7 @@ impl CheckpointManifest {
             ));
         }
 
-        if !self.verify_checksum()? {
+        if check_checksum && !self.verify_checksum()? {
             return Err("Manifest checksum verification failed".to_string());
         }
 
@@ -445,10 +491,39 @@ impl CheckpointManifestManager {
             .join(format!("manifest_{:020}.postcard", checkpoint_id))
     }
 
-    /// Publish a manifest atomically
+    /// Checkpoint root anchoring every stored manifest path: the
+    /// parent of the manifests directory.
+    fn checkpoint_root(&self) -> PathBuf {
+        self.manifest_dir
+            .parent()
+            .map(|parent| parent.to_path_buf())
+            .unwrap_or_else(|| self.manifest_dir.clone())
+    }
+
+    /// Decode one manifest file, verify its checksum over the
+    /// stored path form, re-anchor paths under the current
+    /// checkpoint root, then validate structure and references
+    /// against the resolved locations.
+    fn load_manifest_file(&self, path: &Path) -> Result<CheckpointManifest, String> {
+        let bytes = std::fs::read(path).map_err(|error| error.to_string())?;
+        let mut manifest: CheckpointManifest =
+            postcard::from_bytes(&bytes).map_err(|error| error.to_string())?;
+        if !manifest.verify_checksum()? {
+            return Err("Manifest checksum verification failed".to_string());
+        }
+        manifest.resolve_paths(&self.checkpoint_root());
+        manifest.validate_inner(false)?;
+        Ok(manifest)
+    }
+
+    /// Publish a manifest atomically. Paths are relativized
+    /// against the checkpoint root first, so the stored manifest
+    /// stays valid after the whole database directory moves.
     pub fn publish(&self, manifest: &CheckpointManifest) -> Result<(), String> {
         let path = self.manifest_path(manifest.checkpoint_id);
-        manifest.save_atomic(&path)?;
+        let mut stored = manifest.clone();
+        stored.relativize_paths(&self.checkpoint_root())?;
+        stored.save_atomic(&path)?;
         Ok(())
     }
 
@@ -478,9 +553,38 @@ impl CheckpointManifestManager {
 
         manifests.sort_by_key(|(id, _)| std::cmp::Reverse(*id));
 
+        // Dangling manifests (retention removed the tree, or a crash
+        // inside retention) are swept inline here so every
+        // `load_latest` caller — recovery, outbox restore, GC
+        // watermark healing — stops re-validating dead references
+        // on each open. A manifest whose tree exists but fails
+        // validation is left in place for the fallback path.
+        let mut swept: Vec<PathBuf> = Vec::new();
         for (_, path) in manifests {
-            match CheckpointManifest::load(&path) {
-                Ok(manifest) => return Ok(Some(manifest)),
+            let decoded = std::fs::read(&path)
+                .ok()
+                .and_then(|bytes| postcard::from_bytes::<CheckpointManifest>(&bytes).ok());
+            if let Some(mut manifest) = decoded {
+                manifest.resolve_paths(&self.checkpoint_root());
+                if !manifest.storage_snapshot.path.exists() {
+                    log::warn!(
+                        "Sweeping dangling checkpoint manifest {}: storage snapshot {} missing",
+                        path.display(),
+                        manifest.storage_snapshot.path.display()
+                    );
+                    if std::fs::remove_file(&path).is_ok() {
+                        swept.push(path);
+                    }
+                    continue;
+                }
+            }
+            match self.load_manifest_file(&path) {
+                Ok(manifest) => {
+                    if !swept.is_empty() {
+                        let _ = sync_dir(&self.manifest_dir);
+                    }
+                    return Ok(Some(manifest));
+                }
                 Err(error) => {
                     log::warn!(
                         "Skipping invalid checkpoint manifest {}: {}",
@@ -489,6 +593,9 @@ impl CheckpointManifestManager {
                     );
                 }
             }
+        }
+        if !swept.is_empty() {
+            let _ = sync_dir(&self.manifest_dir);
         }
         Ok(None)
     }
@@ -499,7 +606,7 @@ impl CheckpointManifestManager {
         if !path.exists() {
             return Ok(None);
         }
-        CheckpointManifest::load(path).map(Some)
+        self.load_manifest_file(&path).map(Some)
     }
 
     /// List all published manifests
@@ -548,12 +655,14 @@ impl CheckpointManifestManager {
                 continue;
             };
             // Decode without validation: the point is whether the
-            // referenced directory exists, not whether the snapshot
-            // still checksums (a present-but-torn tree stays the
-            // loader fallback's problem, never swept here).
-            let Ok(manifest) = postcard::from_bytes::<CheckpointManifest>(&bytes) else {
+            // referenced directory exists at the current root, not
+            // whether the snapshot still checksums (a
+            // present-but-torn tree stays the loader fallback's
+            // problem, never swept here).
+            let Ok(mut manifest) = postcard::from_bytes::<CheckpointManifest>(&bytes) else {
                 continue;
             };
+            manifest.resolve_paths(&self.checkpoint_root());
             if manifest.storage_snapshot.path.exists() {
                 continue;
             }
@@ -591,6 +700,57 @@ impl CheckpointManifestManager {
 
         Ok(removed)
     }
+}
+
+/// Path of `target` relative to `root` (both absolute), using `..`
+/// components for the non-common root remainder. Relative targets
+/// pass through unchanged.
+fn relative_path_from(root: &Path, target: &Path) -> PathBuf {
+    if !target.is_absolute() || !root.is_absolute() {
+        return target.to_path_buf();
+    }
+    let root_parts: Vec<_> = root.components().collect();
+    let target_parts: Vec<_> = target.components().collect();
+    let mut common = 0usize;
+    while common < root_parts.len()
+        && common < target_parts.len()
+        && root_parts[common] == target_parts[common]
+    {
+        common += 1;
+    }
+    let mut out = PathBuf::new();
+    for _ in common..root_parts.len() {
+        out.push("..");
+    }
+    for part in &target_parts[common..] {
+        out.push(part.as_os_str());
+    }
+    if out.as_os_str().is_empty() {
+        out.push(".");
+    }
+    out
+}
+
+/// Re-anchor one stored path: relative paths join under the current
+/// root; absolute paths keep their location unless the longest
+/// existing suffix under the current root resolves the same tree
+/// (the whole-database-copy case).
+fn resolve_stored_path(checkpoint_root: &Path, stored: &Path) -> PathBuf {
+    if stored.is_relative() {
+        return checkpoint_root.join(stored);
+    }
+    let parts: Vec<_> = stored.components().collect();
+    for skip in 1..parts.len() {
+        let mut suffix = PathBuf::new();
+        for part in &parts[skip..] {
+            suffix.push(part.as_os_str());
+        }
+        let candidate = checkpoint_root.join(&suffix);
+        if candidate.exists() {
+            return candidate;
+        }
+    }
+    stored.to_path_buf()
 }
 
 fn verify_file_reference(
@@ -685,7 +845,7 @@ fn storage_files_checksum(files: &[StorageFileRef]) -> Result<u32, String> {
 /// comparison keeps a manifest valid across opens that rebuild or
 /// rewrite caches inside its tree, while every authoritative file
 /// stays size- and checksum-verified.
-fn is_derived_sidecar(path: &Path) -> bool {
+pub fn is_derived_sidecar(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
         return false;
     };
@@ -984,16 +1144,63 @@ mod tests {
 
         // Retention removed the newest tree but crashed before its
         // manifest: load_latest must fall back to the older valid
-        // manifest, and the sweep must reclaim the dangling file
-        // while keeping the surviving one.
+        // manifest and sweep the dangling file inline, so every
+        // loader stops re-validating the dead reference. The
+        // explicit sweep afterwards finds nothing left.
         std::fs::remove_dir_all(&snapshot2_path).unwrap();
         let latest = manager.load_latest().unwrap().unwrap();
         assert_eq!(latest.checkpoint_id, 1);
 
-        assert_eq!(manager.sweep_dangling().unwrap(), 1);
+        assert_eq!(manager.sweep_dangling().unwrap(), 0);
         assert_eq!(manager.list_manifests().unwrap(), vec![1]);
         assert_eq!(manager.load_latest().unwrap().unwrap().checkpoint_id, 1);
         assert_eq!(manager.sweep_dangling().unwrap(), 0);
+    }
+
+    #[test]
+    fn published_manifest_survives_whole_database_relocation() {
+        let origin = TempDir::new().unwrap();
+        let relocated = TempDir::new().unwrap();
+        let origin_root = origin.path().join("checkpoint");
+        let manager_a = CheckpointManifestManager::new(origin_root.join("manifests"));
+        manager_a.init().unwrap();
+        let storage_ref = create_storage_snapshot_ref(&origin_root, 1);
+        let manifest =
+            CheckpointManifest::new(1, CommitLsn::new(100), storage_ref, None, Vec::new())
+                .expect("checkpoint manifest should be created");
+        manager_a.publish(&manifest).unwrap();
+
+        // Move the whole checkpoint tree (manifests plus snapshots)
+        // to a new root, as a whole-database copy would.
+        let relocated_root = relocated.path().join("checkpoint");
+        std::fs::create_dir_all(&relocated_root).unwrap();
+        for entry in std::fs::read_dir(&origin_root).unwrap() {
+            let entry = entry.unwrap();
+            let from = entry.path();
+            let to = relocated_root.join(entry.file_name());
+            if from.is_dir() {
+                std::fs::create_dir_all(&to).unwrap();
+                for inner in std::fs::read_dir(&from).unwrap() {
+                    let inner = inner.unwrap();
+                    std::fs::copy(inner.path(), to.join(inner.file_name())).unwrap();
+                }
+            } else {
+                std::fs::copy(&from, &to).unwrap();
+            }
+        }
+
+        let manager_b = CheckpointManifestManager::new(relocated_root.join("manifests"));
+        let loaded = manager_b
+            .load_latest()
+            .unwrap()
+            .expect("relocated manifest must load");
+        assert_eq!(
+            loaded.storage_snapshot.path,
+            relocated_root.join("storage_snapshot_1")
+        );
+        // The surviving manifest must not be swept as dangling.
+        assert_eq!(manager_b.sweep_dangling().unwrap(), 0);
+        assert_eq!(manager_b.list_manifests().unwrap(), vec![1]);
     }
 
     #[test]

@@ -6,7 +6,7 @@ use super::super::super::{CsrBase, CsrShardSet, EdgeRecord, HotNbr, Nbr, RecordF
 use super::super::staging::EdgeStagingBatch;
 use super::EdgeStore;
 use linkrs_core::types::{EdgeId, Timestamp, VertexId};
-use linkrs_core::Value;
+use linkrs_core::{StorageResult, Value};
 use std::sync::Arc;
 
 use super::super::iterator::EdgeTableScanIterator;
@@ -247,19 +247,34 @@ impl EdgeStore {
         dst: VertexId,
         ts: Timestamp,
     ) -> Option<Nbr> {
+        self.try_merged_get_edge(csr, src, dst, ts).ok().flatten()
+    }
+
+    /// Fallible form of [`Self::merged_get_edge`]: a corrupt shell
+    /// base surfaces as an error for callers on a `StorageResult`
+    /// channel instead of an isolated miss.
+    pub(crate) fn try_merged_get_edge(
+        &self,
+        csr: &CsrShardSet,
+        src: u32,
+        dst: VertexId,
+        ts: Timestamp,
+    ) -> StorageResult<Option<Nbr>> {
         // Compare the packed key halves directly: building a `VertexId`
         // per slot just to compare it is pure overhead on this scan.
-        let (endpoint, rank) = decode_endpoint_pair(dst)?;
+        let Some((endpoint, rank)) = decode_endpoint_pair(dst) else {
+            return Ok(None);
+        };
         let mut found = None;
-        csr.visit_physical(src, |nbr| {
+        csr.try_visit_physical(src, |nbr| {
             if nbr.endpoint == endpoint && nbr.rank == rank && self.is_visible(nbr.edge_id, ts) {
                 found = Some(nbr);
                 false
             } else {
                 true
             }
-        });
-        found
+        })?;
+        Ok(found)
     }
 
     /// Pending-aware merged point lookup: scans every physical generation for
@@ -272,9 +287,25 @@ impl EdgeStore {
         ts: Timestamp,
         gate: &crate::mvcc_visibility::PendingGate<'_>,
     ) -> Option<Nbr> {
-        let (endpoint, rank) = decode_endpoint_pair(dst)?;
+        self.try_merged_get_edge_with_gate(csr, src, dst, ts, gate)
+            .ok()
+            .flatten()
+    }
+
+    /// Fallible form of [`Self::merged_get_edge_with_gate`].
+    pub(crate) fn try_merged_get_edge_with_gate(
+        &self,
+        csr: &CsrShardSet,
+        src: u32,
+        dst: VertexId,
+        ts: Timestamp,
+        gate: &crate::mvcc_visibility::PendingGate<'_>,
+    ) -> StorageResult<Option<Nbr>> {
+        let Some((endpoint, rank)) = decode_endpoint_pair(dst) else {
+            return Ok(None);
+        };
         let mut found = None;
-        csr.visit_physical(src, |nbr| {
+        csr.try_visit_physical(src, |nbr| {
             if nbr.endpoint == endpoint
                 && nbr.rank == rank
                 && self.is_visible_with_gate(nbr.edge_id, ts, gate)
@@ -284,8 +315,8 @@ impl EdgeStore {
             } else {
                 true
             }
-        });
-        found
+        })?;
+        Ok(found)
     }
 
     /// Allocating convenience over the shared batch fill. High-frequency
@@ -1385,13 +1416,28 @@ impl EdgeStore {
         rank: i64,
         ts: Timestamp,
     ) -> Option<(EdgeRecord, EdgeId)> {
+        self.try_get_edge_with_id(src, dst, rank, ts).ok().flatten()
+    }
+
+    /// Fallible form of [`Self::get_edge_with_id`]: a corrupt shell
+    /// base on the probed leg surfaces as an error instead of an
+    /// isolated miss.
+    pub fn try_get_edge_with_id(
+        &self,
+        src: u32,
+        dst: u32,
+        rank: i64,
+        ts: Timestamp,
+    ) -> StorageResult<Option<(EdgeRecord, EdgeId)>> {
         if !self.is_open {
-            return None;
+            return Ok(None);
         }
 
         if self.schema.has_out() {
             let dst_key = Self::edge_endpoint_key(dst, rank);
-            let nbr = self.merged_get_edge(&self.out_csr, src, dst_key, ts)?;
+            let Some(nbr) = self.try_merged_get_edge(&self.out_csr, src, dst_key, ts)? else {
+                return Ok(None);
+            };
             // The merged lookup above already passed the authority: decode
             // without a second verdict.
             let properties = if self.is_bundled() {
@@ -1401,7 +1447,7 @@ impl EdgeStore {
             };
             self.observe_form_read(1);
 
-            return Some((
+            return Ok(Some((
                 EdgeRecord {
                     src_vid: VertexId::from_u32(src),
                     dst_vid: VertexId::from_u32(dst),
@@ -1409,17 +1455,19 @@ impl EdgeStore {
                     properties,
                 },
                 nbr.edge_id,
-            ));
+            )));
         }
         if self.schema.has_in() {
             let src_key = Self::edge_endpoint_key(src, rank);
-            let nbr = self.merged_get_edge(&self.in_csr, dst, src_key, ts)?;
+            let Some(nbr) = self.try_merged_get_edge(&self.in_csr, dst, src_key, ts)? else {
+                return Ok(None);
+            };
             let properties = if self.is_bundled() {
                 self.bundled_properties_at_assume_visible(false, dst, nbr.edge_id, ts, None)
             } else {
                 self.properties_for_edge_projected_columnar_assume_visible(nbr.edge_id, ts, None)
             };
-            return Some((
+            return Ok(Some((
                 EdgeRecord {
                     src_vid: VertexId::from_u32(src),
                     dst_vid: VertexId::from_u32(dst),
@@ -1427,9 +1475,9 @@ impl EdgeStore {
                     properties,
                 },
                 nbr.edge_id,
-            ));
+            )));
         }
-        None
+        Ok(None)
     }
 
     pub fn get_edge_with_gate(
@@ -1474,12 +1522,31 @@ impl EdgeStore {
         gate: &crate::mvcc_visibility::PendingGate<'_>,
         projection: Option<&[Arc<str>]>,
     ) -> Option<(EdgeRecord, EdgeId)> {
+        self.try_get_edge_projected_with_id(src, dst, rank, ts, gate, projection)
+            .ok()
+            .flatten()
+    }
+
+    /// Fallible form of [`Self::get_edge_projected_with_id`].
+    pub fn try_get_edge_projected_with_id(
+        &self,
+        src: u32,
+        dst: u32,
+        rank: i64,
+        ts: Timestamp,
+        gate: &crate::mvcc_visibility::PendingGate<'_>,
+        projection: Option<&[Arc<str>]>,
+    ) -> StorageResult<Option<(EdgeRecord, EdgeId)>> {
         if !self.is_open {
-            return None;
+            return Ok(None);
         }
         if self.schema.has_out() {
             let dst_key = Self::edge_endpoint_key(dst, rank);
-            let nbr = self.merged_get_edge_with_gate(&self.out_csr, src, dst_key, ts, gate)?;
+            let Some(nbr) =
+                self.try_merged_get_edge_with_gate(&self.out_csr, src, dst_key, ts, gate)?
+            else {
+                return Ok(None);
+            };
             // The gate verdict above is reused: the checking entries would
             // otherwise re-decide without the gate.
             let properties = if self.is_bundled() {
@@ -1491,7 +1558,7 @@ impl EdgeStore {
                     projection,
                 )
             };
-            return Some((
+            return Ok(Some((
                 EdgeRecord {
                     src_vid: VertexId::from_u32(src),
                     dst_vid: VertexId::from_u32(dst),
@@ -1499,11 +1566,15 @@ impl EdgeStore {
                     properties,
                 },
                 nbr.edge_id,
-            ));
+            )));
         }
         if self.schema.has_in() {
             let src_key = Self::edge_endpoint_key(src, rank);
-            let nbr = self.merged_get_edge_with_gate(&self.in_csr, dst, src_key, ts, gate)?;
+            let Some(nbr) =
+                self.try_merged_get_edge_with_gate(&self.in_csr, dst, src_key, ts, gate)?
+            else {
+                return Ok(None);
+            };
             let properties = if self.is_bundled() {
                 self.bundled_properties_at_assume_visible(false, dst, nbr.edge_id, ts, projection)
             } else {
@@ -1513,7 +1584,7 @@ impl EdgeStore {
                     projection,
                 )
             };
-            return Some((
+            return Ok(Some((
                 EdgeRecord {
                     src_vid: VertexId::from_u32(src),
                     dst_vid: VertexId::from_u32(dst),
@@ -1521,9 +1592,9 @@ impl EdgeStore {
                     properties,
                 },
                 nbr.edge_id,
-            ));
+            )));
         }
-        None
+        Ok(None)
     }
 
     pub fn out_edges(&self, src: u32, ts: Timestamp) -> Vec<EdgeRecord> {
@@ -1684,6 +1755,39 @@ impl EdgeStore {
             return false;
         }
         self.edge_id_of(src, dst, rank, ts).is_some()
+    }
+
+    /// Batch existence probe over internal endpoints: one sorted
+    /// pass in ascending source order, so each touched node group
+    /// decodes once through the shell cache instead of once per
+    /// key. Results scatter back to caller order. A corrupt shell
+    /// base on any probed leg surfaces as an error (the fallible
+    /// point-lookup channel), never as a silent `false`.
+    pub fn edges_exist_batch(
+        &self,
+        keys: &[(u32, u32, i64)],
+        ts: Timestamp,
+    ) -> StorageResult<Vec<bool>> {
+        let mut exists = vec![false; keys.len()];
+        if !self.is_open || keys.is_empty() {
+            return Ok(exists);
+        }
+        let mut order: Vec<usize> = (0..keys.len()).collect();
+        order.sort_by_key(|&index| keys[index]);
+        for index in order {
+            let (src, dst, rank) = keys[index];
+            let found = if self.schema.has_out() {
+                let dst_key = Self::edge_endpoint_key(dst, rank);
+                self.try_merged_get_edge(&self.out_csr, src, dst_key, ts)?
+            } else if self.schema.has_in() {
+                let src_key = Self::edge_endpoint_key(src, rank);
+                self.try_merged_get_edge(&self.in_csr, dst, src_key, ts)?
+            } else {
+                None
+            };
+            exists[index] = found.is_some();
+        }
+        Ok(exists)
     }
 
     /// Live edge count on the stored leg: the out leg when stored, else the

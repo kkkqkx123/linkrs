@@ -104,9 +104,10 @@ impl EdgeStore {
                 });
             }
         }
-        if let Some(dir) = self.wal_dir.clone() {
-            wal::append_ops_with_sync(&dir, &ops, wal_sync)?;
-        }
+        // During the recovery replay window this append is skipped
+        // entirely: the transaction WAL is the durable source and
+        // the post-replay checkpoint truncates the table log.
+        self.append_table_wal(&ops, wal_sync)?;
         if order.is_empty() {
             return Ok(0);
         }
@@ -204,6 +205,28 @@ impl EdgeStore {
             }
             for (_, _, _, edge_id, _) in applied_inserts.iter().chain(applied_deletes.iter()) {
                 self.ensure_copies_consistent(*edge_id)?;
+            }
+            // Recovery spill gate at the staging layer: every commit
+            // shape (single insert, delete, batch) passes here, so a
+            // delete- or update-heavy tail cannot grow dirty residency
+            // past the threshold unchecked. Groups this commit just
+            // touched stay resident until the next check.
+            if self.spill_applies() {
+                let mut touched_out: Vec<usize> = applied_inserts
+                    .iter()
+                    .chain(applied_deletes.iter())
+                    .filter_map(|(src, _, _, _, _)| self.out_csr.group_of(*src))
+                    .collect();
+                let mut touched_in: Vec<usize> = applied_inserts
+                    .iter()
+                    .chain(applied_deletes.iter())
+                    .filter_map(|(_, dst, _, _, _)| self.in_csr.group_of(*dst))
+                    .collect();
+                touched_out.sort_unstable();
+                touched_out.dedup();
+                touched_in.sort_unstable();
+                touched_in.dedup();
+                self.enforce_recovery_spill_limit(&touched_out, &touched_in)?;
             }
         }
         self.commit_scratch = scratch;

@@ -40,12 +40,23 @@ impl CsrShardSet {
     }
 
     /// Visit every physically stored entry of one vertex without allocating.
-    pub fn visit_physical<F>(&self, src_vid: u32, mut f: F)
+    pub fn visit_physical<F>(&self, src_vid: u32, f: F)
+    where
+        F: FnMut(Nbr) -> bool,
+    {
+        let _ = self.try_visit_physical(src_vid, f);
+    }
+
+    /// Fallible form of [`Self::visit_physical`]: a corrupt mutable
+    /// shell base surfaces as an error instead of an isolated empty
+    /// visit. Point-lookup entries funnel through here so callers
+    /// with a `StorageResult` channel learn about the damage.
+    pub fn try_visit_physical<F>(&self, src_vid: u32, mut f: F) -> linkrs_core::StorageResult<()>
     where
         F: FnMut(Nbr) -> bool,
     {
         let Some((gid, local)) = self.route(src_vid) else {
-            return;
+            return Ok(());
         };
         if let Some(shard) = self.shards.get(&gid) {
             let mut visited = 0usize;
@@ -56,9 +67,9 @@ impl CsrShardSet {
             if let Some(mapped) = &shard.mapped {
                 mapped.visit_physical(local, wrapped);
             } else {
-                self.with_effective_variant(gid, |variant| {
+                self.try_with_effective_variant(gid, |variant| {
                     variant.visit_physical(local, wrapped)
-                });
+                })?;
             }
             if visited > super::super::mutable_csr::row::HIGH_DEGREE_LIVE_THRESHOLD {
                 log::warn!(
@@ -70,6 +81,7 @@ impl CsrShardSet {
                 );
             }
         }
+        Ok(())
     }
 
     /// Visit every physically stored hot half of one vertex without

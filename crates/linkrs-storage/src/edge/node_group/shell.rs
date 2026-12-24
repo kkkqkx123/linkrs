@@ -28,6 +28,61 @@ static MATERIALIZE_CACHE_HITS: AtomicU64 = AtomicU64::new(0);
 /// the configured memory budget at construction.
 pub(crate) const DEFAULT_SHELL_CACHE_BYTES: usize = 16 * 1024 * 1024;
 
+/// Process-wide decoded-shell cache budget. Seeded once from the
+/// configured memory budget when the engine opens; every live
+/// shard set then shares it (see [`CsrShardSet::effective_shell_cache_budget`]),
+/// so a multi-edge-type database cannot multiply the budget per
+/// table and direction. Zero means unseeded: per-set local budgets
+/// apply exactly as configured (direct-construction callers).
+static SHELL_CACHE_TOTAL_BUDGET: AtomicU64 = AtomicU64::new(0);
+/// Live shard-set count sharing the total budget. Registered at
+/// construction and clone, unregistered at drop.
+static SHELL_CACHE_CONSUMERS: AtomicU64 = AtomicU64::new(0);
+/// Decoded-shell load failures isolated on infallible read paths:
+/// a corrupt group base used to panic the reading process; it now
+/// serves the group as empty and increments this counter so the
+/// isolation stays observable.
+static SHELL_LOAD_FAILURES: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn set_shell_cache_total_budget(bytes: usize) {
+    SHELL_CACHE_TOTAL_BUDGET.store(bytes as u64, Ordering::Relaxed);
+}
+
+pub(crate) fn shell_cache_total_budget() -> usize {
+    SHELL_CACHE_TOTAL_BUDGET.load(Ordering::Relaxed) as usize
+}
+
+pub(crate) fn register_shell_cache_consumer() {
+    SHELL_CACHE_CONSUMERS.fetch_add(1, Ordering::Relaxed);
+}
+
+pub(crate) fn unregister_shell_cache_consumer() {
+    SHELL_CACHE_CONSUMERS.fetch_sub(1, Ordering::Relaxed);
+}
+
+pub(crate) fn shell_cache_consumer_count() -> u64 {
+    SHELL_CACHE_CONSUMERS.load(Ordering::Relaxed)
+}
+
+/// Isolated shell-load failures since process start.
+pub(crate) fn shell_load_failure_count() -> u64 {
+    SHELL_LOAD_FAILURES.load(Ordering::Relaxed)
+}
+
+/// Global share of the process-wide shell budget for one shard set:
+/// the total divided by the live consumer count, floored at one
+/// consumer. The share is recomputed on every use, so opening more
+/// edge tables shrinks existing shares automatically and the next
+/// relief pass (or budget lowering) actively evicts the surplus.
+fn shell_cache_global_share() -> usize {
+    let total = shell_cache_total_budget();
+    if total == 0 {
+        return 0;
+    }
+    let consumers = shell_cache_consumer_count().max(1) as usize;
+    total / consumers
+}
+
 /// Cumulative shell materialization counters for recovery diagnostics:
 /// materializations attempted and served from the single-entry read
 /// cache the probing read just filled.
@@ -114,15 +169,50 @@ impl CsrShardSet {
     /// variant otherwise. Frozen shells must be read through their
     /// mapping by the caller; this helper serves the placeholder only
     /// when no shell is present, and mutable shells otherwise.
-    /// Seed the decoded-shell cache byte budget. Zero means unbounded;
-    /// lowering the budget evicts least-recently used entries on the
-    /// next insert rather than eagerly.
+    /// Seed the decoded-shell cache byte budget. Zero means
+    /// unbounded locally (the process-wide share still caps it once
+    /// the engine has seeded a total). Lowering the budget evicts
+    /// least-recently used entries immediately instead of waiting
+    /// for the next insert.
     pub fn set_shell_cache_budget(&mut self, bytes: usize) {
         self.shell_cache_budget = bytes;
+        let _ = self.evict_shell_cache_to(self.effective_shell_cache_budget());
     }
 
     pub fn shell_cache_budget(&self) -> usize {
         self.shell_cache_budget
+    }
+
+    /// Byte budget actually enforced for this set: its local seed
+    /// capped by the process-wide share when a total is seeded.
+    /// Without a seeded total the local budget applies unchanged
+    /// (zero stays unbounded).
+    pub(crate) fn effective_shell_cache_budget(&self) -> usize {
+        let share = shell_cache_global_share();
+        if share == 0 {
+            return self.shell_cache_budget;
+        }
+        if self.shell_cache_budget == 0 {
+            share
+        } else {
+            self.shell_cache_budget.min(share)
+        }
+    }
+
+    /// Evict decoded cache entries until resident bytes fit
+    /// `budget` (0 empties the cache). Returns estimated heap bytes
+    /// freed. Entries drop after the cache lock releases.
+    pub(crate) fn evict_shell_cache_to(&self, budget: usize) -> usize {
+        let (evicted, freed) = self.shell_cache.write().evict_to(budget);
+        drop(evicted);
+        freed
+    }
+
+    /// Evict down to this set's effective budget share. Relief
+    /// calls this so admission pressure shrinks every cache toward
+    /// its global share without waiting for further inserts.
+    pub(crate) fn shrink_shell_cache_to_share(&self) -> usize {
+        self.evict_shell_cache_to(self.effective_shell_cache_budget())
     }
 
     /// Heap bytes currently held by decoded cache entries.
@@ -140,9 +230,79 @@ impl CsrShardSet {
     /// past the byte budget. Evicted variants drop after the lock
     /// releases so their heap teardown never stalls cache readers.
     fn shell_cache_put(&self, gid: usize, variant: CsrVariant) {
-        let budget = self.shell_cache_budget;
+        let budget = self.effective_shell_cache_budget();
         let evicted = self.shell_cache.write().put(gid, variant, budget);
         drop(evicted);
+    }
+
+    /// Shared core of the effective-variant entries. The closure
+    /// runs exactly once, on the first successfully obtained
+    /// variant; a failed shell load returns the error without
+    /// invoking it, leaving the caller's closure available for the
+    /// isolating fallback in [`Self::with_effective_variant`].
+    fn effective_variant_inner<R>(
+        &self,
+        gid: usize,
+        f: &mut dyn FnMut(&CsrVariant) -> R,
+    ) -> StorageResult<R> {
+        let shell = self
+            .shards
+            .get(&gid)
+            .and_then(|shard| shard.shell.clone())
+            .filter(|shell| !shell.frozen);
+        let Some(shell) = shell else {
+            let shard = self.shards.get(&gid).ok_or_else(|| {
+                StorageError::deserialize_error(format!("group {gid} missing on effective read"))
+            })?;
+            return Ok(f(&shard.variant));
+        };
+        loop {
+            {
+                let cache = self.shell_cache.read();
+                if cache.is_recent(gid) {
+                    if let Some((variant, _)) = cache.entries.get(&gid) {
+                        return Ok(f(variant));
+                    }
+                }
+            }
+            if self.shell_cache_write_touch(gid) {
+                let cache = self.shell_cache.read();
+                if let Some((variant, _)) = cache.entries.get(&gid) {
+                    return Ok(f(variant));
+                }
+                // Evicted between touch and read by a concurrent
+                // insert; reload below instead of serving a miss.
+                continue;
+            }
+            let loaded = match self.load_shell_variant(&shell) {
+                Ok(loaded) => loaded,
+                Err(error) => {
+                    SHELL_LOAD_FAILURES.fetch_add(1, Ordering::Relaxed);
+                    log::error!(
+                        "mutable group shell load failed for group {gid} at {}: {error}",
+                        shell.base_path.display()
+                    );
+                    return Err(error);
+                }
+            };
+            self.shell_cache_put(gid, loaded);
+        }
+    }
+
+    /// Fallible form of [`Self::with_effective_variant`]: a corrupt
+    /// mutable shell base returns the load error (counted as an
+    /// isolated shell-load failure) instead of panicking the reading
+    /// process. Point-lookup entries propagate this error; the
+    /// infallible trait read paths keep the isolating wrapper.
+    pub(crate) fn try_with_effective_variant<R>(
+        &self,
+        gid: usize,
+        f: impl FnOnce(&CsrVariant) -> R,
+    ) -> StorageResult<R> {
+        let mut f = Some(f);
+        self.effective_variant_inner(gid, &mut |variant| {
+            (f.take().expect("effective closure runs once"))(variant)
+        })
     }
 
     pub(crate) fn with_effective_variant<R>(
@@ -150,37 +310,23 @@ impl CsrShardSet {
         gid: usize,
         f: impl FnOnce(&CsrVariant) -> R,
     ) -> R {
-        let shell = self
-            .shards
-            .get(&gid)
-            .and_then(|shard| shard.shell.clone())
-            .filter(|shell| !shell.frozen);
-        let Some(shell) = shell else {
-            let shard = self.shards.get(&gid).expect("group exists on effective read");
-            return f(&shard.variant);
-        };
-        loop {
-            {
-                let cache = self.shell_cache.read();
-                if cache.is_recent(gid) {
-                    if let Some((variant, _)) = cache.entries.get(&gid) {
-                        return f(variant);
-                    }
-                }
+        let mut f = Some(f);
+        match self.effective_variant_inner(gid, &mut |variant| {
+            (f.take().expect("effective closure runs once"))(variant)
+        }) {
+            Ok(result) => result,
+            Err(error) => {
+                // Isolate the corrupt group instead of panicking:
+                // the failure is counted and logged by the core, and
+                // this read serves the group as empty through the
+                // still-unconsumed closure. The group's persisted
+                // base stays untouched for offline repair;
+                // point-lookup entries use the fallible form to
+                // surface the error instead.
+                log::error!("isolating corrupt shell group read: {error}");
+                let empty = CsrVariant::Frozen(Box::new(super::super::ImmutableCsr::new()));
+                (f.take().expect("effective closure runs once"))(&empty)
             }
-            if self.shell_cache_write_touch(gid) {
-                let cache = self.shell_cache.read();
-                if let Some((variant, _)) = cache.entries.get(&gid) {
-                    return f(variant);
-                }
-                // Evicted between touch and read by a concurrent
-                // insert; reload below instead of serving a miss.
-                continue;
-            }
-            let loaded = self
-                .load_shell_variant(&shell)
-                .expect("mutable group shell load failed after open");
-            self.shell_cache_put(gid, loaded);
         }
     }
 

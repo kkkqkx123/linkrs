@@ -631,6 +631,37 @@ fn shell_cache_evicts_lru_past_byte_budget() {
 }
 
 #[test]
+fn shell_cache_evict_to_shrinks_on_demand() {
+    let set = multi_set();
+    let make = |edges: usize| {
+        let mut variant = set.fresh_variant().unwrap();
+        for i in 0..edges {
+            variant
+                .insert_edge(i as u32, endpoint(1000 + i as u32, 0), EdgeId(i as u64), 100)
+                .unwrap();
+        }
+        variant
+    };
+    let unit = make(4).used_memory_size();
+    let mut cache = ShellCache::default();
+    let _ = cache.put(0, make(4), usize::MAX);
+    let _ = cache.put(1, make(4), usize::MAX);
+    let _ = cache.put(2, make(4), usize::MAX);
+    assert_eq!(cache.resident_bytes(), unit * 3);
+    // Shrinking to one entry evicts least-recently used first.
+    let (evicted, freed) = cache.evict_to(unit);
+    assert_eq!(evicted.len(), 2);
+    assert_eq!(freed, unit * 2);
+    assert!(cache.entries.contains_key(&2));
+    // Zero empties outright, including the most-recent entry: relief
+    // under hard pressure must be able to reclaim the whole cache.
+    let (evicted, freed) = cache.evict_to(0);
+    assert_eq!(evicted.len(), 1);
+    assert_eq!(freed, unit);
+    assert_eq!(cache.resident_bytes(), 0);
+}
+
+#[test]
 fn concurrent_reads_share_while_no_mutation_in_flight() {
     // Pins the canonical contract in `mutable_csr`: the sharded set crosses
     // threads for shared reads, while exclusive mutation stays a caller's

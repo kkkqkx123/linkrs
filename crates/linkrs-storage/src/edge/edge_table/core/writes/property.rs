@@ -40,19 +40,17 @@ impl EdgeStore {
 
         let dst_key = Self::edge_endpoint_key(dst, rank);
         if let Some(nbr) = self.merged_get_edge(&self.out_csr, src, dst_key, ts) {
-            if let Some(dir) = self.wal_dir.clone() {
-                wal::append_ops(
-                    &dir,
-                    &[wal::EdgeWalOp::PropertyUpdate {
-                        src,
-                        dst,
-                        rank,
-                        prop_name: prop_name.to_string(),
-                        value: value.clone(),
-                        ts,
-                    }],
-                )?;
-            }
+            self.append_table_wal(
+                &[wal::EdgeWalOp::PropertyUpdate {
+                    src,
+                    dst,
+                    rank,
+                    prop_name: prop_name.to_string(),
+                    value: value.clone(),
+                    ts,
+                }],
+                true,
+            )?;
             if self.is_bundled() {
                 self.write_bundled_property(src, dst, prop_name, value)?;
                 // Bundled values live in the CSR value column with no
@@ -71,6 +69,14 @@ impl EdgeStore {
             }
             self.maybe_run_auto_maintenance();
             self.observe_form_write(&[(prop_name.into(), value.clone())]);
+            // Property updates bypass staging, so the recovery spill
+            // gate runs here too: a property-heavy replay tail must
+            // not grow dirty residency unchecked.
+            if self.spill_applies() {
+                let touched_out = self.out_csr.group_of(src).into_iter().collect::<Vec<_>>();
+                let touched_in = self.in_csr.group_of(dst).into_iter().collect::<Vec<_>>();
+                self.enforce_recovery_spill_limit(&touched_out, &touched_in)?;
+            }
             return Ok(true);
         }
 
@@ -93,14 +99,13 @@ impl EdgeStore {
 
         let dst_key = Self::edge_endpoint_key(params.dst, params.rank);
         if let Some(nbr) = self.merged_get_edge(&self.out_csr, params.src, dst_key, params.ts) {
-            if let Some(dir) = self.wal_dir.clone() {
+            {
                 let prop_name = self
                     .properties
                     .column_name_by_prop_id(params.prop_id as i32)
                     .map(|name| name.to_string())
                     .unwrap_or_else(|| format!("prop_id={}", params.prop_id));
-                wal::append_ops(
-                    &dir,
+                self.append_table_wal(
                     &[wal::EdgeWalOp::PropertyUpdate {
                         src: params.src,
                         dst: params.dst,
@@ -109,6 +114,7 @@ impl EdgeStore {
                         value: params.value.clone(),
                         ts: params.ts,
                     }],
+                    true,
                 )?;
             }
             // Resolve the column name before the write so the group-level
@@ -164,6 +170,19 @@ impl EdgeStore {
                     .unwrap_or_default(),
                 params.value.clone(),
             )]);
+            if self.spill_applies() {
+                let touched_out = self
+                    .out_csr
+                    .group_of(params.src)
+                    .into_iter()
+                    .collect::<Vec<_>>();
+                let touched_in = self
+                    .in_csr
+                    .group_of(params.dst)
+                    .into_iter()
+                    .collect::<Vec<_>>();
+                self.enforce_recovery_spill_limit(&touched_out, &touched_in)?;
+            }
             return Ok(true);
         }
 

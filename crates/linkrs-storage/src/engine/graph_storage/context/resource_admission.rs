@@ -390,6 +390,14 @@ impl GraphStorageContext {
         if !current.hard_limit_exceeded() {
             return current;
         }
+        // Step 4b: edge clean-cache eviction. Decoded shells and
+        // clean property groups are pure cache residency (reloadable
+        // from persisted bases), so under hard pressure they empty
+        // completely before any write is refused.
+        current = self.relief_step_edge_clean(current, true);
+        if !current.hard_limit_exceeded() {
+            return current;
+        }
         // Step 5: compaction and generation retirement.
         current = self.relief_step_compaction(current);
         if current.hard_limit_exceeded() {
@@ -422,6 +430,13 @@ impl GraphStorageContext {
             return current;
         }
         current = self.relief_step_cache_shrink(current);
+        if !current.soft_limit_exceeded() {
+            return current;
+        }
+        // Shrink decoded edge caches toward their process-wide share
+        // instead of emptying them: soft pressure keeps the working
+        // set the share affords.
+        current = self.relief_step_edge_clean(current, false);
         if !current.soft_limit_exceeded() {
             return current;
         }
@@ -563,6 +578,58 @@ impl GraphStorageContext {
         let _ = self.spiller().spill_cold_data(overage);
         let after = self.refresh_snapshot_totals();
         self.merge_relief_counters(after)
+    }
+
+    /// Edge clean-residency eviction shared by the hard and soft
+    /// chains. Hard pressure empties the decoded shell caches and
+    /// property clean groups; soft pressure only shrinks them to
+    /// their configured shares. Freed bytes record under the cache
+    /// identity: this is cache shrink by another mechanism.
+    fn relief_step_edge_clean(
+        &self,
+        before: ResourceSnapshot,
+        empty_caches: bool,
+    ) -> ResourceSnapshot {
+        self.persistent.data_store.with_edge_tables(|tables| {
+            for table in tables.values() {
+                let _ = table.write().relieve_clean_caches(empty_caches);
+            }
+        });
+        let after = self.refresh_snapshot_totals();
+        let freed = before
+            .total_current_bytes
+            .saturating_sub(after.total_current_bytes);
+        self.persistent
+            .resource_accounting
+            .record_relief(ReliefStep::CacheShrink, freed);
+        self.merge_relief_counters(after)
+    }
+
+    /// Open-completion relief: fold the open transient into the
+    /// accounting peak, then run the pressure chain appropriate to
+    /// the landing snapshot so the database accepts writes
+    /// immediately instead of refusing them until idle relief runs.
+    pub(crate) fn relieve_after_open(&self) {
+        let snapshot = self.refresh_snapshot_totals();
+        if snapshot.hard_limit_exceeded() {
+            let relieved = self.relieve_memory_pressure(&snapshot);
+            log::debug!(
+                "open-completion relief: {} -> {} bytes under hard pressure",
+                snapshot.total_current_bytes, relieved.total_current_bytes
+            );
+        } else if snapshot.soft_limit_exceeded() {
+            let relieved = self.relieve_soft_pressure(&snapshot);
+            log::debug!(
+                "open-completion relief: {} -> {} bytes under soft pressure",
+                snapshot.total_current_bytes, relieved.total_current_bytes
+            );
+        }
+    }
+
+    /// Snapshot refresh for open-stage profiling: folds current
+    /// registered usage into the accounting peak and returns it.
+    pub(crate) fn refresh_snapshot_totals_for_open(&self) -> ResourceSnapshot {
+        self.refresh_snapshot_totals()
     }
 
     fn relief_step_compaction(&self, before: ResourceSnapshot) -> ResourceSnapshot {
@@ -821,6 +888,9 @@ impl GraphStorageContext {
                             )
                         })
                         .collect();
+                    self.persistent
+                        .resource_accounting
+                        .record_admission_refusal();
                     return Err(linkrs_core::StorageError::new(
                         linkrs_core::error::storage::StorageErrorKind::CapacityExceeded,
                         format!(
@@ -842,6 +912,9 @@ impl GraphStorageContext {
         if snapshot.tombstone_count >= resources.max_tombstones
             || snapshot.tombstone_memory_bytes >= resources.max_tombstone_bytes
         {
+            self.persistent
+                .resource_accounting
+                .record_admission_refusal();
             return Err(linkrs_core::StorageError::new(
                 linkrs_core::error::storage::StorageErrorKind::CapacityExceeded,
                 format!(

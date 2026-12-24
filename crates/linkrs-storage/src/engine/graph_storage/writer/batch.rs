@@ -433,6 +433,59 @@ fn resolve_one_edge_type(
     })
 }
 
+/// Reorder edge rows into ascending internal endpoint order within
+/// each edge type (stable inside one endpoint pair), so per-row
+/// probes and delete/insert pairs visit node groups in range order
+/// instead of caller-random or external-id order. External sorts
+/// only coincide with group ranges for integer-id spaces whose ids
+/// were assigned in order; internal ids always do. Unresolved
+/// endpoints sort last, keeping external order as the tiebreak.
+/// Resolution failures propagate exactly like the per-row path's
+/// schema errors.
+pub(crate) fn sort_edges_by_internal_endpoint(
+    ctx: &GraphStorageContext,
+    space: &str,
+    edges: &mut [Edge],
+) -> StorageResult<()> {
+    let mut labels: HashMap<String, (LabelId, LabelId)> = HashMap::new();
+    for edge in edges.iter() {
+        if !labels.contains_key(&edge.edge_type) {
+            let resolved = resolve_one_edge_type(ctx, space, &edge.edge_type)?;
+            labels.insert(
+                edge.edge_type.clone(),
+                (resolved.src_label_id, resolved.dst_label_id),
+            );
+        }
+    }
+    let ts = ctx.get_read_timestamp();
+    let internal_keys: Vec<(u32, u32)> = edges
+        .iter()
+        .map(|edge| {
+            let (src_label, dst_label) = labels[edge.edge_type.as_str()];
+            (
+                ctx.internal_id_of_label(src_label, &edge.src, ts)
+                    .unwrap_or(u32::MAX),
+                ctx.internal_id_of_label(dst_label, &edge.dst, ts)
+                    .unwrap_or(u32::MAX),
+            )
+        })
+        .collect();
+    let mut order: Vec<usize> = (0..edges.len()).collect();
+    order.sort_by(|&a, &b| {
+        let (ea, eb) = (&edges[a], &edges[b]);
+        ea.edge_type
+            .cmp(&eb.edge_type)
+            .then_with(|| internal_keys[a].0.cmp(&internal_keys[b].0))
+            .then_with(|| internal_keys[a].1.cmp(&internal_keys[b].1))
+            .then_with(|| ea.src.cmp(&eb.src))
+            .then_with(|| ea.dst.cmp(&eb.dst))
+            .then_with(|| ea.ranking.cmp(&eb.ranking))
+    });
+    let sorted: Vec<Edge> = order.iter().map(|&index| edges[index].clone()).collect();
+    edges.clone_from_slice(&sorted);
+    Ok(())
+}
+
 /// Resolve every distinct edge type of a batch exactly once: the type
 /// definition plus the source and destination label ids its rows share.
 /// Runs before the write timestamp is taken, so missing types or endpoint
@@ -476,24 +529,45 @@ pub(crate) fn batch_delete_edges(
     // Distinct types validate once up front; the per-key prefetch below
     // still reads each key's previous state for the undo records.
     let mut seen_delete_types: HashSet<&str> = HashSet::new();
+    let mut delete_type_labels: HashMap<String, (LabelId, LabelId)> = HashMap::new();
     for key in deletes {
         if !seen_delete_types.insert(key.edge_type.as_str()) {
             continue;
         }
-        resolve_one_edge_type(ctx, space, &key.edge_type)?;
+        let resolved = resolve_one_edge_type(ctx, space, &key.edge_type)?;
+        delete_type_labels.insert(
+            key.edge_type.clone(),
+            (resolved.src_label_id, resolved.dst_label_id),
+        );
     }
     // Prefetch previous properties for the undo records, mirroring the
     // single-delete pre-delete read. Missing edges prefetch to `None` and
     // are skipped below with no further effects. Probes run bucketed by
-    // edge type then source endpoint: node groups are contiguous source
-    // ranges, so ascending source order visits each shell group once per
-    // bucket instead of re-decoding it per probe, while results scatter
-    // back to caller order.
+    // edge type then internal source id: node groups are contiguous
+    // internal-id ranges, so ascending internal order visits each shell
+    // group once per bucket instead of re-decoding it per probe (for
+    // string-id spaces external order is unrelated to group ranges and
+    // would forfeit the grouping). Results scatter back to caller order.
+    let probe_ts = ctx.get_read_timestamp();
+    let internal_keys: Vec<(u32, u32)> = deletes
+        .iter()
+        .map(|key| {
+            let (src_label, dst_label) = delete_type_labels[key.edge_type.as_str()];
+            (
+                ctx.internal_id_of_label(src_label, &key.src, probe_ts)
+                    .unwrap_or(u32::MAX),
+                ctx.internal_id_of_label(dst_label, &key.dst, probe_ts)
+                    .unwrap_or(u32::MAX),
+            )
+        })
+        .collect();
     let mut probe_order: Vec<usize> = (0..deletes.len()).collect();
     probe_order.sort_by(|&a, &b| {
         let (ka, kb) = (&deletes[a], &deletes[b]);
         ka.edge_type
             .cmp(&kb.edge_type)
+            .then_with(|| internal_keys[a].0.cmp(&internal_keys[b].0))
+            .then_with(|| internal_keys[a].1.cmp(&internal_keys[b].1))
             .then_with(|| ka.src.cmp(&kb.src))
             .then_with(|| ka.dst.cmp(&kb.dst))
             .then_with(|| ka.ranking.cmp(&kb.ranking))
@@ -589,16 +663,37 @@ fn delete_one_type_batch(
             ))
         })?;
 
-    // Apply bucketed by source group: ascending source order keeps each
-    // out-group shell resident for the whole bucket; the in leg visits
-    // groups in destination order second (the multi-entry shell cache
-    // absorbs the residual interleave). Positions stay caller-indexed
-    // for previous-state and redo alignment via the sorted slice.
+    // Apply bucketed by source group: ascending internal source order
+    // keeps each out-group shell resident for the whole bucket; the
+    // in leg visits groups in internal destination order second (the
+    // multi-entry shell cache absorbs the residual interleave).
+    // Internal ids, not external ones: for string-id spaces external
+    // order is unrelated to group ranges. Positions stay
+    // caller-indexed for previous-state and redo alignment via the
+    // sorted slice.
+    let internal_keys: HashMap<usize, (u32, u32)> = positions
+        .iter()
+        .map(|&index| {
+            let key = &deletes[index];
+            (
+                index,
+                (
+                    ctx.internal_id_of_label(src_label_id, &key.src, ts)
+                        .unwrap_or(u32::MAX),
+                    ctx.internal_id_of_label(dst_label_id, &key.dst, ts)
+                        .unwrap_or(u32::MAX),
+                ),
+            )
+        })
+        .collect();
     let mut sorted_positions: Vec<usize> = positions.to_vec();
     sorted_positions.sort_by(|&a, &b| {
         let (ka, kb) = (&deletes[a], &deletes[b]);
-        ka.src
-            .cmp(&kb.src)
+        internal_keys[&a]
+            .0
+            .cmp(&internal_keys[&b].0)
+            .then_with(|| internal_keys[&a].1.cmp(&internal_keys[&b].1))
+            .then_with(|| ka.src.cmp(&kb.src))
             .then_with(|| ka.dst.cmp(&kb.dst))
             .then_with(|| ka.ranking.cmp(&kb.ranking))
     });

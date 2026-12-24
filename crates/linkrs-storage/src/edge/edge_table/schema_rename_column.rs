@@ -107,15 +107,13 @@ impl EdgeStore {
                 "pending rename-column change is not prepared".to_string(),
             ));
         }
-        if let Some(dir) = self.wal_dir.clone() {
-            super::wal::append_ops(
-                &dir,
-                &[super::wal::EdgeWalOp::SchemaRename {
-                    old_name: pending.old_name.clone(),
-                    new_name: pending.new_name.clone(),
-                }],
-            )?;
-        }
+        self.append_table_wal(
+            &[super::wal::EdgeWalOp::SchemaRename {
+                old_name: pending.old_name.clone(),
+                new_name: pending.new_name.clone(),
+            }],
+            true,
+        )?;
         self.properties
             .rename_property(&pending.old_name, &pending.new_name)?;
         self.schema.properties[pending.schema_index].name = pending.new_name.clone().into();

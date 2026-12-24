@@ -170,17 +170,11 @@ impl StorageWriter for GraphStorage {
     ) -> Result<usize, StorageError> {
         self.ctx
             .check_write_admission_weighted(edges.len() as u64)?;
-        // Bucket by edge type then source endpoint so each row's
-        // previous-state probe and delete/insert pair visits shell
-        // groups in ascending order instead of caller-random order.
-        // Stable sort preserves caller order inside one endpoint.
-        edges.sort_by(|a, b| {
-            a.edge_type
-                .cmp(&b.edge_type)
-                .then_with(|| a.src.cmp(&b.src))
-                .then_with(|| a.dst.cmp(&b.dst))
-                .then_with(|| a.ranking.cmp(&b.ranking))
-        });
+        // Bucket by edge type then internal source endpoint so each
+        // row's previous-state probe and delete/insert pair visits
+        // shell groups in ascending group order instead of
+        // caller-random order (see the trait contract on ordering).
+        writer::sort_edges_by_internal_endpoint(&self.ctx, space, &mut edges)?;
         let mut updated = 0usize;
         for edge in edges {
             if replace {
