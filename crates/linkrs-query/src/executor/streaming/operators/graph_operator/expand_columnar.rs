@@ -1023,10 +1023,26 @@ pub(super) fn expand_single_step_columnar(
         stats.record_expand_phases(0, 0, 0, view_us, 0);
     }
     if kept.is_empty() {
+        if ctx.include_empty_paths {
+            return Ok(ColumnarOutcome::Declined);
+        }
         if let Some(stats) = &stats {
             stats.record_expand_output_rows(0);
         }
         return Ok(ColumnarOutcome::Empty);
+    }
+    // OPTIONAL MATCH preserves seeds with no surviving edge as NULL rows.
+    // The columnar assembly below emits rows only for kept edges, so a
+    // chunk where some seed produced no kept edge must fall back to the
+    // row path, which fills the NULL rows per seed.
+    if ctx.include_empty_paths {
+        let covered: std::collections::HashSet<usize> = kept
+            .iter()
+            .map(|&i| seed_positions[parent_of_child[i]])
+            .collect();
+        if covered.len() < seed_positions.len() {
+            return Ok(ColumnarOutcome::Declined);
+        }
     }
     if let Some(key_name) = ctx.packed_key_name.as_deref() {
         let key_property = key_name.rsplit('.').next().unwrap_or(key_name);

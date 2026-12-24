@@ -164,5 +164,9 @@ Task 4 的采样定价对最大常驻部分完全失明，relief（驱逐、disc
   `recover_with_applier` 严格两遍（1 遍解析/编号，2 遍仅应用）。
 
 回归（devs，debug）：linkrs-storage 库 1504 通过；linkrs-transaction 库
-313 通过；linkrs-query dml 235 通过；linkrs-api embedded 快照配置 1 通过；
-崩溃套件 generation_rebuild 1、split_crash_safe 3 通过。
+313 通过；linkrs-query 全量 4122 通过（dml 235）；linkrs-api embedded
+快照配置 1 通过；崩溃套件 generation_rebuild 1、split_crash_safe 3 通过。
+
+回归中另发现并修复既有缺陷：列式 expand 路径在 OPTIONAL MATCH 下
+丢弃无存活边的种子行（混合命中/未命中时）。修复为覆盖不全或全空时
+回退行路径补 NULL 行，dql 中 2 个 OPTIONAL MATCH 用例复绿。
