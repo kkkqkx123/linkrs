@@ -364,6 +364,12 @@ impl AuthorityMap {
         self.finish_delete_bound(Timestamp::MAX);
     }
 
+    /// Largest edge id the authority has ever recorded (overlay or
+    /// dense baseline), for caller-side id-space bitmaps.
+    pub(crate) fn max_edge_id(&self) -> u64 {
+        self.max_edge_id
+    }
+
     pub fn contains_key(&self, edge_id: &EdgeId) -> bool {
         self.get(edge_id).is_some()
     }
@@ -415,6 +421,32 @@ impl AuthorityMap {
                 visit(edge_id, ts);
             }
         }
+    }
+
+    /// Fold overlay mutations into the dense baseline file and
+    /// re-attach it, releasing every overlay segment. Random-id
+    /// writes (batch deletes especially) allocate one segment per
+    /// touched 1024-id window; without folding, overlay residency
+    /// grows linearly with touched windows for the whole session
+    /// even though the dense file can carry the same stamps.
+    /// No-op without a backing. The fold patches a temp copy and
+    /// renames over the sidecar path, so published hardlinks stay
+    /// untouched; the re-attached mapping reads the folded file.
+    pub(crate) fn fold_overlay_into_backing(&mut self) -> StorageResult<()> {
+        let Some(backing) = self.backing.as_ref() else {
+            return Ok(());
+        };
+        let target = backing.path.clone();
+        if !self.sync_dense_to(&target)? {
+            return Ok(());
+        }
+        let Some(fresh) = super::timestamp_dense::DenseBacking::open(&target)? else {
+            return Err(linkrs_core::StorageError::io_error(
+                "timestamp dense sidecar missing after overlay fold".to_string(),
+            ));
+        };
+        self.attach_backing(fresh);
+        Ok(())
     }
 
     pub(crate) fn sync_dense_to(
@@ -497,6 +529,21 @@ impl AuthorityMap {
 
     pub fn allocated_segments(&self) -> usize {
         self.segments.iter().filter(|seg| seg.is_some()).count()
+    }
+
+    /// Mapped dense file length in bytes, or zero without a backing.
+    /// File-backed size: resident pages are sampled separately.
+    pub fn dense_file_bytes(&self) -> usize {
+        self.backing.as_ref().map_or(0, |backing| backing.file_bytes())
+    }
+
+    /// Freshly sampled resident bytes of the dense backing mapping,
+    /// or zero without one. Attribution only: the same pages already
+    /// feed the sampled pinned-mapped total.
+    pub fn dense_sampled_bytes(&self) -> u64 {
+        self.backing
+            .as_ref()
+            .map_or(0, |backing| backing.sampled_resident_bytes())
     }
 
     pub fn memory_bytes(&self) -> usize {

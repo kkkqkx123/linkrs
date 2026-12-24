@@ -150,6 +150,12 @@ pub(crate) fn batch_insert_edges(
     space: &str,
     edges: Vec<Edge>,
 ) -> StorageResult<()> {
+    // Defer background freeze/compaction for the whole loop: bucket
+    // admission shapes residency at group boundaries, and a
+    // concurrent maintenance pass rematerializes every group inside
+    // that window.
+    let _defer_maintenance =
+        crate::engine::graph_storage::context::freeze::BatchWriteDeferGuard::new();
     if edges.len() > RECOMMENDED_BATCH_CHUNK_EDGES {
         log::debug!(
             "batch_insert_edges holds one atomic commit for {} edges (recommended chunk <= {}); very large fanouts should chunk explicitly via GraphStorage::chunk_edges_for_commit with one chunk per atomic commit",
@@ -261,7 +267,17 @@ fn batch_insert_grouped(
             })
             .push(index);
     }
-    for edge_type_name in &order {
+    for (type_index, edge_type_name) in order.iter().enumerate() {
+        // Bucket-boundary admission between type groups: residency
+        // materialized by earlier groups is repriced before the next
+        // group starts, on top of the staging-level dirty spill
+        // watermark that bounds each group's own growth. A refusal
+        // here rolls back through the caller's existing rollback
+        // records, preserving the insert path's all-or-nothing
+        // semantics.
+        if type_index > 0 {
+            ctx.check_write_admission_between_buckets()?;
+        }
         let positions = by_type
             .get(edge_type_name)
             .ok_or_else(|| StorageError::db_error("batch type group missing".to_string()))?;
@@ -522,6 +538,8 @@ pub(crate) fn batch_delete_edges(
     space: &str,
     deletes: &[EdgeDeleteKey],
 ) -> StorageResult<usize> {
+    let _defer_maintenance =
+        crate::engine::graph_storage::context::freeze::BatchWriteDeferGuard::new();
     if deletes.is_empty() {
         return Ok(0);
     }
@@ -698,81 +716,107 @@ fn delete_one_type_batch(
             .then_with(|| ka.ranking.cmp(&kb.ranking))
     });
     let positions = &sorted_positions;
-    let mut redo_entries = Vec::with_capacity(positions.len());
-    // Redo precedes the table commit for every key, mirroring the single
-    // delete: replay of a delete matching nothing is a no-op, while
-    // re-deleting an already-deleted edge fails in the table batch below
-    // exactly like the single path instead of reporting silent success.
-    for &index in positions {
-        let key = &deletes[index];
-        let redo = DeleteEdgeRedo {
-            src_label: src_label_id,
-            src_vid: key.src,
-            dst_label: dst_label_id,
-            dst_vid: key.dst,
-            edge_label: edge_label_id,
-            rank: key.ranking,
-        };
-        redo_entries.push(ctx.append_wal_redo(WalOpType::DeleteEdge, ts, &redo)?);
-    }
-
-    let batch_params: Vec<BatchEdgeDelete> = positions
-        .iter()
-        .map(|&index| {
-            let key = &deletes[index];
-            BatchEdgeDelete {
-                src_id: key.src,
-                dst_id: key.dst,
-                rank: key.ranking,
-            }
-        })
-        .collect();
-    let applied = ctx.delete_edges_batch(DeleteEdgesBatchParams {
-        edge_label: edge_label_id,
-        src_label: src_label_id,
-        dst_label: dst_label_id,
-        edges: &batch_params,
-        ts,
-    })?;
-
-    for (position, &index) in positions.iter().enumerate() {
-        if previous[index].is_none() {
-            continue;
+    // Bucket admission: the sorted runs of one owner group are the
+    // buckets. Before every bucket after the first, admission is
+    // rechecked against a fresh snapshot, so residency materialized
+    // by earlier buckets is priced (soft excess relieved by the
+    // read-only steps, hard excess refused with the buckets already
+    // applied keeping their committed state) instead of only at
+    // statement start. Redo still precedes each bucket's table
+    // commit, mirroring the single delete.
+    let group_bits = ctx
+        .edge_group_bits(src_label_id, edge_label_id, dst_label_id)
+        .unwrap_or(crate::edge::node_group::DEFAULT_NODE_GROUP_BITS);
+    let group_of = |index: usize| internal_keys[&index].0 >> group_bits;
+    let mut bucket_ends: Vec<usize> = Vec::new();
+    for end in 1..=positions.len() {
+        if end == positions.len() || group_of(positions[end]) != group_of(positions[end - 1]) {
+            bucket_ends.push(end);
         }
-        let key = &deletes[index];
-        let src_value = Value::from(key.src);
-        let dst_value = Value::from(key.dst);
-        let edge_identity = EdgeIdentity::new(
-            space_id,
-            &src_value,
-            &dst_value,
-            &key.edge_type,
-            key.ranking,
-        );
-        ctx.delete_all_edge_indexes_mvcc(&edge_identity, ts)?;
-        let props = previous[index]
-            .as_ref()
-            .map(|edge| {
-                edge.props
-                    .iter()
-                    .map(|(k, v)| (k.clone(), v.clone()))
-                    .collect()
+    }
+    let mut redo_entries = Vec::with_capacity(positions.len());
+    let mut applied_total = 0usize;
+    let mut bucket_start = 0usize;
+    for (bucket_index, bucket_end) in bucket_ends.iter().enumerate() {
+        let bucket = &positions[bucket_start..*bucket_end];
+        if bucket_index > 0 {
+            ctx.check_write_admission_between_buckets()?;
+        }
+        let redo_base = redo_entries.len();
+        // Redo precedes the table commit for every key in the bucket,
+        // mirroring the single delete: replay of a delete matching
+        // nothing is a no-op, while re-deleting an already-deleted
+        // edge fails in the table batch exactly like the single path.
+        for &index in bucket {
+            let key = &deletes[index];
+            let redo = DeleteEdgeRedo {
+                src_label: src_label_id,
+                src_vid: key.src,
+                dst_label: dst_label_id,
+                dst_vid: key.dst,
+                edge_label: edge_label_id,
+                rank: key.ranking,
+            };
+            redo_entries.push(ctx.append_wal_redo(WalOpType::DeleteEdge, ts, &redo)?);
+        }
+        let batch_params: Vec<BatchEdgeDelete> = bucket
+            .iter()
+            .map(|&index| {
+                let key = &deletes[index];
+                BatchEdgeDelete {
+                    src_id: key.src,
+                    dst_id: key.dst,
+                    rank: key.ranking,
+                }
             })
-            .unwrap_or_default();
-        super::edge::record_edge_remove(
-            ctx,
-            EdgeIdentifier::new(
-                src_label_id,
-                key.src,
-                dst_label_id,
-                key.dst,
-                edge_label_id,
+            .collect();
+        applied_total += ctx.delete_edges_batch(DeleteEdgesBatchParams {
+            edge_label: edge_label_id,
+            src_label: src_label_id,
+            dst_label: dst_label_id,
+            edges: &batch_params,
+            ts,
+        })?;
+        for (offset, &index) in bucket.iter().enumerate() {
+            if previous[index].is_none() {
+                continue;
+            }
+            let key = &deletes[index];
+            let src_value = Value::from(key.src);
+            let dst_value = Value::from(key.dst);
+            let edge_identity = EdgeIdentity::new(
+                space_id,
+                &src_value,
+                &dst_value,
+                &key.edge_type,
                 key.ranking,
-            ),
-            props,
-            Some(redo_entries[position].clone()),
-        )?;
+            );
+            ctx.delete_all_edge_indexes_mvcc(&edge_identity, ts)?;
+            let props = previous[index]
+                .as_ref()
+                .map(|edge| {
+                    edge.props
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            super::edge::record_edge_remove(
+                ctx,
+                EdgeIdentifier::new(
+                    src_label_id,
+                    key.src,
+                    dst_label_id,
+                    key.dst,
+                    edge_label_id,
+                    key.ranking,
+                ),
+                props,
+                Some(redo_entries[redo_base + offset].clone()),
+            )?;
+        }
+        bucket_start = *bucket_end;
     }
 
-    Ok(applied)
+    Ok(applied_total)
 }

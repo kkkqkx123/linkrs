@@ -9,6 +9,24 @@ use super::commit_manifest::{
 use super::common::now_ms;
 use super::sidecar::prune_tampered_sidecars;
 use linkrs_core::StorageResult;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Vertex tables opened in this process through the strict load
+/// path. The open-time convergence target divides the process soft
+/// budget by the live table count (floored at four shares, so a
+/// single table keeps its historical quarter share) instead of
+/// granting every table its own quarter, which multiplied the
+/// budget by the table count.
+static VERTEX_TABLE_LOAD_CONSUMERS: AtomicU64 = AtomicU64::new(0);
+
+fn register_vertex_table_load() {
+    VERTEX_TABLE_LOAD_CONSUMERS.fetch_add(1, Ordering::Relaxed);
+}
+
+fn vertex_open_convergence_target(budget: u64) -> u64 {
+    let consumers = VERTEX_TABLE_LOAD_CONSUMERS.load(Ordering::Relaxed).max(4);
+    budget / consumers
+}
 
 /// Shard index plus owning column for a manifest-listed per-column file.
 /// Returns `None` for table-critical files or malformed shard prefixes.
@@ -64,6 +82,7 @@ impl ShardedVertexTable {
     }
 
     pub fn load<P: AsRef<Path>>(&self, path: P) -> StorageResult<()> {
+        register_vertex_table_load();
         let path = path.as_ref();
         // Offline pre-flight: reuse the read-only inspection for a
         // diagnostic line before the strict recovery path runs. Read-only;
@@ -161,13 +180,13 @@ impl ShardedVertexTable {
                 }
                 // Open-time convergence: when the process page budget
                 // is seeded and this table's resident column heap
-                // exceeds its quarter share, externalize the coldest
-                // evictable chunks now instead of waiting for the idle
-                // relief pass. Chunks with overlay writes or live
-                // version chains stay resident by construction.
+                // exceeds its share of the process budget, externalize
+                // the coldest evictable chunks now instead of waiting
+                // for the idle relief pass. Chunks with overlay writes
+                // or live version chains stay resident by construction.
                 let budget = crate::engine::page_frames::soft_budget();
                 if budget > 0 {
-                    let target = budget / 4;
+                    let target = vertex_open_convergence_target(budget);
                     let resident = self.eviction_stats().3 as u64;
                     if resident > target {
                         let (evicted, freed) = self.evict_cold_chunks(resident - target);

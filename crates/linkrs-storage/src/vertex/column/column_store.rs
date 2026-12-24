@@ -1195,6 +1195,18 @@ impl ColumnStore {
 
         total
     }
+
+    /// Column-form partition summed across columns. The column
+    /// buckets close to each column's `used_memory_size`; the store
+    /// struct size itself stays with the caller's residual.
+    pub fn used_partition(&self) -> super::column::ColumnUsedPartition {
+        let columns = self.columns.read();
+        let mut acc = super::column::ColumnUsedPartition::default();
+        for col in columns.iter() {
+            acc.add(col.used_partition());
+        }
+        acc
+    }
 }
 
 impl Default for ColumnStore {

@@ -235,6 +235,147 @@ impl ResourceSnapshot {
     pub fn pressure_level(self) -> MemoryPressureLevel {
         self.pressure_level
     }
+
+    /// One-line current/peak split per category plus totals, in
+    /// `MemoryCategory::all` order. Diagnostic surface shared by
+    /// stage profiling and watch tools so every reading of the same
+    /// snapshot prints the same categories.
+    pub fn category_summary(self) -> String {
+        let parts: Vec<String> = MemoryCategory::all()
+            .iter()
+            .map(|category| {
+                let usage = self.usage(*category);
+                format!(
+                    "{}={}/{}",
+                    category.name(),
+                    usage.current_bytes,
+                    usage.peak_bytes
+                )
+            })
+            .collect();
+        format!(
+            "categories=[{}] total_current={} total_peak={} hard_rejections={}",
+            parts.join(" "),
+            self.total_current_bytes,
+            self.total_peak_bytes,
+            self.hard_limit_rejections
+        )
+    }
+}
+
+/// Structural attribution of one admission snapshot. Heap fields
+/// partition the category currents: the edge fields sum to the edge
+/// tables contribution of Data, the vertex fields to the vertex
+/// tables contribution, and the category fields repeat the snapshot
+/// currents they were read from. Three readings sit outside the heap
+/// partition by construction and are labelled as attribution:
+/// dense authority file length and its sampled resident pages
+/// (file-backed, sampled pages feed the pinned-mapped total),
+/// shell-cache bytes (subset of the topology legs), and evicted
+/// column snapshot payloads (file-backed mappings). Summing every
+/// field therefore double-counts; summing the partition fields
+/// reconciles to the Data current.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ResidencyBreakdown {
+    pub edge_out_bytes: u64,
+    pub edge_in_bytes: u64,
+    pub edge_authority_overlay_bytes: u64,
+    pub edge_authority_dense_file_bytes: u64,
+    pub edge_authority_dense_sampled_bytes: u64,
+    pub edge_owner_bytes: u64,
+    pub edge_property_clean_bytes: u64,
+    pub edge_property_dirty_bytes: u64,
+    pub edge_property_inline_bytes: u64,
+    pub edge_property_index_bytes: u64,
+    pub edge_shell_cache_bytes: u64,
+    pub edge_used_total_bytes: u64,
+    pub vertex_column_raw_resident_bytes: u64,
+    pub vertex_column_encoded_resident_bytes: u64,
+    pub vertex_column_evicted_retained_bytes: u64,
+    pub vertex_column_evicted_snapshot_bytes: u64,
+    pub vertex_column_overflow_store_bytes: u64,
+    pub vertex_column_other_bytes: u64,
+    pub vertex_id_indexer_bytes: u64,
+    pub vertex_timestamps_bytes: u64,
+    pub vertex_other_bytes: u64,
+    pub vertex_used_total_bytes: u64,
+    pub vertex_resident_chunks: u64,
+    pub vertex_evicted_chunks: u64,
+    pub index_category_bytes: u64,
+    pub mvcc_category_bytes: u64,
+    pub mvcc_tombstone_bytes: u64,
+    pub mvcc_version_chain_bytes: u64,
+    pub cache_category_bytes: u64,
+    pub background_category_bytes: u64,
+    pub pinned_mapped_sampled_bytes: u64,
+    pub sampled_column_chunk_bytes: u64,
+    pub sampled_pk_disk_bytes: u64,
+    pub sampled_edge_mapped_bytes: u64,
+    pub sampled_version_chain_bytes: u64,
+    pub page_frame_resident_bytes: u64,
+    pub data_category_bytes: u64,
+    pub total_current_bytes: u64,
+    pub total_peak_bytes: u64,
+    pub unaccounted_bytes: u64,
+}
+
+impl ResidencyBreakdown {
+    /// Heap partition of the Data category: edge plus vertex used
+    /// totals as walked from the tables themselves.
+    pub fn data_partition_bytes(&self) -> u64 {
+        self.edge_used_total_bytes
+            .saturating_add(self.vertex_used_total_bytes)
+    }
+
+    /// One-line structural split in stable field order, closing with
+    /// the partition-versus-category reconciliation diff.
+    pub fn summary_line(&self) -> String {
+        format!(
+            "edge_out={} edge_in={} authority_overlay={} authority_dense_file={} authority_dense_sampled={} owner={} prop_clean={} prop_dirty={} prop_inline={} prop_index={} shell_cache_subset={} edge_used={} vcol_raw={} vcol_encoded={} vcol_evicted_retained={} vcol_evicted_snapshot={} vcol_overflow={} vcol_other={} vid_indexer={} vtimestamps={} vother={} vertex_used={} resident_chunks={} evicted_chunks={} index_cat={} mvcc_cat={} mvcc_tombstone={} mvcc_vchain={} cache_cat={} background_cat={} pinned_sampled={} sampled_by_kind=[{},{},{},{}] page_frame_resident={} data_cat={} data_partition={} data_diff={} total_current={} total_peak={} unaccounted={}",
+            self.edge_out_bytes,
+            self.edge_in_bytes,
+            self.edge_authority_overlay_bytes,
+            self.edge_authority_dense_file_bytes,
+            self.edge_authority_dense_sampled_bytes,
+            self.edge_owner_bytes,
+            self.edge_property_clean_bytes,
+            self.edge_property_dirty_bytes,
+            self.edge_property_inline_bytes,
+            self.edge_property_index_bytes,
+            self.edge_shell_cache_bytes,
+            self.edge_used_total_bytes,
+            self.vertex_column_raw_resident_bytes,
+            self.vertex_column_encoded_resident_bytes,
+            self.vertex_column_evicted_retained_bytes,
+            self.vertex_column_evicted_snapshot_bytes,
+            self.vertex_column_overflow_store_bytes,
+            self.vertex_column_other_bytes,
+            self.vertex_id_indexer_bytes,
+            self.vertex_timestamps_bytes,
+            self.vertex_other_bytes,
+            self.vertex_used_total_bytes,
+            self.vertex_resident_chunks,
+            self.vertex_evicted_chunks,
+            self.index_category_bytes,
+            self.mvcc_category_bytes,
+            self.mvcc_tombstone_bytes,
+            self.mvcc_version_chain_bytes,
+            self.cache_category_bytes,
+            self.background_category_bytes,
+            self.pinned_mapped_sampled_bytes,
+            self.sampled_column_chunk_bytes,
+            self.sampled_pk_disk_bytes,
+            self.sampled_edge_mapped_bytes,
+            self.sampled_version_chain_bytes,
+            self.page_frame_resident_bytes,
+            self.data_category_bytes,
+            self.data_partition_bytes(),
+            self.data_partition_bytes() as i128 - self.data_category_bytes as i128,
+            self.total_current_bytes,
+            self.total_peak_bytes,
+            self.unaccounted_bytes,
+        )
+    }
 }
 
 /// Relief step identity for the fixed priority chain.
@@ -692,6 +833,21 @@ mod tests {
         assert_eq!(snapshot.spill_relief_triggers, 1);
         assert_eq!(snapshot.compaction_relief_bytes, 7);
         assert_eq!(snapshot.compaction_relief_triggers, 1);
+    }
+
+    #[test]
+    fn category_summary_lists_every_category_current_and_peak() {
+        let budget = MemoryBudget::new(1000, 200, 0.8, 0.95).expect("valid budget");
+        let accounting = Arc::new(MemoryAccounting::new(budget));
+        accounting.report_usage(MemoryCategory::Data, 120);
+        accounting.report_usage(MemoryCategory::Data, 70);
+        accounting.report_usage(MemoryCategory::PinnedMapped, 30);
+        let summary = accounting.snapshot().category_summary();
+        assert!(summary.contains("data=70/120"), "summary: {summary}");
+        assert!(summary.contains("pinned_mapped=30/30"), "summary: {summary}");
+        assert!(summary.contains("index=0/0"), "summary: {summary}");
+        assert!(summary.contains("total_current=100"), "summary: {summary}");
+        assert!(summary.contains("total_peak=120"), "summary: {summary}");
     }
 
     #[test]

@@ -1038,6 +1038,34 @@ mod tests {
     }
 
     #[test]
+    fn test_used_partition_splits_raw_encoded_and_evicted() {
+        let raw = Column::new("age".into(), 0, DataType::Int, true);
+        raw.set_chunk_capacity(4);
+        for i in 0..4 {
+            raw.set(i, Some(&Value::Int(i as i32))).unwrap();
+        }
+        let raw_part = raw.used_partition();
+        assert!(raw_part.raw_resident_bytes > 0, "raw bucket empty: {raw_part:?}");
+        assert_eq!(raw_part.encoded_resident_bytes, 0);
+        assert_eq!(raw_part.charged_bytes(), raw.used_memory_size());
+
+        let encoded = encoded_two_chunk_column();
+        let enc_part = encoded.used_partition();
+        assert!(enc_part.encoded_resident_bytes > 0, "encoded bucket empty: {enc_part:?}");
+        assert_eq!(enc_part.raw_resident_bytes, 0);
+        assert_eq!(enc_part.resident_chunks, 2);
+        assert_eq!(enc_part.charged_bytes(), encoded.used_memory_size());
+
+        let (evicted, _) = encoded.evict_cold_chunks(u64::MAX);
+        assert_eq!(evicted, 2);
+        let evicted_part = encoded.used_partition();
+        assert_eq!(evicted_part.resident_chunks, 0);
+        assert_eq!(evicted_part.evicted_chunks, 2);
+        assert!(evicted_part.evicted_snapshot_bytes > 0);
+        assert_eq!(evicted_part.charged_bytes(), encoded.used_memory_size());
+    }
+
+    #[test]
     fn test_evicted_point_and_batch_reads_match_resident() {
         let col = encoded_two_chunk_column();
         let (evicted, freed) = col.evict_cold_chunks(u64::MAX);

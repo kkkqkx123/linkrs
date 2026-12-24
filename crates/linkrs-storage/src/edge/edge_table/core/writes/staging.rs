@@ -206,12 +206,16 @@ impl EdgeStore {
             for (_, _, _, edge_id, _) in applied_inserts.iter().chain(applied_deletes.iter()) {
                 self.ensure_copies_consistent(*edge_id)?;
             }
-            // Recovery spill gate at the staging layer: every commit
-            // shape (single insert, delete, batch) passes here, so a
-            // delete- or update-heavy tail cannot grow dirty residency
-            // past the threshold unchecked. Groups this commit just
-            // touched stay resident until the next check.
-            if self.spill_applies() {
+            // Spill gate at the staging layer: every commit shape
+            // (single insert, delete, batch) passes here, so neither
+            // a replay tail nor an ordinary write batch can grow
+            // dirty residency past its watermark unchecked. Replay
+            // uses the window ceiling; ordinary writes use the
+            // process soft budget. Groups this commit just touched
+            // stay resident until the next check.
+            if self.spill_applies()
+                || crate::engine::page_frames::soft_budget() > 0
+            {
                 let mut touched_out: Vec<usize> = applied_inserts
                     .iter()
                     .chain(applied_deletes.iter())
@@ -226,7 +230,11 @@ impl EdgeStore {
                 touched_out.dedup();
                 touched_in.sort_unstable();
                 touched_in.dedup();
-                self.enforce_recovery_spill_limit(&touched_out, &touched_in)?;
+                if self.spill_applies() {
+                    self.enforce_recovery_spill_limit(&touched_out, &touched_in)?;
+                } else {
+                    self.enforce_write_spill_limit(&touched_out, &touched_in)?;
+                }
             }
         }
         self.commit_scratch = scratch;

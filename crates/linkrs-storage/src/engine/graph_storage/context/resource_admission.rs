@@ -1,7 +1,7 @@
 use std::sync::atomic::Ordering;
 
 use crate::engine::resource_budget::{
-    MemoryCategory, MemoryPressureLevel, ReliefStep, ResourceSnapshot,
+    MemoryCategory, MemoryPressureLevel, ReliefStep, ResidencyBreakdown, ResourceSnapshot,
 };
 
 use super::GraphStorageContext;
@@ -88,6 +88,122 @@ impl GraphStorageContext {
 
     pub fn resource_snapshot(&self) -> ResourceSnapshot {
         self.resource_snapshot_inner(true)
+    }
+
+    /// Structural attribution of the current admission snapshot:
+    /// category currents from a fresh snapshot, table partitions
+    /// walked from the live tables. Pure measurement: the walks
+    /// never mutate residency, so a reading cannot relieve the
+    /// pressure it reports.
+    pub fn residency_breakdown(&self) -> ResidencyBreakdown {
+        let snapshot = self.resource_snapshot();
+        let sampled_by_kind = crate::engine::page_frames::sampled_by_kind();
+        let mut breakdown = ResidencyBreakdown {
+            index_category_bytes: snapshot.usage(MemoryCategory::Index).current_bytes,
+            mvcc_category_bytes: snapshot.usage(MemoryCategory::Mvcc).current_bytes,
+            mvcc_tombstone_bytes: snapshot.tombstone_memory_bytes,
+            cache_category_bytes: snapshot.usage(MemoryCategory::Cache).current_bytes,
+            background_category_bytes: snapshot.usage(MemoryCategory::Background).current_bytes,
+            pinned_mapped_sampled_bytes: snapshot.mapped_sampled_bytes,
+            sampled_column_chunk_bytes: sampled_by_kind[0],
+            sampled_pk_disk_bytes: sampled_by_kind[1],
+            sampled_edge_mapped_bytes: sampled_by_kind[2],
+            sampled_version_chain_bytes: sampled_by_kind[3],
+            page_frame_resident_bytes: snapshot.page_frame_resident_bytes,
+            data_category_bytes: snapshot.usage(MemoryCategory::Data).current_bytes,
+            total_current_bytes: snapshot.total_current_bytes,
+            total_peak_bytes: snapshot.total_peak_bytes,
+            unaccounted_bytes: snapshot.unaccounted_resident_bytes,
+            ..Default::default()
+        };
+        breakdown.mvcc_version_chain_bytes = breakdown
+            .mvcc_category_bytes
+            .saturating_sub(breakdown.mvcc_tombstone_bytes);
+        self.persistent.data_store.with_edge_tables(|tables| {
+            for table in tables.values() {
+                let part = table.read().residency_breakdown();
+                breakdown.edge_out_bytes =
+                    breakdown.edge_out_bytes.saturating_add(part.out_bytes as u64);
+                breakdown.edge_in_bytes =
+                    breakdown.edge_in_bytes.saturating_add(part.in_bytes as u64);
+                breakdown.edge_authority_overlay_bytes = breakdown
+                    .edge_authority_overlay_bytes
+                    .saturating_add(part.authority_overlay_bytes as u64);
+                breakdown.edge_authority_dense_file_bytes = breakdown
+                    .edge_authority_dense_file_bytes
+                    .saturating_add(part.authority_dense_file_bytes as u64);
+                breakdown.edge_authority_dense_sampled_bytes = breakdown
+                    .edge_authority_dense_sampled_bytes
+                    .saturating_add(part.authority_dense_sampled_bytes);
+                breakdown.edge_owner_bytes =
+                    breakdown.edge_owner_bytes.saturating_add(part.owner_bytes as u64);
+                breakdown.edge_property_clean_bytes = breakdown
+                    .edge_property_clean_bytes
+                    .saturating_add(part.property_clean_bytes as u64);
+                breakdown.edge_property_dirty_bytes = breakdown
+                    .edge_property_dirty_bytes
+                    .saturating_add(part.property_dirty_bytes as u64);
+                breakdown.edge_property_inline_bytes = breakdown
+                    .edge_property_inline_bytes
+                    .saturating_add(part.property_inline_bytes as u64);
+                breakdown.edge_property_index_bytes = breakdown
+                    .edge_property_index_bytes
+                    .saturating_add(part.property_index_bytes as u64);
+                breakdown.edge_shell_cache_bytes = breakdown
+                    .edge_shell_cache_bytes
+                    .saturating_add(part.shell_cache_bytes as u64);
+                breakdown.edge_used_total_bytes =
+                    breakdown.edge_used_total_bytes.saturating_add(part.total_bytes as u64);
+            }
+        });
+        self.persistent.data_store.with_vertex_tables(|tables| {
+            for table in tables.values() {
+                let (id_indexer_bytes, timestamp_bytes, partition, total) =
+                    table.used_partition_parts();
+                breakdown.vertex_id_indexer_bytes = breakdown
+                    .vertex_id_indexer_bytes
+                    .saturating_add(id_indexer_bytes as u64);
+                breakdown.vertex_timestamps_bytes = breakdown
+                    .vertex_timestamps_bytes
+                    .saturating_add(timestamp_bytes as u64);
+                breakdown.vertex_column_raw_resident_bytes = breakdown
+                    .vertex_column_raw_resident_bytes
+                    .saturating_add(partition.raw_resident_bytes as u64);
+                breakdown.vertex_column_encoded_resident_bytes = breakdown
+                    .vertex_column_encoded_resident_bytes
+                    .saturating_add(partition.encoded_resident_bytes as u64);
+                breakdown.vertex_column_evicted_retained_bytes = breakdown
+                    .vertex_column_evicted_retained_bytes
+                    .saturating_add(partition.evicted_retained_bytes as u64);
+                breakdown.vertex_column_evicted_snapshot_bytes = breakdown
+                    .vertex_column_evicted_snapshot_bytes
+                    .saturating_add(partition.evicted_snapshot_bytes as u64);
+                breakdown.vertex_column_overflow_store_bytes = breakdown
+                    .vertex_column_overflow_store_bytes
+                    .saturating_add(partition.overflow_store_bytes as u64);
+                breakdown.vertex_column_other_bytes = breakdown
+                    .vertex_column_other_bytes
+                    .saturating_add(partition.other_bytes as u64);
+                breakdown.vertex_resident_chunks = breakdown
+                    .vertex_resident_chunks
+                    .saturating_add(partition.resident_chunks as u64);
+                breakdown.vertex_evicted_chunks = breakdown
+                    .vertex_evicted_chunks
+                    .saturating_add(partition.evicted_chunks as u64);
+                breakdown.vertex_used_total_bytes =
+                    breakdown.vertex_used_total_bytes.saturating_add(total as u64);
+            }
+        });
+        breakdown.vertex_other_bytes = breakdown.vertex_used_total_bytes.saturating_sub(
+            breakdown.vertex_column_raw_resident_bytes
+                + breakdown.vertex_column_encoded_resident_bytes
+                + breakdown.vertex_column_evicted_retained_bytes
+                + breakdown.vertex_column_overflow_store_bytes
+                + breakdown.vertex_column_other_bytes
+                + breakdown.vertex_id_indexer_bytes
+                + breakdown.vertex_timestamps_bytes,
+        );
+        breakdown
     }
 
     /// Admission variant: skips the table-bytes walk while a bulk session is
@@ -847,6 +963,73 @@ impl GraphStorageContext {
         self.check_write_admission()
     }
 
+    /// Bucket-boundary admission for batch write loops: forces a
+    /// fresh table-bytes walk (no decimation, no window reuse, no
+    /// bulk-sequence verdict reuse) so residency materialized by
+    /// earlier buckets is priced before the next bucket starts.
+    /// Soft excess runs the read-only relief steps and hard excess
+    /// refuses, exactly like statement-start admission; buckets
+    /// already applied keep their committed semantics.
+    /// Cheap atomic-counter probe (dirty property bytes + shell
+    /// cache residency) that never walks rows or materializes
+    /// groups. Diagnostic only, env-gated at call sites.
+    fn cheap_residency_probe(&self) -> String {
+        let mut prop_dirty = 0usize;
+        let mut shell = 0usize;
+        self.persistent
+            .data_store
+            .catalog_read_snapshot()
+            .with_edge_tables(|tables| {
+                for table in tables.values() {
+                    let guard = table.read();
+                    prop_dirty += guard.properties.clean_dirty_inline_bytes().1;
+                    shell += guard.out_csr.shell_cache_resident_bytes()
+                        + guard.in_csr.shell_cache_resident_bytes();
+                }
+            });
+        format!("prop_dirty={prop_dirty} shell={shell}")
+    }
+
+    pub(crate) fn check_write_admission_between_buckets(
+        &self,
+    ) -> linkrs_core::StorageResult<()> {
+        if self.write_admission_read_only_violated() {
+            return Err(linkrs_core::StorageError::invalid_operation(
+                "Read-only transaction cannot perform writes",
+            ));
+        }
+        // Let any in-flight background pass finish first: it
+        // materializes groups wholesale, and spilling underneath it
+        // would be undone before the snapshot below. Batch loops
+        // defer new passes, so at most the pass already running at
+        // batch entry can still be in flight here.
+        let _ = self
+            .runtime
+            .background_maintenance_task
+            .wait_until_idle(std::time::Duration::from_secs(2));
+        // Spill committed dirty groups out of heap before pricing
+        // the next bucket: the staging-level gate excludes the
+        // groups its own commit just touched, which for a fan-out
+        // bucket (one out-group plus its in-leg groups) is nearly
+        // every dirty group, so residency would otherwise carry
+        // across buckets unbounded. Spilled groups stay dirty over
+        // their spill images; the next checkpoint flush absorbs
+        // them exactly like replay spilling.
+        let tables: Vec<std::sync::Arc<parking_lot::RwLock<crate::edge::EdgeStore>>> = self
+            .persistent
+            .data_store
+            .catalog_read_snapshot()
+            .with_edge_tables(|tables| tables.values().cloned().collect());
+        for table in tables {
+            table.write().spill_all_dirty_groups()?;
+        }
+        if std::env::var("LINKRS_BUCKET_DEBUG").is_ok() {
+            eprintln!("[probe-after-spill] {}", self.cheap_residency_probe());
+        }
+        self.memory_window_remaining.store(0, Ordering::Relaxed);
+        self.check_write_admission_inner()
+    }
+
     fn write_admission_read_only_violated(&self) -> bool {
         self.operation_context
             .as_ref()
@@ -868,6 +1051,13 @@ impl GraphStorageContext {
         // The table-bytes walk scales with database size; bulk admission
         // ignores that category, so bulk batches use the walk-free variant.
         let snapshot = self.resource_snapshot_for_admission(bulk_window);
+        if std::env::var("LINKRS_BUCKET_DEBUG").is_ok() {
+            eprintln!(
+                "[probe-after-snapshot] total={} {}",
+                snapshot.total_current_bytes,
+                self.cheap_residency_probe()
+            );
+        }
         if snapshot.hard_limit_exceeded() {
             // Fixed priority chain: expired trim, index eviction, cache
             // shrink, compaction/retirement, then write rejection. Stops at

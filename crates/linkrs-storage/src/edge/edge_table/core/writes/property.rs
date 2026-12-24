@@ -69,13 +69,17 @@ impl EdgeStore {
             }
             self.maybe_run_auto_maintenance();
             self.observe_form_write(&[(prop_name.into(), value.clone())]);
-            // Property updates bypass staging, so the recovery spill
-            // gate runs here too: a property-heavy replay tail must
-            // not grow dirty residency unchecked.
-            if self.spill_applies() {
+            // Property updates bypass staging, so the spill gate
+            // runs here too: a property-heavy replay tail or write
+            // batch must not grow dirty residency unchecked.
+            if self.spill_applies() || crate::engine::page_frames::soft_budget() > 0 {
                 let touched_out = self.out_csr.group_of(src).into_iter().collect::<Vec<_>>();
                 let touched_in = self.in_csr.group_of(dst).into_iter().collect::<Vec<_>>();
-                self.enforce_recovery_spill_limit(&touched_out, &touched_in)?;
+                if self.spill_applies() {
+                    self.enforce_recovery_spill_limit(&touched_out, &touched_in)?;
+                } else {
+                    self.enforce_write_spill_limit(&touched_out, &touched_in)?;
+                }
             }
             return Ok(true);
         }
@@ -170,7 +174,7 @@ impl EdgeStore {
                     .unwrap_or_default(),
                 params.value.clone(),
             )]);
-            if self.spill_applies() {
+            if self.spill_applies() || crate::engine::page_frames::soft_budget() > 0 {
                 let touched_out = self
                     .out_csr
                     .group_of(params.src)
@@ -181,7 +185,11 @@ impl EdgeStore {
                     .group_of(params.dst)
                     .into_iter()
                     .collect::<Vec<_>>();
-                self.enforce_recovery_spill_limit(&touched_out, &touched_in)?;
+                if self.spill_applies() {
+                    self.enforce_recovery_spill_limit(&touched_out, &touched_in)?;
+                } else {
+                    self.enforce_write_spill_limit(&touched_out, &touched_in)?;
+                }
             }
             return Ok(true);
         }

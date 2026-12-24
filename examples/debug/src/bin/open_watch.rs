@@ -4,11 +4,16 @@
 //! at small scale. Env: WATCH_DB, WATCH_MODE, WATCH_SECS,
 //! WATCH_BUDGET_MB, WATCH_SPACE. Optional gates:
 //! WATCH_STEADY_LIMIT_MB (post-open steady registered bytes,
-//! mapped-samples plus heap ledger) is the acceptance gate;
-//! WATCH_HWM_LIMIT_MB (VmHWM ceiling) and
-//! WATCH_RSS_GROWTH_LIMIT_MB (VmRSS ceiling relative to the open
-//! reading) remain recorded diagnostics; a failed gate prints a
-//! FAIL line and exits nonzero.
+//! mapped-samples plus heap ledger) and WATCH_PEAK_LIMIT_MB
+//! (process-lifetime registered peak) are acceptance gates;
+//! WATCH_HWM_LIMIT_MB (VmHWM ceiling), WATCH_RSS_GROWTH_LIMIT_MB
+//! (VmRSS ceiling relative to the open reading) and
+//! WATCH_UNACCOUNTED_LIMIT_MB (registered-versus-resident diff)
+//! remain recorded diagnostics; a failed gate prints a FAIL line
+//! and exits nonzero. The steady reading also prints the category
+//! split and the structural residency breakdown, and
+//! WATCH_COUNT_EDGES=1 adds a streaming exact count of one edge
+//! type after the steady snapshot.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,7 +21,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use linkrs::api::embedded::{DatabaseConfig, GraphDatabase};
-use linkrs::storage::{GraphStorage, StorageAdmin};
+use linkrs::storage::{GraphStorage, StorageAdmin, StorageReader};
 
 fn vm_kb(status: &str, key: &str) -> u64 {
     status
@@ -250,7 +255,20 @@ fn main() {
         total_current_kb,
         unaccounted_kb,
     );
+    if let Some(snapshot) = steady_snapshot {
+        eprintln!("[watch] steady-categories {}", snapshot.category_summary());
+    }
+    if let Some(db) = database.as_ref() {
+        eprintln!(
+            "[watch] steady-structural {}",
+            db.storage().residency_breakdown().summary_line()
+        );
+    }
+    let hwm_at_steady_kb =
+        vm_kb(&std::fs::read_to_string("/proc/self/status").unwrap_or_default(), "VmHWM:");
+    eprintln!("[watch] hwm_at_steady={}kB", hwm_at_steady_kb);
     drop(samples);
+    let mut gate_failed = false;
     if let Ok(mb) = std::env::var("WATCH_STEADY_LIMIT_MB") {
         if let Ok(limit_mb) = mb.parse::<u64>() {
             let limit_kb = limit_mb.saturating_mul(1024);
@@ -261,9 +279,57 @@ fn main() {
                 limit_kb,
                 if pass { "PASS" } else { "FAIL" }
             );
-            if !pass {
-                std::process::exit(1);
+            gate_failed |= !pass;
+        }
+    }
+    if let (Ok(mb), Some(snapshot)) = (std::env::var("WATCH_PEAK_LIMIT_MB"), steady_snapshot) {
+        if let Ok(limit_mb) = mb.parse::<u64>() {
+            let limit_bytes = limit_mb.saturating_mul(1024 * 1024);
+            let pass = snapshot.total_peak_bytes <= limit_bytes;
+            eprintln!(
+                "[watch] gate peak total_peak={}B limit={}B {}",
+                snapshot.total_peak_bytes,
+                limit_bytes,
+                if pass { "PASS" } else { "FAIL" }
+            );
+            gate_failed |= !pass;
+        }
+    }
+    if let Ok(mb) = std::env::var("WATCH_UNACCOUNTED_LIMIT_MB") {
+        if let Ok(limit_mb) = mb.parse::<u64>() {
+            let limit_kb = limit_mb.saturating_mul(1024);
+            let pass = unaccounted_kb <= limit_kb;
+            eprintln!(
+                "[watch] record unaccounted-diff unaccounted={}kB limit={}kB {} (record only)",
+                unaccounted_kb,
+                limit_kb,
+                if pass { "PASS" } else { "FAIL" }
+            );
+        }
+    }
+    if std::env::var("WATCH_COUNT_EDGES").is_ok_and(|v| v == "1") {
+        if let Some(db) = database.as_ref() {
+            let space = std::env::var("WATCH_SPACE").unwrap_or_else(|_| "algo".into());
+            let edge_type = std::env::var("WATCH_EDGE_TYPE").unwrap_or_else(|_| "knows".into());
+            let t_count = Instant::now();
+            let storage = db.storage();
+            let mut total = 0u64;
+            let mut offset = 0usize;
+            loop {
+                let page = storage
+                    .scan_edges_by_type_paginated(&space, &edge_type, offset, 250_000)
+                    .unwrap_or_else(|e| panic!("count scan at offset {offset}: {e}"));
+                let fetched = page.len();
+                total += fetched as u64;
+                offset += fetched;
+                if fetched == 0 {
+                    break;
+                }
             }
+            eprintln!(
+                "[watch] edge-count space={space} type={edge_type} count={total} in {:?}",
+                t_count.elapsed()
+            );
         }
     }
     stop.store(true, Ordering::Relaxed);
@@ -277,7 +343,6 @@ fn main() {
         final_rss_kb,
         final_hwm_kb
     );
-    let mut gate_failed = false;
     if let Ok(mb) = std::env::var("WATCH_HWM_LIMIT_MB") {
         if let Ok(limit_mb) = mb.parse::<u64>() {
             let limit_kb = limit_mb.saturating_mul(1024);

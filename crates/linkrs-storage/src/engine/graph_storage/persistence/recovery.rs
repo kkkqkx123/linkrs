@@ -58,10 +58,16 @@ fn finish_recovery(
     let tail_entries = estimate_recovery_tail_entries(ctx, config.start_lsn);
     let phases = crate::engine::transaction::recovery::data::recovery_phases_enabled();
     if phases {
+        let snapshot = ctx.refresh_snapshot_totals_for_open();
         eprintln!(
-            "[recovery-stage] before_replay tail_entries={} registered_bytes={}",
+            "[recovery-stage] before_replay tail_entries={} registered_bytes={} {}",
             tail_entries,
-            ctx.used_storage_size()
+            snapshot.total_current_bytes,
+            snapshot.category_summary()
+        );
+        eprintln!(
+            "[recovery-stage] before_replay_structural {}",
+            ctx.residency_breakdown().summary_line()
         );
     }
     let mut manager = RecoveryManager::new(config);
@@ -70,17 +76,23 @@ fn finish_recovery(
     // touches nearly every group, and spilling keeps heap proportional
     // to the budget (see edge table spill). Disarmed before the
     // checkpoint below absorbs the spill images.
-    ctx.set_recovery_spill_active(true, tail_entries);
+    ctx.set_recovery_spill_active(true);
     let replay_result = manager.recover_with_applier(ctx);
     let deferred_result = replay_result.and_then(|stats| {
         ctx.replay_deferred_edges()?;
         Ok(stats)
     });
-    ctx.set_recovery_spill_active(false, 0);
+    ctx.set_recovery_spill_active(false);
     if phases {
+        let snapshot = ctx.refresh_snapshot_totals_for_open();
         eprintln!(
-            "[recovery-stage] after_replay registered_bytes={}",
-            ctx.used_storage_size()
+            "[recovery-stage] after_replay registered_bytes={} {}",
+            snapshot.total_current_bytes,
+            snapshot.category_summary()
+        );
+        eprintln!(
+            "[recovery-stage] after_replay_structural {}",
+            ctx.residency_breakdown().summary_line()
         );
     }
     let stats = deferred_result?;
@@ -131,8 +143,14 @@ fn finish_recovery(
         // agree on what the open actually held.
         let snapshot = ctx.refresh_snapshot_totals_for_open();
         eprintln!(
-            "[recovery-stage] after_checkpoint registered_bytes={} peak_bytes={}",
-            snapshot.total_current_bytes, snapshot.total_peak_bytes
+            "[recovery-stage] after_checkpoint registered_bytes={} peak_bytes={} {}",
+            snapshot.total_current_bytes,
+            snapshot.total_peak_bytes,
+            snapshot.category_summary()
+        );
+        eprintln!(
+            "[recovery-stage] after_checkpoint_structural {}",
+            ctx.residency_breakdown().summary_line()
         );
     }
 

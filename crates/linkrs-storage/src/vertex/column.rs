@@ -37,7 +37,8 @@ pub mod zone_map;
 
 pub use chunk::{ChunkFlushView, ColumnChunk};
 pub use column::{
-    BufferLedger, Column, ColumnStorage, EVICTION_SEGMENT_BYTES, MAX_BACKGROUND_LOAD_CHUNKS,
+    BufferLedger, Column, ColumnStorage, ColumnUsedPartition, EVICTION_SEGMENT_BYTES,
+    MAX_BACKGROUND_LOAD_CHUNKS,
 };
 pub use column_store::ColumnStore;
 pub use fixed_width::{element_size, FIXED_STRING_INLINE_LIMIT, VECTOR_DENSE_FIXED_MAX_DIM};

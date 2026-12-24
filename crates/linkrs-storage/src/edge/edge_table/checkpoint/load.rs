@@ -85,7 +85,7 @@ impl EdgeStore {
         self.invalidate_incomplete_owner_groups(dir, &manifest);
         self.load_segment_stats(dir)?;
         self.load_form_profile(dir)?;
-        let owner_stats = self.rebuild_owner_map_with_stats();
+        let owner_stats = self.load_owner_map(dir);
         if let Some(stats) = &self.stats_manager {
             stats.add_value_with_amount(
                 linkrs_metrics::MetricType::EdgeRelocatedOrphans,
@@ -129,8 +129,28 @@ impl EdgeStore {
         }
         // Damage detection for true corruption: torn manifest files already
         // recovered above via the embedded tail. A nonzero count here means
-        // corrupt or regressed files and the load stays fail-closed.
-        let (orphan_mappings, orphan_csr_rows, live_orphans) = self.copy_audit();
+        // corrupt or regressed files and the load stays fail-closed. The
+        // one derived exception is the owner dense sidecar: a well-formed
+        // but stale mapping mismatches topology through the same audit,
+        // so discard it, rebuild from topology, and audit once more
+        // before refusing anything.
+        let (mut orphan_mappings, mut orphan_csr_rows, mut live_orphans) = self.copy_audit();
+        if orphan_mappings + orphan_csr_rows + live_orphans > 0 && self.edge_owner.has_backing()
+        {
+            log::warn!(
+                "discarding owner dense sidecar mismatching topology for table {}: \
+                 orphan property mappings={}, orphan CSR rows={}, live authority orphans={}",
+                self.label_name,
+                orphan_mappings,
+                orphan_csr_rows,
+                live_orphans,
+            );
+            self.rebuild_owner_map_with_stats();
+            let rebuilt = self.copy_audit();
+            orphan_mappings = rebuilt.0;
+            orphan_csr_rows = rebuilt.1;
+            live_orphans = rebuilt.2;
+        }
         if let Some(stats) = &self.stats_manager {
             stats.add_value_with_amount(
                 linkrs_metrics::MetricType::EdgeOrphanMappings,

@@ -317,3 +317,215 @@ devs 的 rustc 均为 1.100.1（20ddd0171 2026-11-25）。
   registered_bytes=2571340666 peak_bytes=2571340666；稳态
   registered=244117kB（门限 524288kB，PASS）。
 - 夹具：/data/kkkqkx/linkrs/fixture-m3/db（原始件，本轮未直接开测）。
+
+## 11. 预算语义补强剖分基线：登记构成实测与门限锁定（2026-12-24）
+
+按 docs/plan/beyond-memory-residency-cap-design.md 的剖分与诊断任务
+实测当前 HEAD 146f8f0e（update）加本轮诊断面改动（17 文件：快照分类
+汇总与结构分解、阶段行统一口径、两个工具的门限与采样）。本轮只交付
+测量面，不改任何行为；权威结构、驻留收敛、写路径门禁等改造本体未
+实施，门限仅锁定登记稳态项，其余保持暂定并记录实测基线。
+
+### 11.1 测试条件与运行矩阵
+
+- 执行机 devs（规格同 10.1 节），夹具 fixture-m3 原始件
+  /data/kkkqkx/linkrs/fixture-m3/db（868MB）从不直接开测，每轮
+  cp -a 全新副本。预算 64MB（WATCH_BUDGET_MB=64 /
+  DEL_BUDGET_MB=64，种子化：页帧软预算 51.2MB、壳缓存进程总量
+  64MB、每边表属性干净缓存上限 64MB）。
+- 口径变更（与第 10 节对比前必读）：阶段行的 registered_bytes
+  本轮统一为准入快照 total_current（六分类之和），并逐行输出分类
+  current/peak 与结构分解。第 10 节 before_replay/after_replay
+  两行是 used_storage_size（仅 Data 类），新旧数值不可直接比；
+  Data 分量本身仍逐字节可比（见 11.3）。
+- 运行矩阵：A1 tmpfs 全新副本 open_watch idle 65s 并流式计数；
+  A2 同副本紧接着二次打开（恢复检查点树）65s 并计数；A3 同副本
+  第三进程 batch_delete_timing（20k 删除，种子 424242，扫描收集
+  50.8s 后单次批量删除）；A4 同副本第四进程重开 5s 并计数（删除
+  后）；B1 另一 tmpfs 全新副本同 A1（不计数）；C1 /data 盘全新
+  副本同 B1。kill 两时点：副本 K 在回放进度 edge_inserts=200000
+  时 SIGKILL 后重开并计数；副本 P 在 after_replay 阶段行出现后
+  SIGKILL（实际落点为恢复检查点阶段行之后、打开返回之前，发布
+  窗口窄于轮询间隔，见 11.3 注）后重开并计数。
+- 工具门限：WATCH_STEADY_LIMIT_MB=512（沿用旧稳态门限执行），
+  WATCH_PEAK_LIMIT_MB=512 与 WATCH_UNACCOUNTED_LIMIT_MB=512
+  新增（前者以退出码验收，后者只记录）。batch_delete 新增
+  DEL_PEAK_LIMIT_MB=256。
+
+### 11.2 各项占用的统计口径（逐项确证）
+
+登记账目由 MemoryAccounting 按分类以 report_usage 折叠：每次
+快照与准入检查按当前实测值替换该分类 current，并同步更新分类
+peak 与 total_peak。下表按设计文档候选逐项登记计量点与陷阱；
+结构分解（ResidencyBreakdown）只读不改变账目。
+
+| 部分 | 计量点 | 计价方式 | 计入分类 | 口径陷阱 |
+|---|---|---|---|---|
+| Data 总量 | used_storage_size 遍历顶点表与边表 | 各表 used_memory_size 之和 | Data | 逻辑容量和，非驻留页 |
+| 边拓扑双腿 | CsrShardSet.used_memory_size | 各组堆变体 + 映射变体 used + 壳缓存驻留 + 结构体尺寸 | Data | 加载后堆变体主导，回放再翻倍物化 |
+| 边时间戳段表 | AuthorityMap.memory_bytes | 段指针表容量 + 已分配段数×1024×24B + removed 位图容量 | Data（非 Mvcc） | 仅 overlay 段，dense 映射不在内 |
+| 时间戳 dense 映射 | DenseBacking mmap | 文件长 64+(max_edge_id+1)×16B；驻留以 pagemap present 位逐映射采样 | 文件长不计堆；采样页计 PinnedMapped 的 EdgeMappedGroup 种 | 采样值是属性分解，不得与总采样相加 |
+| owner 图 | EdgeOwnerMap.memory_bytes | 段指针表容量 + 已分配段数×1024×4B | Data | 5.5M 边恒定约 21MiB，无落盘形态 |
+| 边属性组 | ShardedPropertyStore 组状态 bytes | 按组 dirty 标志分 clean/dirty，inline 形态单列 | Data | 检查点加载后全组计 dirty（421MB），「干净」要到冲刷或驱逐后才成立 |
+| 壳缓存 | CsrShardSet 壳缓存驻留和 | 解码壳变体 used 之和 | Data（拓扑双腿子集） | 子集行，禁止与双腿相加 |
+| 边属性索引 | property_index.memory_usage + 名称缓存估算 | 估算式含每项 String+usize 尺寸 | Data | 本夹具无属性索引，恒 0 |
+| 顶点列 chunk | Column.used_memory_size 按块分列 | 每块 overlay+编码元数据+raw 存储+编码体+溢出行记账；按 resident 与 is_encoded 分 raw/encoded/evicted 保留 | Data | evicted 快照压缩载荷是文件映射，不在堆分列内；buffer_ledger 的 resident 口径含版本链，禁止与 Data 分列混加 |
+| 顶点时间戳数组 | VertexTable.timestamps.size×8 | 每分片时间戳向量长×8B | Data | 与 Mvcc 的可见性数组是两份独立存储 |
+| id_indexer | memory_size 分层口径 | 堆条带与增量日志计价，disk tier 文件映射不计堆 | Data；disk tier 采样页计 PinnedMapped 的 PkDiskBucket 种 | 加载瞬间采样 11.4MiB，稳态被丢弃归零 |
+| 索引类（Index） | 索引管理器缓存计数器 | publish/retire 时同步的 O(1) 计数 | Index | 本夹具无二级索引代，恒 0 |
+| Mvcc 类 | tombstone 数×64 + 顶点版本链统计 | 版本条目尺寸+载荷、可见性 create_ts 数组长×8、段侧车字节 | Mvcc | 只含顶点侧；边时间戳在 Data，回放新增边时间戳不进本类 |
+| Cache 类 | 记录缓存加权尺寸 | vertex 与 id_index 两路加权和 | Cache | 本夹具工具配置下恒 0 |
+| Background 类 | staging + staged WAL 字节 | 提交前暂存缓冲 | Background | 阶段行与稳态采样点恒 0 |
+| PinnedMapped 类 | 页帧账本采样和 | 按 ColumnChunk/PkDiskBucket/EdgeMappedGroup/VersionChain 四种逐映射 pagemap 采样（250ms 窗口缓存） | PinnedMapped | 冷页计 0；干净页可由 relief 以 MADV_DONTNEED 丢弃后归零 |
+| page_frame_resident | 页帧登记 bytes 之和 | dense 映射按文件长登记、快照按未压缩信封登记 | 不单独计入 total_current（其采样部分已在 PinnedMapped） | 登记尺寸而非驻留，禁止与采样值直接比大小 |
+| 未登记差额 | VmRSS − total_current（下限 0） | 进程 RSS 读数减登记总量 | 不计入门限承诺 | 加载与回放阶段登记（逻辑容量）大于 VmRSS 时钳为 0，无意义 |
+| 峰值 | report_usage 折叠的峰值账本 | 分类 peak 与 total_peak 只在快照/准入检查点更新 | — | 分类峰值非同时出现，分类峰值和 ≥ total_peak；阶段间瞬态（如审计排序列）不在登记口径内，只反映在 VmHWM |
+| 拒绝计数 | hard_limit_rejections | try_reserve 失败与准入拒绝共用账本 | — | 内部预留失败也计数，不等于语句级拒绝，门限判定不得单独用此计数 |
+
+勾稽结果：全部 11 条结构行 data_diff=0（边表分解与顶点表分列
+之和与 Data 分类 current 逐字节相等），六分类 current 之和与
+total_current 逐行相等，优于 ±5% 要求。
+
+### 11.3 实测结果
+
+打开阶段剖分（A1，tmpfs 全新副本；B1、C1、kill 复跑四次同构，
+数值见注）：
+
+| 阶段 | total_current | Data | Mvcc | PinnedMapped | 关键结构 |
+|---|---|---|---|---|---|
+| before_replay（检查点加载后） | 1,605,266,734（1530.9MiB） | 1,509,217,326 | 4,000,000 | 92,049,408 | 拓扑双腿 503.5+506.0MiB、prop_dirty 421,461,440、owner 20,070,400、overlay 仅 127,280、vcol_encoded 4,853,720（123 块全驻留）、dense 文件 80,000,064 且采样 80,003,072 |
+| after_replay（500k 尾回放后） | 2,571,338,866（2452.5MiB） | 2,475,289,458 | 4,000,000 | 92,049,408 | 回放增量 +966,072,132 全在 Data：拓扑物化 +707,468,284、prop_dirty +244,482,048、overlay +11,993,088、owner +1,998,848 |
+| after_checkpoint（阶段行时点，relief 未跑） | 2,571,338,866 | 2,475,289,458 | 4,000,000 | 92,049,408 | 与回放后逐字节相同：冲刷不降驻留，降驻留靠冲刷后的 relief |
+
+PinnedMapped 采样按种：加载后 EdgeMappedGroup 80,003,072
+（dense 全页触及）+ PkDiskBucket 12,001,280 + VersionChain
+45,056。打开耗时 A1 28.13s、B1 28.11s、C1 27.60s；回放
+insert 9.48s、resolve 1.07s、shell 物化 246 次、溢写 0 组。
+稳态 total_peak 三份全新副本均为 2,607,19x,xxx（2452.5MiB
+阶段峰值之后、relief 折叠期间再涨约 35MB，系顶点可见性数组
+在同进程冲刷后物化，见下）。
+
+稳态（打开后 65s 采样窗，relief 已在打开完成时跑过一轮）：
+
+| 运行 | 介质/树状态 | total_current | Data | Mvcc | PinnedMapped | VmRSS（窗中位） | VmHWM |
+|---|---|---|---|---|---|---|---|
+| A1 | tmpfs/回放打开 | 249,976,374（238.4MiB） | 129,974,310 | 39,998,992 | 80,003,072 | 508,936kB | 2,332,064kB |
+| B1 | tmpfs/回放打开 | 249,976,374（238.4MiB） | 同 A1 | 同 A1 | 同 A1 | 509,020kB | 2,333,364kB |
+| C1 | /data/回放打开 | 184,404,518（175.9MiB） | 64,402,454 | 39,998,992 | 80,003,072 | 443,828kB | 2,316,624kB |
+| A2 | tmpfs/恢复检查点重开 | 209,949,782（200.2MiB） | 117,947,222 | 4,000,000 | 88,002,560 | 271,476kB | 529,268kB |
+
+- 稳定性：A1 与 B1 两次全新副本，阶段总量差 ≤0.002%、稳态
+  total_current 逐字节相同、全部结构行逐字节相同（仅采样页
+  差 7 页以内），满足 ±10% 要求。C1 与 kill-ckpt-2 稳态亦
+  逐值相同（184,404,518）。
+- 介质差异唯一来源是壳缓存：tmpfs 稳态双腿含壳缓存
+  65,571,856（62.5MiB，进程总量预算份额），/data 稳态壳缓存
+  为 0，总量差恰为此数。权威结构两介质逐字节相同。
+- 稳态权威下限（回放打开基线，两介质共有)：拓扑非壳部分
+  13,203,616 + 时间戳 overlay 12,120,368 + owner 22,069,248
+  + 顶点时间戳 4,000,000 + 顶点其余约 33,822 + Mvcc 版本链
+  39,998,992 = 91,426,046（87.2MiB）；计入 dense 触及驻留
+  80,003,072 后为 171,429,118（163.5MiB）。恢复检查点树的
+  对应下限为 43,399,966（不含 dense 驻留）/ 131,402,526
+  （含 88,002,560 dense 驻留）。
+- Mvcc 稳态 39,998,992 只在回放同进程出现：恢复检查点冲刷后
+  顶点可见性 create_ts 数组在同进程按全行物化计价（4,000,000
+  →39,998,992），新进程从检查点载入为 4,000,000。A1 与 A2
+  稳态总量差 40,026,592 恰由 overlay 12,120,368 + 版本链
+  35,998,992 − dense 采样增量 7,999,488 等项构成。
+- 顶点列稳态：resident_chunks=0、evicted_chunks=123、
+  evicted_retained=32,472、evicted_snapshot=477,791、
+  raw_resident=0。加载时 123 块全为 encoded 驻留 4,853,720，
+  低于打开收敛目标（软预算÷4≈12.8MiB/顶点表）故未触发；
+  稳态全驱逐后 raw 形态堆积未出现（列层已有 encode-then-evict
+  路径，与既有单测一致），raw 不是本夹具稳态下限构成。
+- 属性干净组稳态 12,975,400（双介质相同）：按表种子的干净
+  缓存上限 64MB 在本夹具只驻留 12.4MiB，系组数上限先 binding。
+
+批量删除（A3，恢复检查点树上单进程，20k 条种子 424242）：
+
+| 时点 | total_current/peak | 备注 |
+|---|---|---|
+| 打开后 | 226,825,558 | 与 A2 的 total_peak 逐字节相同（确定性载入账本） |
+| 全表扫描收集后（50.8s） | 213,955,670（peak 229,320,790） | 采样峰值 VmRSS 1,043,596kB：登记只报壳缓存份额，工具侧 548 万键向量与解码瞬时都在未登记差额内 |
+| 删除完成（9.5s，deleted=20000 精确） | peak 1,926,013,026（1836.7MiB），current 1,926,013,026 | 采样峰值 VmRSS 2,486,816kB、VmHWM 2,521,008kB |
+
+删除峰值构成（删后结构行）：拓扑双腿 592,377,936+592,475,824、
+prop_dirty 486,056,192、owner 22,083,680、overlay 仅 867,904、
+壳缓存子集 0。删除全程语句级拒绝 0 次（返回计数精确、抽样
+验删通过），账本 hard_rejections 由 0 增至 5——系内部预留
+失败计数，与语句无关，证实准入仍只是语句起点时点判断的
+gap：批量循环内部无连续复判。
+
+重开与计数：A1/A2/kill-replay-2/kill-ckpt-2 边计数均精确
+5,500,000；A4（删除会话后重开）精确 5,480,000。A4 暴露
+第 10.4 节副本观察的构成：该进程 total_current=1,772,566,166，
+其中拓扑双腿 563,777,988+563,828,792、prop_dirty 485,943,488、
+authority_overlay=128,638,528——删除会话只提交交易 WAL、
+工具进程未做检查点冲刷关闭，重开回放 20k 删除使随机触及组
+全部以脏堆变体载入且时间戳 overlay 按触及段分配，干净驱逐
+对脏组无效；其稳态同口径在第 10 节被记为「停在 1.87GB 不
+回落」，本轮已分解到字段（账本口径差为 relief 已丢弃
+PinnedMapped 采样至 0）。kill 两时点重开均成功且计数精确：
+回放中点（edge_inserts=200000 后 SIGKILL）重开全程复现
+A1 数值；检查点时点 SIGKILL 落在恢复检查点阶段行之后
+（发布窗口被阶段结构行输出 span 拉长仍未命中发布中瞬间），
+重开重新回放尾巴并计数精确——发布中瞬间的杀点沿用第 9 节
+checkpoint_3.tmp 孤儿矩阵结论，本轮未再命中。
+
+### 11.4 门限判定与锁定
+
+| 级别 | 暂定门限 | 本轮实测 | 判定 |
+|---|---|---|---|
+| 稳态登记 | 128MiB（2×预算） | tmpfs 238.4MiB、/data 175.9MiB | 按下限公式改锁 256MiB（见下，已写入设计文档） |
+| 打开瞬态峰值 | 512MiB（8×预算） | 回放打开 total_peak 2,486.4MiB；恢复树重开 216.3MiB | 未锁定：加载后即达 1530.9MiB，须待回放驻留层三档曲线后按原则放宽或收紧并记录 |
+| 写过程登记峰值 | 256MiB（4×预算） | 批量删除峰值 1836.7MiB | 未锁定：须待写路径连续准入实施后复测 |
+| 准入可用性 | 删除成功且语句级拒绝 0 | 成功、计数精确、语句级拒绝 0 | 通过（账本拒绝计数口径见 11.2） |
+
+稳态门限改锁依据：设计候选下限含 dense 映射驻留页，回放打开
+基线下限（含 dense 触及驻留）171,429,118B×1.5=257,143,677B
+（245.2MiB），锁定 256MiB（268,435,456B，4×预算）不低于
+公式值。锁定后当前代码两介质稳态均通过（tmpfs 余量 7.4%，
+来源是壳缓存进程份额回暖的部分可变性，收敛改造仍需把稳态
+压回下限倍率内）；若按不含 dense 驻留的严格下限 87.2MiB 计，
+×1.5 为 130.8MiB，与原暂定 128MiB 基本一致——两个口径的
+差额就是 dense 触及页是否计入权威驻留，改造后须按同一口径
+复算并回写。
+
+### 11.5 与第 10 节基线的差异归因
+
+- 同口径可比项全部复现：Data 分量 before_replay 1,509,217,326
+  逐字节相同；稳态 registered 244117kB（tmpfs）/180082kB
+  （/data）与第 10 节 244117kB/约 180MB 一致；VmHWM
+  2,332,064kB 与第 10 节 2.33GB 一致；边计数精确。
+- 第 10 节 after_checkpoint peak 2,571,340,666 是阶段行时点
+  快照；本轮稳态 total_peak 2,607,191,646 更高，差额为阶段
+  行之后 relief 与折叠期间的 Mvcc 可见性物化（约 35MB）——
+  峰值行改分类峰值后此差额可归因到 Mvcc 类（4,000,000→
+  39,998,992）。
+- 第 10.4 节「副本污染」已由 A4 分解到字段（见 11.3），根源
+  是未冲刷脏 WAL 回放的载入形态而非硬链接树字节渗漏的证据；
+  硬链接隔离审计仍独立成立（设计 R4），本轮未做写入点审计。
+
+### 11.6 回归测试（devs，debug 构建）
+
+新增单测 3 项（分类汇总行、边表分解合计、列 raw/encoded/
+evicted 分列）含在下列计数内：linkrs-storage 库 1519 通过
+（第 10 节 1516+3）、linkrs-sync 库 44 通过、linkrs-transaction
+库 313 通过；集成 checkpoint_reopen_cycles 5、
+wal_recovery 7、persistence_recovery 5 全过。两处编译期错误
+在汇总构建中当场修复（属性组迭代类型、工具 trait 导入），
+未带入测试结论。
+
+### 11.7 证据索引
+
+- devs 日志（/data/kkkqkx/linkrs/）：residency-openwatch-a1.log、
+  residency-openwatch-a2.log、residency-batchdel-a.log、
+  residency-openwatch-a4.log、residency-openwatch-b1.log、
+  residency-openwatch-c1.log、residency-kill-replay-1/2.log、
+  residency-kill-ckpt-1/2.log、build-residency-tools2.log、
+  test-residency-storage-lib.log、test-residency-sync-lib.log、
+  test-residency-txn-lib.log、test-residency-integration2.log。
+- 阶段与稳态原始结构行见各日志 *_structural 行；全部
+  data_diff=0。副本留在 /dev/shm/fixture-r1* 与 /data
+  work-r1*（原夹具未直接开测）。

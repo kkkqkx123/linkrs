@@ -6,6 +6,8 @@
 //! Env: WATCH_DB, DEL_SPACE (algo), DEL_EDGE_TYPE (knows),
 //! DEL_COUNT (20000), DEL_BUDGET_MB (64), DEL_SEED (424242).
 
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use linkrs::api::embedded::DatabaseConfig;
@@ -66,6 +68,24 @@ fn main() {
         vm_kb("VmRSS:"),
         vm_kb("VmHWM:")
     );
+    let snapshot_open = database.storage().resource_snapshot();
+    eprintln!(
+        "[batch-delete] after-open {}",
+        snapshot_open.category_summary()
+    );
+    let rss_stop = Arc::new(AtomicBool::new(false));
+    let rss_peak = Arc::new(AtomicU64::new(vm_kb("VmRSS:")));
+    let rss_sampler = {
+        let stop = Arc::clone(&rss_stop);
+        let peak = Arc::clone(&rss_peak);
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                let cur = vm_kb("VmRSS:");
+                peak.fetch_max(cur, Ordering::Relaxed);
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        })
+    };
 
     let t_scan = Instant::now();
     // Collect the whole type, then shuffle and truncate: the first
@@ -107,6 +127,13 @@ fn main() {
         keys.len(),
         t_scan.elapsed()
     );
+    let snapshot_scan = database.storage().resource_snapshot();
+    eprintln!(
+        "[batch-delete] after-scan {} sampled_peak_rss={}kB",
+        snapshot_scan.category_summary(),
+        rss_peak.load(Ordering::Relaxed)
+    );
+    let peak_before_delete = snapshot_scan.total_peak_bytes;
     if count == 0 {
         // Count-only mode: DEL_COUNT=0 collects nothing above (cap
         // breaks the loop immediately), so recount the full type.
@@ -150,4 +177,35 @@ fn main() {
         assert!(found.is_none(), "deleted edge {} -> {} still visible", key.src, key.dst);
     }
     eprintln!("[batch-delete] verified first 100 deleted keys absent");
+    rss_stop.store(true, Ordering::Relaxed);
+    let _ = rss_sampler.join();
+    eprintln!(
+        "[batch-delete] sampled peak VmRSS={}kB during scan+delete+verify",
+        rss_peak.load(Ordering::Relaxed)
+    );
+    let snapshot_delete = database.storage().resource_snapshot();
+    eprintln!(
+        "[batch-delete] after-delete peak_before_delete={}B {}",
+        peak_before_delete,
+        snapshot_delete.category_summary()
+    );
+    eprintln!(
+        "[batch-delete] after-delete-structural {}",
+        database.storage().residency_breakdown().summary_line()
+    );
+    if let Ok(mb) = std::env::var("DEL_PEAK_LIMIT_MB") {
+        if let Ok(limit_mb) = mb.parse::<u64>() {
+            let limit_bytes = limit_mb.saturating_mul(1024 * 1024);
+            let pass = snapshot_delete.total_peak_bytes <= limit_bytes;
+            eprintln!(
+                "[batch-delete] gate peak total_peak={}B limit={}B {}",
+                snapshot_delete.total_peak_bytes,
+                limit_bytes,
+                if pass { "PASS" } else { "FAIL" }
+            );
+            if !pass {
+                std::process::exit(1);
+            }
+        }
+    }
 }

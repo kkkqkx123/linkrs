@@ -20,10 +20,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 /// lazily by the replay applier included) spill under the same
 /// window without depending on instance-arming order.
 static RECOVERY_SPILL_GLOBAL: AtomicBool = AtomicBool::new(false);
-/// Estimated WAL tail entries above the checkpoint frontier for the
-/// current replay window, set at arm time by recovery orchestration
-/// from the same probe that answered `needs_recovery`.
-static RECOVERY_TAIL_ENTRIES: AtomicU64 = AtomicU64::new(0);
 /// Adaptive spill was disarmed mid-window after rematerialization
 /// thrash proved spilling costs more time than the residency it
 /// saves; the rest of the window runs resident like the no-spill
@@ -40,14 +36,12 @@ static SPILL_REMAT: AtomicU64 = AtomicU64::new(0);
 /// the replay.
 const SPILL_REMATTERIALIZE_LIMIT: u64 = 256;
 
-pub(crate) fn set_recovery_spill_global(active: bool, tail_entries: u64) {
+pub(crate) fn set_recovery_spill_global(active: bool) {
     RECOVERY_SPILL_GLOBAL.store(active, Ordering::Relaxed);
     if active {
-        RECOVERY_TAIL_ENTRIES.store(tail_entries, Ordering::Relaxed);
         SPILL_ADAPTIVE_DISABLED.store(false, Ordering::Relaxed);
         SPILL_REMAT.store(0, Ordering::Relaxed);
     } else {
-        RECOVERY_TAIL_ENTRIES.store(0, Ordering::Relaxed);
         SPILL_ADAPTIVE_DISABLED.store(false, Ordering::Relaxed);
     }
 }
@@ -61,30 +55,19 @@ pub(crate) fn note_spill_rematerialization() {
     }
 }
 
-/// Heap allowance per replayed tail entry, calibrated from measured
-/// group residency: a fully touched mutable group holds about 7 MiB
-/// of capacity-driven heap for roughly 14k capacity rows across its
-/// two legs, i.e. about 512 bytes of resident heap per tail entry
-/// amortized over both directions. The allowance is deliberately
-/// flat: at this scale the touched-group count saturates long before
-/// the entry count does, so a linear entry term is an upper-bound
-/// shape for the resident heap a tail can demand.
-pub(crate) const TAIL_ENTRY_HEAP_ALLOWANCE: u64 = 512;
-
 /// Effective spill threshold for one table in the current window.
 ///
-/// An explicit configured threshold always wins. The default seed is
-/// zero, which leaves the decision to tail-size adaptation: spill
-/// only when the estimated no-spill dirty heap (tail entries times
-/// [`TAIL_ENTRY_HEAP_ALLOWANCE`]) exceeds a ceiling of eight budgets,
-/// floored at 128 MiB. Small and medium tails never spill and replay
-/// at baseline speed; only a tail whose resident form would dwarf
-/// the budget pays rematerialization, and the rematerialization
-/// guard disarms adaptation if that proves unbounded anyway.
+/// An explicit configured threshold always wins. Otherwise the
+/// replay window arms at a dirty-heap watermark of eight budgets,
+/// floored at 128 MiB, and the pass measures actual dirty heap
+/// before spilling anything: small tails never reach the watermark
+/// and replay at baseline speed, while a tail whose resident form
+/// would dwarf the budget spills coldest groups as it grows. The
+/// rematerialization guard disarms the window if spilling proves
+/// to thrash anyway.
 pub(crate) fn effective_spill_threshold(
     explicit: usize,
     budget_hint_bytes: usize,
-    tail_entries: u64,
     adaptive_disabled: bool,
 ) -> usize {
     if explicit > 0 {
@@ -93,16 +76,9 @@ pub(crate) fn effective_spill_threshold(
     if adaptive_disabled {
         return 0;
     }
-    let ceiling = budget_hint_bytes
+    budget_hint_bytes
         .saturating_mul(8)
-        .max(128 * 1024 * 1024);
-    let estimated_heap = tail_entries
-        .saturating_mul(TAIL_ENTRY_HEAP_ALLOWANCE) as usize;
-    if estimated_heap <= ceiling {
-        0
-    } else {
-        ceiling
-    }
+        .max(128 * 1024 * 1024)
 }
 
 pub(crate) fn recovery_spill_globally_active() -> bool {
@@ -158,7 +134,14 @@ impl EdgeStore {
     /// size (the honest heap figure) floored by a per-edge allowance.
     /// Only sampled by the throttled spill check, never per insert.
     fn group_dirty_estimate(set: &crate::edge::CsrShardSet, gid: usize) -> usize {
+        // Spill decisions run the estimate per staging commit, so
+        // the multi-edge form answers from its O(1) capacity
+        // estimate instead of the exact walk over every live set;
+        // the per-edge floor keeps the estimate honest.
         match set.group_variant(gid) {
+            Some(CsrVariant::Multiple(mutable)) => mutable
+                .capacity_estimate_bytes()
+                .max((mutable.edge_count() as usize).saturating_mul(48)),
             Some(variant) if !matches!(variant, CsrVariant::Frozen(_)) => variant
                 .used_memory_size()
                 .max((variant.edge_count() as usize).saturating_mul(48)),
@@ -247,7 +230,6 @@ impl EdgeStore {
         let threshold = effective_spill_threshold(
             explicit,
             self.config.property_clean_cache_bytes,
-            RECOVERY_TAIL_ENTRIES.load(Ordering::Relaxed),
             SPILL_ADAPTIVE_DISABLED.load(Ordering::Relaxed),
         );
         if threshold == 0 {
@@ -265,18 +247,67 @@ impl EdgeStore {
             }
             return Ok(());
         }
-        self.spill_check_counter = self.spill_check_counter.wrapping_add(1);
-        if self.spill_check_counter % 8 != 0 {
+        self.enforce_spill_limit_inner(threshold, exclude_out, exclude_in, true)
+    }
+
+    /// Write-path spill gate: bounds dirty residency during ordinary
+    /// staging commits (batch deletes and updates included) at the
+    /// process soft budget. Recovery replay uses the recovery gate
+    /// above with its own ceiling; both share the pass body so a
+    /// dirty group spills the same way on either path. No cadence
+    /// decimation here: the cheap dirty-edge estimate inside the
+    /// pass already skips measurement while residency is trivial.
+    pub(crate) fn enforce_write_spill_limit(
+        &mut self,
+        exclude_out: &[usize],
+        exclude_in: &[usize],
+    ) -> StorageResult<()> {
+        let threshold = crate::engine::page_frames::soft_budget() as usize;
+        if threshold == 0 {
             return Ok(());
         }
+        self.enforce_spill_limit_inner(threshold, exclude_out, exclude_in, false)
+    }
+
+    /// Spill every spillable dirty group (topology and property)
+    /// with no exclusions and no residual allowance. Bucket-boundary
+    /// admission calls this between write buckets: the previous
+    /// bucket is committed, so its groups may leave heap entirely
+    /// before the next bucket's residency is priced.
+    pub(crate) fn spill_all_dirty_groups(&mut self) -> StorageResult<()> {
+        self.enforce_spill_limit_inner(0, &[], &[], false)?;
+        // Fold a grown authority overlay into its dense baseline so
+        // random-id write sessions stop paying a segment per touched
+        // id window. The 16 MiB trigger bounds fold frequency to a
+        // handful of sidecar patches per large batch.
+        if self.mvcc.edge_timestamps.memory_bytes() > 16 * 1024 * 1024 {
+            self.mvcc.edge_timestamps.fold_overlay_into_backing()?;
+        }
+        Ok(())
+    }
+
+    fn enforce_spill_limit_inner(
+        &mut self,
+        threshold: usize,
+        exclude_out: &[usize],
+        exclude_in: &[usize],
+        cadence: bool,
+    ) -> StorageResult<()> {
+        if cadence {
+            self.spill_check_counter = self.spill_check_counter.wrapping_add(1);
+            if self.spill_check_counter % 8 != 0 {
+                return Ok(());
+            }
+        }
         let (dirty_edges, dirty_groups) = self.dirty_edge_estimate();
-        if dirty_edges.saturating_mul(160) <= threshold && dirty_groups < 16 {
+        let property_dirty = self.properties.clean_dirty_inline_bytes().1;
+        if dirty_edges.saturating_mul(160) <= threshold
+            && dirty_groups < 16
+            && property_dirty <= threshold
+        {
             return Ok(());
         }
         let mut dirty = self.dirty_heap_bytes();
-        if dirty <= threshold {
-            return Ok(());
-        }
 
         // Coldest first: groups with the fewest committed writes this
         // session are the least likely to be touched again, so spilling
@@ -316,6 +347,64 @@ impl EdgeStore {
                 eprintln!(
                     "[recovery-spill] pass={pass} dirty_before={dirty_before} threshold={threshold} spilled={spilled} dirty_after={dirty}",
                 );
+            }
+        }
+        self.spill_dirty_property_groups(threshold, exclude_out, exclude_in)
+    }
+
+    /// Spill dirty materialized property groups coldest-first until
+    /// resident dirty property bytes fit the same threshold the
+    /// topology pass enforces. Spilled groups keep their dirty flag
+    /// with the rows parked in the spill image, so the next
+    /// checkpoint flush still owes (and writes) the authoritative
+    /// shard; the heap bytes leave the ledger immediately.
+    fn spill_dirty_property_groups(
+        &mut self,
+        threshold: usize,
+        exclude_out: &[usize],
+        exclude_in: &[usize],
+    ) -> StorageResult<()> {
+        if self.properties.is_inline_stub() {
+            return Ok(());
+        }
+        let Some(dir) = self.wal_dir.clone().or_else(|| self.spill_dir.clone()) else {
+            return Ok(());
+        };
+        let mut dirty_bytes = self.properties.clean_dirty_inline_bytes().1;
+        if dirty_bytes <= threshold {
+            return Ok(());
+        }
+        let excluded = |gid: u32| exclude_out.contains(&(gid as usize)) || exclude_in.contains(&(gid as usize));
+        let mut candidates: Vec<(u64, u32)> = Vec::new();
+        for gid in self.properties.group_ids() {
+            if excluded(gid)
+                || !self.properties.is_group_dirty(gid)
+                || self.properties.group_resident_bytes(gid) == 0
+            {
+                continue;
+            }
+            let writes = self.group_write_counts.get(&gid).copied().unwrap_or(0);
+            candidates.push((writes, gid));
+        }
+        candidates.sort_unstable();
+        for (_, gid) in candidates {
+            if dirty_bytes <= threshold {
+                break;
+            }
+            let path = dir.join(format!("spill_props_g{gid}.spill"));
+            let freed = self.properties.spill_dirty_group(
+                gid,
+                &path,
+                crate::compression::DEFAULT_PAGE_SIZE,
+                1,
+            )?;
+            if freed > 0 {
+                dirty_bytes = dirty_bytes.saturating_sub(freed);
+                if !self.spilled_files.contains(&path) {
+                    self.spilled_files.push(path);
+                }
+                SPILL_GROUPS.fetch_add(1, Ordering::Relaxed);
+                SPILL_BYTES.fetch_add(freed as u64, Ordering::Relaxed);
             }
         }
         Ok(())
@@ -366,7 +455,7 @@ impl EdgeStore {
             &base_path,
             &payload,
             crate::compression::DEFAULT_PAGE_SIZE,
-            3,
+            1,
             edge_count as u32,
         )?;
         let manifest = TableShardManifest {
@@ -443,51 +532,26 @@ mod tests {
 
     #[test]
     fn explicit_threshold_always_wins() {
-        assert_eq!(effective_spill_threshold(1024, 64 * 1024 * 1024, 0, false), 1024);
-        assert_eq!(
-            effective_spill_threshold(1024, 64 * 1024 * 1024, 1 << 40, true),
-            1024
-        );
+        assert_eq!(effective_spill_threshold(1024, 64 * 1024 * 1024, false), 1024);
+        assert_eq!(effective_spill_threshold(1024, 64 * 1024 * 1024, true), 1024);
     }
 
     #[test]
-    fn small_tail_stays_resident() {
-        // 64 MiB budget, 10k-entry tail: estimated heap (10k entries
-        // at the calibrated allowance) sits far below the
-        // eight-budget ceiling, so adaptive spilling stays off.
-        assert_eq!(
-            effective_spill_threshold(0, 64 * 1024 * 1024, 10_000, false),
-            0
-        );
-    }
-
-    #[test]
-    fn huge_tail_arms_at_ceiling() {
+    fn replay_window_arms_at_eight_budget_watermark() {
+        // The watermark arms for every tail size; the spill pass
+        // measures real dirty heap and stays idle below it, so
+        // small tails pay only the cheap estimate gate.
         let budget = 64 * 1024 * 1024usize;
+        assert_eq!(effective_spill_threshold(0, budget, false), budget * 8);
         assert_eq!(
-            effective_spill_threshold(0, budget, 1 << 30, false),
-            budget.saturating_mul(8).max(128 * 1024 * 1024)
-        );
-    }
-
-    #[test]
-    fn tail_near_ceiling_flips_at_calibrated_allowance() {
-        // 64 MiB budget: ceiling is 512 MiB. At 512 B/entry the flip
-        // sits at 1M entries: 500k (the measured resident-fast tail)
-        // stays resident, 2M arms spilling at the ceiling.
-        let budget = 64 * 1024 * 1024usize;
-        let ceiling = budget.saturating_mul(8).max(128 * 1024 * 1024);
-        assert_eq!(effective_spill_threshold(0, budget, 500_000, false), 0);
-        assert_eq!(effective_spill_threshold(0, budget, 2_000_000, false), ceiling);
-        assert_eq!(
-            effective_spill_threshold(0, budget, (ceiling as u64) / 512 + 1, false),
-            ceiling
+            effective_spill_threshold(0, 1024, false),
+            128 * 1024 * 1024
         );
     }
 
     #[test]
     fn thrash_disabled_window_never_spills() {
-        assert_eq!(effective_spill_threshold(0, 1024, 1 << 40, true), 0);
+        assert_eq!(effective_spill_threshold(0, 1024, true), 0);
     }
 }
 

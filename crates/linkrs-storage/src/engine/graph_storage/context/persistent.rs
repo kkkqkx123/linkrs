@@ -165,6 +165,12 @@ impl GraphStoragePersistent {
         crate::edge::node_group::shell::set_shell_cache_total_budget(
             config.resources.max_memory_bytes as usize,
         );
+        // Process-wide clean property-group budget: every edge
+        // table shares this total instead of receiving the full
+        // budget as a per-table clean-cache bound.
+        crate::edge::edge_table::property_store::set_property_clean_total_budget(
+            config.resources.max_memory_bytes as usize,
+        );
         crate::edge::edge_table::config::set_default_template(
             crate::edge::edge_table::config::EdgeTableConfig {
                 max_mutable_csr_bytes: config.edge_max_mutable_csr_bytes,

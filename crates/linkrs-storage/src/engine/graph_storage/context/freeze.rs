@@ -8,6 +8,35 @@ use std::time::{Duration, Instant};
 
 use super::GraphStorageContext;
 
+/// Live batch-write loops deferring background maintenance. Batch
+/// bucket admission spills committed dirty groups to shells at
+/// bucket boundaries; a concurrent freeze/compaction pass would
+/// rematerialize every group inside that same window and defeat
+/// the spill. Deferring mirrors the bulk-load window: catch-up
+/// runs resume on the first post-batch write scheduling.
+static BATCH_WRITE_ACTIVE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn batch_write_active() -> bool {
+    BATCH_WRITE_ACTIVE.load(std::sync::atomic::Ordering::Relaxed) > 0
+}
+
+/// RAII counter for batch-write maintenance deferral. Nesting-safe:
+/// only the outermost batch guard's release re-enables scheduling.
+pub(crate) struct BatchWriteDeferGuard;
+
+impl BatchWriteDeferGuard {
+    pub(crate) fn new() -> Self {
+        BATCH_WRITE_ACTIVE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Self
+    }
+}
+
+impl Drop for BatchWriteDeferGuard {
+    fn drop(&mut self) {
+        BATCH_WRITE_ACTIVE.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// Idle gap suppression as a multiple of the idle driver period.
 /// After a bulk-load session exits, the idle driver skips dispatches for
 /// this many periods, so statement gaps inside a multi-statement import
@@ -188,6 +217,12 @@ impl GraphStorageContext {
             .as_ref()
             .is_some_and(|coordinator| coordinator.read().bulk_load_active())
         {
+            return;
+        }
+        // Batch-write deferral: bucket admission owns residency
+        // shaping while a batch loop runs; background freeze and
+        // compaction stay out of the way until it finishes.
+        if batch_write_active() {
             return;
         }
         // Throttle re-scheduling from the write path. Once the mutable-CSR

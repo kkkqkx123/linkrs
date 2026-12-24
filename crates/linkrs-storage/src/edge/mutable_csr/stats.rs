@@ -60,6 +60,31 @@ impl MutableCsr {
     /// live sets and this struct.
     /// Tombstone authority memory is accounted by the table layer through
     /// the shared tombstone estimate so both stay on one caliber.
+    /// O(1)-per-array capacity estimate for spill decisions: the
+    /// structural arrays and live-set index of `used_memory_size`
+    /// without walking every per-vertex live set for its heap
+    /// bytes. Callers floor the result per edge, which covers the
+    /// skipped live-heap walk at spill-decision accuracy.
+    pub fn capacity_estimate_bytes(&self) -> usize {
+        let slot_bytes = std::mem::size_of::<HotNbr>() + std::mem::size_of::<ColdStamps>();
+        let arrays = self.hot_list.capacity() * std::mem::size_of::<HotNbr>()
+            + self.cold_list.capacity() * std::mem::size_of::<ColdStamps>()
+            + self.rows.adj_offsets.capacity() * std::mem::size_of::<u32>()
+            + self.rows.degrees.capacity() * std::mem::size_of::<u32>()
+            + self.rows.primary_capacities.capacity() * std::mem::size_of::<u32>()
+            + self.primary_sorted.capacity() * std::mem::size_of::<bool>();
+        let overflow_reserved: usize = self
+            .overflow_chunks
+            .iter()
+            .map(|(_, chunks)| chunks.iter().map(|chunk| chunk.capacity()).sum::<usize>())
+            .sum();
+        arrays
+            + overflow_reserved * slot_bytes
+            + self.overflow_chunks.index_bytes()
+            + self.live_sets.index_bytes()
+            + std::mem::size_of::<Self>()
+    }
+
     pub fn used_memory_size(&self) -> usize {
         let slot_bytes = std::mem::size_of::<HotNbr>() + std::mem::size_of::<ColdStamps>();
         let arrays = self.hot_list.capacity() * std::mem::size_of::<HotNbr>()

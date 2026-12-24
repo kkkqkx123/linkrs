@@ -81,6 +81,7 @@ impl EdgeStore {
 
         let mut flushed_bytes = 0u64;
         flushed_bytes += self.flush_timestamp_shards(dir, page_size, level)?;
+        flushed_bytes += self.flush_owner_dense(dir)?;
         flushed_bytes += self.flush_property_shards(dir, page_size, level)?;
         self.refresh_segment_stats();
         flushed_bytes += self.flush_segment_stats(dir, page_size, level)?;

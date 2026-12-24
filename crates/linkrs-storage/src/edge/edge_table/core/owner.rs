@@ -15,6 +15,12 @@ use std::collections::HashSet;
 #[derive(Debug, Clone, Default)]
 pub(crate) struct EdgeOwnerMap {
     segments: Vec<Option<Box<[u32; 1024]>>>,
+    /// Derived dense baseline serving untouched rows by direct edge-id
+    /// offset. Heap segments then hold only post-attach writes.
+    backing: Option<std::sync::Arc<super::super::owner_dense::OwnerDenseBacking>>,
+    /// Baseline edge ids removed since attach: masks the dense mapping
+    /// so a removed row cannot resurrect on lookup.
+    removed: Vec<u64>,
 }
 
 impl EdgeOwnerMap {
@@ -26,22 +32,130 @@ impl EdgeOwnerMap {
     pub(crate) fn new() -> Self {
         Self {
             segments: Vec::new(),
+            backing: None,
+            removed: Vec::new(),
+        }
+    }
+
+    /// Install a loaded dense baseline, dropping every heap segment:
+    /// the mapping carries the full baseline by construction.
+    pub(crate) fn attach_backing(
+        &mut self,
+        backing: super::super::owner_dense::OwnerDenseBacking,
+    ) {
+        self.segments.clear();
+        self.removed.clear();
+        self.backing = Some(std::sync::Arc::new(backing));
+    }
+
+    pub(crate) fn has_backing(&self) -> bool {
+        self.backing.is_some()
+    }
+
+    pub(crate) fn dense_backing_path(&self) -> Option<&std::path::Path> {
+        self.backing.as_ref().map(|backing| backing.path.as_path())
+    }
+
+    /// Mapped dense file length in bytes, or zero without a backing.
+    pub(crate) fn dense_file_bytes(&self) -> usize {
+        self.backing.as_ref().map_or(0, |backing| backing.file_bytes())
+    }
+
+    /// Freshly sampled resident bytes of the dense backing mapping,
+    /// or zero without one. Attribution only: the same pages already
+    /// feed the sampled pinned-mapped total.
+    pub(crate) fn dense_sampled_bytes(&self) -> u64 {
+        self.backing
+            .as_ref()
+            .map_or(0, |backing| backing.sampled_resident_bytes())
+    }
+
+    fn overlay_entries(&self) -> Vec<(EdgeId, u32)> {
+        let mut out = Vec::new();
+        for (seg, segment) in self.segments.iter().enumerate() {
+            let Some(values) = segment.as_ref() else {
+                continue;
+            };
+            let base = seg * Self::SEGMENT_ROWS;
+            for (off, owner) in values.iter().enumerate() {
+                if *owner != Self::UNASSIGNED {
+                    out.push((EdgeId((base + off) as u64), *owner));
+                }
+            }
+        }
+        out
+    }
+
+    fn removed_entries(&self) -> Vec<EdgeId> {
+        let mut out = Vec::new();
+        for (word_idx, word) in self.removed.iter().enumerate() {
+            let mut bits = *word;
+            while bits != 0 {
+                let bit = bits.trailing_zeros() as usize;
+                out.push(EdgeId((word_idx * 64 + bit) as u64));
+                bits &= bits - 1;
+            }
+        }
+        out
+    }
+
+    /// Patch overlay mutations into the target dense sidecar. The
+    /// header count is recomputed from the live entry stream so the
+    /// sidecar never trusts a stale counter.
+    pub(crate) fn sync_dense_to(
+        &self,
+        target: &std::path::Path,
+    ) -> linkrs_core::StorageResult<bool> {
+        let Some(backing) = self.backing.as_ref() else {
+            return Ok(false);
+        };
+        let overlay = self.overlay_entries();
+        let removed = self.removed_entries();
+        let header = super::super::owner_dense::OwnerDenseHeader {
+            count: self.iter().count() as u64,
+            max_edge_id: backing.header.max_edge_id,
+        };
+        super::super::owner_dense::sync_owner_dense_to(
+            Some(backing.path.as_path()),
+            target,
+            overlay.into_iter(),
+            removed.into_iter(),
+            header,
+        )
+    }
+
+    #[inline]
+    fn is_removed(&self, edge_id: &EdgeId) -> bool {
+        let slot = edge_id.0 as usize;
+        self.removed
+            .get(slot / 64)
+            .is_some_and(|word| word & (1u64 << (slot % 64)) != 0)
+    }
+
+    fn set_removed(&mut self, edge_id: &EdgeId) {
+        let slot = edge_id.0 as usize;
+        let word = slot / 64;
+        if word >= self.removed.len() {
+            self.removed.resize(word + 1, 0);
+        }
+        self.removed[word] |= 1u64 << (slot % 64);
+    }
+
+    fn clear_removed(&mut self, edge_id: &EdgeId) {
+        let slot = edge_id.0 as usize;
+        if let Some(word) = self.removed.get_mut(slot / 64) {
+            *word &= !(1u64 << (slot % 64));
         }
     }
 
     #[inline]
-    fn segment_of(edge_id: &EdgeId) -> (usize, usize) {
-        let slot = edge_id.0 as usize;
-        (slot >> Self::SEGMENT_SHIFT, slot & Self::SEGMENT_MASK)
-    }
-
-    pub(crate) fn get(&self, edge_id: &EdgeId) -> Option<u32> {
+    fn overlay_get(&self, edge_id: &EdgeId) -> Option<u32> {
         let (seg, off) = Self::segment_of(edge_id);
         let owner = self.segments.get(seg)?.as_ref()?[off];
         (owner != Self::UNASSIGNED).then_some(owner)
     }
 
-    pub(crate) fn insert(&mut self, edge_id: EdgeId, owner: u32) {
+    fn overlay_insert_raw(&mut self, edge_id: EdgeId, owner: u32) {
         let (seg, off) = Self::segment_of(&edge_id);
         if seg >= self.segments.len() {
             self.segments.resize_with(seg + 1, || None);
@@ -51,51 +165,90 @@ impl EdgeOwnerMap {
         segment[off] = owner;
     }
 
+    #[inline]
+    fn segment_of(edge_id: &EdgeId) -> (usize, usize) {
+        let slot = edge_id.0 as usize;
+        (slot >> Self::SEGMENT_SHIFT, slot & Self::SEGMENT_MASK)
+    }
+
+    pub(crate) fn get(&self, edge_id: &EdgeId) -> Option<u32> {
+        if self.is_removed(edge_id) {
+            return None;
+        }
+        if let Some(owner) = self.overlay_get(edge_id) {
+            return Some(owner);
+        }
+        self.backing.as_ref()?.get(*edge_id)
+    }
+
+    pub(crate) fn insert(&mut self, edge_id: EdgeId, owner: u32) {
+        self.clear_removed(&edge_id);
+        self.overlay_insert_raw(edge_id, owner);
+    }
+
     pub(crate) fn or_insert(&mut self, edge_id: EdgeId, owner: u32) {
-        let (seg, off) = Self::segment_of(&edge_id);
-        if seg >= self.segments.len() {
-            self.segments.resize_with(seg + 1, || None);
+        if self.get(&edge_id).is_some() {
+            return;
         }
-        let segment = self.segments[seg]
-            .get_or_insert_with(|| Box::new([Self::UNASSIGNED; Self::SEGMENT_ROWS]));
-        if segment[off] == Self::UNASSIGNED {
-            segment[off] = owner;
-        }
+        self.clear_removed(&edge_id);
+        self.overlay_insert_raw(edge_id, owner);
     }
 
     pub(crate) fn remove(&mut self, edge_id: &EdgeId) {
+        if self.get(edge_id).is_none() {
+            return;
+        }
         let (seg, off) = Self::segment_of(edge_id);
-        let Some(segment) = self.segments.get_mut(seg).and_then(|s| s.as_mut()) else {
-            return;
-        };
-        if segment[off] == Self::UNASSIGNED {
-            return;
+        if let Some(segment) = self.segments.get_mut(seg).and_then(|s| s.as_mut()) {
+            segment[off] = Self::UNASSIGNED;
+            if segment.iter().all(|owner| *owner == Self::UNASSIGNED) {
+                self.segments[seg] = None;
+            }
+            self.truncate_empty_tail_segments();
         }
-        segment[off] = Self::UNASSIGNED;
-        if segment.iter().all(|owner| *owner == Self::UNASSIGNED) {
-            self.segments[seg] = None;
+        if self
+            .backing
+            .as_ref()
+            .is_some_and(|backing| backing.exists(*edge_id))
+        {
+            self.set_removed(edge_id);
         }
-        self.truncate_empty_tail_segments();
     }
 
     pub(crate) fn clear(&mut self) {
         self.segments.clear();
+        self.backing = None;
+        self.removed.clear();
     }
 
     pub(crate) fn iter(&self) -> impl Iterator<Item = (EdgeId, u32)> + '_ {
-        self.segments
-            .iter()
-            .enumerate()
-            .filter_map(|(seg, segment)| {
-                segment.as_ref().map(|values| {
-                    let base = seg * Self::SEGMENT_ROWS;
-                    values.iter().enumerate().filter_map(move |(off, owner)| {
-                        (*owner != Self::UNASSIGNED)
-                            .then_some((EdgeId((base + off) as u64), *owner))
-                    })
+        let overlay = self.segments.iter().enumerate().filter_map(|(seg, segment)| {
+            segment.as_ref().map(|values| {
+                let base = seg * Self::SEGMENT_ROWS;
+                values.iter().enumerate().filter_map(move |(off, owner)| {
+                    (*owner != Self::UNASSIGNED)
+                        .then_some((EdgeId((base + off) as u64), *owner))
                 })
             })
-            .flatten()
+        });
+        let baseline = (0..=self
+            .backing
+            .as_ref()
+            .map_or(0, |backing| backing.header.max_edge_id))
+            .filter_map(|id| {
+                let edge_id = EdgeId(id);
+                if self.backing.is_none()
+                    || self.is_removed(&edge_id)
+                    || self.overlay_get(&edge_id).is_some()
+                {
+                    return None;
+                }
+                self.backing
+                    .as_ref()
+                    .and_then(|backing| backing.get(edge_id))
+                    .map(|owner| (edge_id, owner))
+            });
+        overlay.flatten().chain(baseline)
     }
 
     pub(crate) fn allocated_segments(&self) -> usize {
@@ -105,6 +258,7 @@ impl EdgeOwnerMap {
     pub(crate) fn memory_bytes(&self) -> usize {
         self.segments.capacity() * std::mem::size_of::<Option<Box<[u32; 1024]>>>()
             + self.allocated_segments() * Self::SEGMENT_ROWS * std::mem::size_of::<u32>()
+            + self.removed.capacity() * std::mem::size_of::<u64>()
     }
 
     fn truncate_empty_tail_segments(&mut self) {
@@ -174,6 +328,100 @@ impl EdgeStore {
     /// stats: orphans converge to a deterministic group with an observable
     /// count, never silently dropped. Load and reshard paths assert on the
     /// counts and tests observe orphan convergence directly.
+    /// Load the owner map for one checkpoint directory: attach the
+    /// dense sidecar when it opens cleanly, otherwise rebuild the
+    /// heap map from topology and stream a fresh sidecar into place.
+    /// A sidecar that opens but disagrees with topology is caught by
+    /// the caller's copy audit, which discards it and rebuilds.
+    pub(crate) fn load_owner_map(&mut self, dir: &std::path::Path) -> OwnerRebuildStats {
+        let path = dir.join("owners.dense");
+        match super::super::owner_dense::OwnerDenseBacking::open(&path) {
+            Ok(Some(backing)) => {
+                let mapped = backing.header.count as usize;
+                self.edge_owner.attach_backing(backing);
+                OwnerRebuildStats {
+                    mapped,
+                    relocated_orphans: 0,
+                    fallback_group: 0,
+                }
+            }
+            Ok(None) => {
+                let stats = self.rebuild_owner_map_with_stats();
+                self.build_owner_dense(&path);
+                stats
+            }
+            Err(e) => {
+                log::warn!(
+                    "discarding corrupt owner dense sidecar {}: {}",
+                    path.display(),
+                    e
+                );
+                let _ = std::fs::remove_file(&path);
+                let stats = self.rebuild_owner_map_with_stats();
+                self.build_owner_dense(&path);
+                stats
+            }
+        }
+    }
+
+    /// Stream the current heap owner map into a dense sidecar and
+    /// attach it, releasing every heap segment. Failures keep the
+    /// heap map: the sidecar is derived state, never authoritative.
+    fn build_owner_dense(&mut self, path: &std::path::Path) {
+        if self.edge_owner.iter().next().is_none() {
+            return;
+        }
+        let build = (|| -> linkrs_core::StorageResult<()> {
+            let mut builder =
+                super::super::owner_dense::OwnerDenseBuilder::create(path)?;
+            for (edge_id, owner) in self.edge_owner.iter() {
+                builder.insert(edge_id, owner)?;
+            }
+            builder.finish()?;
+            let backing =
+                super::super::owner_dense::OwnerDenseBacking::open(path)?.ok_or_else(|| {
+                    linkrs_core::StorageError::io_error(
+                        "owner dense sidecar missing after build".to_string(),
+                    )
+                })?;
+            self.edge_owner.attach_backing(backing);
+            Ok(())
+        })();
+        if let Err(e) = build {
+            log::warn!("owner dense sidecar build failed, keeping heap map: {e}");
+        }
+    }
+
+    /// Flush-time owner sidecar maintenance: patch the attached
+    /// baseline with overlay mutations, or stream a first sidecar
+    /// from the heap map and attach it so checkpointed tables stop
+    /// carrying the baseline in heap segments.
+    pub(crate) fn flush_owner_dense(
+        &mut self,
+        dir: &std::path::Path,
+    ) -> linkrs_core::StorageResult<u64> {
+        let target = dir.join("owners.dense");
+        if self.edge_owner.has_backing() {
+            self.edge_owner.sync_dense_to(&target)?;
+            return Ok(std::fs::metadata(&target).map(|m| m.len()).unwrap_or(0));
+        }
+        if self.edge_owner.iter().next().is_none() {
+            if target.exists() {
+                let _ = std::fs::remove_file(&target);
+            }
+            return Ok(0);
+        }
+        let mut builder = super::super::owner_dense::OwnerDenseBuilder::create(&target)?;
+        for (edge_id, owner) in self.edge_owner.iter() {
+            builder.insert(edge_id, owner)?;
+        }
+        builder.finish()?;
+        if let Some(backing) = super::super::owner_dense::OwnerDenseBacking::open(&target)? {
+            self.edge_owner.attach_backing(backing);
+        }
+        Ok(std::fs::metadata(&target).map(|m| m.len()).unwrap_or(0))
+    }
+
     pub(crate) fn rebuild_owner_map_with_stats(&mut self) -> OwnerRebuildStats {
         self.edge_owner.clear();
         let use_out = self.schema.has_out();

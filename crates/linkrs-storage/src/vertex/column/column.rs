@@ -150,6 +150,48 @@ impl BufferLedger {
     }
 }
 
+/// Partition of one column's `used_memory_size` by chunk form (see
+/// `Column::used_partition`). `evicted_snapshot_bytes` stays outside
+/// the partition sum: snapshot pages are file-backed mappings.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ColumnUsedPartition {
+    pub raw_resident_bytes: usize,
+    pub encoded_resident_bytes: usize,
+    pub evicted_retained_bytes: usize,
+    pub evicted_snapshot_bytes: usize,
+    pub overflow_store_bytes: usize,
+    pub other_bytes: usize,
+    pub resident_chunks: usize,
+    pub evicted_chunks: usize,
+}
+
+impl ColumnUsedPartition {
+    /// Partition bytes inside `used_memory_size` (excludes evicted
+    /// snapshot payloads).
+    pub fn charged_bytes(&self) -> usize {
+        self.raw_resident_bytes
+            .saturating_add(self.encoded_resident_bytes)
+            .saturating_add(self.evicted_retained_bytes)
+            .saturating_add(self.overflow_store_bytes)
+            .saturating_add(self.other_bytes)
+    }
+
+    pub fn add(&mut self, other: ColumnUsedPartition) {
+        self.raw_resident_bytes = self.raw_resident_bytes.saturating_add(other.raw_resident_bytes);
+        self.encoded_resident_bytes =
+            self.encoded_resident_bytes.saturating_add(other.encoded_resident_bytes);
+        self.evicted_retained_bytes =
+            self.evicted_retained_bytes.saturating_add(other.evicted_retained_bytes);
+        self.evicted_snapshot_bytes =
+            self.evicted_snapshot_bytes.saturating_add(other.evicted_snapshot_bytes);
+        self.overflow_store_bytes =
+            self.overflow_store_bytes.saturating_add(other.overflow_store_bytes);
+        self.other_bytes = self.other_bytes.saturating_add(other.other_bytes);
+        self.resident_chunks = self.resident_chunks.saturating_add(other.resident_chunks);
+        self.evicted_chunks = self.evicted_chunks.saturating_add(other.evicted_chunks);
+    }
+}
+
 /// A column of one shard: metadata plus a latch-guarded chunk vector.
 ///
 /// Plain fields are either immutable after creation (`name`, `col_id`,
@@ -993,6 +1035,54 @@ impl Column {
         resident
             + self.hll.lock().as_ref().map(|_| 64usize).unwrap_or(0)
             + self.overflow_store.lock().memory_usage()
+    }
+
+    /// Partition of `used_memory_size` by chunk form: resident raw,
+    /// resident encoded, and retained metadata of evicted chunks,
+    /// plus the column-level overflow store and a residual `other`
+    /// (struct size and estimator state) closing the sum exactly.
+    /// Evicted snapshot payload bytes are file-backed and reported
+    /// apart: they never counted toward `used_memory_size`.
+    pub fn used_partition(&self) -> ColumnUsedPartition {
+        let chunks = self.chunks.read();
+        let mut partition = ColumnUsedPartition {
+            overflow_store_bytes: self.overflow_store.lock().memory_usage(),
+            ..Default::default()
+        };
+        for chunk in chunks.iter() {
+            let state = chunk.read_state();
+            let chunk_bytes = state.overlay.memory_usage()
+                + state.encoding_meta.memory_usage()
+                + state.raw.as_storage().memory_usage()
+                + state.encoding.memory_usage()
+                + state.overflow_rows.len() * std::mem::size_of::<(u32, OverflowHandle)>();
+            if state.residency.is_resident() {
+                partition.resident_chunks += 1;
+                if state.encoding.is_encoded() {
+                    partition.encoded_resident_bytes =
+                        partition.encoded_resident_bytes.saturating_add(chunk_bytes);
+                } else {
+                    partition.raw_resident_bytes =
+                        partition.raw_resident_bytes.saturating_add(chunk_bytes);
+                }
+            } else {
+                partition.evicted_chunks += 1;
+                partition.evicted_retained_bytes =
+                    partition.evicted_retained_bytes.saturating_add(chunk_bytes);
+                if let Some(snapshot) = state.residency.evicted_snapshot() {
+                    partition.evicted_snapshot_bytes =
+                        partition.evicted_snapshot_bytes.saturating_add(snapshot.compressed_bytes());
+                }
+            }
+        }
+        drop(chunks);
+        partition.other_bytes = self.used_memory_size().saturating_sub(
+            partition.raw_resident_bytes
+                + partition.encoded_resident_bytes
+                + partition.evicted_retained_bytes
+                + partition.overflow_store_bytes,
+        );
+        partition
     }
 
     /// Reset the column to empty. Exclusive-only: it replaces windows and

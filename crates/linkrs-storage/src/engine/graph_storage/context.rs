@@ -419,7 +419,7 @@ mod cache_index;
 pub(crate) mod conflict;
 mod edge_ops;
 pub(crate) use edge_ops::probe_phase_stats;
-mod freeze;
+pub(crate) mod freeze;
 pub(crate) mod helpers;
 mod init;
 mod maintenance;

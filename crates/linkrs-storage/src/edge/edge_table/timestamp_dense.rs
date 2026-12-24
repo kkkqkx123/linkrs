@@ -115,6 +115,20 @@ impl DenseBacking {
     pub(crate) fn exists(&self, edge_id: EdgeId) -> bool {
         self.get(edge_id).is_some()
     }
+
+    /// Mapped file length in bytes. The mapping payload is file-backed:
+    /// untouched pages cost no resident bytes, so this is size, not
+    /// residency.
+    pub(crate) fn file_bytes(&self) -> usize {
+        self.mmap.len()
+    }
+
+    /// Freshly sampled resident bytes of this mapping. The same pages
+    /// feed the global sampled total under the edge-mapped kind, so
+    /// this reading is attribution, never an addition to it.
+    pub(crate) fn sampled_resident_bytes(&self) -> u64 {
+        crate::engine::page_frames::sample_resident_range(self.mmap.as_ptr() as usize, self.mmap.len() as u64)
+    }
 }
 
 fn decode_header(bytes: &[u8]) -> StorageResult<DenseHeader> {
@@ -313,29 +327,97 @@ pub(crate) fn sync_dense_to(
     header: DenseHeader,
 ) -> StorageResult<bool> {
     let source = source.filter(|path| path.exists());
-    if let Some(source) = source {
-        if source != target {
-            if let Some(parent) = target.parent() {
-                std::fs::create_dir_all(parent).map_err(|e| {
-                    StorageError::io_error(format!(
-                        "Failed to create {}: {}",
-                        parent.display(),
-                        e
-                    ))
-                })?;
-            }
-            std::fs::copy(source, target).map_err(|e| {
+    let Some(source) = source else {
+        return Ok(false);
+    };
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| {
+            StorageError::io_error(format!(
+                "Failed to create {}: {}",
+                parent.display(),
+                e
+            ))
+        })?;
+    }
+    // Checkpoint trees share inodes through carryover hardlinks, so
+    // the target path may alias a published tree even when it differs
+    // from the source path. Never patch through an existing directory
+    // entry: unlink first when copying across, and patch a temp copy
+    // for same-path syncs, publishing by rename so no published inode
+    // is ever mutated in place.
+    let overlay: Vec<_> = overlay.collect();
+    let removed: Vec<_> = removed.collect();
+    let same_path = source == target;
+    let work_path: PathBuf = if same_path {
+        let tmp = target.with_extension(format!("densepatch.tmp.{}", std::process::id()));
+        if tmp.exists() {
+            std::fs::remove_file(&tmp).map_err(|e| {
                 StorageError::io_error(format!(
-                    "Failed to copy dense sidecar {} -> {}: {}",
-                    source.display(),
+                    "Failed to clear {}: {}",
+                    tmp.display(),
+                    e
+                ))
+            })?;
+        }
+        std::fs::copy(source, &tmp).map_err(|e| {
+            StorageError::io_error(format!(
+                "Failed to copy dense sidecar {} -> {}: {}",
+                source.display(),
+                tmp.display(),
+                e
+            ))
+        })?;
+        tmp
+    } else {
+        if target.exists() {
+            std::fs::remove_file(target).map_err(|e| {
+                StorageError::io_error(format!(
+                    "Failed to replace {}: {}",
                     target.display(),
                     e
                 ))
             })?;
         }
-    } else {
-        return Ok(false);
+        std::fs::copy(source, target).map_err(|e| {
+            StorageError::io_error(format!(
+                "Failed to copy dense sidecar {} -> {}: {}",
+                source.display(),
+                target.display(),
+                e
+            ))
+        })?;
+        target.to_path_buf()
+    };
+    let patched = patch_dense_file(&work_path, overlay.iter().copied(), removed.iter().copied(), header);
+    match patched {
+        Ok(()) => {
+            if same_path {
+                std::fs::rename(&work_path, target).map_err(|e| {
+                    StorageError::io_error(format!(
+                        "Failed to publish {} -> {}: {}",
+                        work_path.display(),
+                        target.display(),
+                        e
+                    ))
+                })?;
+            }
+            Ok(true)
+        }
+        Err(e) => {
+            if same_path {
+                let _ = std::fs::remove_file(&work_path);
+            }
+            Err(e)
+        }
     }
+}
+
+fn patch_dense_file(
+    target: &Path,
+    overlay: impl Iterator<Item = (EdgeId, EdgeTimestamps)>,
+    removed: impl Iterator<Item = EdgeId>,
+    header: DenseHeader,
+) -> StorageResult<()> {
     let file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -361,7 +443,7 @@ pub(crate) fn sync_dense_to(
         .map_err(|e| StorageError::io_error(format!("Failed to patch dense header: {}", e)))?;
     file.sync_all()
         .map_err(|e| StorageError::io_error(format!("Failed to sync dense sidecar: {}", e)))?;
-    Ok(true)
+    Ok(())
 }
 
 #[cfg(test)]

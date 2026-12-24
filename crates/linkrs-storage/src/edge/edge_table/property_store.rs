@@ -35,6 +35,34 @@ const DEFAULT_CLEAN_GROUP_LIMIT: usize = 8;
 /// the group count bound on every materialization.
 const DEFAULT_CLEAN_BYTES_LIMIT: usize = 16 * 1024 * 1024;
 
+/// Process-wide clean-cache budget seeded from the configured
+/// memory budget at engine open. Every live columnar property
+/// store shares this total (see `effective_clean_bytes_limit`),
+/// so a multi-edge-type database cannot multiply the budget per
+/// table. Zero means unseeded: per-store limits apply unchanged
+/// (direct-construction callers).
+static PROPERTY_CLEAN_TOTAL_BUDGET: AtomicU64 = AtomicU64::new(0);
+/// Live columnar property-store count sharing the total budget.
+/// Registered at construction, unregistered at drop.
+static PROPERTY_CLEAN_CONSUMERS: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn set_property_clean_total_budget(bytes: usize) {
+    PROPERTY_CLEAN_TOTAL_BUDGET.store(bytes as u64, Ordering::Relaxed);
+}
+
+fn property_clean_global_share() -> usize {
+    let total = PROPERTY_CLEAN_TOTAL_BUDGET.load(Ordering::Relaxed) as usize;
+    if total == 0 {
+        return 0;
+    }
+    let consumers = PROPERTY_CLEAN_CONSUMERS.load(Ordering::Relaxed).max(1) as usize;
+    total / consumers
+}
+
+pub(crate) fn property_clean_consumer_count() -> u64 {
+    PROPERTY_CLEAN_CONSUMERS.load(Ordering::Relaxed)
+}
+
 struct GroupState {
     shell_path: RwLock<Option<PathBuf>>,
     /// Materialized columnar rows; `None` while shelled.
@@ -82,11 +110,23 @@ pub(crate) struct ShardedPropertyStore {
     /// and reloading shards per touch.
     clean_group_limit: AtomicUsize,
     clean_bytes_limit: AtomicUsize,
+    /// True when this store registered in the process-wide clean
+    /// budget consumer count at construction (columnar stores only;
+    /// inline stubs never join the sharing pool).
+    clean_consumer_registered: bool,
     tick: AtomicU64,
     next_prop_id: AtomicI32,
     /// Table-wide attribute history floor applied to every group at
     /// materialization (zero disables the fence on fresh tables).
     history_floor: AtomicU64,
+}
+
+impl Drop for ShardedPropertyStore {
+    fn drop(&mut self) {
+        if self.clean_consumer_registered {
+            PROPERTY_CLEAN_CONSUMERS.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
 }
 
 fn lock<'a, T>(lock: &'a RwLock<T>, what: &str) -> std::sync::RwLockReadGuard<'a, T> {
@@ -99,6 +139,7 @@ fn lock_w<'a, T>(lock: &'a RwLock<T>, what: &str) -> std::sync::RwLockWriteGuard
 
 impl ShardedPropertyStore {
     pub(crate) fn new(property_schema: Vec<PropertySchema>) -> Self {
+        PROPERTY_CLEAN_CONSUMERS.fetch_add(1, Ordering::Relaxed);
         let next_prop_id = property_schema
             .iter()
             .map(|s| s.prop_id)
@@ -114,6 +155,7 @@ impl ShardedPropertyStore {
             encodings: RwLock::new(HashMap::new()),
             clean_group_limit: AtomicUsize::new(DEFAULT_CLEAN_GROUP_LIMIT),
             clean_bytes_limit: AtomicUsize::new(DEFAULT_CLEAN_BYTES_LIMIT),
+            clean_consumer_registered: true,
             tick: AtomicU64::new(0),
             next_prop_id: AtomicI32::new(next_prop_id),
             history_floor: AtomicU64::new(0),
@@ -139,6 +181,7 @@ impl ShardedPropertyStore {
             encodings: RwLock::new(HashMap::new()),
             clean_group_limit: AtomicUsize::new(DEFAULT_CLEAN_GROUP_LIMIT),
             clean_bytes_limit: AtomicUsize::new(DEFAULT_CLEAN_BYTES_LIMIT),
+            clean_consumer_registered: false,
             tick: AtomicU64::new(0),
             next_prop_id: AtomicI32::new(next_prop_id),
             history_floor: AtomicU64::new(0),
@@ -410,10 +453,54 @@ impl ShardedPropertyStore {
         self.clean_bytes_limit.load(Ordering::Relaxed)
     }
 
+    /// Byte bound actually enforced for this store: its local seed
+    /// capped by the process-wide share when a total is seeded.
+    /// Without a seeded total the local bound applies unchanged
+    /// (the unbounded sentinel stays unbounded).
+    pub(crate) fn effective_clean_bytes_limit(&self) -> usize {
+        let local = self.clean_bytes_limit.load(Ordering::Relaxed);
+        let share = property_clean_global_share();
+        if share == 0 {
+            local
+        } else if local >= usize::MAX / 4 {
+            share
+        } else {
+            local.min(share)
+        }
+    }
+
+    fn effective_clean_group_limit(&self, bytes_limit: usize) -> usize {
+        let derived = (bytes_limit / (2 * 1024 * 1024)).max(DEFAULT_CLEAN_GROUP_LIMIT);
+        derived.min(
+            self.clean_group_limit
+                .load(Ordering::Relaxed)
+                .max(DEFAULT_CLEAN_GROUP_LIMIT),
+        )
+    }
+
+    /// Evict clean groups down to this store's process-wide share.
+    /// Relief calls this so admission pressure shrinks every store
+    /// toward its share without waiting for further touches; the
+    /// configured local bound is restored afterward.
+    pub(crate) fn shrink_clean_to_effective(&self) {
+        if self.inline {
+            return;
+        }
+        let bytes = self.effective_clean_bytes_limit();
+        let groups = self.effective_clean_group_limit(bytes);
+        let prev_bytes = self.clean_bytes_limit.swap(bytes, Ordering::Relaxed);
+        let prev_groups = self.clean_group_limit.swap(groups, Ordering::Relaxed);
+        self.evict_clean(None);
+        self.clean_bytes_limit.store(prev_bytes, Ordering::Relaxed);
+        self.clean_group_limit.store(prev_groups, Ordering::Relaxed);
+    }
+
     pub(crate) fn evict_clean(&self, except: Option<u32>) {
         if self.inline {
             return;
         }
+        let bytes_limit = self.effective_clean_bytes_limit();
+        let group_limit = self.effective_clean_group_limit(bytes_limit);
         // Fast path: an atomic-only scan decides whether any eviction
         // is needed, so the common under-limit touch never takes a
         // group inner lock.
@@ -432,9 +519,7 @@ impl ShardedPropertyStore {
                 clean_count += 1;
                 clean_bytes = clean_bytes.saturating_add(bytes);
             }
-            if clean_count <= self.clean_group_limit.load(Ordering::Relaxed)
-                && clean_bytes <= self.clean_bytes_limit.load(Ordering::Relaxed)
-            {
+            if clean_count <= group_limit && clean_bytes <= bytes_limit {
                 return;
             }
         }
@@ -464,9 +549,7 @@ impl ShardedPropertyStore {
                     }
                 }
             }
-            if clean_count <= self.clean_group_limit.load(Ordering::Relaxed)
-                && clean_bytes <= self.clean_bytes_limit.load(Ordering::Relaxed)
-            {
+            if clean_count <= group_limit && clean_bytes <= bytes_limit {
                 return;
             }
             let Some((_, gid)) = victim else {
@@ -486,6 +569,66 @@ impl ShardedPropertyStore {
             drop(inner);
             state.bytes.store(0, Ordering::Relaxed);
         }
+    }
+
+    /// Materialized heap bytes currently held by one group (0 while
+    /// shelled). Dirty groups scheduled for spilling size their
+    /// candidates from this figure.
+    pub(crate) fn group_resident_bytes(&self, gid: u32) -> usize {
+        self.group(gid)
+            .map_or(0, |state| state.bytes.load(Ordering::Relaxed))
+    }
+
+    /// Serialize one dirty materialized group into a derived spill
+    /// file and demote it to a shell over that file, keeping the
+    /// dirty flag: the rows still owe the next checkpoint flush,
+    /// which materializes from the spill image and writes the
+    /// authoritative shard. Returns heap bytes freed, or zero when
+    /// the group is clean, inline, or not materialized.
+    pub(crate) fn spill_dirty_group(
+        &self,
+        gid: u32,
+        spill_path: &Path,
+        page_size: usize,
+        level: i32,
+    ) -> StorageResult<usize> {
+        if self.inline {
+            return Ok(0);
+        }
+        let Some(state) = self.group(gid) else {
+            return Ok(0);
+        };
+        if !state.dirty.load(Ordering::Relaxed) {
+            return Ok(0);
+        }
+        if lock(&state.inner, "property group poisoned").is_none() {
+            return Ok(0);
+        }
+        let rows = state.rows.load(Ordering::Relaxed);
+        let payload = self
+            .with_group_store_mut(gid, |live| {
+                let mut payload = Vec::new();
+                crate::edge::edge_table::persistence::serialize_property_shard(
+                    live,
+                    crate::persistence::section::EDGE_PROPS_SHARD,
+                    &mut payload,
+                )?;
+                Ok(payload)
+            })?
+            .ok_or_else(|| {
+                StorageError::invalid_operation("property group missing at spill".to_string())
+            })?;
+        crate::edge::edge_table::persistence::write_pages_to_file_without_dir_sync(
+            spill_path,
+            &payload,
+            page_size,
+            level,
+            rows as u32,
+        )?;
+        let freed = state.bytes.load(Ordering::Relaxed);
+        self.set_group_shell_path(gid, spill_path.to_path_buf());
+        self.demote_group(gid);
+        Ok(freed)
     }
 
     /// Demote one clean group back to its shell after a flush
@@ -1451,6 +1594,29 @@ impl ShardedPropertyStore {
                     .map_or(0, |state| state.bytes.load(Ordering::Relaxed))
             })
             .sum()
+    }
+
+    /// Resident group bytes split by dirtiness: reloadable clean
+    /// groups, dirty groups that must flush before they can leave,
+    /// and the inline stub total. The three sum to `used_memory_size`
+    /// by construction (same per-group byte counters).
+    pub(crate) fn clean_dirty_inline_bytes(&self) -> (usize, usize, usize) {
+        if self.inline {
+            return (0, 0, self.used_memory_size());
+        }
+        let (mut clean, mut dirty) = (0usize, 0usize);
+        for gid in self.group_ids() {
+            let Some(state) = self.group(gid) else {
+                continue;
+            };
+            let bytes = state.bytes.load(Ordering::Relaxed);
+            if state.dirty.load(Ordering::Relaxed) {
+                dirty = dirty.saturating_add(bytes);
+            } else {
+                clean = clean.saturating_add(bytes);
+            }
+        }
+        (clean, dirty, 0)
     }
 
     pub(crate) fn mapping_row_bytes(&self) -> (usize, usize) {

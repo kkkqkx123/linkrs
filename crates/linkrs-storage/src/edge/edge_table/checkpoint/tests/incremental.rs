@@ -692,6 +692,72 @@ fn carryover_refuses_without_previous_manifest() {
 }
 
 #[test]
+fn flush_after_carryover_never_mutates_published_tree() {
+    let mut table = make_table();
+    table
+        .insert_edge(0, 1, 0, &[("weight".into(), Value::Double(1.0))], 100)
+        .unwrap();
+    let prev = tempfile::tempdir().expect("previous checkpoint dir");
+    table
+        .flush(
+            prev.path(),
+            crate::compression::CompressionType::Zstd { level: 3 },
+        )
+        .expect("baseline flush should succeed");
+    let prev_owners_at_flush = std::fs::read(prev.path().join("owners.dense"))
+        .expect("baseline dense owners");
+    assert!(
+        !prev_owners_at_flush.is_empty(),
+        "the baseline flush must publish the owner sidecar"
+    );
+
+    let mut loaded = make_table();
+    loaded.load(prev.path()).expect("previous tree loads");
+    // The load rebuild materializes the timestamp sidecar into the
+    // previous tree; snapshot both sidecars from that point so the
+    // carryover-plus-flush below is what must leave them untouched.
+    let prev_timestamps = std::fs::read(prev.path().join("timestamps.dense"))
+        .expect("loaded dense timestamps");
+    let prev_owners = std::fs::read(prev.path().join("owners.dense"))
+        .expect("loaded dense owners");
+    let next = tempfile::tempdir().expect("next checkpoint dir");
+    assert!(
+        loaded
+            .carryover_checkpoint_from(prev.path(), next.path())
+            .expect("carryover should succeed")
+    );
+    loaded
+        .insert_edge(2, 3, 0, &[("weight".into(), Value::Double(2.0))], 110)
+        .unwrap();
+    loaded
+        .flush(
+            next.path(),
+            crate::compression::CompressionType::Zstd { level: 3 },
+        )
+        .expect("post-carryover flush should succeed");
+
+    assert_eq!(
+        std::fs::read(prev.path().join("timestamps.dense")).expect("reread prev timestamps"),
+        prev_timestamps,
+        "published timestamp sidecar bytes must survive a later flush untouched"
+    );
+    assert_eq!(
+        std::fs::read(prev.path().join("owners.dense")).expect("reread prev owners"),
+        prev_owners,
+        "published owner sidecar bytes must survive a later flush untouched"
+    );
+
+    let mut from_next = make_table();
+    from_next.load(next.path()).expect("next tree loads");
+    assert_eq!(from_next.edge_count(), 2);
+    assert!(from_next.has_edge(2, 3, 0, 200));
+    let mut from_prev = make_table();
+    from_prev.load(prev.path()).expect("previous tree still loads");
+    assert_eq!(from_prev.edge_count(), 1);
+    assert!(!from_prev.has_edge(2, 3, 0, 200));
+}
+
+#[test]
 fn carryover_skips_live_log_and_scratch_files() {
     let mut table = make_table();
     table

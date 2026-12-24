@@ -68,6 +68,7 @@ impl EdgeStore {
             let name_str = name.to_string_lossy();
             if name_str == "edge_wal.bin"
                 || name_str.ends_with(".tmp")
+                || name_str.contains(".tmp.")
                 || name_str.starts_with('.')
             {
                 continue;
@@ -202,18 +203,46 @@ impl EdgeStore {
     /// authority check, so the load path pays a single pass over both
     /// directions instead of two.
     pub(crate) fn copy_audit(&self) -> (usize, usize, usize) {
-        // Sort-merge instead of a full-table HashSet: CSR edge ids and
-        // live authority ids each collect into a sorted Vec (eight
-        // bytes per entry on the id word) and merge-walk, so the audit
-        // peak stays linear in the id words alone rather than in hash
-        // table nodes for every edge in the table.
-        let mut csr_ids: Vec<linkrs_core::types::EdgeId> = Vec::new();
-        let mut orphan_csr_rows = 0;
+        // Streaming bitmap audit: authority presence and physical CSR
+        // presence each take one bit per id in the table id space, so
+        // the audit peak stays at two bitsets (a few bits per edge)
+        // instead of two sorted id columns plus their sorts. Edge ids
+        // are table-allocated dense values, which is what makes the
+        // bitset exact rather than probabilistic.
+        struct IdBits {
+            words: Vec<u64>,
+        }
+        impl IdBits {
+            fn with_capacity_for(max_id: u64) -> Self {
+                Self {
+                    words: vec![0; (max_id / 64 + 1) as usize],
+                }
+            }
+            fn set(&mut self, id: u64) {
+                let word = (id / 64) as usize;
+                if word >= self.words.len() {
+                    self.words.resize(word + 1, 0);
+                }
+                self.words[word] |= 1u64 << (id % 64);
+            }
+            fn get(&self, id: u64) -> bool {
+                self.words
+                    .get((id / 64) as usize)
+                    .is_some_and(|word| word & (1u64 << (id % 64)) != 0)
+            }
+        }
+        let id_ceiling = self.mvcc.edge_timestamps.max_edge_id();
+        let mut authority_bits = IdBits::with_capacity_for(id_ceiling);
+        self.mvcc
+            .edge_timestamps
+            .for_each_entry(|edge_id, _| authority_bits.set(edge_id.0));
+        let mut csr_bits = IdBits::with_capacity_for(id_ceiling);
+        let mut orphan_csr_rows = 0usize;
         for (_, nbr) in self.out_csr.iter_all().chain(self.in_csr.iter_all()) {
-            if !self.mvcc.edge_timestamps.contains_key(&nbr.edge_id) {
+            if !authority_bits.get(nbr.edge_id.0) {
                 orphan_csr_rows += 1;
             }
-            csr_ids.push(nbr.edge_id);
+            csr_bits.set(nbr.edge_id.0);
         }
         let mut orphan_mappings = 0usize;
         {
@@ -227,26 +256,14 @@ impl EdgeStore {
                 log::warn!("copy audit property walk failed: {e}");
             }
         }
-        csr_ids.sort_unstable();
-        csr_ids.dedup();
-        let mut live_ids: Vec<linkrs_core::types::EdgeId> = self
-            .mvcc
-            .edge_timestamps
-            .iter()
-            .filter(|(_, ts)| ts.delete_ts == Timestamp::MAX)
-            .map(|(edge_id, _)| edge_id)
-            .collect();
-        live_ids.sort_unstable();
         let mut live_orphans = 0usize;
-        let mut csr_at = 0usize;
-        for edge_id in &live_ids {
-            while csr_at < csr_ids.len() && csr_ids[csr_at] < *edge_id {
-                csr_at += 1;
-            }
-            if csr_at >= csr_ids.len() || csr_ids[csr_at] != *edge_id {
-                live_orphans += 1;
-            }
-        }
+        self.mvcc
+            .edge_timestamps
+            .for_each_entry(|edge_id, ts| {
+                if ts.delete_ts == Timestamp::MAX && !csr_bits.get(edge_id.0) {
+                    live_orphans += 1;
+                }
+            });
         (orphan_mappings, orphan_csr_rows, live_orphans)
     }
 

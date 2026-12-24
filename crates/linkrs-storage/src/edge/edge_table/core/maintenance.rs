@@ -76,6 +76,28 @@ pub struct EdgeStorageBreakdown {
     pub total_bytes: usize,
 }
 
+/// Residency attribution of one edge table. See
+/// `EdgeStore::residency_breakdown` for which fields partition the
+/// heap total and which are subsets or file-backed attribution.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EdgeResidencyBreakdown {
+    pub out_bytes: usize,
+    pub in_bytes: usize,
+    pub authority_overlay_bytes: usize,
+    pub authority_dense_file_bytes: usize,
+    pub authority_dense_sampled_bytes: u64,
+    pub owner_bytes: usize,
+    pub owner_dense_file_bytes: usize,
+    pub owner_dense_sampled_bytes: u64,
+    pub property_clean_bytes: usize,
+    pub property_dirty_bytes: usize,
+    pub property_inline_bytes: usize,
+    pub property_index_bytes: usize,
+    /// Subset of the topology legs: decoded shell cache residency.
+    pub shell_cache_bytes: usize,
+    pub total_bytes: usize,
+}
+
 impl EdgeStore {
     /// Per-vertex fragmentation view combining both directions.
     ///
@@ -128,6 +150,35 @@ impl EdgeStore {
                 + owner_bytes
                 + property_bytes
                 + index_bytes,
+        }
+    }
+
+    /// Residency attribution of `used_memory_size`: the storage
+    /// breakdown split further where the ledger already distinguishes
+    /// forms. Shell-cache bytes are a subset of the topology legs
+    /// (decoded shells ride inside the shard-set total), and the
+    /// dense authority fields are file-backed attribution outside
+    /// the heap total; every other field partitions the total.
+    pub fn residency_breakdown(&self) -> EdgeResidencyBreakdown {
+        let base = self.storage_breakdown();
+        let (property_clean, property_dirty, property_inline) =
+            self.properties.clean_dirty_inline_bytes();
+        EdgeResidencyBreakdown {
+            out_bytes: base.out_bytes,
+            in_bytes: base.in_bytes,
+            authority_overlay_bytes: base.authority_bytes,
+            authority_dense_file_bytes: self.mvcc.edge_timestamps.dense_file_bytes(),
+            authority_dense_sampled_bytes: self.mvcc.edge_timestamps.dense_sampled_bytes(),
+            owner_bytes: base.owner_bytes,
+            owner_dense_file_bytes: self.edge_owner.dense_file_bytes(),
+            owner_dense_sampled_bytes: self.edge_owner.dense_sampled_bytes(),
+            property_clean_bytes: property_clean,
+            property_dirty_bytes: property_dirty,
+            property_inline_bytes: property_inline,
+            property_index_bytes: base.index_bytes,
+            shell_cache_bytes: self.out_csr.shell_cache_resident_bytes()
+                + self.in_csr.shell_cache_resident_bytes(),
+            total_bytes: base.total_bytes,
         }
     }
 
@@ -341,6 +392,10 @@ impl EdgeStore {
         } else {
             freed += self.out_csr.shrink_shell_cache_to_share();
             freed += self.in_csr.shrink_shell_cache_to_share();
+            // Soft pressure also converges clean property groups to
+            // this store's process-wide share; the hard path below
+            // forces the zero bound for this pass.
+            self.properties.shrink_clean_to_effective();
         }
         // Property clean groups: force the zero-limit eviction pass,
         // then restore the configured clean-cache limit so ordinary
@@ -602,6 +657,28 @@ mod tests {
             schema_version: 1,
             record_form: RecordForm::Columnar,
         }
+    }
+
+    #[test]
+    fn residency_breakdown_partitions_used_total() {
+        let mut table = EdgeStore::with_config(both_schema(), EdgeTableConfig::default())
+            .expect("table builds");
+        table.insert_edge(0, 1, 0, &[], 100).expect("insert");
+        table.insert_edge(0, 2, 0, &[], 100).expect("insert");
+        let breakdown = table.residency_breakdown();
+        assert_eq!(breakdown.total_bytes, table.used_memory_size());
+        let partition = breakdown.out_bytes
+            + breakdown.in_bytes
+            + breakdown.authority_overlay_bytes
+            + breakdown.owner_bytes
+            + breakdown.property_clean_bytes
+            + breakdown.property_dirty_bytes
+            + breakdown.property_inline_bytes
+            + breakdown.property_index_bytes;
+        assert_eq!(partition, breakdown.total_bytes);
+        assert!(breakdown.shell_cache_bytes <= breakdown.out_bytes + breakdown.in_bytes);
+        assert_eq!(breakdown.authority_dense_file_bytes, 0);
+        assert_eq!(breakdown.authority_dense_sampled_bytes, 0);
     }
 
     #[test]

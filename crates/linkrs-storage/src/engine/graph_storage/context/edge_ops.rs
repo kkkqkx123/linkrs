@@ -382,6 +382,23 @@ impl GraphStorageContext {
     /// the table batch like the single path. A missing partition table
     /// errors like the single path. Returns the number of net applied
     /// deletes.
+    /// Node-group address bits of one edge table, for bucketing
+    /// batch writes by owner group without materializing the table.
+    pub(crate) fn edge_group_bits(
+        &self,
+        src_label: LabelId,
+        edge_label: LabelId,
+        dst_label: LabelId,
+    ) -> Option<u32> {
+        let key = EdgeTableKey::new(src_label, dst_label, edge_label);
+        self.persistent
+            .data_store
+            .catalog_read_snapshot()
+            .with_edge_tables(|tables| {
+                tables.get(&key).map(|table| table.read().config.node_group_bits)
+            })
+    }
+
     pub fn delete_edges_batch(&self, params: DeleteEdgesBatchParams) -> StorageResult<usize> {
         if !self.persistent.is_open.load(Ordering::Acquire) {
             return Err(StorageError::storage_not_open());

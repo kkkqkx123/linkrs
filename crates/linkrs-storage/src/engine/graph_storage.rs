@@ -362,6 +362,12 @@ impl GraphStorage {
         self.ctx.resource_snapshot()
     }
 
+    /// Return the structural attribution of the current snapshot:
+    /// per-table heap partitions plus mapped-residency readings.
+    pub fn residency_breakdown(&self) -> crate::ResidencyBreakdown {
+        self.ctx.residency_breakdown()
+    }
+
     /// Return WAL durability positions and sync counters when WAL is enabled.
     pub fn wal_metrics(&self) -> Option<crate::WalMetrics> {
         self.ctx.wal_metrics()

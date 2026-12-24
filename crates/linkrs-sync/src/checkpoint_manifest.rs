@@ -853,6 +853,11 @@ pub fn is_derived_sidecar(path: &Path) -> bool {
         || (name.starts_with("spill_") && name.ends_with(".spill"))
         || name == "timestamps.dense"
         || name.starts_with("timestamps.dense.")
+        || name == "owners.dense"
+        || name.starts_with("owners.dense.")
+        || name.starts_with("owners.owners.tmp.")
+        || name.starts_with("timestamps.densepatch.")
+        || name.starts_with("owners.ownerspatch.")
         || name == "id_indexer.disk"
         || name.starts_with("id_indexer.disk.")
         || name.ends_with(".snapshot")

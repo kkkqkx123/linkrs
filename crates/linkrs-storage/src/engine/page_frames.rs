@@ -253,6 +253,18 @@ pub fn sampled_resident_bytes() -> u64 {
     sampled_by_kind().iter().sum()
 }
 
+/// Fresh sampled resident bytes of one address range, bypassing the
+/// window cache. Diagnostic counterpart of the ledger walk: callers
+/// attribute a single mapping without double-counting the global
+/// sampled total it also feeds.
+pub fn sample_resident_range(addr: usize, len: u64) -> u64 {
+    if addr == 0 || len == 0 {
+        return 0;
+    }
+    let mut scratch = SampleScratch::default();
+    sample_range(addr, len, &mut scratch)
+}
+
 /// Force a fresh residency sample now (post-discard verification and
 /// tests); returns the sampled total.
 pub fn refresh_sampled_resident_bytes() -> u64 {

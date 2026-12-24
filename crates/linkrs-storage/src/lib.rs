@@ -60,7 +60,7 @@ pub use engine::persistence_coordinator::{
 };
 pub use engine::resource_budget::{
     MemoryAccounting, MemoryBudget, MemoryCategory, MemoryReservation, MemoryUsage,
-    ResourceSnapshot,
+    ResidencyBreakdown, ResourceSnapshot,
 };
 pub use engine::sync_wrapper::SyncWrapper;
 pub use engine::transaction::{StagedWriteMark, UndoTarget};
