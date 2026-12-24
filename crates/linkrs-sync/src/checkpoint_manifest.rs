@@ -525,6 +525,47 @@ impl CheckpointManifestManager {
         Ok(ids)
     }
 
+    /// Remove manifests whose storage snapshot directory is gone.
+    ///
+    /// Retention deletes checkpoint directories after the successor
+    /// manifest is published; a crash inside that window, or any
+    /// later loss of the directory, leaves the manifest dangling.
+    /// `load_latest` already skips such manifests (validation fails
+    /// on the missing directory and the next older valid manifest
+    /// wins), so sweeping is hygiene, not recovery: it stops every
+    /// open from re-validating dead references and keeps the
+    /// manifests directory a faithful index of surviving trees.
+    /// Manifests that fail to decode are left in place; the load
+    /// fallback owns them. Returns the number swept.
+    pub fn sweep_dangling(&self) -> Result<usize, String> {
+        if !self.manifest_dir.exists() {
+            return Ok(0);
+        }
+        let mut removed = 0usize;
+        for id in self.list_manifests()? {
+            let path = self.manifest_path(id);
+            let Ok(bytes) = std::fs::read(&path) else {
+                continue;
+            };
+            // Decode without validation: the point is whether the
+            // referenced directory exists, not whether the snapshot
+            // still checksums (a present-but-torn tree stays the
+            // loader fallback's problem, never swept here).
+            let Ok(manifest) = postcard::from_bytes::<CheckpointManifest>(&bytes) else {
+                continue;
+            };
+            if manifest.storage_snapshot.path.exists() {
+                continue;
+            }
+            std::fs::remove_file(&path).map_err(|error| error.to_string())?;
+            removed += 1;
+        }
+        if removed > 0 {
+            sync_dir(&self.manifest_dir).map_err(|error| error.to_string())?;
+        }
+        Ok(removed)
+    }
+
     /// Get the safe LSN from the latest manifest
     pub fn latest_safe_lsn(&self) -> Result<CommitLsn, String> {
         self.load_latest()?
@@ -922,6 +963,37 @@ mod tests {
 
         let manifests = manager.list_manifests().unwrap();
         assert_eq!(manifests, vec![1, 2]);
+    }
+
+    #[test]
+    fn dangling_manifest_falls_back_then_sweeps() {
+        let temp_dir = TempDir::new().unwrap();
+        let manager = CheckpointManifestManager::new(temp_dir.path().join("manifests"));
+        manager.init().unwrap();
+
+        let storage_ref1 = create_storage_snapshot_ref(temp_dir.path(), 1);
+        let snapshot2_path = temp_dir.path().join("storage_snapshot_2");
+        let storage_ref2 = create_storage_snapshot_ref(temp_dir.path(), 2);
+
+        let manifest1 = CheckpointManifest::new(1, CommitLsn::new(100), storage_ref1, None, Vec::new())
+            .expect("checkpoint manifest should be created");
+        let manifest2 = CheckpointManifest::new(2, CommitLsn::new(100), storage_ref2, None, Vec::new())
+            .expect("checkpoint manifest should be created");
+        manager.publish(&manifest1).unwrap();
+        manager.publish(&manifest2).unwrap();
+
+        // Retention removed the newest tree but crashed before its
+        // manifest: load_latest must fall back to the older valid
+        // manifest, and the sweep must reclaim the dangling file
+        // while keeping the surviving one.
+        std::fs::remove_dir_all(&snapshot2_path).unwrap();
+        let latest = manager.load_latest().unwrap().unwrap();
+        assert_eq!(latest.checkpoint_id, 1);
+
+        assert_eq!(manager.sweep_dangling().unwrap(), 1);
+        assert_eq!(manager.list_manifests().unwrap(), vec![1]);
+        assert_eq!(manager.load_latest().unwrap().unwrap().checkpoint_id, 1);
+        assert_eq!(manager.sweep_dangling().unwrap(), 0);
     }
 
     #[test]

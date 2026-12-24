@@ -99,6 +99,13 @@ pub struct EdgeTableConfig {
     /// a generous budget keep shards resident; tight budgets evict
     /// clean groups back to their shells instead.
     pub property_clean_cache_bytes: usize,
+    /// Byte budget for the decoded mutable shell cache of each
+    /// topology direction. Clean groups evict back to their shells
+    /// past this bound; dirty groups never enter the cache and leave
+    /// residency through checkpoint flush (or recovery spill during
+    /// replay). Zero means unbounded. Seeded from the configured
+    /// memory budget like the property clean cache.
+    pub group_shell_cache_bytes: usize,
     /// Dirty-group spill threshold used only while recovery replay is
     /// active: when resident dirty topology bytes exceed this bound,
     /// the least-recently-touched dirty groups serialize to spill
@@ -198,6 +205,7 @@ impl Default for EdgeTableConfig {
             record_form: RecordFormPreference::default(),
             auto_migrate_record_form: false,
             property_clean_cache_bytes: 16 * 1024 * 1024,
+            group_shell_cache_bytes: 16 * 1024 * 1024,
             recovery_spill_threshold_bytes: 0,
             auto_encode_on_checkpoint: true,
             auto_encode_min_rows: 128,

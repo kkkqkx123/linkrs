@@ -103,6 +103,8 @@ impl EdgeStore {
             config.overflow_chunk_edges,
             record_form,
         )?;
+        out_csr.set_shell_cache_budget(config.group_shell_cache_bytes);
+        in_csr.set_shell_cache_budget(config.group_shell_cache_bytes);
         // Pre-create groups covering the configured initial row space so
         // small tables start with their full address range addressable.
         // Single-direction tables materialize only the stored leg.

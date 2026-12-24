@@ -116,6 +116,8 @@ impl EdgeStore {
                 self.config.overflow_chunk_edges,
                 self.schema.record_form,
             )?;
+            self.out_csr
+                .set_shell_cache_budget(self.config.group_shell_cache_bytes);
         }
         if self.in_csr.strategy() != self.schema.ie_strategy
             || self.in_csr.record_form() != self.schema.record_form
@@ -126,6 +128,8 @@ impl EdgeStore {
                 self.config.overflow_chunk_edges,
                 self.schema.record_form,
             )?;
+            self.in_csr
+                .set_shell_cache_budget(self.config.group_shell_cache_bytes);
         }
         self.next_edge_id = meta.next_edge_id;
         self.mvcc.edge_timestamps.clear();

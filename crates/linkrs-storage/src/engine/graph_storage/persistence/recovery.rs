@@ -47,19 +47,26 @@ fn finish_recovery(
     ctx: &GraphStorageContext,
     config: RecoveryConfig,
 ) -> StorageResult<RecoveryStats> {
+    // Tail-size estimate for adaptive spill: WAL bytes past the
+    // checkpoint frontier decide whether the replay spills at all.
+    // Small tails stay resident (baseline speed); only a tail whose
+    // resident heap would dwarf the budget enables adaptive spilling,
+    // and the spill layer disarms again if rematerialization thrash
+    // proves unbounded. Unknown size assumes a large tail.
+    let tail_bytes = estimate_recovery_tail_bytes(ctx, config.start_lsn);
     let mut manager = RecoveryManager::new(config);
 
     // Bound dirty-group residency for the replay window: a long tail
     // touches nearly every group, and spilling keeps heap proportional
     // to the budget (see edge table spill). Disarmed before the
     // checkpoint below absorbs the spill images.
-    ctx.set_recovery_spill_active(true);
+    ctx.set_recovery_spill_active(true, tail_bytes);
     let replay_result = manager.recover_with_applier(ctx);
     let deferred_result = replay_result.and_then(|stats| {
         ctx.replay_deferred_edges()?;
         Ok(stats)
     });
-    ctx.set_recovery_spill_active(false);
+    ctx.set_recovery_spill_active(false, 0);
     let stats = deferred_result?;
     ctx.restore_auto_transaction_id(stats.max_transaction_id);
     if crate::engine::transaction::recovery::data::recovery_phases_enabled() {
@@ -107,6 +114,24 @@ fn finish_recovery(
     ctx.bump_layout_version();
 
     Ok(stats)
+}
+
+/// WAL bytes above the checkpoint frontier: last LSN minus the
+/// recovery start LSN, both cumulative byte offsets. Header streaming
+/// (`last_lsn_in_dir`) prices the probe without parsing entries.
+fn estimate_recovery_tail_bytes(ctx: &GraphStorageContext, start_lsn: Option<Lsn>) -> u64 {
+    let Some((wal_dir, _, _)) = persistence_dirs(ctx) else {
+        return 0;
+    };
+    match ParallelWalParser::new()
+        .with_recovery_mode(WalRecoveryMode::SkipCorruption)
+        .last_lsn_in_dir(&wal_dir)
+    {
+        Ok(last) => last
+            .as_u64()
+            .saturating_sub(start_lsn.map(|lsn| lsn.as_u64()).unwrap_or(0)),
+        Err(_) => u64::MAX / 4,
+    }
 }
 
 pub(crate) fn needs_recovery(ctx: &GraphStorageContext) -> bool {

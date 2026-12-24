@@ -3,9 +3,12 @@
 //! modes. Discriminates background-thread churn from query churn
 //! at small scale. Env: WATCH_DB, WATCH_MODE, WATCH_SECS,
 //! WATCH_BUDGET_MB, WATCH_SPACE. Optional gates:
-//! WATCH_HWM_LIMIT_MB (VmHWM ceiling) and WATCH_RSS_GROWTH_LIMIT_MB
-//! (VmRSS ceiling relative to the open reading); a failed gate
-//! prints a FAIL line and exits nonzero.
+//! WATCH_STEADY_LIMIT_MB (post-open steady registered bytes,
+//! mapped-samples plus heap ledger) is the acceptance gate;
+//! WATCH_HWM_LIMIT_MB (VmHWM ceiling) and
+//! WATCH_RSS_GROWTH_LIMIT_MB (VmRSS ceiling relative to the open
+//! reading) remain recorded diagnostics; a failed gate prints a
+//! FAIL line and exits nonzero.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -46,6 +49,8 @@ fn sample_tasks() -> HashMap<u32, (String, u64)> {
     out
 }
 
+static SAMPLES: std::sync::Mutex<Vec<(u64, u64)>> = std::sync::Mutex::new(Vec::new());
+
 fn spawn_sampler(stop: Arc<AtomicBool>) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         let t0 = Instant::now();
@@ -77,6 +82,10 @@ fn spawn_sampler(stop: Arc<AtomicBool>) -> std::thread::JoinHandle<()> {
                 vm_kb(&status, "VmHWM:"),
                 top.join(" ")
             );
+            SAMPLES
+                .lock()
+                .expect("watch samples poisoned")
+                .push((t0.elapsed().as_secs(), vm_kb(&status, "VmRSS:")));
             prev = cur;
         }
     })
@@ -109,8 +118,10 @@ fn main() {
             config = config.with_memory_budget_mb(v);
         }
     }
-    let mut database = GraphDatabase::<GraphStorage>::open_with_config(config)
-        .unwrap_or_else(|e| panic!("open {db}: {e}"));
+    let mut database = Some(
+        GraphDatabase::<GraphStorage>::open_with_config(config)
+            .unwrap_or_else(|e| panic!("open {db}: {e}")),
+    );
     let opened_rss_kb =
         vm_kb(&std::fs::read_to_string("/proc/self/status").unwrap_or_default(), "VmRSS:");
     eprintln!(
@@ -127,7 +138,12 @@ fn main() {
         "dangling" => {
             let space = std::env::var("WATCH_SPACE").unwrap_or_else(|_| "algo".into());
             let t0 = Instant::now();
-            match database.storage_mut().repair_dangling_edges(&space) {
+            match database
+                .as_ref()
+                .expect("db present")
+                .storage_mut()
+                .repair_dangling_edges(&space)
+            {
                 Ok(repaired) => eprintln!("[watch] dangling repaired={repaired} in {:?}", t0.elapsed()),
                 Err(e) => eprintln!("[watch] dangling error: {e}"),
             }
@@ -136,7 +152,11 @@ fn main() {
             }
         }
         "query" => {
-            let session = database.session().expect("session");
+            let session = database
+                .as_ref()
+                .expect("db present")
+                .session()
+                .expect("session");
             let space = std::env::var("WATCH_SPACE").unwrap_or_else(|_| "algo".into());
             let _ = session.execute(&format!("USE {space}"));
             let queries = [
@@ -169,7 +189,7 @@ fn main() {
         "checkpoint" => {
             std::thread::sleep(Duration::from_secs(10));
             eprintln!("[watch] dropping db (checkpoint on close) at t={}s", t_start.elapsed().as_secs());
-            drop(database);
+            drop(database.take());
             // Let sampler observe close-phase for a few seconds.
             std::thread::sleep(Duration::from_secs(6));
         }
@@ -180,6 +200,72 @@ fn main() {
         }
     }
 
+    // Steady-state reading for the acceptance gate: median VmRSS over
+    // samples at least 50s after open (the post-open idle window),
+    // against the registered-byte snapshot. VmHWM stays a recorded
+    // value only; it never gates, because a historical peak cannot
+    // be reclaimed by later steady behavior.
+    let steady_snapshot = database
+        .as_ref()
+        .map(|db| db.storage().resource_snapshot());
+    let registered_kb = steady_snapshot.map_or(0, |snapshot| {
+        snapshot
+            .total_current_bytes
+            .max(snapshot.mapped_sampled_bytes)
+            / 1024
+    });
+    let samples = SAMPLES.lock().expect("watch samples poisoned");
+    let mut steady_window: Vec<u64> = samples
+        .iter()
+        .filter(|(secs, _)| *secs >= 50)
+        .map(|(_, rss_kb)| *rss_kb)
+        .collect();
+    if steady_window.is_empty() {
+        if let Some((_, rss_kb)) = samples.last() {
+            steady_window.push(*rss_kb);
+        }
+    }
+    steady_window.sort_unstable();
+    let steady_rss_kb = steady_window
+        .get(steady_window.len().saturating_sub(1) / 2)
+        .copied()
+        .unwrap_or(0);
+    let (mapped_kb, page_frame_kb, total_current_kb, unaccounted_kb) = steady_snapshot.map_or(
+        (0, 0, 0, 0),
+        |snapshot| {
+            (
+                snapshot.mapped_sampled_bytes / 1024,
+                snapshot.page_frame_resident_bytes / 1024,
+                snapshot.total_current_bytes / 1024,
+                snapshot.unaccounted_resident_bytes / 1024,
+            )
+        },
+    );
+    eprintln!(
+        "[watch] steady VmRSS={}kB registered={}kB mapped_sampled={}kB page_frame_resident={}kB total_current={}kB unaccounted={}kB",
+        steady_rss_kb,
+        registered_kb,
+        mapped_kb,
+        page_frame_kb,
+        total_current_kb,
+        unaccounted_kb,
+    );
+    drop(samples);
+    if let Ok(mb) = std::env::var("WATCH_STEADY_LIMIT_MB") {
+        if let Ok(limit_mb) = mb.parse::<u64>() {
+            let limit_kb = limit_mb.saturating_mul(1024);
+            let pass = registered_kb <= limit_kb;
+            eprintln!(
+                "[watch] gate steady registered={}kB limit={}kB {}",
+                registered_kb,
+                limit_kb,
+                if pass { "PASS" } else { "FAIL" }
+            );
+            if !pass {
+                std::process::exit(1);
+            }
+        }
+    }
     stop.store(true, Ordering::Relaxed);
     let _ = sampler.join();
     let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();

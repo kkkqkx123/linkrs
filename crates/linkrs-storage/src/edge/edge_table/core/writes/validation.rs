@@ -318,7 +318,13 @@ impl EdgeStore {
         for (index, ins) in inserts.iter().enumerate() {
             groups.entry((ins.src, ins.create_ts)).or_default().push(index);
         }
-        for ((src, ts), members) in &groups {
+        // Visit rows in ascending endpoint order: one physical row scan
+        // per group keeps each shell group decoded once per pass, and
+        // the in leg below runs as the separate second pass.
+        let mut ordered_keys: Vec<&(u32, linkrs_core::types::Timestamp)> = groups.keys().collect();
+        ordered_keys.sort();
+        for (src, ts) in &ordered_keys {
+            let members = &groups[&(*src, *ts)];
             // A lone member needs no shared scan: probe the point index
             // directly and stop the occupancy walk at the first live
             // neighbor. The batched scan below only pays off when one
@@ -384,7 +390,10 @@ impl EdgeStore {
         for (index, ins) in inserts.iter().enumerate() {
             groups.entry((ins.dst, ins.create_ts)).or_default().push(index);
         }
-        for ((dst, ts), members) in &groups {
+        let mut ordered_keys: Vec<&(u32, linkrs_core::types::Timestamp)> = groups.keys().collect();
+        ordered_keys.sort();
+        for (dst, ts) in &ordered_keys {
+            let members = &groups[&(*dst, *ts)];
             // Lone member: point probe and early-exit occupancy walk, same
             // as the out leg. Multi-member groups keep the shared scan.
             if members.len() == 1 {

@@ -297,6 +297,8 @@ impl EdgeStore {
             self.config.overflow_chunk_edges,
             target,
         )?;
+        out_new.set_shell_cache_budget(self.config.group_shell_cache_bytes);
+        in_new.set_shell_cache_budget(self.config.group_shell_cache_bytes);
         let prop_schemas: Vec<PropertySchema> = self
             .schema
             .properties

@@ -23,6 +23,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 static MATERIALIZE_CALLS: AtomicU64 = AtomicU64::new(0);
 static MATERIALIZE_CACHE_HITS: AtomicU64 = AtomicU64::new(0);
 
+/// Default decoded-shell cache budget per direction when a table
+/// carries no engine seeding. Engine-built tables overwrite it from
+/// the configured memory budget at construction.
+pub(crate) const DEFAULT_SHELL_CACHE_BYTES: usize = 16 * 1024 * 1024;
+
 /// Cumulative shell materialization counters for recovery diagnostics:
 /// materializations attempted and served from the single-entry read
 /// cache the probing read just filled.
@@ -109,6 +114,37 @@ impl CsrShardSet {
     /// variant otherwise. Frozen shells must be read through their
     /// mapping by the caller; this helper serves the placeholder only
     /// when no shell is present, and mutable shells otherwise.
+    /// Seed the decoded-shell cache byte budget. Zero means unbounded;
+    /// lowering the budget evicts least-recently used entries on the
+    /// next insert rather than eagerly.
+    pub fn set_shell_cache_budget(&mut self, bytes: usize) {
+        self.shell_cache_budget = bytes;
+    }
+
+    pub fn shell_cache_budget(&self) -> usize {
+        self.shell_cache_budget
+    }
+
+    /// Heap bytes currently held by decoded cache entries.
+    pub(crate) fn shell_cache_resident_bytes(&self) -> usize {
+        self.shell_cache.read().resident_bytes()
+    }
+
+    /// Drop one group's cache entry. The shell locator stays
+    /// authoritative, so the next touch re-decodes from disk.
+    pub(crate) fn shell_cache_remove(&self, gid: usize) {
+        self.shell_cache.write().remove(gid);
+    }
+
+    /// Insert a decoded variant, evicting least-recently used entries
+    /// past the byte budget. Evicted variants drop after the lock
+    /// releases so their heap teardown never stalls cache readers.
+    fn shell_cache_put(&self, gid: usize, variant: CsrVariant) {
+        let budget = self.shell_cache_budget;
+        let evicted = self.shell_cache.write().put(gid, variant, budget);
+        drop(evicted);
+    }
+
     pub(crate) fn with_effective_variant<R>(
         &self,
         gid: usize,
@@ -123,20 +159,33 @@ impl CsrShardSet {
             let shard = self.shards.get(&gid).expect("group exists on effective read");
             return f(&shard.variant);
         };
-        {
-            let cache = self.shell_cache.read();
-            if let Some((cached_gid, variant)) = cache.as_ref() {
-                if *cached_gid == gid {
-                    return f(variant);
+        loop {
+            {
+                let cache = self.shell_cache.read();
+                if cache.is_recent(gid) {
+                    if let Some((variant, _)) = cache.entries.get(&gid) {
+                        return f(variant);
+                    }
                 }
             }
+            if self.shell_cache_write_touch(gid) {
+                let cache = self.shell_cache.read();
+                if let Some((variant, _)) = cache.entries.get(&gid) {
+                    return f(variant);
+                }
+                // Evicted between touch and read by a concurrent
+                // insert; reload below instead of serving a miss.
+                continue;
+            }
+            let loaded = self
+                .load_shell_variant(&shell)
+                .expect("mutable group shell load failed after open");
+            self.shell_cache_put(gid, loaded);
         }
-        let loaded = self
-            .load_shell_variant(&shell)
-            .expect("mutable group shell load failed after open");
-        *self.shell_cache.write() = Some((gid, loaded));
-        let cache = self.shell_cache.read();
-        f(&cache.as_ref().expect("cache just filled").1)
+    }
+
+    fn shell_cache_write_touch(&self, gid: usize) -> bool {
+        self.shell_cache.write().touch(gid)
     }
 
     /// Decode a mutable shell's base plus append delta into a fresh
@@ -229,18 +278,15 @@ impl CsrShardSet {
             shard.mapped = None;
         } else {
             MATERIALIZE_CALLS.fetch_add(1, Ordering::Relaxed);
+            if crate::edge::edge_table::core::spill::is_spill_file_name(
+                shell.base_path.file_name().and_then(|n| n.to_str()).unwrap_or_default(),
+            ) {
+                crate::edge::edge_table::core::spill::note_spill_rematerialization();
+            }
             // A probing read may have just decoded this exact group
-            // into the single-entry cache; consume that decode instead
-            // of reading the base a second time for the write.
-            let cached = {
-                let mut cache = self.shell_cache.write();
-                match cache.as_ref() {
-                    Some((cached_gid, _)) if *cached_gid == gid => {
-                        cache.take().map(|(_, variant)| variant)
-                    }
-                    _ => None,
-                }
-            };
+            // into the shell cache; consume that decode instead of
+            // reading the base a second time for the write.
+            let cached = self.shell_cache.write().take(gid);
             let variant = match cached {
                 Some(variant) => {
                     MATERIALIZE_CACHE_HITS.fetch_add(1, Ordering::Relaxed);
@@ -252,14 +298,7 @@ impl CsrShardSet {
             shard.variant = variant;
             shard.shell = None;
         }
-        if self
-            .shell_cache
-            .read()
-            .as_ref()
-            .is_some_and(|(cached_gid, _)| *cached_gid == gid)
-        {
-            *self.shell_cache.write() = None;
-        }
+        self.shell_cache_remove(gid);
         let shard = self.shards.get_mut(&gid).expect("shell group exists");
         let dead = shard
             .variant
@@ -343,14 +382,7 @@ impl CsrShardSet {
     /// persisted residuals are removed by the caller, and the group
     /// restarts empty and writable.
     pub fn clear_group_to_empty(&mut self, gid: usize) {
-        if self
-            .shell_cache
-            .read()
-            .as_ref()
-            .is_some_and(|(cached_gid, _)| *cached_gid == gid)
-        {
-            *self.shell_cache.write() = None;
-        }
+        self.shell_cache_remove(gid);
         if let Some(shard) = self.shards.get_mut(&gid) {
             shard.shell = None;
             shard.mapped = None;
@@ -376,14 +408,7 @@ impl CsrShardSet {
         // locator stays valid after the rename lands.
         shell.base_path = published_form(&shell.base_path);
         shell.append_path = published_form(&shell.append_path);
-        if self
-            .shell_cache
-            .read()
-            .as_ref()
-            .is_some_and(|(cached_gid, _)| *cached_gid == gid)
-        {
-            *self.shell_cache.write() = None;
-        }
+        self.shell_cache_remove(gid);
         let fresh = self.fresh_variant()?;
         let shard = self.shards.get_mut(&gid).ok_or_else(|| {
             StorageError::deserialize_error(format!("group {} missing on shell demote", gid))

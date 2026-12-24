@@ -596,6 +596,41 @@ fn sparse_address_space_costs_only_existing_groups() {
 }
 
 #[test]
+fn shell_cache_evicts_lru_past_byte_budget() {
+    let set = multi_set();
+    let make = |edges: usize| {
+        let mut variant = set.fresh_variant().unwrap();
+        for i in 0..edges {
+            variant
+                .insert_edge(i as u32, endpoint(1000 + i as u32, 0), EdgeId(i as u64), 100)
+                .unwrap();
+        }
+        variant
+    };
+    let small_bytes = make(4).used_memory_size();
+    let mut cache = ShellCache::default();
+    assert!(cache.put(0, make(4), small_bytes * 2).is_empty());
+    assert!(cache.put(1, make(4), small_bytes * 2).is_empty());
+    assert_eq!(cache.resident_bytes(), small_bytes * 2);
+    // Touch group 0 so group 1 becomes least recently used; inserting
+    // group 2 must evict group 1, never the just-touched group 0.
+    assert!(cache.touch(0));
+    let evicted = cache.put(2, make(4), small_bytes * 2);
+    assert_eq!(evicted.len(), 1);
+    assert!(cache.entries.contains_key(&0));
+    assert!(!cache.entries.contains_key(&1));
+    assert!(cache.entries.contains_key(&2));
+    assert!(cache.resident_bytes() <= small_bytes * 2);
+    // Take hands the variant back for fast materialization.
+    assert!(cache.take(0).is_some());
+    assert!(!cache.entries.contains_key(&0));
+    // A single entry larger than the budget still stays resident.
+    let mut lone = ShellCache::default();
+    assert!(lone.put(9, make(64), 1).is_empty());
+    assert!(lone.entries.contains_key(&9));
+}
+
+#[test]
 fn concurrent_reads_share_while_no_mutation_in_flight() {
     // Pins the canonical contract in `mutable_csr`: the sharded set crosses
     // threads for shared reads, while exclusive mutation stays a caller's

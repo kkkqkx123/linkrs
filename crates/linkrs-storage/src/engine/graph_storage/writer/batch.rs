@@ -484,17 +484,32 @@ pub(crate) fn batch_delete_edges(
     }
     // Prefetch previous properties for the undo records, mirroring the
     // single-delete pre-delete read. Missing edges prefetch to `None` and
-    // are skipped below with no further effects.
-    let mut previous = Vec::with_capacity(deletes.len());
-    for key in deletes {
-        previous.push(super::super::reader::get_edge(
+    // are skipped below with no further effects. Probes run bucketed by
+    // edge type then source endpoint: node groups are contiguous source
+    // ranges, so ascending source order visits each shell group once per
+    // bucket instead of re-decoding it per probe, while results scatter
+    // back to caller order.
+    let mut probe_order: Vec<usize> = (0..deletes.len()).collect();
+    probe_order.sort_by(|&a, &b| {
+        let (ka, kb) = (&deletes[a], &deletes[b]);
+        ka.edge_type
+            .cmp(&kb.edge_type)
+            .then_with(|| ka.src.cmp(&kb.src))
+            .then_with(|| ka.dst.cmp(&kb.dst))
+            .then_with(|| ka.ranking.cmp(&kb.ranking))
+    });
+    let mut previous: Vec<Option<Edge>> = Vec::with_capacity(deletes.len());
+    previous.resize_with(deletes.len(), || None);
+    for &index in &probe_order {
+        let key = &deletes[index];
+        previous[index] = super::super::reader::get_edge(
             ctx,
             space,
             &key.src,
             &key.dst,
             &key.edge_type,
             key.ranking,
-        )?);
+        )?;
     }
 
     let ts = ctx.get_write_timestamp()?;
@@ -574,6 +589,20 @@ fn delete_one_type_batch(
             ))
         })?;
 
+    // Apply bucketed by source group: ascending source order keeps each
+    // out-group shell resident for the whole bucket; the in leg visits
+    // groups in destination order second (the multi-entry shell cache
+    // absorbs the residual interleave). Positions stay caller-indexed
+    // for previous-state and redo alignment via the sorted slice.
+    let mut sorted_positions: Vec<usize> = positions.to_vec();
+    sorted_positions.sort_by(|&a, &b| {
+        let (ka, kb) = (&deletes[a], &deletes[b]);
+        ka.src
+            .cmp(&kb.src)
+            .then_with(|| ka.dst.cmp(&kb.dst))
+            .then_with(|| ka.ranking.cmp(&kb.ranking))
+    });
+    let positions = &sorted_positions;
     let mut redo_entries = Vec::with_capacity(positions.len());
     // Redo precedes the table commit for every key, mirroring the single
     // delete: replay of a delete matching nothing is a no-op, while

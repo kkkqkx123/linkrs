@@ -350,8 +350,15 @@ impl EdgeStore {
             return Err(StorageError::storage_not_open());
         }
 
+        // Bucket deletes by source group before staging: neighbors in
+        // one node group share a shell decode, so ascending source
+        // order pays one materialization per group per pass instead of
+        // one per key. Duplicate keys stay adjacent under the stable
+        // sort, which preserves the repeated-delete outcome.
+        let mut sorted: Vec<(u32, u32, i64)> = keys.to_vec();
+        sorted.sort();
         let mut batch = EdgeStagingBatch::new();
-        for (src, dst, rank) in keys {
+        for (src, dst, rank) in &sorted {
             batch.stage_delete(*src, *dst, *rank, ts);
         }
         self.commit_staging_batch(batch)

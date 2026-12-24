@@ -143,11 +143,7 @@ impl CsrShardSet {
                     + shard.mapped.as_ref().map_or(0, |m| m.used_memory_size())
             })
             .sum::<usize>()
-            + self
-                .shell_cache
-                .read()
-                .as_ref()
-                .map_or(0, |(_, variant)| variant.used_memory_size())
+            + self.shell_cache_resident_bytes()
             + std::mem::size_of::<Self>()
     }
 

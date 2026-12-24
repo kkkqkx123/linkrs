@@ -264,6 +264,8 @@ impl EdgeStore {
                 overflow_chunk_edges,
                 record_form,
             )?;
+            self.in_csr
+                .set_shell_cache_budget(self.config.group_shell_cache_bytes);
         }
         if drop_out {
             stats.edges_dropped = self.out_csr.edge_count();
@@ -276,6 +278,8 @@ impl EdgeStore {
                 overflow_chunk_edges,
                 record_form,
             )?;
+            self.out_csr
+                .set_shell_cache_budget(self.config.group_shell_cache_bytes);
         }
         self.segment_stats.clear();
         self.property_column_dirt.clear();

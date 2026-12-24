@@ -56,10 +56,10 @@
 //! - `trait_impl` adapts the set to the CSR traits.
 
 use linkrs_core::types::{EdgeStrategy, Timestamp};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
 
-use super::{CsrVariant, MappedFrozen, RecordForm};
+use super::{CsrVariant, MappedFrozen, MutableCsrTrait, RecordForm};
 
 pub(crate) mod address;
 pub(crate) mod append_log;
@@ -135,11 +135,113 @@ pub struct CsrShardSet {
     /// maintenance pass and seeded into every freshly created group.
     tombstone_reuse_cutoff: Timestamp,
     shards: BTreeMap<usize, Shard>,
-    /// Single-entry decoded cache for mutable shells: read touches load
-    /// one group at a time and drop the previous group's heap form, so
-    /// sorted batch scans stay resident per group while cold groups
-    /// never fault in.
-    shell_cache: parking_lot::RwLock<Option<(usize, CsrVariant)>>,
+    /// Multi-entry decoded cache for mutable shells, bounded in bytes
+    /// by [`Self::shell_cache_budget`]: read touches load a group once
+    /// and keep it for reuse until the byte budget evicts the least
+    /// recently used entry back to its shell locator. Dirty groups are
+    /// never served from here and never evicted by it; their eviction
+    /// channel is the recovery spill path plus checkpoint flush.
+    shell_cache: parking_lot::RwLock<ShellCache>,
+    /// Byte budget for the decoded shell cache. Seeded per edge table
+    /// from the configured memory budget; zero means unbounded.
+    shell_cache_budget: usize,
+}
+
+/// Byte-bounded LRU of decoded mutable shell groups.
+///
+/// Entries key by group id with their heap-size estimate captured at
+/// insert; `order` runs least- to most-recently touched. Eviction
+/// drops whole entries back to their persisted shells, never partial
+/// groups, so a dropped entry re-decodes identically on next touch.
+#[derive(Debug, Default)]
+pub(crate) struct ShellCache {
+    entries: HashMap<usize, (CsrVariant, usize)>,
+    order: VecDeque<usize>,
+    bytes: usize,
+}
+
+impl ShellCache {
+    /// Whether an entry sits in the most-recent tail. Hits there skip
+    /// the write-lock touch on the read fast path: sequential scans
+    /// keep touching the MRU entry, and serializing every row read
+    /// behind a writer lock would throttle concurrent readers for
+    /// recency bookkeeping alone. Cold hits still touch below.
+    fn is_recent(&self, gid: usize) -> bool {
+        if !self.entries.contains_key(&gid) {
+            return false;
+        }
+        match self.order.iter().position(|&cached| cached == gid) {
+            Some(position) => self.order.len().saturating_sub(1 + position) < 4,
+            None => false,
+        }
+    }
+
+    /// Mark one entry most-recently used. Returns whether it exists.
+    fn touch(&mut self, gid: usize) -> bool {
+        if !self.entries.contains_key(&gid) {
+            return false;
+        }
+        if let Some(position) = self.order.iter().position(|&cached| cached == gid) {
+            self.order.remove(position);
+        }
+        self.order.push_back(gid);
+        true
+    }
+
+    /// Insert or replace one entry as most-recently used, then evict
+    /// least-recently used entries until the byte budget fits. The
+    /// just-inserted entry always survives, so a single group larger
+    /// than the budget still serves sequential scans. Returns evicted
+    /// variants for the caller to drop outside the cache lock.
+    fn put(&mut self, gid: usize, variant: CsrVariant, budget: usize) -> Vec<CsrVariant> {
+        let bytes = variant.used_memory_size();
+        if let Some((_, old_bytes)) = self.entries.insert(gid, (variant, bytes)) {
+            self.bytes = self.bytes.saturating_sub(old_bytes);
+            if let Some(position) = self.order.iter().position(|&cached| cached == gid) {
+                self.order.remove(position);
+            }
+        }
+        self.bytes = self.bytes.saturating_add(bytes);
+        self.order.push_back(gid);
+        let mut evicted = Vec::new();
+        if budget > 0 {
+            while self.bytes > budget && self.order.len() > 1 {
+                let Some(lru) = self.order.pop_front() else {
+                    break;
+                };
+                if let Some((variant, freed)) = self.entries.remove(&lru) {
+                    self.bytes = self.bytes.saturating_sub(freed);
+                    evicted.push(variant);
+                }
+            }
+        }
+        evicted
+    }
+
+    /// Remove one entry, returning its variant for immediate reuse
+    /// when the caller is materializing the group for a write.
+    fn take(&mut self, gid: usize) -> Option<CsrVariant> {
+        let (variant, freed) = self.entries.remove(&gid)?;
+        self.bytes = self.bytes.saturating_sub(freed);
+        if let Some(position) = self.order.iter().position(|&cached| cached == gid) {
+            self.order.remove(position);
+        }
+        Some(variant)
+    }
+
+    fn remove(&mut self, gid: usize) {
+        let _ = self.take(gid);
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+        self.bytes = 0;
+    }
+
+    fn resident_bytes(&self) -> usize {
+        self.bytes
+    }
 }
 
 impl Clone for CsrShardSet {
@@ -151,7 +253,8 @@ impl Clone for CsrShardSet {
             record_form: self.record_form,
             tombstone_reuse_cutoff: self.tombstone_reuse_cutoff,
             shards: self.shards.clone(),
-            shell_cache: parking_lot::RwLock::new(None),
+            shell_cache: parking_lot::RwLock::new(ShellCache::default()),
+            shell_cache_budget: self.shell_cache_budget,
         }
     }
 }

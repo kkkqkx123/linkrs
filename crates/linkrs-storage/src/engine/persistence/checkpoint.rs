@@ -586,6 +586,21 @@ impl crate::engine::persistence_coordinator::PersistenceCoordinator {
             return Ok(None);
         }
 
+        // Reclaim manifests whose checkpoint tree retention (or a
+        // crash inside retention) already removed. `load_latest`
+        // would skip them and fall back to the newest surviving tree
+        // either way; sweeping keeps that fallback from re-validating
+        // dead references on every open and surfaces the loss once.
+        match self.manifest_manager.sweep_dangling() {
+            Ok(0) => {}
+            Ok(swept) => {
+                log::warn!("swept {swept} dangling checkpoint manifest(s) with missing trees");
+            }
+            Err(error) => {
+                log::warn!("dangling checkpoint manifest sweep failed: {error}");
+            }
+        }
+
         let published_manifest = self
             .manifest_manager
             .load_latest()

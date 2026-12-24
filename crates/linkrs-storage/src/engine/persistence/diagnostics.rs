@@ -145,7 +145,7 @@ impl crate::engine::persistence_coordinator::PersistenceCoordinator {
         let ancestry = Self::incremental_ancestry(&self.config.checkpoint_dir, current_sequence);
         let remove_count = checkpoints.len().saturating_sub(keep);
         let mut removed = 0;
-        for (_sequence, path) in checkpoints.into_iter().filter(|(sequence, _)| {
+        for (sequence, path) in checkpoints.into_iter().filter(|(sequence, _)| {
             *sequence != current_sequence
                 && !retained_by_snapshot.contains(sequence)
                 && !ancestry.contains(sequence)
@@ -153,11 +153,28 @@ impl crate::engine::persistence_coordinator::PersistenceCoordinator {
             if removed >= remove_count {
                 break;
             }
-            std::fs::remove_dir_all(path)?;
+            std::fs::remove_dir_all(&path)?;
+            // The successor manifest is already published (retention
+            // runs last in checkpoint creation), so the removed
+            // tree's manifest goes with it. A crash between the two
+            // removals leaves a dangling manifest that load-time
+            // sweeping reclaims; the reverse order could strand a
+            // tree with no manifest at all.
+            let manifest_path = self.manifest_manager.manifest_path(sequence);
+            if let Err(error) = std::fs::remove_file(&manifest_path) {
+                log::warn!(
+                    "retention removed checkpoint {} but not its manifest {}: {error}",
+                    sequence,
+                    manifest_path.display()
+                );
+            }
             removed += 1;
         }
         if removed > 0 {
             super::fs_util::sync_directory(&self.config.checkpoint_dir)?;
+            if let Some(manifests_dir) = self.manifest_manager.manifest_path(0).parent() {
+                super::fs_util::sync_directory(manifests_dir)?;
+            }
         }
         Ok(removed)
     }

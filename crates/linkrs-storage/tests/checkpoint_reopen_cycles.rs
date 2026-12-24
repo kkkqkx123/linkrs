@@ -176,6 +176,53 @@ fn corrupt_manifest_falls_back_to_checkpoint_dir() {
     assert!(!all.is_empty(), "fallback recovery must restore checkpointed vertices");
 }
 
+/// Retention removes checkpoint trees after the successor manifest
+/// publishes; a crash inside that window leaves the newest manifest
+/// dangling over a missing tree. Opening must fall back to the
+/// newest surviving checkpoint (not fail), and the dangling
+/// manifest must be swept during load.
+#[test]
+fn dangling_newest_manifest_falls_back_to_surviving_checkpoint() {
+    let temp_dir = common::create_test_workdir();
+    let dir = temp_dir.path();
+    {
+        let mut storage = common::create_persistent_storage(dir);
+        common_setup_with_edges(&mut storage);
+        storage.save_to_disk().unwrap();
+        storage.create_checkpoint().unwrap();
+        let marker = common::create_person_vertex(2001, "Survivor", 40);
+        storage.insert_vertex("test_space", marker).expect("insert survivor marker");
+        storage.create_checkpoint().unwrap();
+        let marker = common::create_person_vertex(2002, "LostWithTree", 40);
+        storage.insert_vertex("test_space", marker).expect("insert newest marker");
+        storage.create_checkpoint().unwrap();
+    }
+    // Remove only the newest checkpoint tree: its manifest dangles.
+    let checkpoints_dir = dir.join("checkpoint");
+    let mut trees: Vec<(u64, std::path::PathBuf)> = std::fs::read_dir(&checkpoints_dir)
+        .expect("checkpoint dir readable")
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let seq: u64 = name.strip_prefix("checkpoint_")?.parse().ok()?;
+            Some((seq, entry.path()))
+        })
+        .collect();
+    trees.sort();
+    assert!(trees.len() >= 2, "setup must publish at least two checkpoint trees");
+    let (newest_seq, newest_path) = trees.last().expect("newest tree").clone();
+    std::fs::remove_dir_all(&newest_path).expect("newest tree removed");
+
+    let storage = common::open_persistent_storage(dir);
+    let survivor = storage
+        .get_vertex("test_space", "Person", &VertexId::try_from_int64(2001).expect("vertex id"))
+        .expect("read survivor marker");
+    assert!(survivor.is_some(), "fallback checkpoint data must survive reopen");
+    let manifests_dir = checkpoints_dir.join("manifests");
+    let dangling = manifests_dir.join(format!("manifest_{newest_seq:020}.postcard"));
+    assert!(!dangling.exists(), "dangling manifest must be swept at load");
+}
+
 fn common_setup_with_edges(storage: &mut linkrs_storage::GraphStorage) {
     common::setup_basic_schema(storage);
     common::insert_test_data(storage, "test_space");

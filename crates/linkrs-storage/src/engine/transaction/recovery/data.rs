@@ -492,8 +492,8 @@ impl GraphStorageContext {
     /// Arm or disarm dirty-group spilling on every edge table. The
     /// recovery orchestration enables it around WAL replay and
     /// disables it before the post-replay checkpoint.
-    pub(crate) fn set_recovery_spill_active(&self, active: bool) {
-        crate::edge::edge_table::core::spill::set_recovery_spill_global(active);
+    pub(crate) fn set_recovery_spill_active(&self, active: bool, tail_bytes: u64) {
+        crate::edge::edge_table::core::spill::set_recovery_spill_global(active, tail_bytes);
         self.data_store().with_edge_tables(|tables| {
             for table in tables.values() {
                 table.write().set_recovery_spill_active(active);

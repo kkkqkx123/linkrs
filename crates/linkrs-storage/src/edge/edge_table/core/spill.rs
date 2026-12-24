@@ -20,9 +20,78 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 /// lazily by the replay applier included) spill under the same
 /// window without depending on instance-arming order.
 static RECOVERY_SPILL_GLOBAL: AtomicBool = AtomicBool::new(false);
+/// Estimated WAL tail bytes above the checkpoint frontier for the
+/// current replay window, set at arm time by recovery orchestration.
+static RECOVERY_TAIL_BYTES: AtomicU64 = AtomicU64::new(0);
+/// Adaptive spill was disarmed mid-window after rematerialization
+/// thrash proved spilling costs more time than the residency it
+/// saves; the rest of the window runs resident like the no-spill
+/// baseline instead of oscillating.
+static SPILL_ADAPTIVE_DISABLED: AtomicBool = AtomicBool::new(false);
+/// Spilled groups rematerialized by a later touch in this window.
+static SPILL_REMAT: AtomicU64 = AtomicU64::new(0);
 
-pub(crate) fn set_recovery_spill_global(active: bool) {
+/// Rematerializations past which adaptive (default-seeded) spilling
+/// disarms for the rest of the window. One rematerialization is one
+/// group decode plus spawn of its heap form; a locality tail remaps
+/// near zero, a random tail remaps per spill cycle, so the bound
+/// separates the two shapes long before the wasted decodes dominate
+/// the replay.
+const SPILL_REMATTERIALIZE_LIMIT: u64 = 256;
+
+pub(crate) fn set_recovery_spill_global(active: bool, tail_bytes: u64) {
     RECOVERY_SPILL_GLOBAL.store(active, Ordering::Relaxed);
+    if active {
+        RECOVERY_TAIL_BYTES.store(tail_bytes, Ordering::Relaxed);
+        SPILL_ADAPTIVE_DISABLED.store(false, Ordering::Relaxed);
+        SPILL_REMAT.store(0, Ordering::Relaxed);
+    } else {
+        RECOVERY_TAIL_BYTES.store(0, Ordering::Relaxed);
+        SPILL_ADAPTIVE_DISABLED.store(false, Ordering::Relaxed);
+    }
+}
+
+/// Record one rematerialization of a spilled group. Called from the
+/// shell materialize path, the only route that turns a spill image
+/// back into heap residency.
+pub(crate) fn note_spill_rematerialization() {
+    if recovery_spill_globally_active() {
+        SPILL_REMAT.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Effective spill threshold for one table in the current window.
+///
+/// An explicit configured threshold always wins. The default seed is
+/// zero, which leaves the decision to tail-size adaptation: spill
+/// only when the estimated no-spill dirty heap (tail bytes times the
+/// conservative per-edge heap allowance ratio) exceeds a ceiling of
+/// eight budgets, floored at 128 MiB. Small and medium tails never
+/// spill and replay at baseline speed; only a tail whose resident
+/// form would dwarf the budget pays rematerialization, and the
+/// rematerialization guard disarms adaptation if that proves
+/// unbounded anyway.
+pub(crate) fn effective_spill_threshold(
+    explicit: usize,
+    budget_hint_bytes: usize,
+    tail_bytes: u64,
+    adaptive_disabled: bool,
+) -> usize {
+    if explicit > 0 {
+        return explicit;
+    }
+    if adaptive_disabled {
+        return 0;
+    }
+    let ceiling = budget_hint_bytes
+        .saturating_mul(8)
+        .max(128 * 1024 * 1024);
+    let estimated_heap = (tail_bytes.saturating_mul(5) / 2) as usize;
+    if estimated_heap <= ceiling {
+        0
+    } else {
+        ceiling
+    }
 }
 
 pub(crate) fn recovery_spill_globally_active() -> bool {
@@ -157,14 +226,35 @@ impl EdgeStore {
         exclude_out: Option<usize>,
         exclude_in: Option<usize>,
     ) -> StorageResult<()> {
-        if !self.spill_applies() || self.config.recovery_spill_threshold_bytes == 0 {
+        if !self.spill_applies() {
+            return Ok(());
+        }
+        let explicit = self.config.recovery_spill_threshold_bytes;
+        let threshold = effective_spill_threshold(
+            explicit,
+            self.config.property_clean_cache_bytes,
+            RECOVERY_TAIL_BYTES.load(Ordering::Relaxed),
+            SPILL_ADAPTIVE_DISABLED.load(Ordering::Relaxed),
+        );
+        if threshold == 0 {
+            return Ok(());
+        }
+        // Adaptive thrash guard: a random tail rematerializes spilled
+        // groups faster than spilling frees them, so past the bound
+        // the window finishes resident instead of oscillating between
+        // spill and rematerialize for the remaining tail.
+        if explicit == 0 && SPILL_REMAT.load(Ordering::Relaxed) > SPILL_REMATTERIALIZE_LIMIT {
+            if !SPILL_ADAPTIVE_DISABLED.swap(true, Ordering::Relaxed) {
+                log::warn!(
+                    "recovery spill rematerializations exceeded {SPILL_REMATTERIALIZE_LIMIT}; adaptive spilling disarmed for the rest of the window"
+                );
+            }
             return Ok(());
         }
         self.spill_check_counter = self.spill_check_counter.wrapping_add(1);
         if self.spill_check_counter % 8 != 0 {
             return Ok(());
         }
-        let threshold = self.config.recovery_spill_threshold_bytes;
         let (dirty_edges, dirty_groups) = self.dirty_edge_estimate();
         if dirty_edges.saturating_mul(160) <= threshold && dirty_groups < 16 {
             return Ok(());
@@ -330,6 +420,44 @@ impl EdgeStore {
                 let _ = std::fs::remove_file(entry.path());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::effective_spill_threshold;
+
+    #[test]
+    fn explicit_threshold_always_wins() {
+        assert_eq!(effective_spill_threshold(1024, 64 * 1024 * 1024, 0, false), 1024);
+        assert_eq!(
+            effective_spill_threshold(1024, 64 * 1024 * 1024, 1 << 40, true),
+            1024
+        );
+    }
+
+    #[test]
+    fn small_tail_stays_resident() {
+        // 64 MiB budget, 10 MiB tail: estimated heap far below the
+        // eight-budget ceiling, so adaptive spilling stays off.
+        assert_eq!(
+            effective_spill_threshold(0, 64 * 1024 * 1024, 10 * 1024 * 1024, false),
+            0
+        );
+    }
+
+    #[test]
+    fn huge_tail_arms_at_ceiling() {
+        let budget = 64 * 1024 * 1024usize;
+        assert_eq!(
+            effective_spill_threshold(0, budget, 1 << 30, false),
+            budget.saturating_mul(8).max(128 * 1024 * 1024)
+        );
+    }
+
+    #[test]
+    fn thrash_disabled_window_never_spills() {
+        assert_eq!(effective_spill_threshold(0, 1024, 1 << 40, true), 0);
     }
 }
 

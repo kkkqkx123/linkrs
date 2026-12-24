@@ -3,7 +3,6 @@
 use super::EdgeStore;
 use linkrs_core::types::Timestamp;
 use linkrs_core::{StorageError, StorageResult};
-use std::collections::HashSet;
 use std::path::Path;
 
 /// WAL torn-tail policy for [`EdgeStore::load_with_wal_recovery`].
@@ -203,13 +202,18 @@ impl EdgeStore {
     /// authority check, so the load path pays a single pass over both
     /// directions instead of two.
     pub(crate) fn copy_audit(&self) -> (usize, usize, usize) {
-        let mut csr_ids = HashSet::new();
+        // Sort-merge instead of a full-table HashSet: CSR edge ids and
+        // live authority ids each collect into a sorted Vec (eight
+        // bytes per entry on the id word) and merge-walk, so the audit
+        // peak stays linear in the id words alone rather than in hash
+        // table nodes for every edge in the table.
+        let mut csr_ids: Vec<linkrs_core::types::EdgeId> = Vec::new();
         let mut orphan_csr_rows = 0;
         for (_, nbr) in self.out_csr.iter_all().chain(self.in_csr.iter_all()) {
             if !self.mvcc.edge_timestamps.contains_key(&nbr.edge_id) {
                 orphan_csr_rows += 1;
             }
-            csr_ids.insert(nbr.edge_id);
+            csr_ids.push(nbr.edge_id);
         }
         let mut orphan_mappings = 0usize;
         {
@@ -223,12 +227,26 @@ impl EdgeStore {
                 log::warn!("copy audit property walk failed: {e}");
             }
         }
-        let live_orphans = self
+        csr_ids.sort_unstable();
+        csr_ids.dedup();
+        let mut live_ids: Vec<linkrs_core::types::EdgeId> = self
             .mvcc
             .edge_timestamps
             .iter()
-            .filter(|(edge_id, ts)| ts.delete_ts == Timestamp::MAX && !csr_ids.contains(edge_id))
-            .count();
+            .filter(|(_, ts)| ts.delete_ts == Timestamp::MAX)
+            .map(|(edge_id, _)| edge_id)
+            .collect();
+        live_ids.sort_unstable();
+        let mut live_orphans = 0usize;
+        let mut csr_at = 0usize;
+        for edge_id in &live_ids {
+            while csr_at < csr_ids.len() && csr_ids[csr_at] < *edge_id {
+                csr_at += 1;
+            }
+            if csr_at >= csr_ids.len() || csr_ids[csr_at] != *edge_id {
+                live_orphans += 1;
+            }
+        }
         (orphan_mappings, orphan_csr_rows, live_orphans)
     }
 
@@ -277,16 +295,14 @@ impl EdgeStore {
         if live_orphans > 0 {
             drift.push(format!("live authority orphans={}", live_orphans));
         }
-        let mut seen_orphan_reported = HashSet::new();
+        // Orphan rows surface on both legs; collect and dedup by sorted
+        // id word instead of a full-table hash set, then report in id
+        // order after the walk.
+        let mut orphan_ids: Vec<linkrs_core::types::EdgeId> = Vec::new();
         for (_, nbr) in self.out_csr.iter_all().chain(self.in_csr.iter_all()) {
             match self.mvcc.edge_timestamps.get(&nbr.edge_id) {
                 None => {
-                    if seen_orphan_reported.insert(nbr.edge_id) {
-                        drift.push(format!(
-                            "edge {:?} has CSR row but no authority",
-                            nbr.edge_id
-                        ));
-                    }
+                    orphan_ids.push(nbr.edge_id);
                 }
                 Some(info) => {
                     if info.delete_ts != nbr.delete_ts {
@@ -297,6 +313,11 @@ impl EdgeStore {
                     }
                 }
             }
+        }
+        orphan_ids.sort_unstable();
+        orphan_ids.dedup();
+        for edge_id in orphan_ids {
+            drift.push(format!("edge {:?} has CSR row but no authority", edge_id));
         }
         if !self.properties.is_inline_stub() {
             let mut visit = |edge_id| {

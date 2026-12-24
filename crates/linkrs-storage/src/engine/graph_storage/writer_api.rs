@@ -165,11 +165,22 @@ impl StorageWriter for GraphStorage {
     fn batch_update_edges(
         &mut self,
         space: &str,
-        edges: Vec<Edge>,
+        mut edges: Vec<Edge>,
         replace: bool,
     ) -> Result<usize, StorageError> {
         self.ctx
             .check_write_admission_weighted(edges.len() as u64)?;
+        // Bucket by edge type then source endpoint so each row's
+        // previous-state probe and delete/insert pair visits shell
+        // groups in ascending order instead of caller-random order.
+        // Stable sort preserves caller order inside one endpoint.
+        edges.sort_by(|a, b| {
+            a.edge_type
+                .cmp(&b.edge_type)
+                .then_with(|| a.src.cmp(&b.src))
+                .then_with(|| a.dst.cmp(&b.dst))
+                .then_with(|| a.ranking.cmp(&b.ranking))
+        });
         let mut updated = 0usize;
         for edge in edges {
             if replace {

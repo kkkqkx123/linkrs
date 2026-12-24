@@ -163,12 +163,14 @@ impl GraphStoragePersistent {
             crate::edge::edge_table::config::EdgeTableConfig {
                 max_mutable_csr_bytes: config.edge_max_mutable_csr_bytes,
                 property_clean_cache_bytes: config.resources.max_memory_bytes as usize,
-                // Recovery spill bound: twice the budget, floored at
-                // 64 MiB so a tight-budget replay still has working room
-                // for the hottest groups while the tail spills.
-                recovery_spill_threshold_bytes: ((config.resources.max_memory_bytes as usize)
-                    .saturating_mul(2))
-                    .max(64 * 1024 * 1024),
+                group_shell_cache_bytes: config.resources.max_memory_bytes as usize,
+                // Default spill seed is disabled (zero): replay stays
+                // resident at baseline speed unless the tail-size
+                // estimate in recovery orchestration proves the
+                // resident heap would dwarf the budget, in which case
+                // adaptive spilling arms with its own ceiling. An
+                // explicit positive threshold always overrides this.
+                recovery_spill_threshold_bytes: 0,
                 ..Default::default()
             },
         );

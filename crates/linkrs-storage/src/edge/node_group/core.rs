@@ -40,7 +40,8 @@ impl CsrShardSet {
             record_form,
             tombstone_reuse_cutoff: Timestamp::MAX,
             shards: BTreeMap::new(),
-            shell_cache: parking_lot::RwLock::new(None),
+            shell_cache: parking_lot::RwLock::new(super::ShellCache::default()),
+            shell_cache_budget: super::shell::DEFAULT_SHELL_CACHE_BYTES,
         };
         if strategy != EdgeStrategy::None {
             set.shards.insert(
@@ -400,15 +401,13 @@ impl CsrShardSet {
     /// reclaim hint follows it, so clean groups skip reclaim scans without
     /// paying one audit walk after every load.
     pub fn load_group(&mut self, gid: usize, data: &[u8]) -> StorageResult<()> {
+        self.shell_cache_remove(gid);
         let shard = self.shards.get_mut(&gid).ok_or_else(|| {
             StorageError::deserialize_error(format!("group {} out of range on load", gid))
         })?;
         shard.variant.load(data)?;
         shard.mapped = None;
         shard.shell = None;
-        if self.shell_cache.read().as_ref().is_some_and(|(cached_gid, _)| *cached_gid == gid) {
-            *self.shell_cache.write() = None;
-        }
         shard.dirty = GroupDirty::default();
         for region in shard.regions.iter_mut() {
             *region = RegionDirty::default();
@@ -478,7 +477,7 @@ impl CsrShardSet {
     /// to heap serving. Missing-group reads stay empty and no group is
     /// dropped here.
     pub fn clear(&mut self) {
-        *self.shell_cache.write() = None;
+        self.shell_cache.write().clear();
         for shard in self.shards.values_mut() {
             shard.variant.clear();
             shard.mapped = None;
