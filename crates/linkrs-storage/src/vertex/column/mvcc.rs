@@ -399,6 +399,119 @@ impl Column {
         Ok(value)
     }
 
+    /// Batch form of [`Self::try_get_at_ts`]: same visibility discipline
+    /// and per-row failures, aligned with input order. Rows visible at
+    /// `query_ts` read through one page-grouped base batch (evicted
+    /// pages decode once per batch); history rows search their chains
+    /// directly. Never-written windows read as `Ok(None)`.
+    pub fn try_get_many_at_ts(
+        &self,
+        rows: &[usize],
+        query_ts: Timestamp,
+    ) -> StorageResult<Vec<Option<Value>>> {
+        let mut out: Vec<Option<Value>> = vec![None; rows.len()];
+        for &row in rows {
+            if self.history_read_needs_chain(row, query_ts) {
+                self.ensure_chain_segment_loaded_for_row(row)?;
+            }
+        }
+        let chunks = self.chunks.read();
+        let capacity = self.chunk_capacity();
+        let mut visible: Vec<usize> = Vec::new();
+        for (pos, &row) in rows.iter().enumerate() {
+            let Some(chunk) = chunks.get(row / capacity.max(1)) else {
+                continue;
+            };
+            if row < chunk.row_offset || row >= chunk.row_offset + chunk.row_count {
+                continue;
+            }
+            let local = row - chunk.row_offset;
+            let state = chunk.read_state();
+            let start_ts = state
+                .visibility
+                .create_ts()
+                .get(local)
+                .copied()
+                .unwrap_or(0);
+            if crate::mvcc_visibility::Visibility::is_column_visible(query_ts, start_ts) {
+                visible.push(pos);
+            } else {
+                out[pos] = state
+                    .version_chains
+                    .as_ref()
+                    .and_then(|c| c.get(&local))
+                    .and_then(|chain| Self::search_chain(chain, query_ts))
+                    .and_then(|(_, value)| value);
+            }
+        }
+        if !visible.is_empty() {
+            let base_rows: Vec<usize> = visible.iter().map(|&pos| rows[pos]).collect();
+            let values = self.try_get_many_in(&chunks, &base_rows)?;
+            for (&pos, value) in visible.iter().zip(values) {
+                out[pos] = value;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Batch form of [`Self::get_at_ts`] with the same lenient
+    /// semantics: base-read failures log and read as missing per row
+    /// via the single-row fallback. Visible rows read through one
+    /// page-grouped base batch; history rows search their chains.
+    pub fn get_many_at_ts(&self, rows: &[usize], query_ts: Timestamp) -> Vec<Option<Value>> {
+        let mut out: Vec<Option<Value>> = vec![None; rows.len()];
+        for &row in rows {
+            if self.history_read_needs_chain(row, query_ts) {
+                self.ensure_chain_segment_best_effort(row);
+            }
+        }
+        let chunks = self.chunks.read();
+        let capacity = self.chunk_capacity();
+        let mut visible: Vec<usize> = Vec::new();
+        for (pos, &row) in rows.iter().enumerate() {
+            let Some(chunk) = chunks.get(row / capacity.max(1)) else {
+                continue;
+            };
+            if row < chunk.row_offset || row >= chunk.row_offset + chunk.row_count {
+                continue;
+            }
+            let local = row - chunk.row_offset;
+            let state = chunk.read_state();
+            let start_ts = state
+                .visibility
+                .create_ts()
+                .get(local)
+                .copied()
+                .unwrap_or(0);
+            if crate::mvcc_visibility::Visibility::is_column_visible(query_ts, start_ts) {
+                visible.push(pos);
+            } else {
+                out[pos] = state
+                    .version_chains
+                    .as_ref()
+                    .and_then(|c| c.get(&local))
+                    .and_then(|chain| Self::search_chain(chain, query_ts))
+                    .and_then(|(_, value)| value);
+            }
+        }
+        if !visible.is_empty() {
+            let base_rows: Vec<usize> = visible.iter().map(|&pos| rows[pos]).collect();
+            match self.try_get_many_in(&chunks, &base_rows) {
+                Ok(values) => {
+                    for (&pos, value) in visible.iter().zip(values) {
+                        out[pos] = value;
+                    }
+                }
+                Err(_) => {
+                    for &pos in &visible {
+                        out[pos] = self.get_in(&chunks, rows[pos]);
+                    }
+                }
+            }
+        }
+        out
+    }
+
     /// Start timestamp of the version covering `query_ts` for a row.
     ///
     /// Internal companion of [`Column::get_at_ts`]: returns the stamp the
@@ -609,7 +722,9 @@ impl Column {
             if let Err(e) = self.ensure_chain_segment_loaded(chunk_idx) {
                 log::warn!(
                     "version GC skipped segment load failure in column {} chunk {}: {}",
-                    self.name, chunk_idx, e
+                    self.name,
+                    chunk_idx,
+                    e
                 );
                 continue;
             }
@@ -811,7 +926,9 @@ impl Column {
             state.visibility.ensure_len(chunk.row_count);
             for (local, current_from) in &seg.stamps {
                 if (*local as usize) < chunk.row_count {
-                    state.visibility.mark_created(*local as usize, *current_from);
+                    state
+                        .visibility
+                        .mark_created(*local as usize, *current_from);
                 }
             }
             let addr = file.mapping_addr() + seg.offset as usize;
@@ -987,9 +1104,7 @@ impl Column {
     /// Export every chunk's chains for segmented sidecar writing.
     /// Untouched segments (resident map absent) export their original
     /// body bytes verbatim with `reused` set; resident maps encode fresh.
-    pub fn export_version_chains(
-        &self,
-    ) -> linkrs_core::StorageResult<Vec<VersionChainExport>> {
+    pub fn export_version_chains(&self) -> linkrs_core::StorageResult<Vec<VersionChainExport>> {
         let chunks = self.chunks.read();
         let mut out = Vec::new();
         for (chunk_idx, chunk) in chunks.iter().enumerate() {
@@ -1063,8 +1178,8 @@ impl Column {
     fn decode_chain_segment_body(
         body: &[u8],
     ) -> linkrs_core::StorageResult<std::collections::HashMap<usize, Vec<VersionEntry>>> {
-        let encoded: Vec<(u32, Vec<(u64, u64, Option<Value>)>)> =
-            postcard::from_bytes(body).map_err(|e| {
+        let encoded: Vec<(u32, Vec<(u64, u64, Option<Value>)>)> = postcard::from_bytes(body)
+            .map_err(|e| {
                 linkrs_core::StorageError::deserialize_error(format!(
                     "version-chain segment body corrupt: {}",
                     e
@@ -1096,7 +1211,9 @@ impl Column {
             if let Err(e) = self.ensure_chain_segment_loaded(chunk_idx) {
                 log::warn!(
                     "version-chain dump kept unloadable segment in column {} chunk {}: {}",
-                    self.name, chunk_idx, e
+                    self.name,
+                    chunk_idx,
+                    e
                 );
             }
         }

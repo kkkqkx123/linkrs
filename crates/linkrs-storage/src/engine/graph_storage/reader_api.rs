@@ -170,6 +170,15 @@ impl StorageReader for GraphStorage {
         reader::get_edge_projected(&self.ctx, space, src, dst, edge_type, rank, projection)
     }
 
+    fn get_edges_batch(
+        &self,
+        space: &str,
+        keys: &[crate::EdgePointKey],
+        projection: Option<&[Arc<str>]>,
+    ) -> Result<Vec<Option<Edge>>, StorageError> {
+        reader::get_edges_batch(&self.ctx, space, keys, projection)
+    }
+
     fn get_node_edges(
         &self,
         space: &str,

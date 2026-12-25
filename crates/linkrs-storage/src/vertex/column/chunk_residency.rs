@@ -487,6 +487,43 @@ impl EvictedSnapshot {
         })
     }
 
+    /// Decode many absolute rows, decompressing each touched page once.
+    /// Rows may arrive in any order; output aligns with input. Batch
+    /// counterpart of [`Self::decode_row`] for sequential scans over
+    /// evicted chunks: cost stays proportional to touched payload
+    /// bytes instead of re-decompressing the covering page per row.
+    pub fn decode_rows(&self, rows: &[usize]) -> StorageResult<Vec<Option<Value>>> {
+        let mut out: Vec<Option<Value>> = vec![None; rows.len()];
+        // Group positions by covering frame (keyed by frame offset,
+        // unique within the mapping).
+        let mut groups: Vec<(MappedFrame, Vec<usize>)> = Vec::new();
+        for (pos, &row) in rows.iter().enumerate() {
+            let frame = self.pages.frame_for(row)?;
+            match groups.iter_mut().find(|(f, _)| f.offset == frame.offset) {
+                Some((_, positions)) => positions.push(pos),
+                None => groups.push((frame, vec![pos])),
+            }
+        }
+        for (frame, positions) in &groups {
+            let values = Self::decode_compressed(
+                self.pages.frame_bytes(frame)?,
+                frame.page_id,
+                frame.start_row,
+            )?;
+            for &pos in positions {
+                let abs_row = rows[pos];
+                let offset = abs_row - frame.start_row as usize;
+                out[pos] = values.get(offset).cloned().ok_or_else(|| {
+                    StorageError::deserialize_error(format!(
+                        "evicted snapshot page {} missing row {}",
+                        frame.page_id, abs_row
+                    ))
+                })?;
+            }
+        }
+        Ok(out)
+    }
+
     /// Decode every covered row as `(absolute row, value)` pairs in order.
     /// Used by batch reloads so each page is decompressed exactly once.
     pub fn decode_all(&self) -> StorageResult<Vec<(usize, Option<Value>)>> {

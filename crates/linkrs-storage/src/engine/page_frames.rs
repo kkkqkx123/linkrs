@@ -18,10 +18,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// Process-wide soft page budget seeded from engine configuration at
-/// context construction. Zero means unset: open paths keep structures
-/// resident. Multiple instances in one process share the smallest
+/// context construction. The atomic rests at the unset sentinel so
+/// the first declaration wins through fetch-min (a zero resting value
+/// would win every fetch-min and silently disarm every budgeted
+/// path); reads map the sentinel back to zero, which callers treat
+/// as unset. Multiple instances in one process share the smallest
 /// budget any of them declared, so the ledger stays conservative.
-static SOFT_BUDGET: AtomicU64 = AtomicU64::new(0);
+static SOFT_BUDGET: AtomicU64 = AtomicU64::new(u64::MAX);
 
 pub fn set_soft_budget(bytes: u64) {
     if bytes == 0 {
@@ -31,7 +34,12 @@ pub fn set_soft_budget(bytes: u64) {
 }
 
 pub fn soft_budget() -> u64 {
-    SOFT_BUDGET.load(Ordering::Relaxed)
+    let stored = SOFT_BUDGET.load(Ordering::Relaxed);
+    if stored == u64::MAX {
+        0
+    } else {
+        stored
+    }
 }
 
 /// Structural kind of a tracked frame, for per-kind resident attribution.
@@ -223,12 +231,8 @@ fn sample_all_locked(frames: &HashMap<u64, FrameState>) -> [u64; 4] {
     let mut scratch = SampleScratch::default();
     for frame in frames.values() {
         if frame.addr != 0 && frame.sampled_len > 0 {
-            by_kind[kind_index(frame.kind)] =
-                by_kind[kind_index(frame.kind)].saturating_add(sample_range(
-                    frame.addr,
-                    frame.sampled_len,
-                    &mut scratch,
-                ));
+            by_kind[kind_index(frame.kind)] = by_kind[kind_index(frame.kind)]
+                .saturating_add(sample_range(frame.addr, frame.sampled_len, &mut scratch));
         }
     }
     // Overlapping ranges (several segment frames over one sidecar
@@ -274,7 +278,11 @@ pub fn refresh_sampled_resident_bytes() -> u64 {
 fn sampled_by_kind_fresh(force: bool) -> [u64; 4] {
     let mut cache = SAMPLE_CACHE.lock().expect("sample cache poisoned");
     let now = std::time::Instant::now();
-    if !force && cache.0.is_some_and(|at| now.duration_since(at) < SAMPLE_TTL) {
+    if !force
+        && cache
+            .0
+            .is_some_and(|at| now.duration_since(at) < SAMPLE_TTL)
+    {
         return cache.1;
     }
     let ledger = ledger().lock().expect("page frame ledger poisoned");
@@ -328,9 +336,8 @@ fn sample_range(addr: usize, len: u64, scratch: &mut SampleScratch) -> u64 {
 fn sample_range_pagemap(addr: usize, len: u64, scratch: &mut SampleScratch) -> Option<u64> {
     use std::os::unix::fs::FileExt;
     static PAGEMAP: std::sync::OnceLock<std::fs::File> = std::sync::OnceLock::new();
-    let file = PAGEMAP.get_or_init(|| {
-        std::fs::File::open("/proc/self/pagemap").expect("pagemap opens on Linux")
-    });
+    let file = PAGEMAP
+        .get_or_init(|| std::fs::File::open("/proc/self/pagemap").expect("pagemap opens on Linux"));
     let ps = page_size() as u64;
     let base = (addr as u64) & !(ps - 1);
     let span = (addr as u64 - base).saturating_add(len);

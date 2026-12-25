@@ -20,24 +20,27 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 /// lazily by the replay applier included) spill under the same
 /// window without depending on instance-arming order.
 static RECOVERY_SPILL_GLOBAL: AtomicBool = AtomicBool::new(false);
-/// Adaptive spill watermark escalation level. Rematerialization
-/// thrash past the per-level bound raises the watermark (the window
-/// keeps spilling, just less eagerly) and only the top level
-/// disarms spilling for the rest of the window; the bounded total
-/// of extra decodes stays proportional to the level count.
+/// Recovery-window spill state: armed at level zero, disarmed at
+/// the top level for the rest of the window. The level is binary:
+/// rematerialization thrash past the bound disarms outright
+/// instead of raising the watermark in steps, because a random
+/// tail that rematerializes spilled groups per spill cycle burns
+/// decode-plus-spill cycles at every watermark below its working
+/// set while buying no peak reduction (it finishes resident
+/// either way).
 static SPILL_LEVEL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 const SPILL_LEVEL_MAX: u32 = 3;
 /// Spilled groups rematerialized by a later touch in this window.
 static SPILL_REMAT: AtomicU64 = AtomicU64::new(0);
 
-/// Rematerializations past which the adaptive watermark escalates
-/// one level. One rematerialization is one group decode plus spawn
-/// of its heap form; a locality tail remaps near zero, a random
-/// tail remaps per spill cycle, so the bound separates the two
-/// shapes long before the wasted decodes dominate the replay. The
-/// bound doubles per level, so reaching disarm costs at most the
-/// sum of the per-level bounds.
-const SPILL_REMATTERIALIZE_LIMIT: u64 = 256;
+/// Rematerializations past which the window disarms. One
+/// rematerialization is one group decode plus spawn of its heap
+/// form; a locality tail remaps near zero and keeps spilling,
+/// while a random tail remaps per spill cycle, so the bound
+/// separates the two shapes after at most this many wasted
+/// decodes (plus the spills that preceded them) and the replay
+/// returns to baseline speed.
+const SPILL_REMATTERIALIZE_LIMIT: u64 = 128;
 
 pub(crate) fn set_recovery_spill_global(active: bool) {
     RECOVERY_SPILL_GLOBAL.store(active, Ordering::Relaxed);
@@ -59,12 +62,12 @@ pub(crate) fn note_spill_rematerialization() {
 /// Effective spill threshold for one table in the current window.
 ///
 /// An explicit configured threshold always wins. Otherwise the
-/// replay window arms at a dirty-heap watermark of eight budgets
-/// per escalation level, and the pass measures actual dirty heap
-/// before spilling anything: small tails never reach the watermark
-/// and replay at baseline speed, while a tail whose resident form
-/// would dwarf the budget spills coldest groups as it grows. The
-/// top escalation level disarms the window.
+/// replay window arms at a dirty-heap watermark of eight budgets,
+/// and the pass measures actual dirty heap before spilling
+/// anything: small tails never reach the watermark and replay at
+/// baseline speed, while a tail whose resident form would dwarf
+/// the budget spills coldest groups as it grows. A disarmed
+/// window (thrash bound exceeded) returns zero.
 pub(crate) fn effective_spill_threshold(
     explicit: usize,
     budget_hint_bytes: usize,
@@ -76,7 +79,7 @@ pub(crate) fn effective_spill_threshold(
     if level >= SPILL_LEVEL_MAX {
         return 0;
     }
-    budget_hint_bytes.saturating_mul(8 << level)
+    budget_hint_bytes.saturating_mul(8)
 }
 
 pub(crate) fn recovery_spill_globally_active() -> bool {
@@ -104,6 +107,13 @@ pub(crate) fn spill_stats() -> (u64, u64) {
 fn spill_file_name(outgoing: bool, gid: usize) -> String {
     format!(
         "spill_{}_g{gid}.bin.spill",
+        if outgoing { "out" } else { "in" }
+    )
+}
+
+fn spill_snapshot_name(outgoing: bool, gid: usize) -> String {
+    format!(
+        "spill_{}_g{gid}.snapshot.spill",
         if outgoing { "out" } else { "in" }
     )
 }
@@ -143,6 +153,11 @@ impl EdgeStore {
             Some(variant) if !matches!(variant, CsrVariant::Frozen(_)) => variant
                 .used_memory_size()
                 .max((variant.edge_count() as usize).saturating_mul(48)),
+            // Frozen heap retention is packed and exact: its honest
+            // size is the packed storage itself, with no capacity slack
+            // to estimate. Counting it here puts retained frozen groups
+            // inside the same spill share as dirty mutable groups.
+            Some(CsrVariant::Frozen(frozen)) => frozen.used_memory_size(),
             _ => 0,
         }
     }
@@ -154,13 +169,21 @@ impl EdgeStore {
         self.recovery_spill_active || recovery_spill_globally_active()
     }
 
-    /// Resident heap bytes held by dirty, non-shell, non-frozen groups
-    /// across both directions: the quantity the spill threshold bounds.
+    /// Resident heap bytes held by dirty mutable groups plus retained
+    /// frozen heap groups across both directions: the quantity the
+    /// spill threshold bounds. Clean frozen heap groups count because
+    /// their snapshot already exists on disk, so retention is a cache
+    /// decision the share must govern. Shells never count: their heap
+    /// form is empty by construction.
     pub(crate) fn dirty_heap_bytes(&self) -> usize {
         fn set_bytes(set: &crate::edge::CsrShardSet) -> usize {
             let mut bytes = 0usize;
             for gid in set.existing_group_ids() {
-                if !set.needs_checkpoint(gid) || set.group_is_shell(gid) {
+                if set.group_is_shell(gid) {
+                    continue;
+                }
+                let frozen_heap = matches!(set.group_variant(gid), Some(CsrVariant::Frozen(_)));
+                if !set.needs_checkpoint(gid) && !frozen_heap {
                     continue;
                 }
                 bytes = bytes.saturating_add(EdgeStore::group_dirty_estimate(set, gid));
@@ -170,11 +193,24 @@ impl EdgeStore {
         set_bytes(&self.out_csr) + set_bytes(&self.in_csr)
     }
 
+    /// Whether one group may leave heap under the spill share: dirty
+    /// mutable groups spill to shelled form, and retained frozen heap
+    /// groups spill to frozen shelled form regardless of dirtiness
+    /// (clean frozen retention is reloadable from its snapshot).
     fn spillable(&self, outgoing: bool, gid: usize) -> bool {
-        let set = if outgoing { &self.out_csr } else { &self.in_csr };
-        set.needs_checkpoint(gid)
-            && !set.group_is_shell(gid)
-            && matches!(set.group_variant(gid), Some(variant) if !matches!(variant, CsrVariant::Frozen(_)))
+        let set = if outgoing {
+            &self.out_csr
+        } else {
+            &self.in_csr
+        };
+        if set.group_is_shell(gid) {
+            return false;
+        }
+        match set.group_variant(gid) {
+            Some(CsrVariant::Frozen(_)) => true,
+            Some(_) => set.needs_checkpoint(gid),
+            None => false,
+        }
     }
 
     /// Cheap trigger estimate: dirty live edges times a conservative
@@ -187,14 +223,16 @@ impl EdgeStore {
             let mut edges = 0usize;
             let mut groups = 0usize;
             for gid in set.existing_group_ids() {
-                if !set.needs_checkpoint(gid) || set.group_is_shell(gid) {
+                if set.group_is_shell(gid) {
+                    continue;
+                }
+                let frozen_heap = matches!(set.group_variant(gid), Some(CsrVariant::Frozen(_)));
+                if !set.needs_checkpoint(gid) && !frozen_heap {
                     continue;
                 }
                 if let Some(variant) = set.group_variant(gid) {
-                    if !matches!(variant, CsrVariant::Frozen(_)) {
-                        edges = edges.saturating_add(variant.edge_count() as usize);
-                        groups += 1;
-                    }
+                    edges = edges.saturating_add(variant.edge_count() as usize);
+                    groups += 1;
                 }
             }
             (edges, groups)
@@ -226,18 +264,18 @@ impl EdgeStore {
         }
         let explicit = self.config.recovery_spill_threshold_bytes;
         // Adaptive thrash guard: a random tail rematerializes spilled
-        // groups faster than spilling frees them, so past the
-        // per-level bound the watermark escalates instead of
-        // oscillating; the top level finishes the window resident.
+        // groups faster than spilling frees them, so past the bound
+        // the window disarms outright instead of oscillating; the
+        // rest of the replay finishes resident at baseline speed.
         let mut level = SPILL_LEVEL.load(Ordering::Relaxed);
         if explicit == 0
             && level < SPILL_LEVEL_MAX
-            && SPILL_REMAT.load(Ordering::Relaxed) > (SPILL_REMATTERIALIZE_LIMIT << level)
+            && SPILL_REMAT.load(Ordering::Relaxed) > SPILL_REMATTERIALIZE_LIMIT
         {
-            level += 1;
+            level = SPILL_LEVEL_MAX;
             SPILL_LEVEL.store(level, Ordering::Relaxed);
             log::warn!(
-                "recovery spill rematerializations exceeded adaptive bound; watermark escalated to level {level}"
+                "recovery spill rematerializations exceeded adaptive bound; window disarmed for the rest of the replay"
             );
         }
         let threshold = effective_spill_threshold(
@@ -268,6 +306,33 @@ impl EdgeStore {
             return Ok(());
         }
         self.enforce_spill_limit_inner(threshold, exclude_out, exclude_in, false)
+    }
+
+    /// Post-maintenance residency convergence: background passes
+    /// materialize groups wholesale (freeze compaction, property
+    /// reclaim, version reclaim) and the write-path spill gate never
+    /// re-runs for them, so a pass with no following write leaves
+    /// every touched group heap-resident indefinitely. Background
+    /// orchestration calls this at the end of each per-table pass
+    /// with the process soft budget (seeded at context creation;
+    /// smallest declared budget wins): no touched groups to exclude (no write is in
+    /// flight), no cadence decimation (the cheap estimate inside
+    /// still skips measurement while residency is trivial). Frozen
+    /// heap retention converges through the same pass because the
+    /// spill measure counts it. The threshold is split evenly
+    /// between the topology and property dimensions inside: the
+    /// pass body bounds each dirty dimension separately, and the
+    /// combined retained dirty set must stay inside the one soft
+    /// limit rather than twice it. A zero threshold disables the
+    /// gate, mirroring the write gate's unset-budget meaning.
+    pub(crate) fn converge_maintenance_residency(
+        &mut self,
+        threshold_bytes: usize,
+    ) -> StorageResult<()> {
+        if threshold_bytes == 0 {
+            return Ok(());
+        }
+        self.enforce_spill_limit_inner(threshold_bytes / 2, &[], &[], false)
     }
 
     /// Spill every spillable dirty group (topology and property)
@@ -318,14 +383,22 @@ impl EdgeStore {
             if exclude_out.contains(&gid) || !self.spillable(true, gid) {
                 continue;
             }
-            let writes = self.group_write_counts.get(&(gid as u32)).copied().unwrap_or(0);
+            let writes = self
+                .group_write_counts
+                .get(&(gid as u32))
+                .copied()
+                .unwrap_or(0);
             candidates.push((writes, true, gid));
         }
         for gid in self.in_csr.existing_group_ids() {
             if exclude_in.contains(&gid) || !self.spillable(false, gid) {
                 continue;
             }
-            let writes = self.group_write_counts.get(&(gid as u32)).copied().unwrap_or(0);
+            let writes = self
+                .group_write_counts
+                .get(&(gid as u32))
+                .copied()
+                .unwrap_or(0);
             candidates.push((writes, false, gid));
         }
         candidates.sort_unstable();
@@ -375,7 +448,9 @@ impl EdgeStore {
         if dirty_bytes <= threshold {
             return Ok(());
         }
-        let excluded = |gid: u32| exclude_out.contains(&(gid as usize)) || exclude_in.contains(&(gid as usize));
+        let excluded = |gid: u32| {
+            exclude_out.contains(&(gid as usize)) || exclude_in.contains(&(gid as usize))
+        };
         let mut candidates: Vec<(u64, u32)> = Vec::new();
         for gid in self.properties.group_ids() {
             if excluded(gid)
@@ -413,21 +488,27 @@ impl EdgeStore {
 
     /// Serialize one dirty heap group to its spill file and demote it
     /// to a shell over that file. Returns the heap bytes freed (zero
-    /// when the group is not spillable: clean, already shelled,
-    /// frozen, or homeless without a wal directory).
+    /// when the group is not spillable: clean, already shelled, or
+    /// homeless without a wal directory). Frozen heap groups route to
+    /// the frozen spill below.
     pub(crate) fn spill_one_group(&mut self, outgoing: bool, gid: usize) -> StorageResult<usize> {
         let Some(wal_dir) = self.wal_dir.clone().or_else(|| self.spill_dir.clone()) else {
             return Ok(0);
         };
-        let set = if outgoing { &self.out_csr } else { &self.in_csr };
+        let set = if outgoing {
+            &self.out_csr
+        } else {
+            &self.in_csr
+        };
         if !set.needs_checkpoint(gid) || set.group_is_shell(gid) {
             return Ok(0);
         }
         let Some(variant) = set.group_variant(gid) else {
             return Ok(0);
         };
-        if matches!(variant, CsrVariant::Frozen(_)) {
-            return Ok(0);
+        let is_frozen_heap = matches!(variant, CsrVariant::Frozen(_));
+        if is_frozen_heap {
+            return self.spill_frozen_group(outgoing, gid);
         }
         let freed = Self::group_dirty_estimate(set, gid);
         let edge_count = variant.edge_count();
@@ -461,8 +542,18 @@ impl EdgeStore {
         )?;
         let manifest = TableShardManifest {
             group_bits: self.config.node_group_bits,
-            out_groups: self.out_csr.existing_group_ids().into_iter().map(|g| g as u32).collect(),
-            in_groups: self.in_csr.existing_group_ids().into_iter().map(|g| g as u32).collect(),
+            out_groups: self
+                .out_csr
+                .existing_group_ids()
+                .into_iter()
+                .map(|g| g as u32)
+                .collect(),
+            in_groups: self
+                .in_csr
+                .existing_group_ids()
+                .into_iter()
+                .map(|g| g as u32)
+                .collect(),
             out_dirs: self.out_csr.group_dir_entries(),
             in_dirs: self.in_csr.group_dir_entries(),
         };
@@ -490,6 +581,148 @@ impl EdgeStore {
         )?;
         if !self.spilled_files.contains(&base_path) {
             self.spilled_files.push(base_path);
+        }
+        SPILL_GROUPS.fetch_add(1, Ordering::Relaxed);
+        SPILL_BYTES.fetch_add(freed as u64, Ordering::Relaxed);
+        Ok(freed)
+    }
+
+    /// Spill one retained frozen heap group to frozen shelled form:
+    /// the packed variant is serialized to the derived spill base and
+    /// its snapshot sidecar, the snapshot is mapped, and the group is
+    /// installed as a frozen shell over both files. The frozen form
+    /// and its write rejection survive untouched (unfreezing to spill
+    /// would let background maintenance silently change an explicit
+    /// freeze). Dirt upgrades to a base rewrite exactly like the
+    /// mutable spill, so the next checkpoint flush materializes the
+    /// group from the spill image and persists it authoritatively;
+    /// both spill files are derived state swept like every other
+    /// spill file. Returns heap bytes freed.
+    pub(crate) fn spill_frozen_group(
+        &mut self,
+        outgoing: bool,
+        gid: usize,
+    ) -> StorageResult<usize> {
+        let Some(wal_dir) = self.wal_dir.clone().or_else(|| self.spill_dir.clone()) else {
+            return Ok(0);
+        };
+        let set = if outgoing {
+            &self.out_csr
+        } else {
+            &self.in_csr
+        };
+        if set.group_is_shell(gid) {
+            return Ok(0);
+        }
+        let is_frozen_heap = matches!(set.group_variant(gid), Some(CsrVariant::Frozen(_)));
+        if !is_frozen_heap {
+            return Ok(0);
+        }
+        let freed = Self::group_dirty_estimate(set, gid);
+        let edge_count = set
+            .group_variant(gid)
+            .map(|variant| variant.edge_count())
+            .unwrap_or(0);
+        let (section_id, append_section_id) = if outgoing {
+            (
+                crate::persistence::section::EDGE_OUT_CSR,
+                crate::persistence::section::EDGE_OUT_APPEND,
+            )
+        } else {
+            (
+                crate::persistence::section::EDGE_IN_CSR,
+                crate::persistence::section::EDGE_IN_APPEND,
+            )
+        };
+        let mut payload = Vec::new();
+        let mut scratch = crate::edge::mutable_csr::persistence::CsrDumpScratch::new();
+        {
+            let set = if outgoing {
+                &self.out_csr
+            } else {
+                &self.in_csr
+            };
+            match set.group_variant(gid) {
+                Some(variant) => {
+                    crate::edge::edge_table::persistence::serialize_csr_with_scratch(
+                        variant,
+                        section_id,
+                        &mut payload,
+                        &mut scratch,
+                    )?;
+                }
+                None => return Ok(0),
+            }
+        }
+        let base_path = wal_dir.join(spill_file_name(outgoing, gid));
+        let append_path = wal_dir.join(spill_append_name(outgoing, gid));
+        crate::edge::edge_table::persistence::write_pages_to_file_without_dir_sync(
+            &base_path,
+            &payload,
+            crate::compression::DEFAULT_PAGE_SIZE,
+            1,
+            edge_count as u32,
+        )?;
+        let snapshot_path = wal_dir.join(spill_snapshot_name(outgoing, gid));
+        {
+            let set = if outgoing {
+                &self.out_csr
+            } else {
+                &self.in_csr
+            };
+            match set.group_variant(gid) {
+                Some(CsrVariant::Frozen(frozen)) => {
+                    crate::edge::edge_table::checkpoint::snapshot::write_snapshot_file(
+                        frozen,
+                        &snapshot_path,
+                    )?;
+                }
+                _ => return Ok(0),
+            }
+        }
+        let mapped = crate::edge::MappedFrozen::open(&snapshot_path)?;
+        let manifest = TableShardManifest {
+            group_bits: self.config.node_group_bits,
+            out_groups: self
+                .out_csr
+                .existing_group_ids()
+                .into_iter()
+                .map(|g| g as u32)
+                .collect(),
+            in_groups: self
+                .in_csr
+                .existing_group_ids()
+                .into_iter()
+                .map(|g| g as u32)
+                .collect(),
+            out_dirs: self.out_csr.group_dir_entries(),
+            in_dirs: self.in_csr.group_dir_entries(),
+        };
+        let set = if outgoing {
+            &mut self.out_csr
+        } else {
+            &mut self.in_csr
+        };
+        set.mark_group_deleted(gid);
+        set.clear_group_append_log(gid);
+        set.install_frozen_shell(
+            gid,
+            mapped,
+            GroupShell {
+                base_path: base_path.clone(),
+                append_path,
+                expected_section: section_id,
+                append_section: append_section_id,
+                manifest,
+                frozen: true,
+                dir_edge_count: edge_count,
+            },
+        )?;
+        if !self.spilled_files.contains(&base_path) {
+            self.spilled_files.push(base_path);
+        }
+        if !self.spilled_files.contains(&snapshot_path) {
+            self.spilled_files.push(snapshot_path);
         }
         SPILL_GROUPS.fetch_add(1, Ordering::Relaxed);
         SPILL_BYTES.fetch_add(freed as u64, Ordering::Relaxed);
@@ -549,11 +782,20 @@ mod tests {
     }
 
     #[test]
-    fn watermark_escalates_then_disarms() {
+    fn watermark_disarms_instead_of_escalating() {
         let budget = 64 * 1024 * 1024usize;
-        assert_eq!(effective_spill_threshold(0, budget, 1), budget * 16);
-        assert_eq!(effective_spill_threshold(0, budget, 2), budget * 32);
-        assert_eq!(effective_spill_threshold(0, budget, 3), 0);
+        // Armed levels share one watermark; thrash disarms outright
+        // (top level) rather than raising it in steps.
+        assert_eq!(effective_spill_threshold(0, budget, 0), budget * 8);
+        assert_eq!(effective_spill_threshold(0, budget, 1), budget * 8);
+        assert_eq!(
+            effective_spill_threshold(0, budget, super::SPILL_LEVEL_MAX),
+            0
+        );
+        // Explicit configuration always wins, disarm included.
+        assert_eq!(
+            effective_spill_threshold(1234, budget, super::SPILL_LEVEL_MAX),
+            1234
+        );
     }
 }
-

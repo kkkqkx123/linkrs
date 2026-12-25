@@ -323,12 +323,26 @@ impl GraphStorageContext {
         wm: &linkrs_transaction::MvccWatermarks,
     ) -> StorageResult<bool> {
         let margin = self.persistent.config.gc_safety_margin;
+        // Process soft budget seeded at context creation; zero
+        // (unseeded in-memory contexts) disables convergence.
+        let converge_threshold = crate::engine::page_frames::soft_budget() as usize;
         let progressed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let progressed_clone = progressed.clone();
         self.persistent
             .data_store
             .for_all_edge_partitions_mut(|_key, table| {
                 let ran = table.maybe_run_auto_maintenance_with_watermarks(wm, margin);
+                // The pass materialized groups wholesale; converge this
+                // table back under the spill share so an idle session
+                // does not retain the whole touched set. Failure keeps
+                // the groups resident and logs, never aborts the pass.
+                if let Err(error) = table.converge_maintenance_residency(converge_threshold) {
+                    log::warn!(
+                        "post-maintenance residency convergence failed on {}: {}",
+                        table.label(),
+                        error
+                    );
+                }
                 if ran > 0 {
                     progressed_clone.store(true, std::sync::atomic::Ordering::Release);
                     if log::log_enabled!(log::Level::Debug) {
@@ -428,6 +442,7 @@ impl GraphStorageContext {
         // One watermark capture shared by every table in this pass, margin
         // applied to absorb the capture-execute race.
         let margin = self.persistent.config.gc_safety_margin;
+        let converge_threshold = crate::engine::page_frames::soft_budget() as usize;
 
         // Use FreezeGuard to manage freeze statistics
         let mut freeze_guard = self
@@ -495,6 +510,17 @@ impl GraphStorageContext {
                         table.compact_properties_with_watermarks(wm, margin);
                         any_here = true;
                     }
+                }
+                // The compaction materialized shelled groups to reclaim
+                // them; spill the retained set back under the shared
+                // budget share instead of leaving it resident for the
+                // rest of an idle session.
+                if let Err(error) = table.converge_maintenance_residency(converge_threshold) {
+                    log::warn!(
+                        "post-freeze residency convergence failed on {}: {}",
+                        table.label(),
+                        error
+                    );
                 }
                 let mut t = totals.lock();
                 t.0 += frozen_here;

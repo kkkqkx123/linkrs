@@ -143,6 +143,103 @@ pub(crate) fn get_edge_projected(
     get_edge_impl(ctx, space, src, dst, edge_type, rank, Some(projection))
 }
 
+/// Batch point lookup grouped by edge type: schema, endpoint labels
+/// and the read timestamp resolve once per type, endpoints normalize
+/// once per key, and probes run through the context batch entry in
+/// internal-source order. Per-key semantics (gate recheck, TTL
+/// expiry, error propagation) match `get_edge_impl` exactly; results
+/// align with input order and a missing endpoint label leaves the
+/// whole type group missing, as the single entry does.
+pub(crate) fn get_edges_batch(
+    ctx: &GraphStorageContext,
+    space: &str,
+    keys: &[crate::EdgePointKey],
+    projection: Option<&[Arc<str>]>,
+) -> StorageResult<Vec<Option<Edge>>> {
+    let mut out: Vec<Option<Edge>> = vec![None; keys.len()];
+    if keys.is_empty() {
+        return Ok(out);
+    }
+    let space_info = ctx
+        .schema_manager()
+        .get_space(space)?
+        .ok_or_else(|| StorageError::not_found(format!("Space {} not found", space)))?;
+    let ts = ctx.get_read_timestamp();
+    let mut group_order: Vec<&str> = Vec::new();
+    let mut groups: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (index, key) in keys.iter().enumerate() {
+        let entry = groups.entry(key.edge_type.as_str()).or_insert_with(|| {
+            group_order.push(key.edge_type.as_str());
+            Vec::new()
+        });
+        entry.push(index);
+    }
+    for edge_type in group_order {
+        let indices = &groups[edge_type];
+        let edge_info = ctx
+            .schema_manager()
+            .get_edge_type(space, edge_type)?
+            .ok_or_else(|| {
+                StorageError::not_found(format!(
+                    "Edge type {} not found in space {}",
+                    edge_type, space
+                ))
+            })?;
+        let src_label_id = match endpoint_label_id(ctx, space, &edge_info.src_tag_name)? {
+            Some(id) => id,
+            None => continue,
+        };
+        let dst_label_id = match endpoint_label_id(ctx, space, &edge_info.dst_tag_name)? {
+            Some(id) => id,
+            None => continue,
+        };
+        let topology_only_default = edge_info.properties.is_empty() && edge_info.ttl_col.is_none();
+        let effective_projection: Option<&[Arc<str>]> = match projection {
+            None if topology_only_default => Some(&[]),
+            other => other,
+        };
+        let mut params_list: Vec<EdgeOperationParams> = Vec::with_capacity(indices.len());
+        let mut normalized: Vec<(VertexId, VertexId)> = Vec::with_capacity(indices.len());
+        for &index in indices {
+            let key = &keys[index];
+            let src = VertexId::normalize_for_vid_type(&space_info.vid_type, key.src)?;
+            let dst = VertexId::normalize_for_vid_type(&space_info.vid_type, key.dst)?;
+            record_edge_read(
+                ctx,
+                linkrs_core::types::EdgeIdentifier::new(
+                    src_label_id,
+                    src,
+                    dst_label_id,
+                    dst,
+                    edge_info.edge_type_id,
+                    key.rank,
+                ),
+            );
+            params_list.push(EdgeOperationParams {
+                edge_label: edge_info.edge_type_id,
+                src_label: src_label_id,
+                src_id: src,
+                dst_label: dst_label_id,
+                dst_id: dst,
+                rank: key.rank,
+            });
+            normalized.push((src, dst));
+        }
+        let records = ctx.try_get_edges_projected_batch(&params_list, ts, effective_projection)?;
+        for (pos, (slot, record)) in indices.iter().zip(records).enumerate() {
+            if let Some(record) = record {
+                let (src, dst) = normalized[pos];
+                let edge =
+                    edge_record_to_edge_with_projection(record, edge_type, src, dst, projection);
+                if !edge_is_expired(&edge_info, &edge) {
+                    out[*slot] = Some(edge);
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
 fn get_edge_impl(
     ctx: &GraphStorageContext,
     space: &str,

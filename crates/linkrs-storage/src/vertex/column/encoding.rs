@@ -159,10 +159,6 @@ impl Column {
         if self.chunks.read().is_empty() {
             return;
         }
-        // Raw size is column-wide and identical for every chunk: resolve the
-        // flush buffers once instead of materializing them per chunk.
-        let (flush_data, flush_offsets, _) = self.get_flush_data();
-        let raw_size = flush_data.len() as u64 + flush_offsets.len() as u64 * 4;
         let total_rows = self.len();
         // Windows are read once up front; the per-chunk refresh below only
         // touches segment latches, so no container lock is held across rows.
@@ -182,6 +178,18 @@ impl Column {
         if windows.is_empty() {
             return;
         }
+        // Evicted chunks keep their pre-evict profile (refresh loop
+        // below skips them), so the flush buffers behind raw_size are
+        // only materialized when a resident chunk consumes them.
+        // Decode-time-evicted loads would otherwise pay a full
+        // row-wise flush-buffer pass for a size nobody reads.
+        if windows.iter().all(|(_, _, evicted)| *evicted) {
+            return;
+        }
+        // Raw size is column-wide and identical for every chunk: resolve the
+        // flush buffers once instead of materializing them per chunk.
+        let (flush_data, flush_offsets, _) = self.get_flush_data();
+        let raw_size = flush_data.len() as u64 + flush_offsets.len() as u64 * 4;
         for (start, count_rows, evicted) in windows {
             // Evicted chunks keep their pre-evict profile: zone maps stay
             // resident in the segment state and keep serving.
@@ -419,7 +427,9 @@ impl Column {
             if let Err(e) = self.ensure_chain_segment_loaded(chunk_idx) {
                 log::warn!(
                     "chunk split kept unloadable segment in column {} chunk {}: {}",
-                    self.name, chunk_idx, e
+                    self.name,
+                    chunk_idx,
+                    e
                 );
             }
         }

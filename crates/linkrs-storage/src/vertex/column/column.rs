@@ -177,15 +177,21 @@ impl ColumnUsedPartition {
     }
 
     pub fn add(&mut self, other: ColumnUsedPartition) {
-        self.raw_resident_bytes = self.raw_resident_bytes.saturating_add(other.raw_resident_bytes);
-        self.encoded_resident_bytes =
-            self.encoded_resident_bytes.saturating_add(other.encoded_resident_bytes);
-        self.evicted_retained_bytes =
-            self.evicted_retained_bytes.saturating_add(other.evicted_retained_bytes);
-        self.evicted_snapshot_bytes =
-            self.evicted_snapshot_bytes.saturating_add(other.evicted_snapshot_bytes);
-        self.overflow_store_bytes =
-            self.overflow_store_bytes.saturating_add(other.overflow_store_bytes);
+        self.raw_resident_bytes = self
+            .raw_resident_bytes
+            .saturating_add(other.raw_resident_bytes);
+        self.encoded_resident_bytes = self
+            .encoded_resident_bytes
+            .saturating_add(other.encoded_resident_bytes);
+        self.evicted_retained_bytes = self
+            .evicted_retained_bytes
+            .saturating_add(other.evicted_retained_bytes);
+        self.evicted_snapshot_bytes = self
+            .evicted_snapshot_bytes
+            .saturating_add(other.evicted_snapshot_bytes);
+        self.overflow_store_bytes = self
+            .overflow_store_bytes
+            .saturating_add(other.overflow_store_bytes);
         self.other_bytes = self.other_bytes.saturating_add(other.other_bytes);
         self.resident_chunks = self.resident_chunks.saturating_add(other.resident_chunks);
         self.evicted_chunks = self.evicted_chunks.saturating_add(other.evicted_chunks);
@@ -799,6 +805,39 @@ impl Column {
         self.try_get_in(&chunks, row_idx)
     }
 
+    /// Overflow side-store value for one row when this column routes
+    /// the row type to overflow and the chunk carries a handle for it.
+    /// `Ok(None)` means the row is not overflow-served and base
+    /// residency decides. Shared by single-row and batch base reads so
+    /// both observe identical routing.
+    fn try_overflow_value(
+        &self,
+        chunk: &ColumnChunk,
+        local: u32,
+        row_idx: usize,
+    ) -> StorageResult<Option<Value>> {
+        if !super::overflow::OverflowStore::routes_for(&self.data_type) {
+            return Ok(None);
+        }
+        let Some(handle) = chunk.read_state().overflow_rows.get(&local).copied() else {
+            return Ok(None);
+        };
+        let bytes = self.overflow_store.lock().get(&handle).ok_or_else(|| {
+            StorageError::deserialize_error(format!(
+                "column {} overflow payload missing at row {}",
+                self.name, row_idx
+            ))
+        })?;
+        let value =
+            super::overflow::decode_overflow_payload(&self.data_type, bytes).map_err(|e| {
+                StorageError::deserialize_error(format!(
+                    "column {} overflow decode failed at row {}: {}",
+                    self.name, row_idx, e
+                ))
+            })?;
+        Ok(Some(value))
+    }
+
     pub(super) fn try_get_in(
         &self,
         chunks: &[ColumnChunk],
@@ -812,24 +851,8 @@ impl Column {
             return Ok(None);
         }
         let local = (row_idx - chunk.row_offset) as u32;
-        if super::overflow::OverflowStore::routes_for(&self.data_type) {
-            let handle = chunk.read_state().overflow_rows.get(&local).copied();
-            if let Some(handle) = handle {
-                let bytes = self.overflow_store.lock().get(&handle).ok_or_else(|| {
-                    StorageError::deserialize_error(format!(
-                        "column {} overflow payload missing at row {}",
-                        self.name, row_idx
-                    ))
-                })?;
-                let value = super::overflow::decode_overflow_payload(&self.data_type, bytes)
-                    .map_err(|e| {
-                        StorageError::deserialize_error(format!(
-                            "column {} overflow decode failed at row {}: {}",
-                            self.name, row_idx, e
-                        ))
-                    })?;
-                return Ok(Some(value));
-            }
+        if let Some(value) = self.try_overflow_value(chunk, local, row_idx)? {
+            return Ok(Some(value));
         }
         chunk.touch();
         let state = chunk.read_state();
@@ -858,6 +881,77 @@ impl Column {
                 ))
             }),
         }
+    }
+
+    /// Batch base read under an already-locked chunk vector: the
+    /// current (overlay-merged) value per row, aligned with input.
+    /// Evicted chunks decode each touched page once for the whole
+    /// batch; resident chunks, overflow rows and corrupt fallbacks
+    /// keep the single-row paths, so error context and missing-row
+    /// semantics match [`Self::try_get_in`] exactly. Missing chunks
+    /// and windows read as `None`.
+    pub(super) fn try_get_many_in(
+        &self,
+        chunks: &[ColumnChunk],
+        rows: &[usize],
+    ) -> StorageResult<Vec<Option<Value>>> {
+        let mut out: Vec<Option<Value>> = vec![None; rows.len()];
+        let capacity = self.chunk_capacity();
+        // Group positions by chunk so an evicted chunk decodes its
+        // pages once for every row the batch asks of it.
+        let mut by_chunk: Vec<(usize, Vec<usize>)> = Vec::new();
+        for (pos, &row) in rows.iter().enumerate() {
+            let chunk_idx = row / capacity.max(1);
+            match by_chunk.iter_mut().find(|(idx, _)| *idx == chunk_idx) {
+                Some((_, positions)) => positions.push(pos),
+                None => by_chunk.push((chunk_idx, vec![pos])),
+            }
+        }
+        for (chunk_idx, positions) in &by_chunk {
+            let Some(chunk) = chunks.get(*chunk_idx) else {
+                continue;
+            };
+            let mut base_positions: Vec<usize> = Vec::with_capacity(positions.len());
+            for &pos in positions {
+                let row = rows[pos];
+                if row < chunk.row_offset || row >= chunk.row_offset + chunk.row_count {
+                    continue;
+                }
+                let local = (row - chunk.row_offset) as u32;
+                if let Some(value) = self.try_overflow_value(chunk, local, row)? {
+                    out[pos] = Some(value);
+                } else {
+                    base_positions.push(pos);
+                }
+            }
+            if base_positions.is_empty() {
+                continue;
+            }
+            chunk.touch();
+            let base_rows: Vec<usize> = base_positions.iter().map(|&pos| rows[pos]).collect();
+            let evicted: Option<StorageResult<Vec<Option<Value>>>> = {
+                let state = chunk.read_state();
+                match &state.residency {
+                    ChunkResidency::Evicted(snapshot) => Some(snapshot.decode_rows(&base_rows)),
+                    ChunkResidency::Resident => None,
+                }
+            };
+            match evicted {
+                Some(Ok(values)) => {
+                    for (&pos, value) in base_positions.iter().zip(values) {
+                        out[pos] = value;
+                    }
+                }
+                // Resident chunks and batch decode failures keep the
+                // single-row path (including its error context).
+                _ => {
+                    for &pos in &base_positions {
+                        out[pos] = self.try_get_in(chunks, rows[pos])?;
+                    }
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// [`Self::get`] against an already-locked chunk vector.
@@ -1070,8 +1164,9 @@ impl Column {
                 partition.evicted_retained_bytes =
                     partition.evicted_retained_bytes.saturating_add(chunk_bytes);
                 if let Some(snapshot) = state.residency.evicted_snapshot() {
-                    partition.evicted_snapshot_bytes =
-                        partition.evicted_snapshot_bytes.saturating_add(snapshot.compressed_bytes());
+                    partition.evicted_snapshot_bytes = partition
+                        .evicted_snapshot_bytes
+                        .saturating_add(snapshot.compressed_bytes());
                 }
             }
         }
@@ -1304,16 +1399,31 @@ impl Column {
         &self,
         values: impl Iterator<Item = Option<Value>>,
     ) -> (Vec<u8>, Vec<u32>, Option<BitVec<u8, Lsb0>>) {
+        let mut buffers = (
+            Vec::new(),
+            Vec::new(),
+            self.nullable.then(|| BitVec::with_capacity(1024)),
+        );
+        self.append_values_into_buffers(values, &mut buffers);
+        buffers
+    }
+
+    /// Append row values into existing flush buffers, preserving the
+    /// on-disk layout of [`Self::values_into_buffers`] segment by
+    /// segment so chunk-batched producers emit identical bytes.
+    fn append_values_into_buffers(
+        &self,
+        values: impl Iterator<Item = Option<Value>>,
+        buffers: &mut (Vec<u8>, Vec<u32>, Option<BitVec<u8, Lsb0>>),
+    ) {
         let is_var = super::is_variable_length_type(&self.data_type);
         let elem_size = super::element_size(&self.data_type);
-        let mut new_data = Vec::new();
-        let mut new_offsets = Vec::new();
-        let mut new_bitmap = self.nullable.then(|| BitVec::with_capacity(1024));
+        let (new_data, new_offsets, new_bitmap) = buffers;
 
         for value in values {
             match value {
                 Some(v) => {
-                    if let Some(ref mut bm) = new_bitmap {
+                    if let Some(bm) = new_bitmap.as_mut() {
                         bm.push(false);
                     }
                     if is_var {
@@ -1338,24 +1448,17 @@ impl Column {
                         let start = new_data.len();
                         new_data.resize(start + elem_size, 0);
                         if let DataType::FixedString(limit) = &self.data_type {
-                            let _ = super::fixed_width::write_fixed_string(
-                                &mut new_data,
-                                start,
-                                *limit,
-                                &v,
-                            );
+                            let _ =
+                                super::fixed_width::write_fixed_string(new_data, start, *limit, &v);
                         } else {
                             let _ = super::fixed_width::write_fixed_value(
-                                &mut new_data,
-                                start,
-                                elem_size,
-                                &v,
+                                new_data, start, elem_size, &v,
                             );
                         }
                     }
                 }
                 None => {
-                    if let Some(ref mut bm) = new_bitmap {
+                    if let Some(bm) = new_bitmap.as_mut() {
                         bm.push(true);
                     }
                     if is_var {
@@ -1364,8 +1467,6 @@ impl Column {
                 }
             }
         }
-
-        (new_data, new_offsets, new_bitmap)
     }
 
     pub fn get_flush_data(&self) -> (Vec<u8>, Vec<u32>, Option<BitVec<u8, Lsb0>>) {
@@ -1420,8 +1521,60 @@ impl Column {
         let row_count = Self::column_len(&chunks);
         // Row-wise path: overlay/encoded bases and evicted snapshots all
         // resolve through the row reader, overflow rows as inline
-        // placeholders.
-        self.values_into_buffers((0..row_count).map(|row| self.raw_base_value_in(&chunks, row)))
+        // placeholders. Evicted chunks of non-overflow types decode
+        // page-grouped in bulk (snapshot values equal the lenient row
+        // read there, and batch failures fall back per row); resident
+        // chunks and overflow-routed types keep the per-row reader,
+        // whose placeholder semantics the batch read does not share.
+        if super::overflow::OverflowStore::routes_for(&self.data_type) {
+            return self.values_into_buffers(
+                (0..row_count).map(|row| self.raw_base_value_in(&chunks, row)),
+            );
+        }
+        let mut buffers = (
+            Vec::new(),
+            Vec::new(),
+            self.nullable.then(|| BitVec::with_capacity(1024)),
+        );
+        let mut covered_end = 0usize;
+        for chunk in chunks.iter() {
+            let start0 = chunk.row_offset;
+            let end = (start0 + chunk.row_count).min(row_count);
+            if start0 > covered_end {
+                let gap_end = start0.min(row_count);
+                self.append_values_into_buffers(
+                    std::iter::repeat(None).take(gap_end - covered_end),
+                    &mut buffers,
+                );
+            }
+            let start = start0.max(covered_end);
+            if end <= start {
+                covered_end = covered_end.max(end);
+                continue;
+            }
+            let mut appended = false;
+            if chunk.read_state().residency.is_evicted() {
+                let rows: Vec<usize> = (start..end).collect();
+                if let Ok(values) = self.try_get_many_in(&chunks, &rows) {
+                    self.append_values_into_buffers(values.into_iter(), &mut buffers);
+                    appended = true;
+                }
+            }
+            if !appended {
+                self.append_values_into_buffers(
+                    (start..end).map(|row| self.raw_base_value_in(&chunks, row)),
+                    &mut buffers,
+                );
+            }
+            covered_end = end;
+        }
+        if covered_end < row_count {
+            self.append_values_into_buffers(
+                std::iter::repeat(None).take(row_count - covered_end),
+                &mut buffers,
+            );
+        }
+        buffers
     }
 
     // -----------------------------------------------------------------------
@@ -1481,7 +1634,6 @@ impl Column {
     pub(crate) fn append_chunk(&self, chunk: ColumnChunk) {
         self.chunks.write().push(chunk);
     }
-
 
     /// Overflow-store accessors (large-string tier).
     pub fn set_overflow_threshold(&self, threshold: usize) {

@@ -104,12 +104,15 @@ fn decode_column_values_at_ts(
     rows: &[usize],
     query_ts: Timestamp,
 ) -> ColumnValues {
+    // One batch fetch feeds every typed arm (and the general
+    // fallback): evicted pages decode once per batch, not per row.
+    let fetched = column.get_many_at_ts(rows, query_ts);
     match &column.data_type {
         DataType::BigInt => {
             let mut values = Vec::with_capacity(rows.len());
             let mut valid = vec![0u8; rows.len()];
-            for (i, &row) in rows.iter().enumerate() {
-                match column.get_at_ts(row, query_ts) {
+            for i in 0..rows.len() {
+                match fetched[i].clone() {
                     Some(Value::BigInt(v)) => {
                         values.push(v);
                         valid[i] = 1;
@@ -123,8 +126,8 @@ fn decode_column_values_at_ts(
         DataType::Double => {
             let mut values = Vec::with_capacity(rows.len());
             let mut valid = vec![0u8; rows.len()];
-            for (i, &row) in rows.iter().enumerate() {
-                match column.get_at_ts(row, query_ts) {
+            for i in 0..rows.len() {
+                match fetched[i].clone() {
                     Some(Value::Double(v)) => {
                         values.push(v);
                         valid[i] = 1;
@@ -138,8 +141,8 @@ fn decode_column_values_at_ts(
         DataType::Int => {
             let mut values = Vec::with_capacity(rows.len());
             let mut valid = vec![0u8; rows.len()];
-            for (i, &row) in rows.iter().enumerate() {
-                match column.get_at_ts(row, query_ts) {
+            for i in 0..rows.len() {
+                match fetched[i].clone() {
                     Some(Value::Int(v)) => {
                         values.push(v);
                         valid[i] = 1;
@@ -153,8 +156,8 @@ fn decode_column_values_at_ts(
         DataType::Bool => {
             let mut values = Vec::with_capacity(rows.len());
             let mut valid = vec![0u8; rows.len()];
-            for (i, &row) in rows.iter().enumerate() {
-                match column.get_at_ts(row, query_ts) {
+            for i in 0..rows.len() {
+                match fetched[i].clone() {
                     Some(Value::Bool(v)) => {
                         values.push(u8::from(v));
                         valid[i] = 1;
@@ -168,8 +171,8 @@ fn decode_column_values_at_ts(
         DataType::SmallInt => {
             let mut values = Vec::with_capacity(rows.len());
             let mut valid = vec![0u8; rows.len()];
-            for (i, &row) in rows.iter().enumerate() {
-                match column.get_at_ts(row, query_ts) {
+            for i in 0..rows.len() {
+                match fetched[i].clone() {
                     Some(Value::SmallInt(v)) => {
                         values.push(v);
                         valid[i] = 1;
@@ -183,8 +186,8 @@ fn decode_column_values_at_ts(
         DataType::Float => {
             let mut values = Vec::with_capacity(rows.len());
             let mut valid = vec![0u8; rows.len()];
-            for (i, &row) in rows.iter().enumerate() {
-                match column.get_at_ts(row, query_ts) {
+            for i in 0..rows.len() {
+                match fetched[i].clone() {
                     Some(Value::Float(v)) => {
                         values.push(v);
                         valid[i] = 1;
@@ -200,11 +203,7 @@ fn decode_column_values_at_ts(
 }
 
 fn general_column_at_ts(column: &Column, rows: &[usize], query_ts: Timestamp) -> ColumnValues {
-    ColumnValues::General(
-        rows.iter()
-            .map(|&r| column.get_at_ts(r, query_ts))
-            .collect(),
-    )
+    ColumnValues::General(column.get_many_at_ts(rows, query_ts))
 }
 
 // ---------------------------------------------------------------------------
@@ -588,13 +587,11 @@ impl ColumnStore {
         let columns = self.columns.read();
         let mut out = vec![Vec::with_capacity(columns.len()); rows.len()];
         for col in columns.iter() {
-            for (ri, &row) in rows.iter().enumerate() {
-                let value = col.try_get_at_ts(row, query_ts).map_err(|e| {
-                    StorageError::deserialize_error(format!(
-                        "column {} batch decode failed at row {}: {}",
-                        col.name, row, e
-                    ))
-                })?;
+            // One page-grouped decode per column; base-read failures
+            // carry column and row context from the single-row
+            // fallbacks inside the batch read and propagate as-is.
+            let values = col.try_get_many_at_ts(rows, query_ts)?;
+            for (ri, value) in values.into_iter().enumerate() {
                 out[ri].push((col.name.as_str().into(), value));
             }
         }
@@ -615,13 +612,8 @@ impl ColumnStore {
             let column = self
                 .get_column(name)
                 .ok_or_else(|| StorageError::column_not_found(name.to_string()))?;
-            for (ri, &row) in rows.iter().enumerate() {
-                let value = column.try_get_at_ts(row, query_ts).map_err(|e| {
-                    StorageError::deserialize_error(format!(
-                        "column {} batch decode failed at row {}: {}",
-                        name, row, e
-                    ))
-                })?;
+            let values = column.try_get_many_at_ts(rows, query_ts)?;
+            for (ri, value) in values.into_iter().enumerate() {
                 out[ri].push((name.clone(), value));
             }
         }

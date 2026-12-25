@@ -24,6 +24,19 @@ pub struct EdgeTopology {
     pub ranking: i64,
 }
 
+/// One key of a batched edge point lookup: endpoints, edge type and
+/// rank, all in external identifiers exactly as the single-point
+/// entry takes them. Batch callers collect a window of point probes
+/// (index-scan row ids, per-row pattern probes) and resolve them in
+/// one round trip; results align with input order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EdgePointKey {
+    pub src: VertexId,
+    pub dst: VertexId,
+    pub edge_type: String,
+    pub rank: i64,
+}
+
 /// Per-edge-type schema needed by one topology-only adjacency read.
 #[derive(Debug, Clone)]
 pub(crate) struct TopologyTypeSchema {
@@ -381,6 +394,39 @@ pub trait StorageReader: Send + Sync + std::fmt::Debug {
             e
         }))
     }
+
+    /// Batch edge point lookups in input order, one entry per key.
+    ///
+    /// `projection` follows the single-point projected semantics:
+    /// `None` reads the full edge, `Some` decodes only the listed
+    /// properties (`Some(&[])` is topology only). A missing edge is
+    /// `None`; the first storage error fails the whole batch, exactly
+    /// as the first per-row probe would stop a sequential scan. The
+    /// default implementation probes keys one by one for adapters;
+    /// the native engine overrides with one schema resolution per
+    /// edge type and probes sorted by internal source so each touched
+    /// group decodes once per batch.
+    fn get_edges_batch(
+        &self,
+        space: &str,
+        keys: &[EdgePointKey],
+        projection: Option<&[Arc<str>]>,
+    ) -> Result<Vec<Option<Edge>>, StorageError> {
+        let mut out = Vec::with_capacity(keys.len());
+        for key in keys {
+            let edge = self.get_edge(space, &key.src, &key.dst, &key.edge_type, key.rank)?;
+            out.push(match (edge, projection) {
+                (Some(mut edge), Some(projection)) => {
+                    edge.props.retain(|name, _| projection.contains(name));
+                    Some(edge)
+                }
+                (None, Some(_)) => None,
+                (edge, None) => edge,
+            });
+        }
+        Ok(out)
+    }
+
     fn get_node_edges(
         &self,
         space: &str,

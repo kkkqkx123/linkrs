@@ -405,10 +405,55 @@ impl Column {
     ///
     /// Exclusive-only (load/analyze path): it rewrites shared zone state.
     pub fn rebuild_zone_maps(&self) {
-        for row_idx in 0..self.len() {
-            // Chunk-aware base read: overlay first, then chunk encodings.
-            let value = self.get(row_idx);
-            self.update_zone_maps(row_idx, value.as_ref());
+        self.for_each_current_value(|row_idx, value| {
+            self.update_zone_maps(row_idx, value);
+        });
+    }
+
+    /// Feed every current base value to `visit` in row order.
+    ///
+    /// Evicted chunks decode their pages once through the batch base
+    /// read instead of re-decompressing the covering page per row
+    /// (the per-row lenient read stays the fallback for resident
+    /// chunks and corrupt evicted pages, preserving missing-on-error
+    /// semantics). Rows outside every chunk window visit as `None`,
+    /// matching per-row reads over the same range.
+    fn for_each_current_value(&self, mut visit: impl FnMut(usize, Option<&Value>)) {
+        let total = self.len();
+        let chunks = self.chunks.read();
+        let mut covered_end = 0usize;
+        for chunk in chunks.iter() {
+            let start = chunk.row_offset;
+            let end = (start + chunk.row_count).min(total);
+            if start > covered_end {
+                for row in covered_end..start.min(total) {
+                    visit(row, None);
+                }
+            }
+            if end <= start {
+                covered_end = covered_end.max(end);
+                continue;
+            }
+            let mut batched = false;
+            if chunk.read_state().residency.is_evicted() {
+                let rows: Vec<usize> = (start..end).collect();
+                if let Ok(values) = self.try_get_many_in(&chunks, &rows) {
+                    for (row, value) in rows.iter().zip(values.iter()) {
+                        visit(*row, value.as_ref());
+                    }
+                    batched = true;
+                }
+            }
+            if !batched {
+                for row in start..end {
+                    let value = self.get_in(&chunks, row);
+                    visit(row, value.as_ref());
+                }
+            }
+            covered_end = end;
+        }
+        for row in covered_end..total {
+            visit(row, None);
         }
     }
 
@@ -427,11 +472,9 @@ impl Column {
         self.zone.write().complex.clear();
         self.zone_stale_writes
             .store(0, std::sync::atomic::Ordering::Relaxed);
-        let total = self.len();
-        for row_idx in 0..total {
-            let value = self.get(row_idx);
-            self.update_zone_maps(row_idx, value.as_ref());
-        }
+        self.for_each_current_value(|row_idx, value| {
+            self.update_zone_maps(row_idx, value);
+        });
         let chained: Vec<(usize, Option<Value>)> = self.collect_chained_values();
         for (row_idx, value) in chained {
             self.update_zone_maps(row_idx, value.as_ref());

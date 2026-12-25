@@ -1,5 +1,6 @@
 use super::*;
 
+use crate::EdgePointKey;
 use crate::StorageReader;
 
 fn insert_vertex(storage: &mut GraphStorage, tag: &str, id: i64) {
@@ -92,4 +93,108 @@ fn incoming_exists_uses_reverse_csr_and_keeps_input_order() {
         )
         .expect("existence read should succeed");
     assert_eq!(flags, vec![true, true, false]);
+}
+
+#[test]
+fn edges_batch_matches_single_lookups_in_input_order() {
+    let mut storage = create_test_storage();
+    setup_space(&mut storage);
+    setup_person_tag(&mut storage);
+    setup_knows_edge(&mut storage);
+    for id in [1, 2, 3, 4] {
+        insert_vertex(&mut storage, "Person", id);
+    }
+    let mut insert = |src: i64, dst: i64, rank: i64, since: i32| {
+        storage
+            .insert_edge(
+                "test_space",
+                Edge::new(
+                    VertexId::try_from_int64(src).expect("src"),
+                    VertexId::try_from_int64(dst).expect("dst"),
+                    "KNOWS".to_string(),
+                    rank,
+                    [("since".into(), Value::Int(since))]
+                        .iter()
+                        .cloned()
+                        .collect(),
+                ),
+            )
+            .expect("insert edge");
+    };
+    insert(3, 1, 0, 2020);
+    insert(1, 2, 5, 2021);
+    insert(2, 4, 0, 2022);
+
+    let key = |src: i64, dst: i64, rank: i64| EdgePointKey {
+        src: VertexId::try_from_int64(src).expect("src"),
+        dst: VertexId::try_from_int64(dst).expect("dst"),
+        edge_type: "KNOWS".to_string(),
+        rank,
+    };
+    // Deliberately unordered sources, a wrong-rank probe, a missing
+    // edge and a missing endpoint vertex: every entry must match the
+    // single-point entry at the same position.
+    let keys = vec![
+        key(2, 4, 0),
+        key(1, 2, 0),
+        key(3, 1, 0),
+        key(4, 3, 0),
+        key(1, 2, 5),
+        key(99, 1, 0),
+    ];
+    let batch = storage
+        .get_edges_batch("test_space", &keys, None)
+        .expect("batch lookup should succeed");
+    assert_eq!(batch.len(), keys.len());
+    for (key, got) in keys.iter().zip(&batch) {
+        let single = storage
+            .get_edge("test_space", &key.src, &key.dst, &key.edge_type, key.rank)
+            .expect("single lookup should succeed");
+        assert_eq!(
+            single.as_ref().map(|edge| &edge.props),
+            got.as_ref().map(|edge| &edge.props),
+            "batch entry diverged for key {key:?}"
+        );
+        assert_eq!(
+            single.is_some(),
+            got.is_some(),
+            "presence diverged for key {key:?}"
+        );
+    }
+    assert!(batch[0].is_some() && batch[2].is_some() && batch[4].is_some());
+    assert!(batch[1].is_none() && batch[3].is_none() && batch[5].is_none());
+
+    // Projection follows the single-point projected semantics.
+    let projected = storage
+        .get_edges_batch(
+            "test_space",
+            &keys[..1],
+            Some(&[std::sync::Arc::from("since")]),
+        )
+        .expect("projected batch should succeed");
+    assert_eq!(
+        projected[0].as_ref().expect("edge present").props["since"],
+        Value::Int(2022)
+    );
+    let topology_only = storage
+        .get_edges_batch("test_space", &keys[..1], Some(&[]))
+        .expect("topology batch should succeed");
+    let topology_edge = topology_only[0].as_ref().expect("edge present");
+    assert!(
+        topology_edge.props.is_empty(),
+        "empty projection must decode topology only"
+    );
+
+    // An unknown edge type fails the whole batch, like the first
+    // failing single probe would fail a sequential scan.
+    let ghost = EdgePointKey {
+        edge_type: "GHOST".to_string(),
+        ..key(1, 2, 0)
+    };
+    assert!(
+        storage
+            .get_edges_batch("test_space", &[ghost], None)
+            .is_err(),
+        "unknown edge type must fail the batch"
+    );
 }

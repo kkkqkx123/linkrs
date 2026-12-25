@@ -850,6 +850,50 @@ impl GraphStorageContext {
         Ok(found)
     }
 
+    /// Batch projected point lookups at one read timestamp.
+    ///
+    /// Params arrive with schema labels already resolved (once per
+    /// edge type by the reader layer). Sort keys come from one
+    /// internal-id resolution per distinct endpoint, cached across
+    /// the batch; probes then run in ascending internal-source
+    /// order so each touched group decodes once through the shell
+    /// cache instead of once per key. Every probe is the unchanged
+    /// fused single lookup (pending gate recheck included), so
+    /// visibility and error semantics match sequential calls exactly;
+    /// results scatter back to input order.
+    pub(crate) fn try_get_edges_projected_batch(
+        &self,
+        params_list: &[EdgeOperationParams],
+        ts: Timestamp,
+        projection: Option<&[Arc<str>]>,
+    ) -> StorageResult<Vec<Option<EdgeRecord>>> {
+        let mut out: Vec<Option<EdgeRecord>> = vec![None; params_list.len()];
+        if params_list.is_empty() || !self.persistent.is_open.load(Ordering::Acquire) {
+            return Ok(out);
+        }
+        let mut endpoint_cache: HashMap<(LabelId, VertexId), Option<u32>> = HashMap::new();
+        let mut sort_keys: Vec<(u32, u32, i64)> = Vec::with_capacity(params_list.len());
+        for params in params_list {
+            let src_internal = *endpoint_cache
+                .entry((params.src_label, params.src_id))
+                .or_insert_with(|| self.internal_id_of_label(params.src_label, &params.src_id, ts));
+            let dst_internal = *endpoint_cache
+                .entry((params.dst_label, params.dst_id))
+                .or_insert_with(|| self.internal_id_of_label(params.dst_label, &params.dst_id, ts));
+            sort_keys.push((
+                src_internal.unwrap_or(u32::MAX),
+                dst_internal.unwrap_or(u32::MAX),
+                params.rank,
+            ));
+        }
+        let mut order: Vec<usize> = (0..params_list.len()).collect();
+        order.sort_by_key(|&index| sort_keys[index]);
+        for index in order {
+            out[index] = self.try_get_edge_projected(&params_list[index], ts, projection)?;
+        }
+        Ok(out)
+    }
+
     pub fn delete_edge(&self, params: &EdgeOperationParams, ts: Timestamp) -> StorageResult<bool> {
         if !self.persistent.is_open.load(Ordering::Acquire) {
             return Err(StorageError::storage_not_open());

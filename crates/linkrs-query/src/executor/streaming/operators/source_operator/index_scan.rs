@@ -4,10 +4,14 @@ use std::sync::Arc;
 use crate::executor::streaming::chunk::DataChunk;
 use crate::executor::streaming::operators::state::SourceState;
 use crate::executor::streaming::state::GlobalState;
-use crate::storage::{open_index_cursor, IndexPredicate, IndexRow, IndexScanPlan, QueryStorage};
+use crate::storage::{
+    open_index_cursor, EdgePointKey, IndexPredicate, IndexRow, IndexScanPlan, QueryStorage,
+};
 use linkrs_core::error::QueryError;
+use linkrs_core::types::storage_ids::VertexId;
 use linkrs_core::types::MAX_TIMESTAMP;
 use linkrs_core::wal::EntityRef;
+use linkrs_core::Value;
 use parking_lot::RwLock;
 
 use super::super::spec::{BoundIndexPredicate, IndexProjection};
@@ -195,21 +199,28 @@ fn next_index_chunk(
 
         if !rows.is_empty() {
             let guard = storage.read();
-            for row in rows {
+            // Windowed backfill: covering rows materialize inline;
+            // row-id rows collect into vertex and edge probe lists
+            // resolved with one batched round trip each, then refill
+            // their window slots in cursor order. A missing entity
+            // keeps the per-row behavior (stale-row debug assertion,
+            // no output row for that slot).
+            let mut slots: Vec<Option<Vec<Value>>> = vec![None; rows.len()];
+            let mut vertex_probes: Vec<(usize, VertexId)> = Vec::new();
+            let mut edge_probes: Vec<(usize, EdgePointKey)> = Vec::new();
+            for (slot_index, row) in rows.into_iter().enumerate() {
                 match row {
                     IndexRow::Covering {
                         entity_ref,
                         columns,
                     } => match &entity_ref {
                         EntityRef::Vertex(_) => {
-                            if let Some(row) = make_flat_covering_vertex_row(
+                            slots[slot_index] = make_flat_covering_vertex_row(
                                 &entity_ref,
                                 tag,
                                 columns,
                                 vertex_projection,
-                            ) {
-                                output_rows.push(row);
-                            }
+                            );
                         }
                         EntityRef::Edge { edge_type, .. } => {
                             let Some(name) = resolve_edge_type_name(
@@ -222,42 +233,17 @@ fn next_index_chunk(
                             else {
                                 continue;
                             };
-                            if let Some(row) = make_flat_covering_edge_row(
+                            slots[slot_index] = make_flat_covering_edge_row(
                                 &entity_ref,
                                 columns,
                                 name,
                                 vertex_projection,
-                            ) {
-                                output_rows.push(row);
-                            }
+                            );
                         }
                     },
                     IndexRow::RowId(entity_ref) => match &entity_ref {
                         EntityRef::Vertex(vid) => {
-                            let result = if vertex_projection.is_empty() {
-                                guard.get_vertex(space_name, tag, vid)
-                            } else {
-                                guard.get_vertex_projected(space_name, tag, vid, vertex_projection)
-                            };
-                            match result {
-                                Ok(Some(vertex)) => output_rows
-                                    .push(make_flat_vertex_row(vertex, vertex_projection)),
-                                Ok(None) => {
-                                    debug_assert!(
-                                        false,
-                                        "cursor yielded stale vertex {} in space {}",
-                                        vid, space_name
-                                    );
-                                }
-                                Err(error) => {
-                                    return Err(storage_error(
-                                        source,
-                                        "get indexed vertex",
-                                        space_name,
-                                        error,
-                                    ));
-                                }
-                            }
+                            vertex_probes.push((slot_index, vid.clone()));
                         }
                         EntityRef::Edge {
                             src,
@@ -275,30 +261,70 @@ fn next_index_chunk(
                             else {
                                 continue;
                             };
-                            match guard.get_edge(space_name, src, dst, &name, *ranking) {
-                                Ok(Some(edge)) => {
-                                    output_rows.push(make_flat_edge_row(edge, vertex_projection))
-                                }
-                                Ok(None) => {
-                                    debug_assert!(
-                                        false,
-                                        "cursor yielded stale edge {} -> {} {}@{} in space {}",
-                                        src, dst, name, ranking, space_name
-                                    );
-                                }
-                                Err(error) => {
-                                    return Err(storage_error(
-                                        source,
-                                        "get indexed edge",
-                                        space_name,
-                                        error,
-                                    ));
-                                }
-                            }
+                            edge_probes.push((
+                                slot_index,
+                                EdgePointKey {
+                                    src: src.clone(),
+                                    dst: dst.clone(),
+                                    edge_type: name,
+                                    rank: *ranking,
+                                },
+                            ));
                         }
                     },
                 }
             }
+            if !vertex_probes.is_empty() {
+                let vids: Vec<VertexId> =
+                    vertex_probes.iter().map(|(_, vid)| vid.clone()).collect();
+                let fetched = if vertex_projection.is_empty() {
+                    guard.get_vertices_batch(space_name, tag, &vids)
+                } else {
+                    guard.get_vertices_projected_batch(space_name, tag, &vids, vertex_projection)
+                }
+                .map_err(|error| {
+                    storage_error(source, "get indexed vertices batch", space_name, error)
+                })?;
+                for ((slot_index, vid), vertex) in vertex_probes.iter().zip(fetched) {
+                    match vertex {
+                        Some(vertex) => {
+                            slots[*slot_index] =
+                                Some(make_flat_vertex_row(vertex, vertex_projection));
+                        }
+                        None => {
+                            debug_assert!(
+                                false,
+                                "cursor yielded stale vertex {} in space {}",
+                                vid, space_name
+                            );
+                        }
+                    }
+                }
+            }
+            if !edge_probes.is_empty() {
+                let keys: Vec<EdgePointKey> =
+                    edge_probes.iter().map(|(_, key)| key.clone()).collect();
+                let fetched = guard
+                    .get_edges_batch(space_name, &keys, None)
+                    .map_err(|error| {
+                        storage_error(source, "get indexed edges batch", space_name, error)
+                    })?;
+                for ((slot_index, key), edge) in edge_probes.iter().zip(fetched) {
+                    match edge {
+                        Some(edge) => {
+                            slots[*slot_index] = Some(make_flat_edge_row(edge, vertex_projection));
+                        }
+                        None => {
+                            debug_assert!(
+                                false,
+                                "cursor yielded stale edge {} -> {} {}@{} in space {}",
+                                key.src, key.dst, key.edge_type, key.rank, space_name
+                            );
+                        }
+                    }
+                }
+            }
+            output_rows.extend(slots.into_iter().flatten());
         }
 
         *cursor = Some(index_cursor);

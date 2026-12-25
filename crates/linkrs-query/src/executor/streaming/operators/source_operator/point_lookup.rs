@@ -246,24 +246,27 @@ fn next_get_vertices(op: &mut SourceOperator) -> Result<Option<DataChunk>, Query
         }
         let start = position.saturating_sub(op.config.chunk_size);
         let mut rows = Vec::with_capacity(position - start);
-        if projected_properties.is_empty() {
-            for vid in &cached_ids[start..position] {
-                if let Some(vertex) = guard.get_vertex(space_name, tag, vid).map_err(|error| {
-                    storage_error("GetVertices", "get vertex", space_name, error)
-                })? {
-                    rows.push(make_flat_vertex_row(vertex, projected_properties));
-                }
-            }
+        // One batched round trip per window: storage resolves the
+        // schema once and probes in input order, so results refill
+        // the window exactly as the per-id loop did (missing ids
+        // skipped, first error aborts the window).
+        let window = &cached_ids[start..position];
+        let vertices = if projected_properties.is_empty() {
+            guard
+                .get_vertices_batch(space_name, tag, window)
+                .map_err(|error| {
+                    storage_error("GetVertices", "get vertices batch", space_name, error)
+                })?
         } else {
-            for vid in &cached_ids[start..position] {
-                if let Some(vertex) = guard
-                    .get_vertex_projected(space_name, tag, vid, projected_properties)
-                    .map_err(|error| {
-                        storage_error("GetVertices", "get vertex", space_name, error)
-                    })?
-                {
-                    rows.push(make_flat_vertex_row(vertex, projected_properties));
-                }
+            guard
+                .get_vertices_projected_batch(space_name, tag, window, projected_properties)
+                .map_err(|error| {
+                    storage_error("GetVertices", "get vertices batch", space_name, error)
+                })?
+        };
+        for vertex in vertices {
+            if let Some(vertex) = vertex {
+                rows.push(make_flat_vertex_row(vertex, projected_properties));
             }
         }
         if !rows.is_empty() {

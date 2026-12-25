@@ -1045,13 +1045,19 @@ mod tests {
             raw.set(i, Some(&Value::Int(i as i32))).unwrap();
         }
         let raw_part = raw.used_partition();
-        assert!(raw_part.raw_resident_bytes > 0, "raw bucket empty: {raw_part:?}");
+        assert!(
+            raw_part.raw_resident_bytes > 0,
+            "raw bucket empty: {raw_part:?}"
+        );
         assert_eq!(raw_part.encoded_resident_bytes, 0);
         assert_eq!(raw_part.charged_bytes(), raw.used_memory_size());
 
         let encoded = encoded_two_chunk_column();
         let enc_part = encoded.used_partition();
-        assert!(enc_part.encoded_resident_bytes > 0, "encoded bucket empty: {enc_part:?}");
+        assert!(
+            enc_part.encoded_resident_bytes > 0,
+            "encoded bucket empty: {enc_part:?}"
+        );
         assert_eq!(enc_part.raw_resident_bytes, 0);
         assert_eq!(enc_part.resident_chunks, 2);
         assert_eq!(enc_part.charged_bytes(), encoded.used_memory_size());
@@ -1087,6 +1093,65 @@ mod tests {
         for i in 0..8 {
             assert_eq!(col.get(i), Some(Value::Int((i % 4) as i32)));
         }
+    }
+
+    #[test]
+    fn test_evicted_batch_reads_match_single_reads_at_ts() {
+        let col = encoded_two_chunk_column();
+        col.evict_cold_chunks(u64::MAX);
+        assert_eq!(col.buffer_ledger().evicted_chunks, 2);
+        // Shuffled batch order still aligns with input and matches
+        // the single-row strict and lenient reads row for row.
+        let rows = [7usize, 0, 3, 6, 1, 5, 2, 4];
+        let strict = col.try_get_many_at_ts(&rows, Timestamp::MAX).unwrap();
+        let lenient = col.get_many_at_ts(&rows, Timestamp::MAX);
+        for (pos, &row) in rows.iter().enumerate() {
+            assert_eq!(
+                strict[pos],
+                col.try_get_at_ts(row, Timestamp::MAX).unwrap(),
+                "strict row {row}"
+            );
+            assert_eq!(
+                lenient[pos],
+                col.get_at_ts(row, Timestamp::MAX),
+                "lenient row {row}"
+            );
+        }
+        // Served from snapshots without promoting the chunks.
+        assert_eq!(col.buffer_ledger().evicted_chunks, 2);
+        // Out-of-range rows read as missing in the batch paths too.
+        let strict = col.try_get_many_at_ts(&[100, 0], Timestamp::MAX).unwrap();
+        assert_eq!(strict[0], None);
+        assert_eq!(strict[1], col.try_get_at_ts(0, Timestamp::MAX).unwrap());
+        let lenient = col.get_many_at_ts(&[100, 0], Timestamp::MAX);
+        assert_eq!(lenient[0], None);
+        assert_eq!(lenient[1], col.get_at_ts(0, Timestamp::MAX));
+    }
+
+    #[test]
+    fn test_evicted_multi_page_batch_reads_match_values() {
+        // One chunk spanning several row pages: the batch decode must
+        // serve every page exactly once per batch and stay aligned.
+        let col = Column::new("n".into(), 0, DataType::Int, true);
+        col.set_chunk_capacity(2500);
+        for i in 0..2500usize {
+            col.set(i, Some(&Value::Int((i % 7) as i32))).unwrap();
+        }
+        col.clear_dirty();
+        col.materialize_chunks();
+        let (evicted, freed) = col.evict_cold_chunks(u64::MAX);
+        assert_eq!(evicted, 1);
+        assert!(freed > 0);
+        let rows: Vec<usize> = (0..2500).collect();
+        let strict = col.try_get_many_at_ts(&rows, Timestamp::MAX).unwrap();
+        for (i, value) in strict.iter().enumerate() {
+            assert_eq!(*value, Some(Value::Int((i % 7) as i32)), "row {i}");
+        }
+        let lenient = col.get_many_at_ts(&rows, Timestamp::MAX);
+        for (i, value) in lenient.iter().enumerate() {
+            assert_eq!(*value, Some(Value::Int((i % 7) as i32)), "row {i}");
+        }
+        assert_eq!(col.buffer_ledger().evicted_chunks, 1);
     }
 
     #[test]
@@ -1666,10 +1731,12 @@ mod tests {
         let restored = Column::new("name".into(), 0, DataType::String, true);
         restored.set(0, Some(&Value::string("c"))).unwrap();
         restored.set(5, Some(&Value::string("y"))).unwrap();
-        assert!(restored
-            .install_version_chain_segments(std::sync::Arc::new(file))
-            .expect("install")
-            >= 1);
+        assert!(
+            restored
+                .install_version_chain_segments(std::sync::Arc::new(file))
+                .expect("install")
+                >= 1
+        );
         // Stats read the index without decoding bodies.
         let stats = restored.version_chain_stats();
         assert_eq!((stats.total_rows, stats.total_entries), (2, 3));

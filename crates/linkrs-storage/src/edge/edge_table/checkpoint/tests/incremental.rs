@@ -853,6 +853,177 @@ fn recovery_spill_bounds_dirty_residency_and_flush_absorbs() {
     assert!(reloaded.has_edge(3999, 503_999, 0, 200));
 }
 
+#[test]
+fn frozen_heap_counts_in_spill_share_and_spills_to_frozen_shell() {
+    let mut table = make_spill_table(0);
+    for i in 0..2000u32 {
+        table.insert_edge(i, i + 1, 0, &[], 100).unwrap();
+    }
+    let dir = tempfile::tempdir().expect("temporary edge table directory");
+    table
+        .flush(
+            dir.path(),
+            crate::compression::CompressionType::Zstd { level: 3 },
+        )
+        .expect("baseline flush should succeed");
+
+    let mut loaded = make_spill_table(0);
+    loaded.load(dir.path()).expect("load should succeed");
+    loaded
+        .freeze_group(true, 0, linkrs_core::types::Timestamp::MAX, 0.0)
+        .unwrap();
+    loaded
+        .freeze_group(false, 0, linkrs_core::types::Timestamp::MAX, 0.0)
+        .unwrap();
+    assert!(loaded.out_csr.is_frozen(0), "group must be heap frozen");
+
+    // Retained frozen heap is inside the spill share measure.
+    let before = loaded.dirty_heap_bytes();
+    assert!(
+        before > 0,
+        "retained frozen heap must count in the spill share"
+    );
+
+    let freed = loaded.spill_frozen_group(true, 0).unwrap();
+    assert!(freed > 0, "frozen spill must free heap bytes");
+    assert!(loaded.out_csr.group_is_shell(0));
+    assert!(loaded.out_csr.group_shell_frozen(0));
+    let after = loaded.dirty_heap_bytes();
+    assert!(
+        after < before,
+        "spilling one frozen group must shrink the shared measure: {before} -> {after}"
+    );
+    let snapshot_spills = std::fs::read_dir(dir.path())
+        .unwrap()
+        .flatten()
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .contains(".snapshot.spill")
+        })
+        .count();
+    assert_eq!(snapshot_spills, 1, "one frozen snapshot spill must exist");
+
+    // Reads serve from the mapped spill snapshot; writes stay rejected.
+    assert!(loaded.has_edge(0, 1, 0, 200));
+    assert!(loaded.has_edge(1999, 2000, 0, 200));
+    assert!(
+        loaded.insert_edge(1, 900_000, 0, &[], 300).is_err(),
+        "frozen shelled group must reject writes"
+    );
+
+    // The absorbing flush persists the frozen group and sweeps spills.
+    let dir2 = tempfile::tempdir().expect("second checkpoint dir");
+    loaded
+        .flush(
+            dir2.path(),
+            crate::compression::CompressionType::Zstd { level: 3 },
+        )
+        .expect("absorbing flush should succeed");
+    for entry in std::fs::read_dir(dir.path()).unwrap().flatten() {
+        assert!(
+            !entry.file_name().to_string_lossy().starts_with("spill_"),
+            "spill file {} must be swept after flush",
+            entry.path().display()
+        );
+    }
+    let mut reloaded = make_spill_table(0);
+    reloaded.load(dir2.path()).expect("reload should succeed");
+    {
+        use crate::edge::CsrBase;
+        assert_eq!(reloaded.out_csr.edge_count(), 2000);
+    }
+    assert!(reloaded.has_edge(0, 1, 0, 200));
+    assert!(reloaded.has_edge(1999, 2000, 0, 200));
+    reloaded.unfreeze_group(true, 0).unwrap();
+    reloaded.insert_edge(1, 900_000, 0, &[], 300).unwrap();
+    assert!(reloaded.has_edge(1, 900_000, 0, 400));
+}
+
+#[test]
+fn compacted_dirty_groups_converge_under_spill_share() {
+    let threshold = 8 * 1024usize;
+    let mut table = make_spill_table(threshold);
+    for i in 0..8000u32 {
+        table.insert_edge(i, i + 1, 0, &[], 100).unwrap();
+    }
+    let dir = tempfile::tempdir().expect("temporary edge table directory");
+    table
+        .flush(
+            dir.path(),
+            crate::compression::CompressionType::Zstd { level: 3 },
+        )
+        .expect("baseline flush should succeed");
+    let mut loaded = make_spill_table(threshold);
+    loaded.load(dir.path()).expect("load should succeed");
+
+    // Dirty a spread of groups, then run the maintenance compaction
+    // outcome: groups materialize and stay heap-resident dirty.
+    for i in (0..4000u32).step_by(500) {
+        assert!(loaded.delete_edge(i, i + 1, 0, 150).unwrap());
+    }
+    let watermarks = linkrs_transaction::MvccWatermarks::from_parts(
+        200,
+        200,
+        None,
+        linkrs_core::types::CommitLsn::ZERO,
+    );
+    loaded
+        .compact_csr_only_with_watermarks(&watermarks, 0, 0.0)
+        .unwrap();
+    loaded.compact_properties_with_watermarks(&watermarks, 0);
+    assert!(
+        loaded.dirty_heap_bytes() > threshold,
+        "compaction must leave dirty residency above the share before convergence"
+    );
+
+    // Maintenance convergence (the exact entry background passes call)
+    // spills the compacted set back under the share immediately.
+    loaded
+        .converge_maintenance_residency(threshold)
+        .expect("convergence should succeed");
+    let converged = loaded.dirty_heap_bytes();
+    assert!(
+        converged <= threshold + 1024 * 1024,
+        "converged dirty residency {converged} must stay near the {threshold} share"
+    );
+
+    // The shared spill gate (the same body maintenance convergence
+    // runs) driven by staging commits under the recovery window.
+    loaded.set_recovery_spill_active(true);
+    for i in 0..16u32 {
+        loaded
+            .insert_edge(600_000 + i, 700_000 + i, 0, &[], 160)
+            .unwrap();
+    }
+    loaded.set_recovery_spill_active(false);
+    let dirty = loaded.dirty_heap_bytes();
+    assert!(
+        dirty <= threshold + 1024 * 1024,
+        "converged dirty residency {dirty} must stay near the {threshold} share"
+    );
+    // Deleted edges stay deleted; survivors stay readable.
+    assert!(!loaded.has_edge(0, 1, 0, 200));
+    assert!(loaded.has_edge(4001, 4002, 0, 200));
+
+    let dir2 = tempfile::tempdir().expect("second checkpoint dir");
+    loaded
+        .flush(
+            dir2.path(),
+            crate::compression::CompressionType::Zstd { level: 3 },
+        )
+        .expect("absorbing flush should succeed");
+    let mut reloaded = make_spill_table(threshold);
+    reloaded.load(dir2.path()).expect("reload should succeed");
+    {
+        use crate::edge::CsrBase;
+        assert_eq!(reloaded.out_csr.edge_count(), 8000 - 8 + 16);
+    }
+    assert!(!reloaded.has_edge(0, 1, 0, 200));
+    assert!(reloaded.has_edge(600_000, 700_000, 0, 200));
+}
+
 fn shelled_table_with_edges() -> (crate::edge::edge_table::core::EdgeStore, tempfile::TempDir) {
     let mut table = make_spill_table(0);
     table.insert_edge(0, 500_000, 0, &[], 100).unwrap();
