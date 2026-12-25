@@ -776,6 +776,7 @@ fn delete_one_type_batch(
             dst_label: dst_label_id,
             edges: &batch_params,
             ts,
+            defer_delete_merge: true,
         })?;
         for (offset, &index) in bucket.iter().enumerate() {
             if previous[index].is_none() {
@@ -817,6 +818,9 @@ fn delete_one_type_batch(
         }
         bucket_start = *bucket_end;
     }
-
+    // Buckets only recorded deferred deltas for shelled groups; one
+    // merge per type stamps every touched group exactly once, still
+    // inside this batch's write timestamp.
+    ctx.merge_pending_delete_deltas(edge_label_id, src_label_id, dst_label_id)?;
     Ok(applied_total)
 }

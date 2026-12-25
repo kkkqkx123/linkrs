@@ -179,7 +179,7 @@ fn test_delete_edges_batch_applies_many_keys_in_one_commit() {
     // Two live keys plus one missing key: the missing key is a silent no-op
     // and the reported count covers the applied deletes only.
     let applied = table
-        .delete_edges_batch(&[(0, 1, 0), (0, 2, 0), (0, 9, 0)], 150)
+        .delete_edges_batch(&[(0, 1, 0), (0, 2, 0), (0, 9, 0)], 150, false)
         .unwrap();
     assert_eq!(applied, 2);
     assert!(!table.has_edge(0, 1, 0, 200));
@@ -190,7 +190,7 @@ fn test_delete_edges_batch_applies_many_keys_in_one_commit() {
 
     // Re-deleting tombstoned keys fails the batch like the single path,
     // with the surviving edge untouched.
-    let redelete = table.delete_edges_batch(&[(0, 1, 0), (0, 2, 0), (0, 9, 0)], 160);
+    let redelete = table.delete_edges_batch(&[(0, 1, 0), (0, 2, 0), (0, 9, 0)], 160, false);
     assert!(redelete.is_err());
     assert!(table.has_edge(0, 3, 0, 200));
 }

@@ -20,29 +20,30 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 /// lazily by the replay applier included) spill under the same
 /// window without depending on instance-arming order.
 static RECOVERY_SPILL_GLOBAL: AtomicBool = AtomicBool::new(false);
-/// Adaptive spill was disarmed mid-window after rematerialization
-/// thrash proved spilling costs more time than the residency it
-/// saves; the rest of the window runs resident like the no-spill
-/// baseline instead of oscillating.
-static SPILL_ADAPTIVE_DISABLED: AtomicBool = AtomicBool::new(false);
+/// Adaptive spill watermark escalation level. Rematerialization
+/// thrash past the per-level bound raises the watermark (the window
+/// keeps spilling, just less eagerly) and only the top level
+/// disarms spilling for the rest of the window; the bounded total
+/// of extra decodes stays proportional to the level count.
+static SPILL_LEVEL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+const SPILL_LEVEL_MAX: u32 = 3;
 /// Spilled groups rematerialized by a later touch in this window.
 static SPILL_REMAT: AtomicU64 = AtomicU64::new(0);
 
-/// Rematerializations past which adaptive (default-seeded) spilling
-/// disarms for the rest of the window. One rematerialization is one
-/// group decode plus spawn of its heap form; a locality tail remaps
-/// near zero, a random tail remaps per spill cycle, so the bound
-/// separates the two shapes long before the wasted decodes dominate
-/// the replay.
+/// Rematerializations past which the adaptive watermark escalates
+/// one level. One rematerialization is one group decode plus spawn
+/// of its heap form; a locality tail remaps near zero, a random
+/// tail remaps per spill cycle, so the bound separates the two
+/// shapes long before the wasted decodes dominate the replay. The
+/// bound doubles per level, so reaching disarm costs at most the
+/// sum of the per-level bounds.
 const SPILL_REMATTERIALIZE_LIMIT: u64 = 256;
 
 pub(crate) fn set_recovery_spill_global(active: bool) {
     RECOVERY_SPILL_GLOBAL.store(active, Ordering::Relaxed);
+    SPILL_LEVEL.store(0, Ordering::Relaxed);
     if active {
-        SPILL_ADAPTIVE_DISABLED.store(false, Ordering::Relaxed);
         SPILL_REMAT.store(0, Ordering::Relaxed);
-    } else {
-        SPILL_ADAPTIVE_DISABLED.store(false, Ordering::Relaxed);
     }
 }
 
@@ -58,27 +59,24 @@ pub(crate) fn note_spill_rematerialization() {
 /// Effective spill threshold for one table in the current window.
 ///
 /// An explicit configured threshold always wins. Otherwise the
-/// replay window arms at a dirty-heap watermark of eight budgets,
-/// floored at 128 MiB, and the pass measures actual dirty heap
+/// replay window arms at a dirty-heap watermark of eight budgets
+/// per escalation level, and the pass measures actual dirty heap
 /// before spilling anything: small tails never reach the watermark
 /// and replay at baseline speed, while a tail whose resident form
 /// would dwarf the budget spills coldest groups as it grows. The
-/// rematerialization guard disarms the window if spilling proves
-/// to thrash anyway.
+/// top escalation level disarms the window.
 pub(crate) fn effective_spill_threshold(
     explicit: usize,
     budget_hint_bytes: usize,
-    adaptive_disabled: bool,
+    level: u32,
 ) -> usize {
     if explicit > 0 {
         return explicit;
     }
-    if adaptive_disabled {
+    if level >= SPILL_LEVEL_MAX {
         return 0;
     }
-    budget_hint_bytes
-        .saturating_mul(8)
-        .max(128 * 1024 * 1024)
+    budget_hint_bytes.saturating_mul(8 << level)
 }
 
 pub(crate) fn recovery_spill_globally_active() -> bool {
@@ -227,24 +225,27 @@ impl EdgeStore {
             return Ok(());
         }
         let explicit = self.config.recovery_spill_threshold_bytes;
+        // Adaptive thrash guard: a random tail rematerializes spilled
+        // groups faster than spilling frees them, so past the
+        // per-level bound the watermark escalates instead of
+        // oscillating; the top level finishes the window resident.
+        let mut level = SPILL_LEVEL.load(Ordering::Relaxed);
+        if explicit == 0
+            && level < SPILL_LEVEL_MAX
+            && SPILL_REMAT.load(Ordering::Relaxed) > (SPILL_REMATTERIALIZE_LIMIT << level)
+        {
+            level += 1;
+            SPILL_LEVEL.store(level, Ordering::Relaxed);
+            log::warn!(
+                "recovery spill rematerializations exceeded adaptive bound; watermark escalated to level {level}"
+            );
+        }
         let threshold = effective_spill_threshold(
             explicit,
-            self.config.property_clean_cache_bytes,
-            SPILL_ADAPTIVE_DISABLED.load(Ordering::Relaxed),
+            crate::engine::page_frames::soft_budget() as usize,
+            level,
         );
         if threshold == 0 {
-            return Ok(());
-        }
-        // Adaptive thrash guard: a random tail rematerializes spilled
-        // groups faster than spilling frees them, so past the bound
-        // the window finishes resident instead of oscillating between
-        // spill and rematerialize for the remaining tail.
-        if explicit == 0 && SPILL_REMAT.load(Ordering::Relaxed) > SPILL_REMATTERIALIZE_LIMIT {
-            if !SPILL_ADAPTIVE_DISABLED.swap(true, Ordering::Relaxed) {
-                log::warn!(
-                    "recovery spill rematerializations exceeded {SPILL_REMATTERIALIZE_LIMIT}; adaptive spilling disarmed for the rest of the window"
-                );
-            }
             return Ok(());
         }
         self.enforce_spill_limit_inner(threshold, exclude_out, exclude_in, true)
@@ -414,7 +415,7 @@ impl EdgeStore {
     /// to a shell over that file. Returns the heap bytes freed (zero
     /// when the group is not spillable: clean, already shelled,
     /// frozen, or homeless without a wal directory).
-    fn spill_one_group(&mut self, outgoing: bool, gid: usize) -> StorageResult<usize> {
+    pub(crate) fn spill_one_group(&mut self, outgoing: bool, gid: usize) -> StorageResult<usize> {
         let Some(wal_dir) = self.wal_dir.clone().or_else(|| self.spill_dir.clone()) else {
             return Ok(0);
         };
@@ -532,26 +533,27 @@ mod tests {
 
     #[test]
     fn explicit_threshold_always_wins() {
-        assert_eq!(effective_spill_threshold(1024, 64 * 1024 * 1024, false), 1024);
-        assert_eq!(effective_spill_threshold(1024, 64 * 1024 * 1024, true), 1024);
+        assert_eq!(effective_spill_threshold(1024, 64 * 1024 * 1024, 0), 1024);
+        assert_eq!(effective_spill_threshold(1024, 64 * 1024 * 1024, 3), 1024);
     }
 
     #[test]
     fn replay_window_arms_at_eight_budget_watermark() {
         // The watermark arms for every tail size; the spill pass
         // measures real dirty heap and stays idle below it, so
-        // small tails pay only the cheap estimate gate.
+        // small tails pay only the cheap estimate gate. No floor:
+        // the watermark scales with the configured budget.
         let budget = 64 * 1024 * 1024usize;
-        assert_eq!(effective_spill_threshold(0, budget, false), budget * 8);
-        assert_eq!(
-            effective_spill_threshold(0, 1024, false),
-            128 * 1024 * 1024
-        );
+        assert_eq!(effective_spill_threshold(0, budget, 0), budget * 8);
+        assert_eq!(effective_spill_threshold(0, 1024, 0), 1024 * 8);
     }
 
     #[test]
-    fn thrash_disabled_window_never_spills() {
-        assert_eq!(effective_spill_threshold(0, 1024, true), 0);
+    fn watermark_escalates_then_disarms() {
+        let budget = 64 * 1024 * 1024usize;
+        assert_eq!(effective_spill_threshold(0, budget, 1), budget * 16);
+        assert_eq!(effective_spill_threshold(0, budget, 2), budget * 32);
+        assert_eq!(effective_spill_threshold(0, budget, 3), 0);
     }
 }
 

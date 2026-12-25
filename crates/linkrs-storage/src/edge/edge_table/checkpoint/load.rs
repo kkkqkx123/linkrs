@@ -204,9 +204,19 @@ impl EdgeStore {
         // replay actually changed state; an empty log leaves the
         // load audit above as the verdict for this load.
         let replayed_any = !wal_ops.is_empty();
-        for op in wal_ops {
-            self.replay_one_wal_op(op)?;
-        }
+        // Arm the instance recovery window for the replay itself:
+        // table-log appends stay suppressed (the ops were just read
+        // from that log) and deferred delete deltas merge at the
+        // post-replay checkpoint flush instead of per-op commits.
+        self.set_recovery_spill_active(true);
+        let replay_result = (|| {
+            for op in wal_ops {
+                self.replay_one_wal_op(op)?;
+            }
+            Ok::<(), linkrs_core::StorageError>(())
+        })();
+        self.set_recovery_spill_active(false);
+        replay_result?;
         let (orphan_mappings, orphan_csr_rows, live_orphans) = if replayed_any {
             self.copy_audit()
         } else {
@@ -229,9 +239,20 @@ impl EdgeStore {
                 "edge table {} replayed WAL with copy mismatches: \
                  orphan property mappings={}, orphan CSR rows={}, \
                  live authority orphans={}",
-                self.label_name, orphan_mappings, orphan_csr_rows, live_orphans,
+                self.label_name,
+                orphan_mappings,
+                orphan_csr_rows,
+                live_orphans,
             )));
         }
+        // Deferred deletes from the replay stamp in now, after the
+        // audit: the audit walks (and thereby materializes) every
+        // group, so merging before it would leave the groups heap
+        // resident again; merging after parks them in spill images
+        // as the last load action. The checkpoint flush is not
+        // guaranteed to run (durable-outbox deferral skips it), so
+        // visibility must not wait for it.
+        self.merge_pending_delete_deltas()?;
         self.wal_dir = Some(dir.to_path_buf());
         self.is_open = true;
         Ok(())

@@ -852,3 +852,118 @@ fn recovery_spill_bounds_dirty_residency_and_flush_absorbs() {
     assert!(reloaded.has_edge(0, 1, 0, 200));
     assert!(reloaded.has_edge(3999, 503_999, 0, 200));
 }
+
+fn shelled_table_with_edges() -> (crate::edge::edge_table::core::EdgeStore, tempfile::TempDir) {
+    let mut table = make_spill_table(0);
+    table.insert_edge(0, 500_000, 0, &[], 100).unwrap();
+    table.insert_edge(300, 500_001, 0, &[], 100).unwrap();
+    table.insert_edge(600, 2, 0, &[], 100).unwrap();
+    table.insert_edge(0, 3, 0, &[], 100).unwrap();
+    let dir = tempfile::tempdir().expect("temporary edge table directory");
+    table
+        .flush(
+            dir.path(),
+            crate::compression::CompressionType::Zstd { level: 3 },
+        )
+        .expect("baseline flush should succeed");
+    let mut loaded = make_spill_table(0);
+    loaded.load(dir.path()).expect("load should succeed");
+    (loaded, dir)
+}
+
+#[test]
+fn deferred_delete_delta_merges_into_shelled_groups() {
+    let (mut table, _dir) = shelled_table_with_edges();
+    let applied = table
+        .delete_edges_batch(
+            &[(0, 500_000, 0), (300, 500_001, 0), (600, 2, 0)],
+            150,
+            true,
+        )
+        .unwrap();
+    assert_eq!(applied, 3);
+    assert_eq!(
+        table.pending_delete_deltas.len(),
+        3,
+        "shelled deletes must defer instead of materializing"
+    );
+    assert_eq!(table.merge_pending_delete_deltas().unwrap(), 3);
+    assert!(table.pending_delete_deltas.is_empty());
+    assert!(!table.has_edge(0, 500_000, 0, 200));
+    assert!(!table.has_edge(300, 500_001, 0, 200));
+    assert!(!table.has_edge(600, 2, 0, 200));
+    assert!(table.has_edge(0, 3, 0, 200));
+    assert_eq!(table.live_authority_orphans(), 0);
+    assert_eq!(table.loaded_copy_mismatches(), (0, 0));
+
+    let dir2 = tempfile::tempdir().expect("second checkpoint dir");
+    table
+        .flush(
+            dir2.path(),
+            crate::compression::CompressionType::Zstd { level: 3 },
+        )
+        .expect("absorbing flush should succeed");
+    let mut reloaded = make_spill_table(0);
+    reloaded.load(dir2.path()).expect("reload should succeed");
+    assert!(!reloaded.has_edge(0, 500_000, 0, 200));
+    assert!(!reloaded.has_edge(600, 2, 0, 200));
+    assert!(reloaded.has_edge(0, 3, 0, 200));
+}
+
+#[test]
+fn deferred_delete_delta_rollback_drops_without_stamps() {
+    let (mut table, _dir) = shelled_table_with_edges();
+    let applied = table.delete_edges_batch(&[(0, 500_000, 0)], 150, true).unwrap();
+    assert_eq!(applied, 1);
+    assert_eq!(table.pending_delete_deltas.len(), 1);
+    assert!(table.revert_delete_edge(0, 500_000, 0, 150).unwrap());
+    assert!(table.pending_delete_deltas.is_empty());
+    assert!(table.has_edge(0, 500_000, 0, 200));
+    assert!(table.has_edge(0, 3, 0, 200));
+    assert_eq!(table.live_authority_orphans(), 0);
+    assert_eq!(table.loaded_copy_mismatches(), (0, 0));
+}
+
+#[test]
+fn flush_merges_deferred_delete_deltas() {
+    let (mut table, _dir) = shelled_table_with_edges();
+    let applied = table.delete_edges_batch(&[(300, 500_001, 0)], 150, true).unwrap();
+    assert_eq!(applied, 1);
+    assert_eq!(table.pending_delete_deltas.len(), 1);
+    let dir2 = tempfile::tempdir().expect("second checkpoint dir");
+    table
+        .flush(
+            dir2.path(),
+            crate::compression::CompressionType::Zstd { level: 3 },
+        )
+        .expect("flush should merge deferred deltas");
+    assert!(table.pending_delete_deltas.is_empty());
+    let mut reloaded = make_spill_table(0);
+    reloaded.load(dir2.path()).expect("reload should succeed");
+    assert!(!reloaded.has_edge(300, 500_001, 0, 200));
+    assert!(reloaded.has_edge(0, 500_000, 0, 200));
+    assert!(reloaded.has_edge(600, 2, 0, 200));
+}
+
+#[test]
+fn load_replay_merges_deferred_deletes() {
+    // A delete written to the table log after the flush replays as a
+    // deferred delta on load; the load itself merges it so reads
+    // right after open already see it gone, checkpoint or not.
+    let mut table = make_spill_table(0);
+    table.insert_edge(0, 1, 0, &[], 100).unwrap();
+    table.insert_edge(0, 2, 0, &[], 100).unwrap();
+    let dir = tempfile::tempdir().expect("temporary edge table directory");
+    table
+        .flush(
+            dir.path(),
+            crate::compression::CompressionType::Zstd { level: 3 },
+        )
+        .expect("flush should succeed");
+    table.delete_edge(0, 1, 0, 150).unwrap();
+    let mut loaded = make_spill_table(0);
+    loaded.load(dir.path()).expect("load should succeed");
+    assert!(loaded.pending_delete_deltas.is_empty());
+    assert!(!loaded.has_edge(0, 1, 0, 200));
+    assert!(loaded.has_edge(0, 2, 0, 200));
+}

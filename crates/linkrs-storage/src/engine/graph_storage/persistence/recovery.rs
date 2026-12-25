@@ -83,6 +83,11 @@ fn finish_recovery(
         Ok(stats)
     });
     ctx.set_recovery_spill_active(false);
+    // Engine-replayed deletes deferred as deltas stamp now, before
+    // the stage snapshots and before any read: the checkpoint below
+    // may be skipped (durable-outbox deferral), and visibility must
+    // not depend on it.
+    ctx.merge_all_pending_delete_deltas()?;
     if phases {
         let snapshot = ctx.refresh_snapshot_totals_for_open();
         eprintln!(

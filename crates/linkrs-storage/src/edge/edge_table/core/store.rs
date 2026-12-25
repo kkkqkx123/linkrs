@@ -198,6 +198,7 @@ impl EdgeStore {
             spill_dir: None,
             spilled_files: Vec::new(),
             spill_check_counter: 0,
+            pending_delete_deltas: Vec::new(),
             property_fallback_rewrites: 0,
             migration_pending_checkpoint: false,
             maintenance_reclaim_skips: 0,

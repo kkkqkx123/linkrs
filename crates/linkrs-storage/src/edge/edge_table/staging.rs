@@ -74,6 +74,25 @@ pub struct StagedDelete {
     pub delete_ts: Timestamp,
 }
 
+/// One committed delete whose topology and property stamps are deferred
+/// because an endpoint group was not heap-resident at apply time.
+/// Memory-only by design: the delete is already durable in the redo
+/// log, and replay reconstructs the same record, so no new persisted
+/// format exists. Merged (stamped and spilled) before any read can
+/// observe the table outside the owning write call.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PendingDeleteDelta {
+    pub src: u32,
+    pub dst: u32,
+    pub rank: i64,
+    pub ts: Timestamp,
+    /// Edge id resolved by the presence probe at record time.
+    pub edge_id: EdgeId,
+    pub out_gid: Option<usize>,
+    pub in_gid: Option<usize>,
+    pub owner_gid: u32,
+}
+
 /// Position of one staged entry inside its insert/delete store.
 ///
 /// Preserves stage order across the split insert/delete vectors so commit can
@@ -97,6 +116,11 @@ pub struct EdgeStagingBatch {
     inserts: Vec<StagedInsert>,
     deletes: Vec<StagedDelete>,
     order: Vec<StagedOrder>,
+    /// Defers delete-delta merging past this commit. Batch delete
+    /// bucket loops set it so non-resident groups are stamped once at
+    /// batch end instead of once per bucket; the caller merges before
+    /// returning to any reader.
+    defer_delete_merge: bool,
 }
 
 impl EdgeStagingBatch {
@@ -140,6 +164,15 @@ impl EdgeStagingBatch {
             is_insert: false,
             slot,
         });
+    }
+
+    /// Mark deletes staged here as delta-deferred past this commit.
+    pub fn set_defer_delete_merge(&mut self, defer: bool) {
+        self.defer_delete_merge = defer;
+    }
+
+    pub(crate) fn defer_delete_merge(&self) -> bool {
+        self.defer_delete_merge
     }
 
     pub fn is_empty(&self) -> bool {

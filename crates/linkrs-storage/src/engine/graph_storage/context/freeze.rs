@@ -16,8 +16,31 @@ use super::GraphStorageContext;
 /// runs resume on the first post-batch write scheduling.
 static BATCH_WRITE_ACTIVE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Millisecond stamp of the last outermost batch guard release.
+/// A batch loop shapes residency explicitly (bucket spills, deferred
+/// merges); resuming maintenance the instant it ends would let a
+/// freeze/property pass rematerialize every group the batch just
+/// parked, undoing the shaping inside the same accounting window.
+/// Scheduling stays suppressed for one cooldown window after the
+/// batch ends; the idle driver re-dispatches on its next period
+/// after the window, so work is delayed, never dropped.
+static BATCH_WRITE_END_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+const BATCH_WRITE_COOLDOWN_MS: u64 = 30_000;
+
 pub(crate) fn batch_write_active() -> bool {
     BATCH_WRITE_ACTIVE.load(std::sync::atomic::Ordering::Relaxed) > 0
+}
+
+fn batch_write_cooldown_active() -> bool {
+    let ended = BATCH_WRITE_END_MS.load(std::sync::atomic::Ordering::Relaxed);
+    if ended == 0 {
+        return false;
+    }
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    now_ms.saturating_sub(ended) < BATCH_WRITE_COOLDOWN_MS
 }
 
 /// RAII counter for batch-write maintenance deferral. Nesting-safe:
@@ -33,7 +56,13 @@ impl BatchWriteDeferGuard {
 
 impl Drop for BatchWriteDeferGuard {
     fn drop(&mut self) {
-        BATCH_WRITE_ACTIVE.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        if BATCH_WRITE_ACTIVE.fetch_sub(1, std::sync::atomic::Ordering::Relaxed) == 1 {
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            BATCH_WRITE_END_MS.store(now_ms, std::sync::atomic::Ordering::Relaxed);
+        }
     }
 }
 
@@ -221,8 +250,12 @@ impl GraphStorageContext {
         }
         // Batch-write deferral: bucket admission owns residency
         // shaping while a batch loop runs; background freeze and
-        // compaction stay out of the way until it finishes.
-        if batch_write_active() {
+        // compaction stay out of the way until it finishes. The
+        // cooldown window after the batch ends keeps the resuming
+        // pass from rematerializing the groups the batch parked
+        // inside the same accounting window; the idle driver
+        // re-dispatches after the window.
+        if batch_write_active() || batch_write_cooldown_active() {
             return;
         }
         // Throttle re-scheduling from the write path. Once the mutable-CSR

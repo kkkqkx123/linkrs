@@ -81,4 +81,8 @@ pub struct DeleteEdgesBatchParams<'a> {
     pub dst_label: LabelId,
     pub edges: &'a [BatchEdgeDelete],
     pub ts: Timestamp,
+    /// Defers delete-delta merging to this call's end instead of each
+    /// per-bucket commit. Bucketed batch delete sets it so shelled
+    /// groups are stamped once per batch, not once per bucket.
+    pub defer_delete_merge: bool,
 }

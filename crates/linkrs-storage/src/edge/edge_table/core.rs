@@ -178,6 +178,12 @@ pub struct EdgeStore {
     pub(crate) spilled_files: Vec<std::path::PathBuf>,
     /// Throttle counter for spill-limit checks on the insert path.
     pub(crate) spill_check_counter: u64,
+    /// Committed deletes deferred because an endpoint group was not
+    /// heap-resident at apply time. Drained by merges at batch end,
+    /// ordinary commit points and checkpoint flush; dropped by
+    /// rollback. Never spans a public read boundary outside the
+    /// recovery window, which the post-replay flush closes.
+    pub(crate) pending_delete_deltas: Vec<super::staging::PendingDeleteDelta>,
     /// Table-level property fallback rewrites since creation.
     ///
     /// Counts checkpoints where property dirt carried no group trace and every

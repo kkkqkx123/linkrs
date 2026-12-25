@@ -499,17 +499,58 @@ impl GraphStorageContext {
                 self.persistent
                     .data_store
                     .with_single_edge_table_mut(&key, |edge_table| {
-                        let count = edge_table.delete_edges_batch(&keys, params.ts)?;
+                        let count =
+                            edge_table.delete_edges_batch(&keys, params.ts, params.defer_delete_merge)?;
                         Ok((count, edge_table.needs_background_maintenance()))
                     })?;
             applied += count;
             maintenance_requested |= requested;
         }
+        // Deferred deltas stay pending across calls: the batch owner
+        // merges them at its own end (see merge_pending_delete_deltas
+        // below), still inside the caller's write timestamp so
+        // transactional visibility is unchanged.
         if maintenance_requested {
             self.schedule_background_maintenance();
         }
         self.mark_edge_modified(params.edge_label);
         Ok(applied)
+    }
+
+    /// Merge deferred delete deltas on one edge table. Batch delete
+    /// calls this once per edge type after its bucket loop; the merge
+    /// runs under the table lock inside the caller's write timestamp.
+    pub fn merge_pending_delete_deltas(
+        &self,
+        edge_label: LabelId,
+        src_label: LabelId,
+        dst_label: LabelId,
+    ) -> StorageResult<usize> {
+        let key = EdgeTableKey::new(src_label, dst_label, edge_label);
+        let merged = self
+            .persistent
+            .data_store
+            .with_single_edge_table_mut(&key, |edge_table| {
+                let merged = edge_table.merge_pending_delete_deltas()?;
+                Ok(merged)
+            })?;
+        Ok(merged)
+    }
+
+    /// Merge deferred delete deltas on every edge table. Recovery
+    /// calls this after the replay window disarms: engine-WAL
+    /// deletes recorded during replay must stamp before the open
+    /// completes, whether or not a checkpoint follows.
+    pub fn merge_all_pending_delete_deltas(&self) -> StorageResult<()> {
+        let tables: Vec<std::sync::Arc<parking_lot::RwLock<crate::edge::EdgeStore>>> = self
+            .persistent
+            .data_store
+            .catalog_read_snapshot()
+            .with_edge_tables(|tables| tables.values().cloned().collect());
+        for table in tables {
+            table.write().merge_pending_delete_deltas()?;
+        }
+        Ok(())
     }
 
     fn resolve_edge_table_key(ctx: EdgeLabelLookupCtx) -> EdgeTableKey {

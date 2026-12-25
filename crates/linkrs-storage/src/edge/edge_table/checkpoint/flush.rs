@@ -58,6 +58,10 @@ impl EdgeStore {
         let started = std::time::Instant::now();
         std::fs::create_dir_all(dir)?;
         crate::compression::cleanup_shadow_files(dir)?;
+        // Deferred deletes (recovery window) stamp into the groups
+        // about to flush; merging here keeps shard writes on the
+        // ordinary materialize path with no flush-side special case.
+        self.merge_pending_delete_deltas()?;
 
         let manifest = TableShardManifest {
             group_bits: self.config.node_group_bits,

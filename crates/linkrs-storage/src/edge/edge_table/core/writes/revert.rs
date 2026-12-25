@@ -116,6 +116,12 @@ impl EdgeStore {
         original: StorageError,
     ) -> StorageError {
         let mut revert_error: Option<StorageError> = None;
+        // Deferred deletes touched no variant or authority record, so
+        // dropping their deltas is their whole revert; the loop below
+        // then finds nothing stamped to undo for them.
+        for (src, dst, rank, _edge_id, ts) in applied_deletes.iter() {
+            self.drop_pending_delete_delta(*src, *dst, *rank, *ts);
+        }
         for (src, dst, _rank, edge_id, ts) in applied_deletes.drain(..) {
             if let Err(revert_err) = self.revert_applied_delete(src, dst, edge_id, ts) {
                 if revert_error.is_none() {
@@ -145,6 +151,11 @@ impl EdgeStore {
     ) -> StorageResult<bool> {
         if !self.is_open {
             return Err(StorageError::storage_not_open());
+        }
+        // A still-pending delta never stamped a variant or the
+        // authority, so dropping it completes this undo.
+        if self.drop_pending_delete_delta(src, dst, rank, ts) {
+            return Ok(true);
         }
         let has_out = self.schema.has_out();
         let has_in = self.schema.has_in();

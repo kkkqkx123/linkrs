@@ -61,6 +61,7 @@ impl EdgeStore {
                     .to_string(),
             ));
         }
+        let defer_delete_merge = batch.defer_delete_merge();
         if batch.insert_count() > 0 && !self.schema.has_out() && !self.schema.has_in() {
             return Err(StorageError::invalid_operation(
                 "Cannot insert edge: table stores neither direction".to_string(),
@@ -179,6 +180,22 @@ impl EdgeStore {
                         return Err(err);
                     }
                 }
+            }
+        }
+
+        // Deferred deletes merge inside the committing call unless
+        // the caller owns the merge point (batch buckets) or the
+        // recovery window defers them to the post-replay flush.
+        // Merging before the copy audit keeps the audit on the fully
+        // stamped state, exactly like a directly applied delete.
+        if !defer_delete_merge
+            && !self.spill_applies()
+            && !self.pending_delete_deltas.is_empty()
+        {
+            if let Err(e) = self.merge_pending_delete_deltas() {
+                let err = self.rollback_applied_batch(applied_deletes, applied_inserts, e);
+                self.commit_scratch = scratch;
+                return Err(err);
             }
         }
 
