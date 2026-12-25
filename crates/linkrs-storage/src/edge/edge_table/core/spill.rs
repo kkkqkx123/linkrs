@@ -314,10 +314,10 @@ impl EdgeStore {
     /// re-runs for them, so a pass with no following write leaves
     /// every touched group heap-resident indefinitely. Background
     /// orchestration calls this at the end of each per-table pass
-    /// with the process soft budget (seeded at context creation;
-    /// smallest declared budget wins): no touched groups to exclude (no write is in
-    /// flight), no cadence decimation (the cheap estimate inside
-    /// still skips measurement while residency is trivial). Frozen
+    /// with the owning context's live soft limit: no touched groups
+    /// to exclude (no write is in flight), no cadence decimation
+    /// (the cheap estimate inside still skips measurement while
+    /// residency is trivial). Frozen
     /// heap retention converges through the same pass because the
     /// spill measure counts it. The threshold is split evenly
     /// between the topology and property dimensions inside: the
@@ -495,21 +495,39 @@ impl EdgeStore {
         let Some(wal_dir) = self.wal_dir.clone().or_else(|| self.spill_dir.clone()) else {
             return Ok(0);
         };
+        let is_frozen_heap = {
+            let set = if outgoing {
+                &self.out_csr
+            } else {
+                &self.in_csr
+            };
+            if set.group_is_shell(gid) {
+                return Ok(0);
+            }
+            match set.group_variant(gid) {
+                Some(CsrVariant::Frozen(_)) => true,
+                Some(_) => false,
+                None => return Ok(0),
+            }
+        };
+        // Retained frozen heap leaves regardless of dirtiness: its
+        // snapshot is already on disk, so keeping it resident is a
+        // cache decision the share governs. Mutable groups spill
+        // only when they hold uncheckpointed writes.
+        if is_frozen_heap {
+            return self.spill_frozen_group(outgoing, gid);
+        }
         let set = if outgoing {
             &self.out_csr
         } else {
             &self.in_csr
         };
-        if !set.needs_checkpoint(gid) || set.group_is_shell(gid) {
+        if !set.needs_checkpoint(gid) {
             return Ok(0);
         }
         let Some(variant) = set.group_variant(gid) else {
             return Ok(0);
         };
-        let is_frozen_heap = matches!(variant, CsrVariant::Frozen(_));
-        if is_frozen_heap {
-            return self.spill_frozen_group(outgoing, gid);
-        }
         let freed = Self::group_dirty_estimate(set, gid);
         let edge_count = variant.edge_count();
         let (section_id, append_section_id) = if outgoing {

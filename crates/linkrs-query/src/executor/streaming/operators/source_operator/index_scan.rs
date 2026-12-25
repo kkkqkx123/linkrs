@@ -594,6 +594,113 @@ mod tests {
     }
 
     #[test]
+    fn index_scan_mixed_window_refills_in_cursor_order() {
+        let vid1 = VertexId::try_from_int64(1).expect("valid vertex id");
+        let vid2 = VertexId::try_from_int64(2).expect("valid vertex id");
+        let storage = Arc::new(RwLock::new(
+            MockStorage::new().expect("MockStorage should be created"),
+        ));
+        storage
+            .write()
+            .set_edge_types(vec![EdgeTypeInfo::new("KNOWS".to_string())]);
+        storage.write().set_edges(vec![Edge::new(
+            vid1.clone(),
+            vid2.clone(),
+            "KNOWS".to_string(),
+            7,
+            vec![("since".into(), Value::Int(2024))]
+                .into_iter()
+                .collect(),
+        )]);
+        storage.write().set_vertices(
+            "test",
+            vec![
+                linkrs_core::Vertex::new(
+                    vid1.clone(),
+                    linkrs_core::Tag::new(
+                        "Person".to_string(),
+                        vec![(Arc::<str>::from("name"), Value::string("one"))]
+                            .into_iter()
+                            .collect(),
+                    ),
+                ),
+                linkrs_core::Vertex::new(
+                    vid2.clone(),
+                    linkrs_core::Tag::new(
+                        "Person".to_string(),
+                        vec![(Arc::<str>::from("name"), Value::string("two"))]
+                            .into_iter()
+                            .collect(),
+                    ),
+                ),
+            ],
+        );
+
+        let output_layout = Arc::new(SlotLayout::from_names(&["entity".to_string()]));
+        let mut source = SourceOperator::new(
+            SourceOperatorKind::IndexScan {
+                storage: Some(storage),
+                space_name: "test".to_string(),
+                index_name: "mixed_idx".to_string(),
+                index_id: 1,
+                tag: "Person".to_string(),
+                predicate: BoundIndexPredicate::Equal {
+                    column: "since".to_string(),
+                    value: Value::Int(2024),
+                },
+                projection: IndexProjection::RowIdOnly,
+                limit: None,
+                offset: 0,
+                output_layout: output_layout.clone(),
+                partition_range: None,
+                cursor: Some(Box::new(FakeIndexCursor::new(vec![
+                    IndexRow::RowId(EntityRef::Vertex(vid1.clone())),
+                    IndexRow::RowId(knows_edge_entity_ref(7)),
+                    IndexRow::Covering {
+                        entity_ref: knows_edge_entity_ref(3),
+                        columns: vec![("since".into(), Value::Int(2024))],
+                    },
+                    IndexRow::Covering {
+                        entity_ref: EntityRef::Vertex(vid2.clone()),
+                        columns: vec![("name".into(), Value::string("two"))],
+                    },
+                ]))),
+                edge_type_names: std::collections::HashMap::new(),
+            },
+            output_layout,
+        );
+        source.inject_context(Some(&test_runtime()), test_config());
+
+        let chunk = source
+            .next()
+            .expect("pull should succeed")
+            .expect("chunk should be Some");
+        assert_eq!(chunk.len(), 4);
+        match &chunk.rows[0][0] {
+            Value::Vertex(vertex) => assert_eq!(vertex.vid, vid1),
+            other => panic!("slot 0 must be the indexed vertex, got {other:?}"),
+        }
+        match &chunk.rows[1][0] {
+            Value::Edge(edge) => assert_eq!(edge.ranking(), 7),
+            other => panic!("slot 1 must be the fetched edge, got {other:?}"),
+        }
+        match &chunk.rows[2][0] {
+            Value::Edge(edge) => {
+                assert_eq!(edge.ranking(), 3);
+                assert_eq!(edge.get_property("since"), Some(&Value::Int(2024)));
+            }
+            other => panic!("slot 2 must be the covering edge, got {other:?}"),
+        }
+        match &chunk.rows[3][0] {
+            Value::Vertex(vertex) => {
+                assert_eq!(vertex.vid, vid2);
+                assert_eq!(vertex.get_property("name"), Some(&Value::string("two")));
+            }
+            other => panic!("slot 3 must be the covering vertex, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn index_scan_resolves_edge_type_name_from_cache() {
         let storage = Arc::new(RwLock::new(
             MockStorage::new().expect("MockStorage should be created"),

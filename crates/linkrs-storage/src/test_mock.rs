@@ -82,6 +82,10 @@ impl MockStorage {
         *self.edges.write() = edges;
     }
 
+    pub fn set_vertices(&self, space: &str, vertices: Vec<Vertex>) {
+        self.vertices.write().insert(space.to_string(), vertices);
+    }
+
     pub fn set_fail_batch_insert_edges(&self, enabled: bool) {
         *self.fail_batch_insert_edges.write() = enabled;
     }

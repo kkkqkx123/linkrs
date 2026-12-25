@@ -1,0 +1,942 @@
+diff --git a/crates/linkrs-query/src/executor/streaming/operators/source_operator/index_scan.rs b/crates/linkrs-query/src/executor/streaming/operators/source_operator/index_scan.rs
+index bb387de..1ca3f2d 100644
+--- a/crates/linkrs-query/src/executor/streaming/operators/source_operator/index_scan.rs
++++ b/crates/linkrs-query/src/executor/streaming/operators/source_operator/index_scan.rs
+@@ -593,6 +593,113 @@ mod tests {
+         assert_eq!(edge.get_property("since"), Some(&Value::Int(2024)));
+     }
+ 
++    #[test]
++    fn index_scan_mixed_window_refills_in_cursor_order() {
++        let vid1 = VertexId::try_from_int64(1).expect("valid vertex id");
++        let vid2 = VertexId::try_from_int64(2).expect("valid vertex id");
++        let storage = Arc::new(RwLock::new(
++            MockStorage::new().expect("MockStorage should be created"),
++        ));
++        storage
++            .write()
++            .set_edge_types(vec![EdgeTypeInfo::new("KNOWS".to_string())]);
++        storage.write().set_edges(vec![Edge::new(
++            vid1.clone(),
++            vid2.clone(),
++            "KNOWS".to_string(),
++            7,
++            vec![("since".into(), Value::Int(2024))]
++                .into_iter()
++                .collect(),
++        )]);
++        storage.write().set_vertices(
++            "test",
++            vec![
++                linkrs_core::Vertex::new(
++                    vid1.clone(),
++                    linkrs_core::Tag::new(
++                        "Person".to_string(),
++                        vec![(Arc::<str>::from("name"), Value::string("one"))]
++                            .into_iter()
++                            .collect(),
++                    ),
++                ),
++                linkrs_core::Vertex::new(
++                    vid2.clone(),
++                    linkrs_core::Tag::new(
++                        "Person".to_string(),
++                        vec![(Arc::<str>::from("name"), Value::string("two"))]
++                            .into_iter()
++                            .collect(),
++                    ),
++                ),
++            ],
++        );
++
++        let output_layout = Arc::new(SlotLayout::from_names(&["entity".to_string()]));
++        let mut source = SourceOperator::new(
++            SourceOperatorKind::IndexScan {
++                storage: Some(storage),
++                space_name: "test".to_string(),
++                index_name: "mixed_idx".to_string(),
++                index_id: 1,
++                tag: "Person".to_string(),
++                predicate: BoundIndexPredicate::Equal {
++                    column: "since".to_string(),
++                    value: Value::Int(2024),
++                },
++                projection: IndexProjection::RowIdOnly,
++                limit: None,
++                offset: 0,
++                output_layout: output_layout.clone(),
++                partition_range: None,
++                cursor: Some(Box::new(FakeIndexCursor::new(vec![
++                    IndexRow::RowId(EntityRef::Vertex(vid1.clone())),
++                    IndexRow::RowId(knows_edge_entity_ref(7)),
++                    IndexRow::Covering {
++                        entity_ref: knows_edge_entity_ref(3),
++                        columns: vec![("since".into(), Value::Int(2024))],
++                    },
++                    IndexRow::Covering {
++                        entity_ref: EntityRef::Vertex(vid2.clone()),
++                        columns: vec![("name".into(), Value::string("two"))],
++                    },
++                ]))),
++                edge_type_names: std::collections::HashMap::new(),
++            },
++            output_layout,
++        );
++        source.inject_context(Some(&test_runtime()), test_config());
++
++        let chunk = source
++            .next()
++            .expect("pull should succeed")
++            .expect("chunk should be Some");
++        assert_eq!(chunk.len(), 4);
++        match &chunk.rows[0][0] {
++            Value::Vertex(vertex) => assert_eq!(vertex.vid, vid1),
++            other => panic!("slot 0 must be the indexed vertex, got {other:?}"),
++        }
++        match &chunk.rows[1][0] {
++            Value::Edge(edge) => assert_eq!(edge.ranking(), 7),
++            other => panic!("slot 1 must be the fetched edge, got {other:?}"),
++        }
++        match &chunk.rows[2][0] {
++            Value::Edge(edge) => {
++                assert_eq!(edge.ranking(), 3);
++                assert_eq!(edge.get_property("since"), Some(&Value::Int(2024)));
++            }
++            other => panic!("slot 2 must be the covering edge, got {other:?}"),
++        }
++        match &chunk.rows[3][0] {
++            Value::Vertex(vertex) => {
++                assert_eq!(vertex.vid, vid2);
++                assert_eq!(vertex.get_property("name"), Some(&Value::string("two")));
++            }
++            other => panic!("slot 3 must be the covering vertex, got {other:?}"),
++        }
++    }
++
+     #[test]
+     fn index_scan_resolves_edge_type_name_from_cache() {
+         let storage = Arc::new(RwLock::new(
+diff --git a/crates/linkrs-query/src/executor/streaming/operators/source_operator/tests.rs b/crates/linkrs-query/src/executor/streaming/operators/source_operator/tests.rs
+index a382ea9..6383428 100644
+--- a/crates/linkrs-query/src/executor/streaming/operators/source_operator/tests.rs
++++ b/crates/linkrs-query/src/executor/streaming/operators/source_operator/tests.rs
+@@ -372,3 +372,119 @@ fn storage_backed_source_reset_reopens_and_repulls() {
+     assert_eq!(second.len(), 1);
+     assert!(source.next().expect("pull").is_none());
+ }
++
++fn mock_vertex(id: i64, name: &str) -> linkrs_core::Vertex {
++    let vid =
++        linkrs_core::types::storage_ids::VertexId::try_from_int64(id).expect("valid vertex id");
++    linkrs_core::Vertex::new(
++        vid,
++        linkrs_core::Tag::new(
++            "person".to_string(),
++            vec![(Arc::<str>::from("name"), Value::string(name))]
++                .into_iter()
++                .collect(),
++        ),
++    )
++}
++
++#[test]
++fn get_vertices_multi_id_windows_preserve_order_and_skip_missing() {
++    let mock = crate::storage::MockStorage::new().expect("MockStorage should be created");
++    mock.set_vertices(
++        "test",
++        vec![
++            mock_vertex(1, "one"),
++            mock_vertex(2, "two"),
++            mock_vertex(3, "three"),
++        ],
++    );
++    let storage = Arc::new(RwLock::new(mock));
++    let mut source = source(SourceOperatorKind::GetVertices {
++        storage: Some(storage),
++        space_name: "test".to_string(),
++        tag: "person".to_string(),
++        vertex_ids: Some(vec![
++            Value::BigInt(3),
++            Value::BigInt(1),
++            Value::BigInt(99),
++            Value::BigInt(2),
++        ]),
++        cached_ids: Vec::new(),
++        projected_properties: Vec::new(),
++    });
++    let runtime = Arc::new(ExecutionRuntime::new(
++        QueryIdentity::default(),
++        MemoryBudget::new(1024 * 1024),
++        None,
++        crate::executor::base::SearchContext::default(),
++    ));
++    let base = OperatorBase::new(0).with_runtime(Some(runtime));
++    let mut config = config_for(&base);
++    config.chunk_size = 2;
++    source.inject_context(base.runtime.as_ref(), config);
++
++    source.open().expect("open should succeed");
++    let mut ids = Vec::new();
++    while let Some(chunk) = source.next().expect("pull should succeed") {
++        for row in chunk.rows {
++            let Value::Vertex(vertex) = &row[0] else {
++                panic!("expected vertex row, got {:?}", row);
++            };
++            ids.push(
++                vertex
++                    .vid
++                    .as_int64()
++                    .expect("numeric vertex id must render as i64"),
++            );
++        }
++    }
++    assert_eq!(ids, vec![3, 1, 2], "window order must follow input ids");
++}
++
++#[test]
++fn get_vertices_projected_multi_id_window_keeps_requested_property() {
++    let mock = crate::storage::MockStorage::new().expect("MockStorage should be created");
++    mock.set_vertices(
++        "test",
++        vec![mock_vertex(7, "seven"), mock_vertex(8, "eight")],
++    );
++    let storage = Arc::new(RwLock::new(mock));
++    let mut source = source(SourceOperatorKind::GetVertices {
++        storage: Some(storage),
++        space_name: "test".to_string(),
++        tag: "person".to_string(),
++        vertex_ids: Some(vec![Value::BigInt(8), Value::BigInt(42), Value::BigInt(7)]),
++        cached_ids: Vec::new(),
++        projected_properties: vec![Arc::from("name")],
++    });
++    let runtime = Arc::new(ExecutionRuntime::new(
++        QueryIdentity::default(),
++        MemoryBudget::new(1024 * 1024),
++        None,
++        crate::executor::base::SearchContext::default(),
++    ));
++    let base = OperatorBase::new(0).with_runtime(Some(runtime));
++    let mut config = config_for(&base);
++    config.chunk_size = 1;
++    source.inject_context(base.runtime.as_ref(), config);
++
++    source.open().expect("open should succeed");
++    let mut rows = Vec::new();
++    while let Some(chunk) = source.next().expect("pull should succeed") {
++        rows.extend(chunk.rows);
++    }
++    assert_eq!(rows.len(), 2, "missing id must be skipped");
++    let ids: Vec<i64> = rows
++        .iter()
++        .map(|row| match &row[0] {
++            Value::Vertex(vertex) => vertex
++                .vid
++                .as_int64()
++                .expect("numeric vertex id must render as i64"),
++            other => panic!("expected vertex row, got {other:?}"),
++        })
++        .collect();
++    assert_eq!(ids, vec![8, 7]);
++    assert_eq!(rows[0][1], Value::string("eight"));
++    assert_eq!(rows[1][1], Value::string("seven"));
++}
+diff --git a/crates/linkrs-storage/src/edge/edge_table/checkpoint/tests/incremental.rs b/crates/linkrs-storage/src/edge/edge_table/checkpoint/tests/incremental.rs
+index 269f231..36ee75b 100644
+--- a/crates/linkrs-storage/src/edge/edge_table/checkpoint/tests/incremental.rs
++++ b/crates/linkrs-storage/src/edge/edge_table/checkpoint/tests/incremental.rs
+@@ -635,11 +635,9 @@ fn carryover_links_instead_of_copying() {
+         )
+         .expect("baseline flush should succeed");
+     let next = tempfile::tempdir().expect("next checkpoint dir");
+-    assert!(
+-        table
+-            .carryover_checkpoint_from(prev.path(), next.path())
+-            .expect("carryover should succeed")
+-    );
++    assert!(table
++        .carryover_checkpoint_from(prev.path(), next.path())
++        .expect("carryover should succeed"));
+     #[cfg(unix)]
+     {
+         use std::os::unix::fs::MetadataExt;
+@@ -704,8 +702,8 @@ fn flush_after_carryover_never_mutates_published_tree() {
+             crate::compression::CompressionType::Zstd { level: 3 },
+         )
+         .expect("baseline flush should succeed");
+-    let prev_owners_at_flush = std::fs::read(prev.path().join("owners.dense"))
+-        .expect("baseline dense owners");
++    let prev_owners_at_flush =
++        std::fs::read(prev.path().join("owners.dense")).expect("baseline dense owners");
+     assert!(
+         !prev_owners_at_flush.is_empty(),
+         "the baseline flush must publish the owner sidecar"
+@@ -716,16 +714,13 @@ fn flush_after_carryover_never_mutates_published_tree() {
+     // The load rebuild materializes the timestamp sidecar into the
+     // previous tree; snapshot both sidecars from that point so the
+     // carryover-plus-flush below is what must leave them untouched.
+-    let prev_timestamps = std::fs::read(prev.path().join("timestamps.dense"))
+-        .expect("loaded dense timestamps");
+-    let prev_owners = std::fs::read(prev.path().join("owners.dense"))
+-        .expect("loaded dense owners");
++    let prev_timestamps =
++        std::fs::read(prev.path().join("timestamps.dense")).expect("loaded dense timestamps");
++    let prev_owners = std::fs::read(prev.path().join("owners.dense")).expect("loaded dense owners");
+     let next = tempfile::tempdir().expect("next checkpoint dir");
+-    assert!(
+-        loaded
+-            .carryover_checkpoint_from(prev.path(), next.path())
+-            .expect("carryover should succeed")
+-    );
++    assert!(loaded
++        .carryover_checkpoint_from(prev.path(), next.path())
++        .expect("carryover should succeed"));
+     loaded
+         .insert_edge(2, 3, 0, &[("weight".into(), Value::Double(2.0))], 110)
+         .unwrap();
+@@ -752,7 +747,9 @@ fn flush_after_carryover_never_mutates_published_tree() {
+     assert_eq!(from_next.edge_count(), 2);
+     assert!(from_next.has_edge(2, 3, 0, 200));
+     let mut from_prev = make_table();
+-    from_prev.load(prev.path()).expect("previous tree still loads");
++    from_prev
++        .load(prev.path())
++        .expect("previous tree still loads");
+     assert_eq!(from_prev.edge_count(), 1);
+     assert!(!from_prev.has_edge(2, 3, 0, 200));
+ }
+@@ -773,11 +770,9 @@ fn carryover_skips_live_log_and_scratch_files() {
+     std::fs::write(prev.path().join("edge_wal.bin"), b"live redo").unwrap();
+     std::fs::write(prev.path().join("stale.tmp"), b"scratch").unwrap();
+     let next = tempfile::tempdir().expect("next checkpoint dir");
+-    assert!(
+-        table
+-            .carryover_checkpoint_from(prev.path(), next.path())
+-            .expect("carryover should succeed")
+-    );
++    assert!(table
++        .carryover_checkpoint_from(prev.path(), next.path())
++        .expect("carryover should succeed"));
+     assert!(!next.path().join("edge_wal.bin").exists());
+     assert!(!next.path().join("stale.tmp").exists());
+     assert!(next.path().join(out_group_file(0)).exists());
+@@ -803,9 +798,7 @@ fn recovery_spill_bounds_dirty_residency_and_flush_absorbs() {
+     loaded.load(dir.path()).expect("load should succeed");
+     loaded.set_recovery_spill_active(true);
+     for i in 0..4000u32 {
+-        loaded
+-            .insert_edge(i, 500_000 + i, 0, &[], 110)
+-            .unwrap();
++        loaded.insert_edge(i, 500_000 + i, 0, &[], 110).unwrap();
+     }
+     loaded.set_recovery_spill_active(false);
+ 
+@@ -817,14 +810,12 @@ fn recovery_spill_bounds_dirty_residency_and_flush_absorbs() {
+     let spill_files: Vec<_> = std::fs::read_dir(dir.path())
+         .unwrap()
+         .flatten()
+-        .filter(|entry| {
+-            entry
+-                .file_name()
+-                .to_string_lossy()
+-                .starts_with("spill_")
+-        })
++        .filter(|entry| entry.file_name().to_string_lossy().starts_with("spill_"))
+         .collect();
+-    assert!(!spill_files.is_empty(), "tail replay must spill some groups");
++    assert!(
++        !spill_files.is_empty(),
++        "tail replay must spill some groups"
++    );
+     assert!(loaded.has_edge(0, 1, 0, 200));
+     assert!(loaded.has_edge(3999, 503_999, 0, 200));
+ 
+@@ -941,6 +932,160 @@ fn frozen_heap_counts_in_spill_share_and_spills_to_frozen_shell() {
+     assert!(reloaded.has_edge(1, 900_000, 0, 400));
+ }
+ 
++#[test]
++fn clean_frozen_heap_after_flush_converges_to_frozen_shell() {
++    let mut table = make_spill_table(0);
++    for i in 0..2000u32 {
++        table.insert_edge(i, i + 1, 0, &[], 100).unwrap();
++    }
++    let dir = tempfile::tempdir().expect("temporary edge table directory");
++    table
++        .flush(
++            dir.path(),
++            crate::compression::CompressionType::Zstd { level: 3 },
++        )
++        .expect("baseline flush should succeed");
++
++    let mut loaded = make_spill_table(0);
++    loaded.load(dir.path()).expect("load should succeed");
++    loaded
++        .freeze_group(true, 0, linkrs_core::types::Timestamp::MAX, 0.0)
++        .unwrap();
++    loaded
++        .freeze_group(false, 0, linkrs_core::types::Timestamp::MAX, 0.0)
++        .unwrap();
++
++    // Flushing clears dirt while the packed frozen group stays in heap;
++    // this is the retained shape maintenance must be able to evict.
++    loaded
++        .flush(
++            dir.path(),
++            crate::compression::CompressionType::Zstd { level: 3 },
++        )
++        .expect("flush should clear frozen dirt");
++    assert!(loaded.out_csr.is_frozen(0));
++    assert!(!loaded.out_csr.group_is_shell(0));
++    assert!(!loaded.out_csr.needs_checkpoint(0));
++    let before = loaded.dirty_heap_bytes();
++    assert!(
++        before > 0,
++        "clean frozen heap must count in the spill share"
++    );
++
++    loaded
++        .converge_maintenance_residency(1)
++        .expect("convergence should succeed");
++    assert!(loaded.out_csr.group_is_shell(0));
++    assert!(loaded.out_csr.group_shell_frozen(0));
++    assert!(loaded.in_csr.group_is_shell(0));
++    assert!(loaded.in_csr.group_shell_frozen(0));
++    assert!(
++        loaded.dirty_heap_bytes() < before,
++        "clean frozen convergence must release heap bytes"
++    );
++    assert!(loaded.has_edge(0, 1, 0, 200));
++    assert!(
++        loaded.insert_edge(1, 900_000, 0, &[], 300).is_err(),
++        "converged frozen shell must still reject writes"
++    );
++
++    let dir2 = tempfile::tempdir().expect("second checkpoint dir");
++    loaded
++        .flush(
++            dir2.path(),
++            crate::compression::CompressionType::Zstd { level: 3 },
++        )
++        .expect("absorbing flush should succeed");
++    for entry in std::fs::read_dir(dir.path()).unwrap().flatten() {
++        assert!(
++            !entry.file_name().to_string_lossy().starts_with("spill_"),
++            "spill file {} must be swept after flush",
++            entry.path().display()
++        );
++    }
++    let mut reloaded = make_spill_table(0);
++    reloaded.load(dir2.path()).expect("reload should succeed");
++    {
++        use crate::edge::CsrBase;
++        assert_eq!(reloaded.out_csr.edge_count(), 2000);
++    }
++    assert!(reloaded.has_edge(0, 1, 0, 200));
++}
++
++#[test]
++fn dirty_property_groups_converge_under_spill_share() {
++    let mut table = make_table();
++    for group in 0..8u32 {
++        let base = group << 12;
++        for offset in 0..4u32 {
++            let src = base + offset;
++            table
++                .insert_edge(
++                    src,
++                    src + 500_000,
++                    0,
++                    &[("weight".into(), Value::Double(1.0))],
++                    100,
++                )
++                .unwrap();
++        }
++    }
++    let dir = tempfile::tempdir().expect("temporary edge table directory");
++    table
++        .flush(
++            dir.path(),
++            crate::compression::CompressionType::Zstd { level: 3 },
++        )
++        .expect("baseline flush should succeed");
++
++    let mut loaded = make_table();
++    loaded.load(dir.path()).expect("load should succeed");
++    for group in 0..8u32 {
++        let src = group << 12;
++        loaded
++            .update_edge_property(src, src + 500_000, 0, "weight", &Value::Double(2.0), 200)
++            .expect("property update should succeed");
++    }
++    let dirty_before = loaded.properties.clean_dirty_inline_bytes().1;
++    assert!(
++        dirty_before > 0,
++        "property updates must materialize dirty property residency"
++    );
++
++    loaded
++        .converge_maintenance_residency(1)
++        .expect("property convergence should succeed");
++    let dirty_after = loaded.properties.clean_dirty_inline_bytes().1;
++    assert_eq!(
++        dirty_after, 0,
++        "maintenance convergence must spill every dirty property group"
++    );
++    let edge = loaded
++        .get_edge(0, 500_000, 0, 200)
++        .expect("updated edge should be readable");
++    assert!(edge
++        .properties
++        .iter()
++        .any(|(name, value)| &**name == "weight" && *value == Value::Double(2.0)));
++
++    let dir2 = tempfile::tempdir().expect("second checkpoint dir");
++    loaded
++        .flush(
++            dir2.path(),
++            crate::compression::CompressionType::Zstd { level: 3 },
++        )
++        .expect("absorbing flush should succeed");
++    let mut reloaded = make_table();
++    reloaded.load(dir2.path()).expect("reload should succeed");
++    let edge = reloaded
++        .get_edge(0, 500_000, 0, 200)
++        .expect("reloaded edge should be readable");
++    assert!(edge
++        .properties
++        .iter()
++        .any(|(name, value)| &**name == "weight" && *value == Value::Double(2.0)));
++}
++
+ #[test]
+ fn compacted_dirty_groups_converge_under_spill_share() {
+     let threshold = 8 * 1024usize;
+@@ -1084,7 +1229,9 @@ fn deferred_delete_delta_merges_into_shelled_groups() {
+ #[test]
+ fn deferred_delete_delta_rollback_drops_without_stamps() {
+     let (mut table, _dir) = shelled_table_with_edges();
+-    let applied = table.delete_edges_batch(&[(0, 500_000, 0)], 150, true).unwrap();
++    let applied = table
++        .delete_edges_batch(&[(0, 500_000, 0)], 150, true)
++        .unwrap();
+     assert_eq!(applied, 1);
+     assert_eq!(table.pending_delete_deltas.len(), 1);
+     assert!(table.revert_delete_edge(0, 500_000, 0, 150).unwrap());
+@@ -1098,7 +1245,9 @@ fn deferred_delete_delta_rollback_drops_without_stamps() {
+ #[test]
+ fn flush_merges_deferred_delete_deltas() {
+     let (mut table, _dir) = shelled_table_with_edges();
+-    let applied = table.delete_edges_batch(&[(300, 500_001, 0)], 150, true).unwrap();
++    let applied = table
++        .delete_edges_batch(&[(300, 500_001, 0)], 150, true)
++        .unwrap();
+     assert_eq!(applied, 1);
+     assert_eq!(table.pending_delete_deltas.len(), 1);
+     let dir2 = tempfile::tempdir().expect("second checkpoint dir");
+diff --git a/crates/linkrs-storage/src/edge/edge_table/core/spill.rs b/crates/linkrs-storage/src/edge/edge_table/core/spill.rs
+index 9a667a3..5c6c02b 100644
+--- a/crates/linkrs-storage/src/edge/edge_table/core/spill.rs
++++ b/crates/linkrs-storage/src/edge/edge_table/core/spill.rs
+@@ -314,10 +314,10 @@ impl EdgeStore {
+     /// re-runs for them, so a pass with no following write leaves
+     /// every touched group heap-resident indefinitely. Background
+     /// orchestration calls this at the end of each per-table pass
+-    /// with the process soft budget (seeded at context creation;
+-    /// smallest declared budget wins): no touched groups to exclude (no write is in
+-    /// flight), no cadence decimation (the cheap estimate inside
+-    /// still skips measurement while residency is trivial). Frozen
++    /// with the owning context's live soft limit: no touched groups
++    /// to exclude (no write is in flight), no cadence decimation
++    /// (the cheap estimate inside still skips measurement while
++    /// residency is trivial). Frozen
+     /// heap retention converges through the same pass because the
+     /// spill measure counts it. The threshold is split evenly
+     /// between the topology and property dimensions inside: the
+@@ -495,21 +495,39 @@ impl EdgeStore {
+         let Some(wal_dir) = self.wal_dir.clone().or_else(|| self.spill_dir.clone()) else {
+             return Ok(0);
+         };
++        let is_frozen_heap = {
++            let set = if outgoing {
++                &self.out_csr
++            } else {
++                &self.in_csr
++            };
++            if set.group_is_shell(gid) {
++                return Ok(0);
++            }
++            match set.group_variant(gid) {
++                Some(CsrVariant::Frozen(_)) => true,
++                Some(_) => false,
++                None => return Ok(0),
++            }
++        };
++        // Retained frozen heap leaves regardless of dirtiness: its
++        // snapshot is already on disk, so keeping it resident is a
++        // cache decision the share governs. Mutable groups spill
++        // only when they hold uncheckpointed writes.
++        if is_frozen_heap {
++            return self.spill_frozen_group(outgoing, gid);
++        }
+         let set = if outgoing {
+             &self.out_csr
+         } else {
+             &self.in_csr
+         };
+-        if !set.needs_checkpoint(gid) || set.group_is_shell(gid) {
++        if !set.needs_checkpoint(gid) {
+             return Ok(0);
+         }
+         let Some(variant) = set.group_variant(gid) else {
+             return Ok(0);
+         };
+-        let is_frozen_heap = matches!(variant, CsrVariant::Frozen(_));
+-        if is_frozen_heap {
+-            return self.spill_frozen_group(outgoing, gid);
+-        }
+         let freed = Self::group_dirty_estimate(set, gid);
+         let edge_count = variant.edge_count();
+         let (section_id, append_section_id) = if outgoing {
+diff --git a/crates/linkrs-storage/src/engine/graph_storage/context/freeze.rs b/crates/linkrs-storage/src/engine/graph_storage/context/freeze.rs
+index 09c703d..803a38a 100644
+--- a/crates/linkrs-storage/src/engine/graph_storage/context/freeze.rs
++++ b/crates/linkrs-storage/src/engine/graph_storage/context/freeze.rs
+@@ -43,6 +43,13 @@ fn batch_write_cooldown_active() -> bool {
+     now_ms.saturating_sub(ended) < BATCH_WRITE_COOLDOWN_MS
+ }
+ 
++/// Soft memory limit derived from this context's configuration; the
++/// maintenance convergence gate bounds retained dirty residency by it.
++fn maintenance_convergence_threshold(config: &crate::engine::config::PropertyGraphConfig) -> usize {
++    let resources = &config.resources;
++    (resources.max_memory_bytes as f64 * resources.memory_soft_ratio).round() as usize
++}
++
+ /// RAII counter for batch-write maintenance deferral. Nesting-safe:
+ /// only the outermost batch guard's release re-enables scheduling.
+ pub(crate) struct BatchWriteDeferGuard;
+@@ -323,9 +330,9 @@ impl GraphStorageContext {
+         wm: &linkrs_transaction::MvccWatermarks,
+     ) -> StorageResult<bool> {
+         let margin = self.persistent.config.gc_safety_margin;
+-        // Process soft budget seeded at context creation; zero
+-        // (unseeded in-memory contexts) disables convergence.
+-        let converge_threshold = crate::engine::page_frames::soft_budget() as usize;
++        // Soft limit from this context's live configuration; zero
++        // disables convergence.
++        let converge_threshold = maintenance_convergence_threshold(&self.persistent.config);
+         let progressed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+         let progressed_clone = progressed.clone();
+         self.persistent
+@@ -442,7 +449,7 @@ impl GraphStorageContext {
+         // One watermark capture shared by every table in this pass, margin
+         // applied to absorb the capture-execute race.
+         let margin = self.persistent.config.gc_safety_margin;
+-        let converge_threshold = crate::engine::page_frames::soft_budget() as usize;
++        let converge_threshold = maintenance_convergence_threshold(&self.persistent.config);
+ 
+         // Use FreezeGuard to manage freeze statistics
+         let mut freeze_guard = self
+@@ -470,33 +477,32 @@ impl GraphStorageContext {
+ 
+                 if let Some(ref manager) = self.runtime.background_freeze_manager {
+                     manager.record_delta_size(delta_edges);
+-                    if !needs_reclaim {
+-                        return Ok(());
+-                    }
+-                    let delta_memory = table.used_memory_size() as u64;
+-                    let deletion_ratio = deletion_stats.deletion_ratio();
+-
+-                    let input = crate::engine::config::FreezeDecisionInput {
+-                        delta_edge_count: delta_edges,
+-                        delta_memory_bytes: delta_memory,
+-                        deletion_ratio,
+-                    };
+-
+-                    if manager.should_freeze_with_stats(&input) {
+-                        let decision = manager.get_freeze_decision_with_stats(&input);
+-                        let mut t = totals.lock();
+-                        t.2.insert(decision.freeze_reason);
+-                        log::debug!("Freeze triggered: {}", decision.summary());
+-
+-                        let reserve_ratio =
+-                            config.compute_reserve_ratio(table.edge_count() as usize, 0);
+-                        frozen_here =
+-                            table.compact_csr_only_with_watermarks(wm, margin, reserve_ratio)?
+-                                as u64;
+-                        table.compact_properties_with_watermarks(wm, margin);
+-                        any_here = true;
+-                    } else if log::log_enabled!(log::Level::Debug) {
+-                        log::debug!("Skip freeze: {}", manager.get_reason(&input));
++                    if needs_reclaim {
++                        let delta_memory = table.used_memory_size() as u64;
++                        let deletion_ratio = deletion_stats.deletion_ratio();
++
++                        let input = crate::engine::config::FreezeDecisionInput {
++                            delta_edge_count: delta_edges,
++                            delta_memory_bytes: delta_memory,
++                            deletion_ratio,
++                        };
++
++                        if manager.should_freeze_with_stats(&input) {
++                            let decision = manager.get_freeze_decision_with_stats(&input);
++                            let mut t = totals.lock();
++                            t.2.insert(decision.freeze_reason);
++                            log::debug!("Freeze triggered: {}", decision.summary());
++
++                            let reserve_ratio =
++                                config.compute_reserve_ratio(table.edge_count() as usize, 0);
++                            frozen_here =
++                                table.compact_csr_only_with_watermarks(wm, margin, reserve_ratio)?
++                                    as u64;
++                            table.compact_properties_with_watermarks(wm, margin);
++                            any_here = true;
++                        } else if log::log_enabled!(log::Level::Debug) {
++                            log::debug!("Skip freeze: {}", manager.get_reason(&input));
++                        }
+                     }
+                 } else {
+                     if needs_reclaim
+diff --git a/crates/linkrs-storage/src/engine/graph_storage/context/persistent.rs b/crates/linkrs-storage/src/engine/graph_storage/context/persistent.rs
+index ca158c5..511f341 100644
+--- a/crates/linkrs-storage/src/engine/graph_storage/context/persistent.rs
++++ b/crates/linkrs-storage/src/engine/graph_storage/context/persistent.rs
+@@ -149,16 +149,20 @@ impl GraphStoragePersistent {
+     }
+ 
+     /// Seed process-wide engine templates from the validated budget:
+-    /// page-frame soft budget and the edge-table creation template
+-    /// (write backpressure plus property clean-cache bounds). Every
+-    /// construction path must run this before any table is created,
+-    /// or file-backed opens silently fall back to test-scale defaults
+-    /// regardless of the configured memory budget.
++    /// the edge-table creation template (write backpressure plus
++    /// property clean-cache bounds) and the decoded-shell/clean-cache
++    /// process totals. Every construction path must run this before
++    /// any table is created, or file-backed opens silently fall back
++    /// to test-scale defaults regardless of the configured memory
++    /// budget.
++    ///
++    /// The page-frame soft budget is intentionally left unseeded here:
++    /// its budgeted gates (recovery spill, write spill, vertex decode
++    /// eviction, open convergence, index hot-cache bound) stay disarmed
++    /// until each gate is activated and verified on its own. Maintenance
++    /// convergence derives its threshold directly from this context's
++    /// live resources and does not depend on the process-wide seed.
+     fn seed_engine_templates(config: &PropertyGraphConfig) {
+-        crate::engine::page_frames::set_soft_budget(
+-            (config.resources.max_memory_bytes as f64 * config.resources.memory_soft_ratio).round()
+-                as u64,
+-        );
+         // Process-wide decoded-shell budget: every edge table and
+         // direction shares this total, so multi-type databases stay
+         // bounded by the configured budget instead of a multiple.
+diff --git a/crates/linkrs-storage/src/engine/graph_storage/tests/ordered_existence_tests.rs b/crates/linkrs-storage/src/engine/graph_storage/tests/ordered_existence_tests.rs
+index eaaaa09..d92b182 100644
+--- a/crates/linkrs-storage/src/engine/graph_storage/tests/ordered_existence_tests.rs
++++ b/crates/linkrs-storage/src/engine/graph_storage/tests/ordered_existence_tests.rs
+@@ -124,6 +124,28 @@ fn edges_batch_matches_single_lookups_in_input_order() {
+     insert(3, 1, 0, 2020);
+     insert(1, 2, 5, 2021);
+     insert(2, 4, 0, 2022);
++    storage
++        .create_edge_type(
++            "test_space",
++            &EdgeTypeInfo::new("LIKES".to_string())
++                .with_properties(vec![PropertyDef::new("since".into(), DataType::Int)]),
++        )
++        .expect("create LIKES edge type");
++    storage
++        .insert_edge(
++            "test_space",
++            Edge::new(
++                VertexId::try_from_int64(4).expect("src"),
++                VertexId::try_from_int64(3).expect("dst"),
++                "LIKES".to_string(),
++                1,
++                [("since".into(), Value::Int(2023))]
++                    .iter()
++                    .cloned()
++                    .collect(),
++            ),
++        )
++        .expect("insert second-type edge");
+ 
+     let key = |src: i64, dst: i64, rank: i64| EdgePointKey {
+         src: VertexId::try_from_int64(src).expect("src"),
+@@ -132,8 +154,8 @@ fn edges_batch_matches_single_lookups_in_input_order() {
+         rank,
+     };
+     // Deliberately unordered sources, a wrong-rank probe, a missing
+-    // edge and a missing endpoint vertex: every entry must match the
+-    // single-point entry at the same position.
++    // edge, a missing endpoint vertex and a second edge type: every
++    // entry must match the single-point entry at the same position.
+     let keys = vec![
+         key(2, 4, 0),
+         key(1, 2, 0),
+@@ -141,6 +163,12 @@ fn edges_batch_matches_single_lookups_in_input_order() {
+         key(4, 3, 0),
+         key(1, 2, 5),
+         key(99, 1, 0),
++        EdgePointKey {
++            src: VertexId::try_from_int64(4).expect("src"),
++            dst: VertexId::try_from_int64(3).expect("dst"),
++            edge_type: "LIKES".to_string(),
++            rank: 1,
++        },
+     ];
+     let batch = storage
+         .get_edges_batch("test_space", &keys, None)
+@@ -163,6 +191,17 @@ fn edges_batch_matches_single_lookups_in_input_order() {
+     }
+     assert!(batch[0].is_some() && batch[2].is_some() && batch[4].is_some());
+     assert!(batch[1].is_none() && batch[3].is_none() && batch[5].is_none());
++    assert_eq!(
++        batch[6]
++            .as_ref()
++            .expect("second-type edge present")
++            .edge_type,
++        "LIKES"
++    );
++    assert_eq!(
++        batch[6].as_ref().expect("second-type edge present").props["since"],
++        Value::Int(2023)
++    );
+ 
+     // Projection follows the single-point projected semantics.
+     let projected = storage
+diff --git a/crates/linkrs-storage/src/engine/page_frames.rs b/crates/linkrs-storage/src/engine/page_frames.rs
+index d543c42..50c2cb6 100644
+--- a/crates/linkrs-storage/src/engine/page_frames.rs
++++ b/crates/linkrs-storage/src/engine/page_frames.rs
+@@ -17,13 +17,14 @@ use std::collections::HashMap;
+ use std::sync::atomic::{AtomicU64, Ordering};
+ use std::sync::{Arc, Mutex, OnceLock};
+ 
+-/// Process-wide soft page budget seeded from engine configuration at
+-/// context construction. The atomic rests at the unset sentinel so
+-/// the first declaration wins through fetch-min (a zero resting value
+-/// would win every fetch-min and silently disarm every budgeted
+-/// path); reads map the sentinel back to zero, which callers treat
+-/// as unset. Multiple instances in one process share the smallest
+-/// budget any of them declared, so the ledger stays conservative.
++/// Process-wide soft page budget. The atomic rests at the unset
++/// sentinel so the first declaration wins through fetch-min (a zero
++/// resting value would win every fetch-min and silently disarm every
++/// budgeted path); reads map the sentinel back to zero, which callers
++/// treat as unset. Multiple declarations in one process share the
++/// smallest budget any of them made, so the ledger stays conservative.
++/// Context construction does not declare a budget yet, so budgeted
++/// gates stay disarmed until an explicit activation lands.
+ static SOFT_BUDGET: AtomicU64 = AtomicU64::new(u64::MAX);
+ 
+ pub fn set_soft_budget(bytes: u64) {
+diff --git a/crates/linkrs-storage/src/test_mock.rs b/crates/linkrs-storage/src/test_mock.rs
+index 418538d..e0ee1d2 100644
+--- a/crates/linkrs-storage/src/test_mock.rs
++++ b/crates/linkrs-storage/src/test_mock.rs
+@@ -82,6 +82,10 @@ impl MockStorage {
+         *self.edges.write() = edges;
+     }
+ 
++    pub fn set_vertices(&self, space: &str, vertices: Vec<Vertex>) {
++        self.vertices.write().insert(space.to_string(), vertices);
++    }
++
+     pub fn set_fail_batch_insert_edges(&self, enabled: bool) {
+         *self.fail_batch_insert_edges.write() = enabled;
+     }
+diff --git a/docs/plan/maintenance-convergence-cleanup.md b/docs/plan/maintenance-convergence-cleanup.md
+new file mode 100644
+index 0000000..60a27e3
+--- /dev/null
++++ b/docs/plan/maintenance-convergence-cleanup.md
+@@ -0,0 +1,87 @@
++# 维护收敛与进程软预算种子状态收口
++
++承接 docs/plan/beyond-memory-maintenance-budget-plan.md 的落地核对，修复
++三个收口问题：干净冻结堆在冲刷后无法通过溢写入口淘汰、收敛门禁阈值来源
++与已验收的进程软预算种子状态冲突、冻结巡检对健康表的提前返回跳过收敛；
++同步补齐相应库级与算子级测试。
++
++## 问题与现状
++
++1. 干净冻结堆不可溢写：`spillable` 与 `dirty_heap_bytes` 都把非壳冻结
++   组计入份额，但 `spill_one_group` 在判断冻结分支之前先检查
++   `needs_checkpoint`。冲刷会把冻结组写盘、清脏并保留堆形态，因此冲刷后
++   的冻结组被计入份额和候选，却永远在 `spill_one_group` 提前返回，无法
++   转为冻结壳。现有冻结溢写用例直接调用 `spill_frozen_group`，绕过了该
++   入口，未暴露此问题。
++2. 收敛阈值依赖进程软预算种子：核对发现页面帧账本软预算已被修为哨兵
++   起步并从上下文播种，但归档第 14.4 节记录该修复因打开耗时劣化（恢复
++   溢写随机尾约 32 秒到 164 秒、顶点解码驱逐约 4 秒到 124 秒）已回退，
++   且收敛阈值应改由所属上下文活配置推导。当前代码状态与记录不一致。
++3. 冻结巡检提前返回：背景冻结在 `!needs_reclaim` 时直接返回，跳过每表
++   末尾的收敛；单独走冻结巡检路径时，保留的冻结堆无法被压低。
++4. 测试缺口：属性脏组在维护后的收敛无库级用例；查询层两个读写窗口化
++   算子缺少混合行、覆盖行与顺序回填用例；批量边点查等价用例只有单一
++   边类型。
++
++## 设计
++
++### 冻结堆入口统一
++
++`spill_one_group` 先判断壳状态与变体类型，再判断检查点脏标：
++
++- 壳组返回零；
++- 非壳冻结堆直接转入 `spill_frozen_group`，不区分脏净；
++- 其余可变组只在 `needs_checkpoint` 时溢写。
++
++冻结堆溢写仍沿用既有派生镜像、快照侧车、冻结壳安装与回收登记，保持
++显式冻结的写拒绝契约，不改为解冻路径。
++
++### 收敛阈值从上下文活配置推导
++
++每轮维护开始时由所属上下文的资源配置推导软限额：
++
++`soft_limit = round(max_memory_bytes * memory_soft_ratio)`
++
++该值与准入软限额同源同值；维护末尾把它交给收敛门禁，再由门禁按拓扑与
++属性两维均分，两维合计不超过一个软限额。零值仍然表示禁用收敛。阈值不
++再从进程级页帧账本读取，避免依赖尚未激活的全局种子。
++
++### 进程软预算种子停用
++
++不重新引入「零 resting 值赢过 fetch-min」的缺陷：页帧账本保持哨兵和
++最小值语义的正确实现；但上下文构造阶段不再播种进程级页预算，使依赖该
++种子的五处门（恢复溢写水位、写路径溢写门、顶点加载解码驱逐、打开收敛、
++索引热缓存上限）维持未武装状态，与既有夹具口径一致。维护收敛门禁不依赖
++该种子，保持独立生效。后续逐门激活按各自前置与复测独立立项。
++
++### 冻结巡检每表收敛
++
++背景冻结巡检仍按 `needs_reclaim` 决定是否执行组压实与属性压实，但不再
++在健康表上提前返回；压实仍走原判定，每表末尾的收敛照常执行，其内部廉价
++门在驻留达标时直接返回。这样单独调用冻结巡检也能把保留的冻结堆压回份额。
++
++### 测试补齐
++
++- 干净冻结堆：冻结、冲刷清脏后断言仍为冻结堆，经维护收敛入口变为冻结
++  壳，读结果保持、写拒绝保持。
++- 属性脏组：构造多组带属性的边，更新属性形成脏组，经维护收敛入口断言
++  属性脏驻留压回阈值、读值与重开结果一致。
++- 查询算子：顶点批量取数算子多 id 窗口的顺序与缺失项；索引扫描窗口内
++  混合覆盖行、顶点行号行与边行号行的顺序回填。
++- 批量边点查：等价用例覆盖多边类型。
++
++## 非目标
++
++- 不激活进程级页预算种子及其五处预算门；
++- 不改变冻结堆的落盘与冲刷吸收格式；
++- 不新增维护调度路径或窗口常量；
++- 不调整已锁定的内存门限值。
++
++## 风险与验证
++
++- 冻结堆不区分脏净进入溢写入口后，需确认冲刷能吸收脏标升级并回收两个
++  派生文件；由冻结溢写与干净冻结堆两条用例覆盖。
++- 收敛阈值切换为上下文配置后，多实例进程各自使用自身软限额；单实例
++  语义与原软限额一致。
++- 查询算子窗口化只改变取数粒度，不改变输出顺序与缺失语义；由新增算子
++  用例与既有查询库测试覆盖。
