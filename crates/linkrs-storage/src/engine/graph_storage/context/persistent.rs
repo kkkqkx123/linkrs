@@ -149,16 +149,20 @@ impl GraphStoragePersistent {
     }
 
     /// Seed process-wide engine templates from the validated budget:
-    /// page-frame soft budget and the edge-table creation template
-    /// (write backpressure plus property clean-cache bounds). Every
-    /// construction path must run this before any table is created,
-    /// or file-backed opens silently fall back to test-scale defaults
-    /// regardless of the configured memory budget.
+    /// the edge-table creation template (write backpressure plus
+    /// property clean-cache bounds) and the decoded-shell/clean-cache
+    /// process totals. Every construction path must run this before
+    /// any table is created, or file-backed opens silently fall back
+    /// to test-scale defaults regardless of the configured memory
+    /// budget.
+    ///
+    /// The page-frame soft budget is intentionally left unseeded here:
+    /// its budgeted gates (recovery spill, write spill, vertex decode
+    /// eviction, open convergence, index hot-cache bound) stay disarmed
+    /// until each gate is activated and verified on its own. Maintenance
+    /// convergence derives its threshold directly from this context's
+    /// live resources and does not depend on the process-wide seed.
     fn seed_engine_templates(config: &PropertyGraphConfig) {
-        crate::engine::page_frames::set_soft_budget(
-            (config.resources.max_memory_bytes as f64 * config.resources.memory_soft_ratio).round()
-                as u64,
-        );
         // Process-wide decoded-shell budget: every edge table and
         // direction shares this total, so multi-type databases stay
         // bounded by the configured budget instead of a multiple.

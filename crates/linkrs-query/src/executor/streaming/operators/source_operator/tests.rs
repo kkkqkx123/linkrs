@@ -372,3 +372,119 @@ fn storage_backed_source_reset_reopens_and_repulls() {
     assert_eq!(second.len(), 1);
     assert!(source.next().expect("pull").is_none());
 }
+
+fn mock_vertex(id: i64, name: &str) -> linkrs_core::Vertex {
+    let vid =
+        linkrs_core::types::storage_ids::VertexId::try_from_int64(id).expect("valid vertex id");
+    linkrs_core::Vertex::new(
+        vid,
+        linkrs_core::Tag::new(
+            "person".to_string(),
+            vec![(Arc::<str>::from("name"), Value::string(name))]
+                .into_iter()
+                .collect(),
+        ),
+    )
+}
+
+#[test]
+fn get_vertices_multi_id_windows_preserve_order_and_skip_missing() {
+    let mock = crate::storage::MockStorage::new().expect("MockStorage should be created");
+    mock.set_vertices(
+        "test",
+        vec![
+            mock_vertex(1, "one"),
+            mock_vertex(2, "two"),
+            mock_vertex(3, "three"),
+        ],
+    );
+    let storage = Arc::new(RwLock::new(mock));
+    let mut source = source(SourceOperatorKind::GetVertices {
+        storage: Some(storage),
+        space_name: "test".to_string(),
+        tag: "person".to_string(),
+        vertex_ids: Some(vec![
+            Value::BigInt(3),
+            Value::BigInt(1),
+            Value::BigInt(99),
+            Value::BigInt(2),
+        ]),
+        cached_ids: Vec::new(),
+        projected_properties: Vec::new(),
+    });
+    let runtime = Arc::new(ExecutionRuntime::new(
+        QueryIdentity::default(),
+        MemoryBudget::new(1024 * 1024),
+        None,
+        crate::executor::base::SearchContext::default(),
+    ));
+    let base = OperatorBase::new(0).with_runtime(Some(runtime));
+    let mut config = config_for(&base);
+    config.chunk_size = 2;
+    source.inject_context(base.runtime.as_ref(), config);
+
+    source.open().expect("open should succeed");
+    let mut ids = Vec::new();
+    while let Some(chunk) = source.next().expect("pull should succeed") {
+        for row in chunk.rows {
+            let Value::Vertex(vertex) = &row[0] else {
+                panic!("expected vertex row, got {:?}", row);
+            };
+            ids.push(
+                vertex
+                    .vid
+                    .as_int64()
+                    .expect("numeric vertex id must render as i64"),
+            );
+        }
+    }
+    assert_eq!(ids, vec![3, 1, 2], "window order must follow input ids");
+}
+
+#[test]
+fn get_vertices_projected_multi_id_window_keeps_requested_property() {
+    let mock = crate::storage::MockStorage::new().expect("MockStorage should be created");
+    mock.set_vertices(
+        "test",
+        vec![mock_vertex(7, "seven"), mock_vertex(8, "eight")],
+    );
+    let storage = Arc::new(RwLock::new(mock));
+    let mut source = source(SourceOperatorKind::GetVertices {
+        storage: Some(storage),
+        space_name: "test".to_string(),
+        tag: "person".to_string(),
+        vertex_ids: Some(vec![Value::BigInt(8), Value::BigInt(42), Value::BigInt(7)]),
+        cached_ids: Vec::new(),
+        projected_properties: vec![Arc::from("name")],
+    });
+    let runtime = Arc::new(ExecutionRuntime::new(
+        QueryIdentity::default(),
+        MemoryBudget::new(1024 * 1024),
+        None,
+        crate::executor::base::SearchContext::default(),
+    ));
+    let base = OperatorBase::new(0).with_runtime(Some(runtime));
+    let mut config = config_for(&base);
+    config.chunk_size = 1;
+    source.inject_context(base.runtime.as_ref(), config);
+
+    source.open().expect("open should succeed");
+    let mut rows = Vec::new();
+    while let Some(chunk) = source.next().expect("pull should succeed") {
+        rows.extend(chunk.rows);
+    }
+    assert_eq!(rows.len(), 2, "missing id must be skipped");
+    let ids: Vec<i64> = rows
+        .iter()
+        .map(|row| match &row[0] {
+            Value::Vertex(vertex) => vertex
+                .vid
+                .as_int64()
+                .expect("numeric vertex id must render as i64"),
+            other => panic!("expected vertex row, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(ids, vec![8, 7]);
+    assert_eq!(rows[0][1], Value::string("eight"));
+    assert_eq!(rows[1][1], Value::string("seven"));
+}

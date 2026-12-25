@@ -17,13 +17,14 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-/// Process-wide soft page budget seeded from engine configuration at
-/// context construction. The atomic rests at the unset sentinel so
-/// the first declaration wins through fetch-min (a zero resting value
-/// would win every fetch-min and silently disarm every budgeted
-/// path); reads map the sentinel back to zero, which callers treat
-/// as unset. Multiple instances in one process share the smallest
-/// budget any of them declared, so the ledger stays conservative.
+/// Process-wide soft page budget. The atomic rests at the unset
+/// sentinel so the first declaration wins through fetch-min (a zero
+/// resting value would win every fetch-min and silently disarm every
+/// budgeted path); reads map the sentinel back to zero, which callers
+/// treat as unset. Multiple declarations in one process share the
+/// smallest budget any of them made, so the ledger stays conservative.
+/// Context construction does not declare a budget yet, so budgeted
+/// gates stay disarmed until an explicit activation lands.
 static SOFT_BUDGET: AtomicU64 = AtomicU64::new(u64::MAX);
 
 pub fn set_soft_budget(bytes: u64) {

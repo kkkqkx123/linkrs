@@ -124,6 +124,28 @@ fn edges_batch_matches_single_lookups_in_input_order() {
     insert(3, 1, 0, 2020);
     insert(1, 2, 5, 2021);
     insert(2, 4, 0, 2022);
+    storage
+        .create_edge_type(
+            "test_space",
+            &EdgeTypeInfo::new("LIKES".to_string())
+                .with_properties(vec![PropertyDef::new("since".into(), DataType::Int)]),
+        )
+        .expect("create LIKES edge type");
+    storage
+        .insert_edge(
+            "test_space",
+            Edge::new(
+                VertexId::try_from_int64(4).expect("src"),
+                VertexId::try_from_int64(3).expect("dst"),
+                "LIKES".to_string(),
+                1,
+                [("since".into(), Value::Int(2023))]
+                    .iter()
+                    .cloned()
+                    .collect(),
+            ),
+        )
+        .expect("insert second-type edge");
 
     let key = |src: i64, dst: i64, rank: i64| EdgePointKey {
         src: VertexId::try_from_int64(src).expect("src"),
@@ -132,8 +154,8 @@ fn edges_batch_matches_single_lookups_in_input_order() {
         rank,
     };
     // Deliberately unordered sources, a wrong-rank probe, a missing
-    // edge and a missing endpoint vertex: every entry must match the
-    // single-point entry at the same position.
+    // edge, a missing endpoint vertex and a second edge type: every
+    // entry must match the single-point entry at the same position.
     let keys = vec![
         key(2, 4, 0),
         key(1, 2, 0),
@@ -141,6 +163,12 @@ fn edges_batch_matches_single_lookups_in_input_order() {
         key(4, 3, 0),
         key(1, 2, 5),
         key(99, 1, 0),
+        EdgePointKey {
+            src: VertexId::try_from_int64(4).expect("src"),
+            dst: VertexId::try_from_int64(3).expect("dst"),
+            edge_type: "LIKES".to_string(),
+            rank: 1,
+        },
     ];
     let batch = storage
         .get_edges_batch("test_space", &keys, None)
@@ -163,6 +191,17 @@ fn edges_batch_matches_single_lookups_in_input_order() {
     }
     assert!(batch[0].is_some() && batch[2].is_some() && batch[4].is_some());
     assert!(batch[1].is_none() && batch[3].is_none() && batch[5].is_none());
+    assert_eq!(
+        batch[6]
+            .as_ref()
+            .expect("second-type edge present")
+            .edge_type,
+        "LIKES"
+    );
+    assert_eq!(
+        batch[6].as_ref().expect("second-type edge present").props["since"],
+        Value::Int(2023)
+    );
 
     // Projection follows the single-point projected semantics.
     let projected = storage

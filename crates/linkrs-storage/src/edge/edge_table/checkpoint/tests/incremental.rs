@@ -635,11 +635,9 @@ fn carryover_links_instead_of_copying() {
         )
         .expect("baseline flush should succeed");
     let next = tempfile::tempdir().expect("next checkpoint dir");
-    assert!(
-        table
-            .carryover_checkpoint_from(prev.path(), next.path())
-            .expect("carryover should succeed")
-    );
+    assert!(table
+        .carryover_checkpoint_from(prev.path(), next.path())
+        .expect("carryover should succeed"));
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -704,8 +702,8 @@ fn flush_after_carryover_never_mutates_published_tree() {
             crate::compression::CompressionType::Zstd { level: 3 },
         )
         .expect("baseline flush should succeed");
-    let prev_owners_at_flush = std::fs::read(prev.path().join("owners.dense"))
-        .expect("baseline dense owners");
+    let prev_owners_at_flush =
+        std::fs::read(prev.path().join("owners.dense")).expect("baseline dense owners");
     assert!(
         !prev_owners_at_flush.is_empty(),
         "the baseline flush must publish the owner sidecar"
@@ -716,16 +714,13 @@ fn flush_after_carryover_never_mutates_published_tree() {
     // The load rebuild materializes the timestamp sidecar into the
     // previous tree; snapshot both sidecars from that point so the
     // carryover-plus-flush below is what must leave them untouched.
-    let prev_timestamps = std::fs::read(prev.path().join("timestamps.dense"))
-        .expect("loaded dense timestamps");
-    let prev_owners = std::fs::read(prev.path().join("owners.dense"))
-        .expect("loaded dense owners");
+    let prev_timestamps =
+        std::fs::read(prev.path().join("timestamps.dense")).expect("loaded dense timestamps");
+    let prev_owners = std::fs::read(prev.path().join("owners.dense")).expect("loaded dense owners");
     let next = tempfile::tempdir().expect("next checkpoint dir");
-    assert!(
-        loaded
-            .carryover_checkpoint_from(prev.path(), next.path())
-            .expect("carryover should succeed")
-    );
+    assert!(loaded
+        .carryover_checkpoint_from(prev.path(), next.path())
+        .expect("carryover should succeed"));
     loaded
         .insert_edge(2, 3, 0, &[("weight".into(), Value::Double(2.0))], 110)
         .unwrap();
@@ -752,7 +747,9 @@ fn flush_after_carryover_never_mutates_published_tree() {
     assert_eq!(from_next.edge_count(), 2);
     assert!(from_next.has_edge(2, 3, 0, 200));
     let mut from_prev = make_table();
-    from_prev.load(prev.path()).expect("previous tree still loads");
+    from_prev
+        .load(prev.path())
+        .expect("previous tree still loads");
     assert_eq!(from_prev.edge_count(), 1);
     assert!(!from_prev.has_edge(2, 3, 0, 200));
 }
@@ -773,11 +770,9 @@ fn carryover_skips_live_log_and_scratch_files() {
     std::fs::write(prev.path().join("edge_wal.bin"), b"live redo").unwrap();
     std::fs::write(prev.path().join("stale.tmp"), b"scratch").unwrap();
     let next = tempfile::tempdir().expect("next checkpoint dir");
-    assert!(
-        table
-            .carryover_checkpoint_from(prev.path(), next.path())
-            .expect("carryover should succeed")
-    );
+    assert!(table
+        .carryover_checkpoint_from(prev.path(), next.path())
+        .expect("carryover should succeed"));
     assert!(!next.path().join("edge_wal.bin").exists());
     assert!(!next.path().join("stale.tmp").exists());
     assert!(next.path().join(out_group_file(0)).exists());
@@ -803,9 +798,7 @@ fn recovery_spill_bounds_dirty_residency_and_flush_absorbs() {
     loaded.load(dir.path()).expect("load should succeed");
     loaded.set_recovery_spill_active(true);
     for i in 0..4000u32 {
-        loaded
-            .insert_edge(i, 500_000 + i, 0, &[], 110)
-            .unwrap();
+        loaded.insert_edge(i, 500_000 + i, 0, &[], 110).unwrap();
     }
     loaded.set_recovery_spill_active(false);
 
@@ -817,14 +810,12 @@ fn recovery_spill_bounds_dirty_residency_and_flush_absorbs() {
     let spill_files: Vec<_> = std::fs::read_dir(dir.path())
         .unwrap()
         .flatten()
-        .filter(|entry| {
-            entry
-                .file_name()
-                .to_string_lossy()
-                .starts_with("spill_")
-        })
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with("spill_"))
         .collect();
-    assert!(!spill_files.is_empty(), "tail replay must spill some groups");
+    assert!(
+        !spill_files.is_empty(),
+        "tail replay must spill some groups"
+    );
     assert!(loaded.has_edge(0, 1, 0, 200));
     assert!(loaded.has_edge(3999, 503_999, 0, 200));
 
@@ -939,6 +930,160 @@ fn frozen_heap_counts_in_spill_share_and_spills_to_frozen_shell() {
     reloaded.unfreeze_group(true, 0).unwrap();
     reloaded.insert_edge(1, 900_000, 0, &[], 300).unwrap();
     assert!(reloaded.has_edge(1, 900_000, 0, 400));
+}
+
+#[test]
+fn clean_frozen_heap_after_flush_converges_to_frozen_shell() {
+    let mut table = make_spill_table(0);
+    for i in 0..2000u32 {
+        table.insert_edge(i, i + 1, 0, &[], 100).unwrap();
+    }
+    let dir = tempfile::tempdir().expect("temporary edge table directory");
+    table
+        .flush(
+            dir.path(),
+            crate::compression::CompressionType::Zstd { level: 3 },
+        )
+        .expect("baseline flush should succeed");
+
+    let mut loaded = make_spill_table(0);
+    loaded.load(dir.path()).expect("load should succeed");
+    loaded
+        .freeze_group(true, 0, linkrs_core::types::Timestamp::MAX, 0.0)
+        .unwrap();
+    loaded
+        .freeze_group(false, 0, linkrs_core::types::Timestamp::MAX, 0.0)
+        .unwrap();
+
+    // Flushing clears dirt while the packed frozen group stays in heap;
+    // this is the retained shape maintenance must be able to evict.
+    loaded
+        .flush(
+            dir.path(),
+            crate::compression::CompressionType::Zstd { level: 3 },
+        )
+        .expect("flush should clear frozen dirt");
+    assert!(loaded.out_csr.is_frozen(0));
+    assert!(!loaded.out_csr.group_is_shell(0));
+    assert!(!loaded.out_csr.needs_checkpoint(0));
+    let before = loaded.dirty_heap_bytes();
+    assert!(
+        before > 0,
+        "clean frozen heap must count in the spill share"
+    );
+
+    loaded
+        .converge_maintenance_residency(1)
+        .expect("convergence should succeed");
+    assert!(loaded.out_csr.group_is_shell(0));
+    assert!(loaded.out_csr.group_shell_frozen(0));
+    assert!(loaded.in_csr.group_is_shell(0));
+    assert!(loaded.in_csr.group_shell_frozen(0));
+    assert!(
+        loaded.dirty_heap_bytes() < before,
+        "clean frozen convergence must release heap bytes"
+    );
+    assert!(loaded.has_edge(0, 1, 0, 200));
+    assert!(
+        loaded.insert_edge(1, 900_000, 0, &[], 300).is_err(),
+        "converged frozen shell must still reject writes"
+    );
+
+    let dir2 = tempfile::tempdir().expect("second checkpoint dir");
+    loaded
+        .flush(
+            dir2.path(),
+            crate::compression::CompressionType::Zstd { level: 3 },
+        )
+        .expect("absorbing flush should succeed");
+    for entry in std::fs::read_dir(dir.path()).unwrap().flatten() {
+        assert!(
+            !entry.file_name().to_string_lossy().starts_with("spill_"),
+            "spill file {} must be swept after flush",
+            entry.path().display()
+        );
+    }
+    let mut reloaded = make_spill_table(0);
+    reloaded.load(dir2.path()).expect("reload should succeed");
+    {
+        use crate::edge::CsrBase;
+        assert_eq!(reloaded.out_csr.edge_count(), 2000);
+    }
+    assert!(reloaded.has_edge(0, 1, 0, 200));
+}
+
+#[test]
+fn dirty_property_groups_converge_under_spill_share() {
+    let mut table = make_table();
+    for group in 0..8u32 {
+        let base = group << 12;
+        for offset in 0..4u32 {
+            let src = base + offset;
+            table
+                .insert_edge(
+                    src,
+                    src + 500_000,
+                    0,
+                    &[("weight".into(), Value::Double(1.0))],
+                    100,
+                )
+                .unwrap();
+        }
+    }
+    let dir = tempfile::tempdir().expect("temporary edge table directory");
+    table
+        .flush(
+            dir.path(),
+            crate::compression::CompressionType::Zstd { level: 3 },
+        )
+        .expect("baseline flush should succeed");
+
+    let mut loaded = make_table();
+    loaded.load(dir.path()).expect("load should succeed");
+    for group in 0..8u32 {
+        let src = group << 12;
+        loaded
+            .update_edge_property(src, src + 500_000, 0, "weight", &Value::Double(2.0), 200)
+            .expect("property update should succeed");
+    }
+    let dirty_before = loaded.properties.clean_dirty_inline_bytes().1;
+    assert!(
+        dirty_before > 0,
+        "property updates must materialize dirty property residency"
+    );
+
+    loaded
+        .converge_maintenance_residency(1)
+        .expect("property convergence should succeed");
+    let dirty_after = loaded.properties.clean_dirty_inline_bytes().1;
+    assert_eq!(
+        dirty_after, 0,
+        "maintenance convergence must spill every dirty property group"
+    );
+    let edge = loaded
+        .get_edge(0, 500_000, 0, 200)
+        .expect("updated edge should be readable");
+    assert!(edge
+        .properties
+        .iter()
+        .any(|(name, value)| &**name == "weight" && *value == Value::Double(2.0)));
+
+    let dir2 = tempfile::tempdir().expect("second checkpoint dir");
+    loaded
+        .flush(
+            dir2.path(),
+            crate::compression::CompressionType::Zstd { level: 3 },
+        )
+        .expect("absorbing flush should succeed");
+    let mut reloaded = make_table();
+    reloaded.load(dir2.path()).expect("reload should succeed");
+    let edge = reloaded
+        .get_edge(0, 500_000, 0, 200)
+        .expect("reloaded edge should be readable");
+    assert!(edge
+        .properties
+        .iter()
+        .any(|(name, value)| &**name == "weight" && *value == Value::Double(2.0)));
 }
 
 #[test]
@@ -1084,7 +1229,9 @@ fn deferred_delete_delta_merges_into_shelled_groups() {
 #[test]
 fn deferred_delete_delta_rollback_drops_without_stamps() {
     let (mut table, _dir) = shelled_table_with_edges();
-    let applied = table.delete_edges_batch(&[(0, 500_000, 0)], 150, true).unwrap();
+    let applied = table
+        .delete_edges_batch(&[(0, 500_000, 0)], 150, true)
+        .unwrap();
     assert_eq!(applied, 1);
     assert_eq!(table.pending_delete_deltas.len(), 1);
     assert!(table.revert_delete_edge(0, 500_000, 0, 150).unwrap());
@@ -1098,7 +1245,9 @@ fn deferred_delete_delta_rollback_drops_without_stamps() {
 #[test]
 fn flush_merges_deferred_delete_deltas() {
     let (mut table, _dir) = shelled_table_with_edges();
-    let applied = table.delete_edges_batch(&[(300, 500_001, 0)], 150, true).unwrap();
+    let applied = table
+        .delete_edges_batch(&[(300, 500_001, 0)], 150, true)
+        .unwrap();
     assert_eq!(applied, 1);
     assert_eq!(table.pending_delete_deltas.len(), 1);
     let dir2 = tempfile::tempdir().expect("second checkpoint dir");

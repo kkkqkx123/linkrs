@@ -43,6 +43,13 @@ fn batch_write_cooldown_active() -> bool {
     now_ms.saturating_sub(ended) < BATCH_WRITE_COOLDOWN_MS
 }
 
+/// Soft memory limit derived from this context's configuration; the
+/// maintenance convergence gate bounds retained dirty residency by it.
+fn maintenance_convergence_threshold(config: &crate::engine::config::PropertyGraphConfig) -> usize {
+    let resources = &config.resources;
+    (resources.max_memory_bytes as f64 * resources.memory_soft_ratio).round() as usize
+}
+
 /// RAII counter for batch-write maintenance deferral. Nesting-safe:
 /// only the outermost batch guard's release re-enables scheduling.
 pub(crate) struct BatchWriteDeferGuard;
@@ -323,9 +330,9 @@ impl GraphStorageContext {
         wm: &linkrs_transaction::MvccWatermarks,
     ) -> StorageResult<bool> {
         let margin = self.persistent.config.gc_safety_margin;
-        // Process soft budget seeded at context creation; zero
-        // (unseeded in-memory contexts) disables convergence.
-        let converge_threshold = crate::engine::page_frames::soft_budget() as usize;
+        // Soft limit from this context's live configuration; zero
+        // disables convergence.
+        let converge_threshold = maintenance_convergence_threshold(&self.persistent.config);
         let progressed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let progressed_clone = progressed.clone();
         self.persistent
@@ -442,7 +449,7 @@ impl GraphStorageContext {
         // One watermark capture shared by every table in this pass, margin
         // applied to absorb the capture-execute race.
         let margin = self.persistent.config.gc_safety_margin;
-        let converge_threshold = crate::engine::page_frames::soft_budget() as usize;
+        let converge_threshold = maintenance_convergence_threshold(&self.persistent.config);
 
         // Use FreezeGuard to manage freeze statistics
         let mut freeze_guard = self
@@ -470,33 +477,32 @@ impl GraphStorageContext {
 
                 if let Some(ref manager) = self.runtime.background_freeze_manager {
                     manager.record_delta_size(delta_edges);
-                    if !needs_reclaim {
-                        return Ok(());
-                    }
-                    let delta_memory = table.used_memory_size() as u64;
-                    let deletion_ratio = deletion_stats.deletion_ratio();
+                    if needs_reclaim {
+                        let delta_memory = table.used_memory_size() as u64;
+                        let deletion_ratio = deletion_stats.deletion_ratio();
 
-                    let input = crate::engine::config::FreezeDecisionInput {
-                        delta_edge_count: delta_edges,
-                        delta_memory_bytes: delta_memory,
-                        deletion_ratio,
-                    };
+                        let input = crate::engine::config::FreezeDecisionInput {
+                            delta_edge_count: delta_edges,
+                            delta_memory_bytes: delta_memory,
+                            deletion_ratio,
+                        };
 
-                    if manager.should_freeze_with_stats(&input) {
-                        let decision = manager.get_freeze_decision_with_stats(&input);
-                        let mut t = totals.lock();
-                        t.2.insert(decision.freeze_reason);
-                        log::debug!("Freeze triggered: {}", decision.summary());
+                        if manager.should_freeze_with_stats(&input) {
+                            let decision = manager.get_freeze_decision_with_stats(&input);
+                            let mut t = totals.lock();
+                            t.2.insert(decision.freeze_reason);
+                            log::debug!("Freeze triggered: {}", decision.summary());
 
-                        let reserve_ratio =
-                            config.compute_reserve_ratio(table.edge_count() as usize, 0);
-                        frozen_here =
-                            table.compact_csr_only_with_watermarks(wm, margin, reserve_ratio)?
-                                as u64;
-                        table.compact_properties_with_watermarks(wm, margin);
-                        any_here = true;
-                    } else if log::log_enabled!(log::Level::Debug) {
-                        log::debug!("Skip freeze: {}", manager.get_reason(&input));
+                            let reserve_ratio =
+                                config.compute_reserve_ratio(table.edge_count() as usize, 0);
+                            frozen_here =
+                                table.compact_csr_only_with_watermarks(wm, margin, reserve_ratio)?
+                                    as u64;
+                            table.compact_properties_with_watermarks(wm, margin);
+                            any_here = true;
+                        } else if log::log_enabled!(log::Level::Debug) {
+                            log::debug!("Skip freeze: {}", manager.get_reason(&input));
+                        }
                     }
                 } else {
                     if needs_reclaim
