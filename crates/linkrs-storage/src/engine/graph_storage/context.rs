@@ -408,6 +408,11 @@ pub struct GraphStorageContext {
     /// the public snapshot like the version-chain total; the admission
     /// snapshot reuses it instead of re-walking the directory per check.
     resident_cached_bytes: Arc<AtomicU64>,
+    /// Millisecond timestamp of the last mapped-resident estimate
+    /// refresh. The estimate walks the whole data directory, so
+    /// fresh snapshots reuse it inside a one-second window; the
+    /// field is diagnostic only and never gates admission.
+    resident_cached_at_ms: Arc<AtomicU64>,
 }
 
 // ──────────────────────────────────────────────────────────────────────────────
@@ -464,6 +469,7 @@ impl GraphStorageContext {
             bulk_admit_seq: Arc::new(AtomicU64::new(0)),
             version_chain_cached_bytes: Arc::new(AtomicU64::new(0)),
             resident_cached_bytes: Arc::new(AtomicU64::new(0)),
+            resident_cached_at_ms: Arc::new(AtomicU64::new(0)),
         }
         .with_default_index_gc()
         .with_default_background_freeze()

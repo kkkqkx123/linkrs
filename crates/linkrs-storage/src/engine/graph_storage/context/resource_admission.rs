@@ -370,10 +370,24 @@ impl GraphStorageContext {
         };
         // Resident estimate follows the version-chain caching discipline:
         // the public snapshot recomputes and refreshes, admission reuses.
+        // The estimate walks the whole data directory, so fresh snapshots
+        // reuse it inside a one-second window; it is diagnostic only and
+        // never gates admission.
         let resident_estimate_bytes = if include_tables {
-            let fresh = self.mapped_resident_estimate_bytes();
-            self.resident_cached_bytes.store(fresh, Ordering::Relaxed);
-            fresh
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            let cached = self.resident_cached_bytes.load(Ordering::Relaxed);
+            let cached_at = self.resident_cached_at_ms.load(Ordering::Relaxed);
+            if cached > 0 && now_ms.saturating_sub(cached_at) < 1000 {
+                cached
+            } else {
+                let fresh = self.mapped_resident_estimate_bytes();
+                self.resident_cached_bytes.store(fresh, Ordering::Relaxed);
+                self.resident_cached_at_ms.store(now_ms, Ordering::Relaxed);
+                fresh
+            }
         } else {
             let cached = self.resident_cached_bytes.load(Ordering::Relaxed);
             if cached > 0 {
@@ -970,26 +984,6 @@ impl GraphStorageContext {
     /// Soft excess runs the read-only relief steps and hard excess
     /// refuses, exactly like statement-start admission; buckets
     /// already applied keep their committed semantics.
-    /// Cheap atomic-counter probe (dirty property bytes + shell
-    /// cache residency) that never walks rows or materializes
-    /// groups. Diagnostic only, env-gated at call sites.
-    fn cheap_residency_probe(&self) -> String {
-        let mut prop_dirty = 0usize;
-        let mut shell = 0usize;
-        self.persistent
-            .data_store
-            .catalog_read_snapshot()
-            .with_edge_tables(|tables| {
-                for table in tables.values() {
-                    let guard = table.read();
-                    prop_dirty += guard.properties.clean_dirty_inline_bytes().1;
-                    shell += guard.out_csr.shell_cache_resident_bytes()
-                        + guard.in_csr.shell_cache_resident_bytes();
-                }
-            });
-        format!("prop_dirty={prop_dirty} shell={shell}")
-    }
-
     pub(crate) fn check_write_admission_between_buckets(
         &self,
     ) -> linkrs_core::StorageResult<()> {
@@ -1023,9 +1017,6 @@ impl GraphStorageContext {
         for table in tables {
             table.write().spill_all_dirty_groups()?;
         }
-        if std::env::var("LINKRS_BUCKET_DEBUG").is_ok() {
-            eprintln!("[probe-after-spill] {}", self.cheap_residency_probe());
-        }
         self.memory_window_remaining.store(0, Ordering::Relaxed);
         self.check_write_admission_inner()
     }
@@ -1051,13 +1042,6 @@ impl GraphStorageContext {
         // The table-bytes walk scales with database size; bulk admission
         // ignores that category, so bulk batches use the walk-free variant.
         let snapshot = self.resource_snapshot_for_admission(bulk_window);
-        if std::env::var("LINKRS_BUCKET_DEBUG").is_ok() {
-            eprintln!(
-                "[probe-after-snapshot] total={} {}",
-                snapshot.total_current_bytes,
-                self.cheap_residency_probe()
-            );
-        }
         if snapshot.hard_limit_exceeded() {
             // Fixed priority chain: expired trim, index eviction, cache
             // shrink, compaction/retirement, then write rejection. Stops at
