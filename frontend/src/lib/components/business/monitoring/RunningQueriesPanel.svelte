@@ -5,6 +5,7 @@
 	import { t } from '$i18n';
 	import { queryService } from '$services/query';
 	import { notificationStore } from '$stores/notification';
+	import { reportError } from '$utils/errorReport';
 	import { parseQueryResult } from '$utils/parseData';
 
 	interface RunningQueryRow {
@@ -72,11 +73,7 @@
 			);
 			await loadRunning();
 		} catch (err) {
-			notificationStore.error(
-				'notification.requestFailed',
-				undefined,
-				err instanceof Error ? err.message : undefined,
-			);
+			reportError(err);
 		} finally {
 			loading = false;
 		}

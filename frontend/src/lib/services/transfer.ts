@@ -30,12 +30,6 @@ export const transferService = {
 			method: 'POST',
 			body: form,
 		});
-		if (!response.ok) {
-			const detail = await response.text().catch(() => '');
-			throw new Error(
-				`Import failed with status ${response.status}${detail ? `: ${detail.slice(0, 300)}` : ''}`,
-			);
-		}
 		return (await response.json().catch(() => null)) as unknown;
 	},
 
@@ -57,12 +51,6 @@ export const transferService = {
 			query,
 		});
 		const response = await rawFetch(`/v1/export?${params.toString()}`);
-		if (!response.ok) {
-			const detail = await response.text().catch(() => '');
-			throw new Error(
-				`Export failed with status ${response.status}${detail ? `: ${detail.slice(0, 300)}` : ''}`,
-			);
-		}
 		return await response.blob();
 	},
 };

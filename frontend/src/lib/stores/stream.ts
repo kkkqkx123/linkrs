@@ -262,12 +262,12 @@ export function createStreamStore() {
 							cards: s.cards.map((card) =>
 								card.index === target
 									? {
-											...card,
-											error: {
-												code: streamError.code,
-												message: streamError.message,
-											},
-										}
+										...card,
+										error: card.error ?? {
+											code: streamError.code,
+											message: streamError.message,
+										},
+									}
 									: card,
 							),
 						}));

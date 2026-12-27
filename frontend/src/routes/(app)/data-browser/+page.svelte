@@ -16,6 +16,7 @@
 	import { SvelteSet } from 'svelte/reactivity';
 	import { dataBrowserStore } from '$stores/dataBrowser';
 	import { notificationStore } from '$stores/notification';
+import { reportError } from '$utils/errorReport';
 	import { graphStore } from '$stores/graph';
 	import { schemaStore } from '$stores/schema';
 	import PageHeader from '$components/layout/PageHeader.svelte';
@@ -189,11 +190,7 @@
 			const stats = await dataBrowserService.getStatistics(currentSpace);
 			dataBrowserStore.setStatistics(stats);
 		} catch (err) {
-			notificationStore.error(
-				'notification.loadStatsFailed',
-				undefined,
-				err instanceof Error ? err.message : undefined,
-			);
+			reportError(err, 'notification.loadStatsFailed');
 		}
 	}
 

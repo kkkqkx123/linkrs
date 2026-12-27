@@ -1,4 +1,4 @@
-import { rawFetch } from '$lib/api/client';
+import { isAbortError, rawFetch, toApiError } from '$lib/api/client';
 import {
 	MigrationSseParser,
 	type MigrationProgressEvent,
@@ -46,18 +46,18 @@ export async function streamMigrationProgress(
 			},
 		);
 	} catch (error) {
-		if (error instanceof DOMException && error.name === 'AbortError') {
+		if (isAbortError(error)) {
 			outcome.cancelled = true;
 			return outcome;
 		}
-		outcome.streamError =
-			error instanceof Error
-				? error.message
-				: 'Failed to open migration stream';
+		outcome.streamError = toApiError(
+			error,
+			'Failed to open migration stream',
+		).message;
 		return outcome;
 	}
-	if (!response.ok || !response.body) {
-		outcome.streamError = `Migration stream failed with status ${response.status}`;
+	if (!response.body) {
+		outcome.streamError = 'Migration stream unavailable';
 		return outcome;
 	}
 	const parser = new MigrationSseParser();
@@ -81,15 +81,14 @@ export async function streamMigrationProgress(
 			options.onEvent?.(event);
 		}
 	} catch (error) {
-		if (
-			(error instanceof DOMException && error.name === 'AbortError') ||
-			options.signal?.aborted
-		) {
+		if (isAbortError(error) || options.signal?.aborted) {
 			outcome.cancelled = true;
 			return outcome;
 		}
-		outcome.streamError =
-			error instanceof Error ? error.message : 'Migration stream interrupted';
+		outcome.streamError = toApiError(
+			error,
+			'Migration stream interrupted',
+		).message;
 		return outcome;
 	} finally {
 		reader.releaseLock();

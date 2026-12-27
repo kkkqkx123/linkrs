@@ -10,7 +10,7 @@
  * synthesized snapshots through the same SSE parser as a live backend.
  */
 
-import { rawFetch } from '$lib/api/client';
+import { isAbortError, rawFetch, toApiError } from '$lib/api/client';
 import type { OverviewResponse } from '$services/statistics';
 import { parseJsonTolerant } from '$utils/sseParser';
 import { SseFrameReader, type SseFrame } from '$utils/sseFrames';
@@ -64,11 +64,11 @@ async function streamSnapshots(
 				signal,
 			},
 		);
-		if (!response.ok || !response.body) {
+		if (!response.body) {
 			return {
 				cancelled: false,
 				snapshots,
-				streamError: `statistics stream unavailable (HTTP ${response.status})`,
+				streamError: 'statistics stream unavailable',
 			};
 		}
 		const reader = response.body.getReader();
@@ -103,14 +103,13 @@ async function streamSnapshots(
 		consumeFrames(frameReader.flush());
 		return { cancelled: false, snapshots, streamError: null };
 	} catch (error) {
-		if (error instanceof DOMException && error.name === 'AbortError') {
+		if (isAbortError(error)) {
 			return { cancelled: true, snapshots, streamError: null };
 		}
 		return {
 			cancelled: false,
 			snapshots,
-			streamError:
-				error instanceof Error ? error.message : 'statistics stream failed',
+			streamError: toApiError(error, 'statistics stream failed').message,
 		};
 	} finally {
 		onStatus?.('stopped');

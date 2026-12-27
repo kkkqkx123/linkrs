@@ -8,6 +8,7 @@
 	import { graphStore, type EdgeDetail, type NodeDetail } from '$stores/graph';
 	import { schemaStore } from '$stores/schema';
 	import { notificationStore } from '$stores/notification';
+	import { reportError } from '$utils/errorReport';
 	import { graphService } from '$services/graph';
 	import { theme } from '$stores/theme';
 	import { getLayoutOptions } from '$utils/graphLayout';
@@ -348,11 +349,7 @@
 		} catch (err) {
 			expandedNodes.delete(id);
 			failedNodes.add(id);
-			notificationStore.error(
-				'notification.loadNeighborsFailed',
-				undefined,
-				err instanceof Error ? err.message : undefined,
-			);
+			reportError(err, 'notification.loadNeighborsFailed');
 		} finally {
 			isExpanding = false;
 		}
@@ -472,11 +469,7 @@
 			graphStore.setGraphData({ nodes, edges });
 			relayoutToken += 1;
 		} catch (err) {
-			notificationStore.error(
-				'notification.loadNeighborsFailed',
-				undefined,
-				err instanceof Error ? err.message : undefined,
-			);
+			reportError(err, 'notification.loadNeighborsFailed');
 		} finally {
 			isExpanding = false;
 		}

@@ -1,4 +1,4 @@
-import { call, client } from '$lib/api/client';
+import { call, client, isAbortError, toApiError } from '$lib/api/client';
 import { resolveSessionId } from '$utils/http';
 import type { QueryResult, QueryError } from '$types/query';
 import type { components } from '$lib/api/schema';
@@ -154,18 +154,18 @@ async function runSingle(
 			planNodeCount: result.planNodeCount,
 		};
 	} catch (error) {
-		if (error instanceof DOMException && error.name === 'AbortError') {
+		if (isAbortError(error)) {
 			return {
 				success: false,
 				error: { code: 'QUERY_CANCELLED', message: t('errors.queryCancelled') },
 			};
 		}
+		const failure = toApiError(error, t('errors.executeQuery'));
 		return {
 			success: false,
 			error: {
-				code: 'EXECUTION_ERROR',
-				message:
-					error instanceof Error ? error.message : t('errors.executeQuery'),
+				code: failure.code ?? 'EXECUTION_ERROR',
+				message: failure.message,
 			},
 		};
 	}
@@ -244,13 +244,20 @@ export const queryService = {
 				success: results.every((r) => r.success),
 			};
 		} catch (error) {
-			const message =
-				error instanceof Error ? error.message : t('errors.executeBatch');
+			const failure = isAbortError(error)
+				? { code: 'QUERY_CANCELLED', message: t('errors.queryCancelled') }
+				: (() => {
+						const apiError = toApiError(error, t('errors.executeBatch'));
+						return {
+							code: apiError.code ?? 'EXECUTION_ERROR',
+							message: apiError.message,
+						};
+					})();
 			return {
 				results: statements.map((query) => ({
 					query,
 					success: false,
-					error: { code: 'EXECUTION_ERROR', message },
+					error: failure,
 					executionTime: 0,
 				})),
 				totalExecutionTime: Date.now() - startTime,
@@ -300,10 +307,10 @@ export const queryService = {
 						: null,
 			};
 		} catch (error) {
+			const failure = toApiError(error, t('errors.validateQuery'));
 			return {
 				valid: false,
-				message:
-					error instanceof Error ? error.message : t('errors.validateQuery'),
+				message: failure.message,
 				estimatedRows: null,
 			};
 		}

@@ -1,9 +1,7 @@
-import { goto } from '$app/navigation';
-import { page } from '$app/state';
 import { SseParser, type StreamEvent } from '$utils/sseParser';
-import { resolveSessionId, clearSessionId } from '$utils/http';
+import { resolveSessionId } from '$utils/http';
 import { t } from '$i18n';
-import { rawFetch } from '$lib/api/client';
+import { isAbortError, rawFetch, toApiError } from '$lib/api/client';
 
 export interface StreamRowHandler {
 	onSchema?: (columns: string[], stmt: number) => void;
@@ -57,16 +55,6 @@ export interface StreamQueryOutcome {
  * fetch body itself is never passed through `JSON.parse`.
  */
 
-function handleStreamUnauthorized(status: number): void {
-	if (status !== 401) return;
-	clearSessionId();
-	if (page.url.pathname !== '/login') void goto('/login');
-}
-
-export function isAbortError(error: unknown): boolean {
-	return error instanceof DOMException && error.name === 'AbortError';
-}
-
 export async function streamQuery(
 	options: StreamQueryOptions,
 	handlers: StreamRowHandler,
@@ -111,18 +99,17 @@ export async function streamQuery(
 			outcome.cancelled = true;
 			return outcome;
 		}
+		const failure = toApiError(error, t('errors.openStream'));
 		outcome.streamError = {
-			code: 'STREAM_CONNECTION_ERROR',
-			message: error instanceof Error ? error.message : t('errors.openStream'),
+			code: failure.code ?? 'STREAM_CONNECTION_ERROR',
+			message: failure.message,
 		};
 		return outcome;
 	}
-	if (!response.ok || !response.body) {
-		handleStreamUnauthorized(response.status);
-		const detail = await response.text().catch(() => '');
+	if (!response.body) {
 		outcome.streamError = {
 			code: 'STREAM_CONNECTION_ERROR',
-			message: `Stream request failed with status ${response.status}${detail ? `: ${detail.slice(0, 200)}` : ''}`,
+			message: t('errors.openStream'),
 		};
 		return outcome;
 	}
@@ -180,9 +167,10 @@ export async function streamQuery(
 			outcome.cancelled = true;
 			return outcome;
 		}
+		const failure = toApiError(error, t('errors.openStream'));
 		outcome.streamError = {
-			code: 'STREAM_CONNECTION_ERROR',
-			message: error instanceof Error ? error.message : t('errors.openStream'),
+			code: failure.code ?? 'STREAM_CONNECTION_ERROR',
+			message: failure.message,
 		};
 		return outcome;
 	} finally {

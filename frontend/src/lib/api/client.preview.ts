@@ -3,21 +3,15 @@
  * Paths, methods, params and bodies are checked against the generated
  * OpenAPI contract (schema.d.ts).
  *
- * Response parsing preserves the previous json-bigint behavior (large
- * integers arrive as strings) via a custom fetch wrapper. The
- * `X-Session-ID` header is attached per request from localStorage.
- *
  * Preview-mode implementation: serves every request from the in-repo mock
- * backend (`$lib/mock`). Selected by Vite alias in preview mode.
+ * backend (`$lib/mock`). Selected by Vite alias in preview mode. Error
+ * normalization and session handling are shared with the real client.
  */
 
-import { goto } from '$app/navigation';
-import { page } from '$app/state';
-import { t } from '$i18n';
 import type { Client } from 'openapi-fetch';
 import type { paths } from './schema';
 import { API_BASE_URL } from '$app/env/public';
-import { clearSessionId } from '$utils/http';
+import { rawFetchWithAuth } from './errors';
 import {
 	MockFailure,
 	failureBody,
@@ -35,106 +29,9 @@ import { queryHandlers } from '$lib/mock/handlers/query';
 import { schemaHandlers } from '$lib/mock/handlers/schema';
 import { usersHandlers } from '$lib/mock/handlers/users';
 
+export * from './errors';
+
 export const BASE_URL = API_BASE_URL;
-
-/** Backend auth failure codes that invalidate the local session. */
-const SESSION_DEAD_CODES = new Set(['unauthenticated', 'account_locked']);
-
-function handleUnauthorized() {
-	clearSessionId();
-	if (page.url.pathname !== '/login') void goto('/login');
-}
-
-export class ApiError extends Error {
-	status: number;
-	code?: string;
-
-	constructor(message: string, status: number, code?: string) {
-		super(message);
-		this.name = 'ApiError';
-		this.status = status;
-		this.code = code;
-	}
-}
-
-/** Backend failure payload shapes. */
-interface FailureBody {
-	error?: { code?: string; message?: string } | string | null;
-	message?: string;
-	status?: number;
-}
-
-function failureMessage(
-	error: unknown,
-	status: number,
-): { message: string; code?: string } {
-	if (error && typeof error === 'object') {
-		const body = error as FailureBody;
-		if (typeof body.error === 'string' && body.error) {
-			return { message: body.error };
-		}
-		if (body.error && typeof body.error === 'object') {
-			if (body.error.message)
-				return { message: body.error.message, code: body.error.code };
-		}
-		if (typeof body.message === 'string' && body.message)
-			return { message: body.message };
-	}
-	return { message: `HTTP ${status}` };
-}
-
-/**
- * Await an openapi-fetch call: throw ApiError on transport or backend
- * failure, otherwise return the response payload as-is.
- */
-export async function call<T>(
-	promise: Promise<{
-		data?: unknown;
-		error?: unknown;
-		response?: Response;
-	}>,
-): Promise<T> {
-	const res = await promise;
-	if (res.error !== undefined && res.error !== null) {
-		const { message, code } = failureMessage(
-			res.error,
-			res.response?.status ?? 0,
-		);
-		const status = res.response?.status ?? 0;
-		// Drop the local session when the backend reports it dead, but keep
-		// it for password_change_required so the user can still rotate it.
-		if (
-			status === 401 ||
-			(status === 403 && SESSION_DEAD_CODES.has(code ?? ''))
-		)
-			handleUnauthorized();
-		throw new ApiError(message, status, code);
-	}
-	return res.data as T;
-}
-
-/** Standard `{ success, data, error }` envelope shared by `/api/v1` web endpoints. */
-export interface Envelope<T> {
-	success: boolean;
-	data?: T | null;
-	error?: { code: string; message: string } | null;
-}
-
-/** Unwrap an envelope payload, throwing ApiError when `success` is false. */
-export function unwrap<T>(envelope: Envelope<T>): T {
-	if (
-		!envelope.success ||
-		envelope.data === undefined ||
-		envelope.data === null
-	) {
-		throw new ApiError(
-			envelope.error?.message ?? t('errors.requestFailed'),
-			0,
-			envelope.error?.code,
-		);
-	}
-	return envelope.data;
-}
 
 /** Mock-mode failure result shaped like an openapi-fetch response. */
 function mockFailureResult(failure: MockFailure): {
@@ -231,4 +128,11 @@ export const client = mockClient as unknown as Client<paths>;
  * the mock layer, but callers run the same frame parsers and error handling as
  * against a real backend.
  */
-export const rawFetch = mockRawFetch;
+export function rawFetch(
+	path: string,
+	init?: RequestInit,
+): Promise<Response> {
+	return rawFetchWithAuth(path, init, (input, opts) =>
+		mockRawFetch(String(input), opts),
+	);
+}

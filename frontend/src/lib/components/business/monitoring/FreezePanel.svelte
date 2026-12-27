@@ -4,6 +4,7 @@
 	import { t } from '$i18n';
 	import { statisticsService } from '$services/statistics';
 	import { notificationStore } from '$stores/notification';
+	import { reportError } from '$utils/errorReport';
 	import { formatCount } from '$utils/metricsFormat';
 
 	interface FreezeStats {
@@ -50,11 +51,7 @@
 			onAudit?.('freeze', 'background freeze triggered');
 			await loadFreeze();
 		} catch (err) {
-			notificationStore.error(
-				'notification.requestFailed',
-				undefined,
-				err instanceof Error ? err.message : undefined,
-			);
+			reportError(err);
 		} finally {
 			loading = false;
 		}

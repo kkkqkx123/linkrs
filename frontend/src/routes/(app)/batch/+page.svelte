@@ -20,6 +20,7 @@
 	} from '$services/batch';
 	import { canManageBatch } from '$stores/connection';
 	import { notificationStore } from '$stores/notification';
+	import { reportError } from '$utils/errorReport';
 
 	const allowed = fromStore(canManageBatch);
 
@@ -81,14 +82,6 @@
 		pollTimer = setInterval(() => {
 			void refreshStatus(true);
 		}, 2000);
-	}
-
-	function reportError(err: unknown) {
-		notificationStore.error(
-			'notification.requestFailed',
-			undefined,
-			err instanceof Error ? err.message : undefined,
-		);
 	}
 
 	function showRaw(payload: unknown) {

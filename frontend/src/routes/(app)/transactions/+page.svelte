@@ -20,7 +20,7 @@
 	import { formatLatencyMs } from '$utils/metricsFormat';
 	import { pageSlice } from '$utils/pagination';
 	import { DEFAULT_PAGE_SIZE } from '$config/pagination';
-	import { notificationStore } from '$stores/notification';
+	import { reportError } from '$utils/errorReport';
 
 	let overview = $state<OverviewResponse | null>(null);
 	let transactionSnapshot = $state<TransactionMetrics | null>(null);
@@ -65,14 +65,6 @@
 	let savepoints = $state<SavepointInfo[]>([]);
 	let savepointName = $state('');
 	let savepointBusy = $state(false);
-
-	function reportError(err: unknown) {
-		notificationStore.error(
-			'notification.requestFailed',
-			undefined,
-			err instanceof Error ? err.message : undefined,
-		);
-	}
 
 	// Pending confirmation; the dialog owns the decision, the action runs only
 	// after explicit confirmation.

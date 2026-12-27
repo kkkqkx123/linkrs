@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { t, type MessageKey } from '$i18n';
+	import { t } from '$i18n';
 	import PageHeader from '$components/layout/PageHeader.svelte';
 	import DataTable from '$components/common/DataTable.svelte';
 	import ListToolbar from '$components/common/ListToolbar.svelte';
@@ -9,6 +9,7 @@
 	import { pageSlice } from '$utils/pagination';
 	import { DEFAULT_PAGE_SIZE } from '$config/pagination';
 	import { notificationStore } from '$stores/notification';
+	import { reportError } from '$utils/errorReport';
 
 	let space = $state('');
 	let format = $state('csv');
@@ -64,17 +65,6 @@
 	function clearRecords() {
 		records = [];
 		storage.remove(RECORDS_KEY);
-	}
-
-	function reportError(
-		err: unknown,
-		key: MessageKey = 'notification.requestFailed',
-	) {
-		notificationStore.error(
-			key,
-			undefined,
-			err instanceof Error ? err.message : undefined,
-		);
 	}
 
 	function stringify(payload: unknown): string {

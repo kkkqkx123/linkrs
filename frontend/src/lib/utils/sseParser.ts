@@ -64,7 +64,11 @@ export function parseJsonTolerant(text: string): unknown {
 	try {
 		return JSONBig.parse(trimmed);
 	} catch {
-		return JSON.parse(trimmed);
+		try {
+			return JSON.parse(trimmed);
+		} catch {
+			return null;
+		}
 	}
 }
 

@@ -8,7 +8,7 @@
 		migrationService,
 		type MigrationProgressEvent,
 	} from '$services/migration';
-	import { notificationStore } from '$stores/notification';
+	import { reportError } from '$utils/errorReport';
 
 	let space = $state('');
 	let label = $state('');
@@ -23,14 +23,6 @@
 
 	let loading = $state(false);
 	let resultText = $state('');
-
-	function reportError(err: unknown) {
-		notificationStore.error(
-			'notification.requestFailed',
-			undefined,
-			err instanceof Error ? err.message : undefined,
-		);
-	}
 
 	function stringify(payload: unknown): string {
 		try {
@@ -70,11 +62,7 @@
 				},
 			});
 			if (outcome.streamError)
-				notificationStore.error(
-					'notification.requestFailed',
-					undefined,
-					outcome.streamError,
-				);
+				reportError(outcome.streamError, 'notification.requestFailed');
 		} catch (err) {
 			reportError(err);
 		} finally {

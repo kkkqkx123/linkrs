@@ -8,7 +8,7 @@
 		type OverviewResponse,
 	} from '$services/statistics';
 	import type { SyncStatusResponse } from '$services/sync';
-	import { notificationStore } from '$stores/notification';
+	import { reportError } from '$utils/errorReport';
 
 	let syncPanel: SyncPanel | null = null;
 
@@ -27,11 +27,7 @@
 			syncSnapshot = sync;
 			await syncPanel?.reload();
 		} catch (err) {
-			notificationStore.error(
-				'notification.requestFailed',
-				undefined,
-				err instanceof Error ? err.message : undefined,
-			);
+			reportError(err);
 		} finally {
 			loading = false;
 		}

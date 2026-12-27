@@ -168,4 +168,18 @@ describe('SseParser', () => {
 		]);
 		assert.deepEqual(events, [{ kind: 'done' }]);
 	});
+
+	it('skips malformed frames without interrupting the stream', () => {
+		assert.equal(parseJsonTolerant('{not valid json'), null);
+		const parser = new SseParser();
+		const events = feedAll(parser, [
+			'data: {broken\n\n',
+			'data: {"row": {"n": 1}, "index": 0, "stmt": 0}\n\n',
+			'event: done\ndata: {}\n\n',
+		]);
+		assert.deepEqual(events, [
+			{ kind: 'row', row: { n: 1 }, index: 0, stmt: 0 },
+			{ kind: 'done' },
+		]);
+	});
 });

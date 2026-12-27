@@ -8,6 +8,7 @@
 	import { t, type MessageKey } from '$i18n';
 	import { canManageUsers } from '$stores/connection';
 	import { notificationStore } from '$stores/notification';
+import { reportError } from '$utils/errorReport';
 	import PageHeader from '$components/layout/PageHeader.svelte';
 	import ConfirmDialog from '$components/common/ConfirmDialog.svelte';
 	import { usersService, type ManagedUser } from '$services/users';
@@ -140,11 +141,7 @@
 			await action();
 			if (successKey) notificationStore.success(successKey);
 		} catch (err) {
-			notificationStore.error(
-				'notification.requestFailed',
-				undefined,
-				err instanceof Error ? err.message : undefined,
-			);
+			reportError(err);
 		} finally {
 			loading = false;
 		}

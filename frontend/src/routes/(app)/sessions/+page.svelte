@@ -3,7 +3,7 @@
 	import { goto } from '$app/navigation';
 	import { page as routePage } from '$app/state';
 	import { get } from 'svelte/store';
-	import { t, type MessageKey } from '$i18n';
+	import { t } from '$i18n';
 	import { canManageUsers } from '$stores/connection';
 	import PageHeader from '$components/layout/PageHeader.svelte';
 	import ConfirmDialog from '$components/common/ConfirmDialog.svelte';
@@ -13,7 +13,7 @@
 		connectionService,
 		type SessionListItem,
 	} from '$services/connection';
-	import { notificationStore } from '$stores/notification';
+	import { reportError } from '$utils/errorReport';
 	import { DEFAULT_PAGE_SIZE } from '$config/pagination';
 	import { pageCountOf } from '$utils/pagination';
 	import { readInt, writeQuery } from '$utils/queryState';
@@ -53,17 +53,6 @@
 		{ key: 'graph', header: 'Graph', sortable: true },
 		{ key: 'actions', header: t('common.actions') },
 	]);
-
-	function reportError(
-		err: unknown,
-		key: MessageKey = 'notification.requestFailed',
-	) {
-		notificationStore.error(
-			key,
-			undefined,
-			err instanceof Error ? err.message : undefined,
-		);
-	}
 
 	// Pending confirmation; the dialog owns the decision, the action runs only
 	// after explicit confirmation.
