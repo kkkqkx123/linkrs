@@ -123,6 +123,38 @@ export function toApiError(
 }
 
 /**
+ * Rethrow a transport failure as ApiError. Cancellations and existing ApiError
+ * instances pass through; untyped network failures become NETWORK_ERROR.
+ */
+export function throwTransportError(
+	error: unknown,
+	fallbackMessage = 'Network request failed',
+): never {
+	if (isAbortError(error)) throw error;
+	if (error instanceof ApiError) throw error;
+	const normalized = toApiError(error, fallbackMessage);
+	if (normalized.status === 0 && normalized.code === undefined) {
+		throw new ApiError(normalized.message, 0, 'NETWORK_ERROR', {
+			cause: error,
+		});
+	}
+	throw normalized;
+}
+
+/** Normalize a failure and attach a fallback code when the source has none. */
+export function toCodedApiError(
+	error: unknown,
+	fallbackMessage: string,
+	fallbackCode: string,
+): ApiError {
+	const failure = toApiError(error, fallbackMessage);
+	if (failure.code) return failure;
+	return new ApiError(failure.message, failure.status, fallbackCode, {
+		cause: failure.cause,
+	});
+}
+
+/**
  * Await an openapi-fetch call: throw ApiError on backend failure, otherwise
  * return the response payload as-is. The optional callback handles dead
  * sessions at the single point where status and code are available.

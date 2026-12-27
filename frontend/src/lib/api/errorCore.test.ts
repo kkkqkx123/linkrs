@@ -9,6 +9,8 @@ import {
 	isSessionDead,
 	readFailure,
 	toApiError,
+	throwTransportError,
+	toCodedApiError,
 	unwrap,
 } from './errorCore.ts';
 
@@ -55,6 +57,67 @@ describe('toApiError', () => {
 		const unknown = toApiError('raw', 'fallback');
 		assert.equal(unknown.message, 'fallback');
 		assert.equal(unknown.status, 0);
+	});
+});
+
+describe('throwTransportError', () => {
+	it('normalizes untyped network failures to NETWORK_ERROR', () => {
+		assert.throws(
+			() => throwTransportError(new TypeError('Failed to fetch')),
+			(error: unknown) => {
+				assert.ok(error instanceof ApiError);
+				assert.equal(error.status, 0);
+				assert.equal(error.code, 'NETWORK_ERROR');
+				assert.equal(error.message, 'Failed to fetch');
+				return true;
+			},
+		);
+		assert.throws(
+			() => throwTransportError('offline', 'Connection unavailable'),
+			(error: unknown) =>
+				error instanceof ApiError &&
+				error.code === 'NETWORK_ERROR' &&
+				error.message === 'Connection unavailable',
+		);
+	});
+
+	it('preserves cancellations, ApiError instances and coded errors', () => {
+		const abort = new DOMException('Aborted', 'AbortError');
+		assert.throws(() => throwTransportError(abort), (error: unknown) => error === abort);
+
+		const apiError = new ApiError('Invalid JSON response', 200, 'INVALID_JSON');
+		assert.throws(
+			() => throwTransportError(apiError),
+			(error: unknown) => error === apiError,
+		);
+
+		const coded = Object.assign(new Error('denied'), {
+			status: 403,
+			code: 'FORBIDDEN',
+		});
+		assert.throws(
+			() => throwTransportError(coded),
+			(error: unknown) =>
+				error instanceof ApiError &&
+				error.status === 403 &&
+				error.code === 'FORBIDDEN',
+		);
+	});
+});
+
+describe('toCodedApiError', () => {
+	it('keeps backend codes and supplies a fallback code otherwise', () => {
+		const coded = new ApiError('missing', 404, 'NOT_FOUND');
+		assert.equal(toCodedApiError(coded, 'fallback', 'STREAM_CONNECTION_ERROR'), coded);
+
+		const fallback = toCodedApiError(
+			new TypeError('Failed to fetch'),
+			'stream failed',
+			'STREAM_CONNECTION_ERROR',
+		);
+		assert.equal(fallback.status, 0);
+		assert.equal(fallback.code, 'STREAM_CONNECTION_ERROR');
+		assert.equal(fallback.message, 'Failed to fetch');
 	});
 });
 

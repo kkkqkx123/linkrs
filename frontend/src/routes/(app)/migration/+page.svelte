@@ -61,8 +61,7 @@
 					progressEvents = [...progressEvents, event];
 				},
 			});
-			if (outcome.streamError)
-				reportError(outcome.streamError, 'notification.requestFailed');
+			if (outcome.streamError) reportError(outcome.streamError);
 		} catch (err) {
 			reportError(err);
 		} finally {

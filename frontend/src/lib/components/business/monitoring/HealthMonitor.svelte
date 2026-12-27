@@ -9,6 +9,7 @@
 		type SystemResourceResponse,
 	} from '$services/statistics';
 	import { formatBytes } from '$utils/metricsFormat';
+	import { describeError } from '$utils/errorReport';
 
 	const connection = fromStore(connectionStore);
 	const isConnected = $derived(
@@ -54,10 +55,7 @@
 			}
 		} catch (err) {
 			latency = Math.round(performance.now() - start);
-			checkError =
-				err instanceof Error
-					? err.message
-					: t('notification.healthCheckFailed');
+			checkError = describeError(err) ?? t('notification.healthCheckFailed');
 			healthData = null;
 		}
 		// System detail is best-effort: keep the existing rows on failure.

@@ -8,6 +8,7 @@
 	} from '$services/statistics';
 	import { formatCount, formatLatencyMs } from '$utils/metricsFormat';
 	import { copyToClipboard } from '$utils/function';
+	import { describeError, reportError } from '$utils/errorReport';
 	import Drawer from '$components/common/Drawer.svelte';
 
 	let { traceId, onclose }: { traceId: string; onclose: () => void } = $props();
@@ -30,8 +31,8 @@
 				portrait = result;
 			})
 			.catch((err: unknown) => {
-				portraitError =
-					err instanceof Error ? err.message : t('notification.requestFailed');
+				portraitError = describeError(err) ?? t('notification.requestFailed');
+				reportError(err);
 			})
 			.finally(() => {
 				portraitLoading = false;

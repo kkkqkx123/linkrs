@@ -166,6 +166,7 @@ async function runSingle(
 			error: {
 				code: failure.code ?? 'EXECUTION_ERROR',
 				message: failure.message,
+				...(failure.status !== 0 ? { status: failure.status } : {}),
 			},
 		};
 	}
@@ -247,11 +248,12 @@ export const queryService = {
 			const failure = isAbortError(error)
 				? { code: 'QUERY_CANCELLED', message: t('errors.queryCancelled') }
 				: (() => {
-						const apiError = toApiError(error, t('errors.executeBatch'));
-						return {
-							code: apiError.code ?? 'EXECUTION_ERROR',
-							message: apiError.message,
-						};
+					const apiError = toApiError(error, t('errors.executeBatch'));
+					return {
+						code: apiError.code ?? 'EXECUTION_ERROR',
+						message: apiError.message,
+						...(apiError.status !== 0 ? { status: apiError.status } : {}),
+					};
 					})();
 			return {
 				results: statements.map((query) => ({

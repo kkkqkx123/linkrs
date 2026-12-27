@@ -17,7 +17,7 @@ import type { paths } from './schema';
 import { API_BASE_URL } from '$app/env/public';
 import { STORAGE_KEYS } from '$config/constants';
 import { storage } from '$utils/storage';
-import { ApiError, rawFetchWithAuth } from './errors';
+import { ApiError, rawFetchWithAuth, throwTransportError } from './errors';
 
 export * from './errors';
 
@@ -30,7 +30,12 @@ async function bigintFetch(
 	input: RequestInfo | URL,
 	init?: RequestInit,
 ): Promise<Response> {
-	const response = await fetch(input, init);
+	let response: Response;
+	try {
+		response = await fetch(input, init);
+	} catch (error) {
+		throwTransportError(error);
+	}
 	const contentType = response.headers.get('content-type') ?? '';
 	if (!contentType.includes('application/json')) return response;
 	const text = await response.text();

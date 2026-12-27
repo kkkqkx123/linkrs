@@ -10,6 +10,7 @@
 	import { DATA_TYPE_LABELS } from '$config/constants';
 	import { DEFAULT_PAGE_SIZE } from '$config/pagination';
 	import { pageSlice } from '$utils/pagination';
+	import { describeError, reportError } from '$utils/errorReport';
 	import PageSkeleton from '$components/common/PageSkeleton.svelte';
 	import LoadingState from '$components/common/LoadingState.svelte';
 	import EmptyState from '$components/common/EmptyState.svelte';
@@ -154,8 +155,8 @@
 			functions = functionNames(payload);
 			functionsResult = stringifyPayload(payload);
 		} catch (err) {
-			functionsError =
-				err instanceof Error ? err.message : t('notification.requestFailed');
+			functionsError = describeError(err) ?? t('notification.requestFailed');
+			reportError(err);
 		} finally {
 			isLoadingFunctions = false;
 		}
@@ -167,8 +168,8 @@
 		try {
 			functionsResult = stringifyPayload(await functionsService.info(name));
 		} catch (err) {
-			functionsError =
-				err instanceof Error ? err.message : t('notification.requestFailed');
+			functionsError = describeError(err) ?? t('notification.requestFailed');
+			reportError(err);
 		} finally {
 			isLoadingFunctions = false;
 		}
@@ -188,8 +189,8 @@
 			newFunctionImpl = '';
 			await loadFunctions();
 		} catch (err) {
-			functionsError =
-				err instanceof Error ? err.message : t('notification.requestFailed');
+			functionsError = describeError(err) ?? t('notification.requestFailed');
+			reportError(err);
 		} finally {
 			isLoadingFunctions = false;
 		}
@@ -204,8 +205,8 @@
 			);
 			await loadFunctions();
 		} catch (err) {
-			functionsError =
-				err instanceof Error ? err.message : t('notification.requestFailed');
+			functionsError = describeError(err) ?? t('notification.requestFailed');
+			reportError(err);
 		} finally {
 			isLoadingFunctions = false;
 		}
@@ -217,8 +218,8 @@
 		try {
 			versionsResult = stringifyPayload(await fn());
 		} catch (err) {
-			versionsError =
-				err instanceof Error ? err.message : t('notification.requestFailed');
+			versionsError = describeError(err) ?? t('notification.requestFailed');
+			reportError(err);
 		} finally {
 			isLoadingVersions = false;
 		}
@@ -486,8 +487,8 @@
 			modelName = '';
 			modelProps = [];
 		} catch (err) {
-			modelError =
-				err instanceof Error ? err.message : t('notification.requestFailed');
+			modelError = describeError(err) ?? t('notification.requestFailed');
+			reportError(err);
 		} finally {
 			modelBusy = false;
 		}

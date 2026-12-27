@@ -14,16 +14,33 @@ import { clearSessionId } from '$utils/http';
 import {
 	call as coreCall,
 	createRawFetch,
-	isAbortError,
-	toApiError,
+	throwTransportError,
 	unwrap as coreUnwrap,
 	type Envelope,
 } from './errorCore';
 
 export * from './errorCore';
 
+type SessionInvalidationListener = () => void;
+const sessionInvalidationListeners = new Set<SessionInvalidationListener>();
+
+/** Register local session cleanup invoked when the backend rejects the session. */
+export function onSessionInvalidated(
+	listener: SessionInvalidationListener,
+): () => void {
+	sessionInvalidationListeners.add(listener);
+	return () => sessionInvalidationListeners.delete(listener);
+}
+
 export function handleUnauthorized(): void {
 	clearSessionId();
+	for (const listener of sessionInvalidationListeners) {
+		try {
+			listener();
+		} catch {
+			/* local cleanup is best effort */
+		}
+	}
 	if (page.url.pathname !== '/login') void goto('/login');
 }
 
@@ -38,8 +55,7 @@ export async function call<T>(
 	try {
 		return await coreCall<T>(promise, handleUnauthorized);
 	} catch (error) {
-		if (isAbortError(error)) throw error;
-		throw toApiError(error);
+		throwTransportError(error);
 	}
 }
 

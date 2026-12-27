@@ -1,7 +1,12 @@
 import { SseParser, type StreamEvent } from '$utils/sseParser';
 import { resolveSessionId } from '$utils/http';
 import { t } from '$i18n';
-import { isAbortError, rawFetch, toApiError } from '$lib/api/client';
+import {
+	ApiError,
+	isAbortError,
+	rawFetch,
+	toCodedApiError,
+} from '$lib/api/client';
 
 export interface StreamRowHandler {
 	onSchema?: (columns: string[], stmt: number) => void;
@@ -44,7 +49,7 @@ export interface StreamQueryOutcome {
 	doneReceived: boolean;
 	rowsReturned: number;
 	executionTimeMs: number;
-	streamError: { code: string; message: string } | null;
+	streamError: ApiError | null;
 }
 
 /**
@@ -69,10 +74,11 @@ export async function streamQuery(
 		streamError: null,
 	};
 	if (sessionId === undefined) {
-		outcome.streamError = {
-			code: 'NO_SESSION',
-			message: t('errors.missingSessionStream'),
-		};
+		outcome.streamError = new ApiError(
+			t('errors.missingSessionStream'),
+			0,
+			'NO_SESSION',
+		);
 		return outcome;
 	}
 	let response: Response;
@@ -99,18 +105,20 @@ export async function streamQuery(
 			outcome.cancelled = true;
 			return outcome;
 		}
-		const failure = toApiError(error, t('errors.openStream'));
-		outcome.streamError = {
-			code: failure.code ?? 'STREAM_CONNECTION_ERROR',
-			message: failure.message,
-		};
+		const failure = toCodedApiError(
+			error,
+			t('errors.openStream'),
+			'STREAM_CONNECTION_ERROR',
+		);
+		outcome.streamError = failure;
 		return outcome;
 	}
 	if (!response.body) {
-		outcome.streamError = {
-			code: 'STREAM_CONNECTION_ERROR',
-			message: t('errors.openStream'),
-		};
+		outcome.streamError = new ApiError(
+			t('errors.openStream'),
+			0,
+			'STREAM_UNAVAILABLE',
+		);
 		return outcome;
 	}
 	const reader = response.body.getReader();
@@ -131,7 +139,7 @@ export async function streamQuery(
 				});
 			} else if (event.kind === 'error') {
 				const message = event.message || t('errors.queryFailed');
-				outcome.streamError = { code: event.code, message };
+				outcome.streamError = new ApiError(message, 0, event.code);
 				handlers.onStreamError?.({
 					code: event.code,
 					message,
@@ -167,11 +175,12 @@ export async function streamQuery(
 			outcome.cancelled = true;
 			return outcome;
 		}
-		const failure = toApiError(error, t('errors.openStream'));
-		outcome.streamError = {
-			code: failure.code ?? 'STREAM_CONNECTION_ERROR',
-			message: failure.message,
-		};
+		const failure = toCodedApiError(
+			error,
+			t('errors.openStream'),
+			'STREAM_CONNECTION_ERROR',
+		);
+		outcome.streamError = failure;
 		return outcome;
 	} finally {
 		reader.releaseLock();

@@ -10,7 +10,12 @@
  * synthesized snapshots through the same SSE parser as a live backend.
  */
 
-import { isAbortError, rawFetch, toApiError } from '$lib/api/client';
+import {
+	ApiError,
+	isAbortError,
+	rawFetch,
+	toCodedApiError,
+} from '$lib/api/client';
 import type { OverviewResponse } from '$services/statistics';
 import { parseJsonTolerant } from '$utils/sseParser';
 import { SseFrameReader, type SseFrame } from '$utils/sseFrames';
@@ -24,7 +29,7 @@ export interface MonitoringStreamOutcome {
 	/** Number of snapshot events consumed. */
 	snapshots: number;
 	/** Fatal error message when the stream could not be sustained. */
-	streamError: string | null;
+	streamError: ApiError | null;
 }
 
 export interface MonitoringStreamOptions {
@@ -68,7 +73,11 @@ async function streamSnapshots(
 			return {
 				cancelled: false,
 				snapshots,
-				streamError: 'statistics stream unavailable',
+				streamError: new ApiError(
+					'statistics stream unavailable',
+					0,
+					'STREAM_UNAVAILABLE',
+				),
 			};
 		}
 		const reader = response.body.getReader();
@@ -103,13 +112,17 @@ async function streamSnapshots(
 		consumeFrames(frameReader.flush());
 		return { cancelled: false, snapshots, streamError: null };
 	} catch (error) {
-		if (isAbortError(error)) {
+		if (isAbortError(error) || signal?.aborted) {
 			return { cancelled: true, snapshots, streamError: null };
 		}
 		return {
 			cancelled: false,
 			snapshots,
-			streamError: toApiError(error, 'statistics stream failed').message,
+			streamError: toCodedApiError(
+				error,
+				'statistics stream failed',
+				'STREAM_CONNECTION_ERROR',
+			),
 		};
 	} finally {
 		onStatus?.('stopped');

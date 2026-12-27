@@ -1,5 +1,6 @@
 import { writable } from 'svelte/store';
 import type { QueryError } from '$types/query';
+import { ApiError } from '$lib/api/client';
 import { streamQuery } from '$services/streamQuery';
 import { getStreamEligibility } from '$utils/gql';
 import { t } from '$i18n';
@@ -111,10 +112,10 @@ export function createStreamStore() {
 	async function run(
 		rawText: string,
 		options: StreamRunOptions,
-	): Promise<{ cancelled: boolean; doneReceived: boolean; streamError: { code: string; message: string } | null; executionTimeMs: number }> {
+	): Promise<{ cancelled: boolean; doneReceived: boolean; streamError: ApiError | null; executionTimeMs: number }> {
 		const eligibility = getStreamEligibility(rawText);
 		if (!eligibility.eligible || eligibility.mode === null) {
-			return { cancelled: false, doneReceived: false, streamError: { code: 'NOT_ELIGIBLE', message: 'Query not eligible for streaming' }, executionTimeMs: 0 };
+			return { cancelled: false, doneReceived: false, streamError: new ApiError(t('errors.streamNotEligible'), 0, 'NOT_ELIGIBLE'), executionTimeMs: 0 };
 		}
 
 		const batch = eligibility.mode === 'batch';
@@ -284,8 +285,9 @@ export function createStreamStore() {
 				return { cancelled: true, doneReceived: false, streamError: null, executionTimeMs: Date.now() - startedAt };
 			}
 			if (!outcome.doneReceived) {
-				failOverall('STREAM_INTERRUPTED', t('errors.streamInterrupted'), startedAt, true);
-				return { cancelled: false, doneReceived: false, streamError: { code: 'STREAM_INTERRUPTED', message: t('errors.streamInterrupted') }, executionTimeMs: Date.now() - startedAt };
+				const failure = new ApiError(t('errors.streamInterrupted'), 0, 'STREAM_INTERRUPTED');
+				failOverall(failure.code ?? 'STREAM_INTERRUPTED', failure.message, startedAt, true);
+				return { cancelled: false, doneReceived: false, streamError: failure, executionTimeMs: Date.now() - startedAt };
 			}
 			if (outcome.streamError && !batch) {
 				update((s) => ({
@@ -312,12 +314,14 @@ export function createStreamStore() {
 				failOverall('STREAM_CANCELLED', t('errors.streamCancelled'), startedAt, true);
 				return { cancelled: true, doneReceived: false, streamError: null, executionTimeMs: Date.now() - startedAt };
 			}
-			failOverall(
-				'STREAM_CONNECTION_ERROR',
+			const failure = new ApiError(
 				error instanceof Error ? error.message : t('errors.openStream'),
-				startedAt,
+				0,
+				'STREAM_CONNECTION_ERROR',
+				{ cause: error },
 			);
-			return { cancelled: false, doneReceived: false, streamError: { code: 'STREAM_CONNECTION_ERROR', message: error instanceof Error ? error.message : t('errors.openStream') }, executionTimeMs: Date.now() - startedAt };
+			failOverall(failure.code ?? 'STREAM_CONNECTION_ERROR', failure.message, startedAt);
+			return { cancelled: false, doneReceived: false, streamError: failure, executionTimeMs: Date.now() - startedAt };
 		}
 	}
 

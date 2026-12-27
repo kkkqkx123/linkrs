@@ -7,6 +7,7 @@
 	import { vectorService } from '$services/vector';
 	import { formatScore } from '$utils/metricsFormat';
 	import { retrievalHitId } from '$utils/dataBrowserTab';
+	import { describeError, reportError } from '$utils/errorReport';
 
 	let {
 		currentSpace,
@@ -97,8 +98,8 @@
 		try {
 			managePayload = await fn();
 		} catch (err) {
-			manageError =
-				err instanceof Error ? err.message : t('notification.requestFailed');
+			manageError = describeError(err) ?? t('notification.requestFailed');
+			reportError(err);
 		} finally {
 			manageLoading = false;
 		}
@@ -148,7 +149,8 @@
 			columns = outcome.data?.columns ?? [];
 			rows = (outcome.data?.rows ?? []) as Record<string, unknown>[];
 		} catch (err) {
-			error = err instanceof Error ? err.message : t('errors.executeQuery');
+			error = describeError(err) ?? t('errors.executeQuery');
+			reportError(err);
 			columns = [];
 			rows = [];
 		} finally {

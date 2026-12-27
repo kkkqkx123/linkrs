@@ -2,6 +2,7 @@
 	import EmptyState from '$components/common/EmptyState.svelte';
 	import { t } from '$i18n';
 	import { formatCount } from '$utils/metricsFormat';
+	import { describeError, reportError } from '$utils/errorReport';
 	import { operationsService } from '$services/operations';
 	import type { ActiveTransaction } from '$services/operations';
 	import type {
@@ -38,8 +39,8 @@
 		try {
 			internalTransactions = await operationsService.transactions();
 		} catch (err) {
-			txError =
-				err instanceof Error ? err.message : t('notification.requestFailed');
+			txError = describeError(err) ?? t('notification.requestFailed');
+			reportError(err);
 		} finally {
 			txLoading = false;
 		}
@@ -54,8 +55,8 @@
 			await operationsService.killTransaction(id);
 			await loadActiveTransactions();
 		} catch (err) {
-			txError =
-				err instanceof Error ? err.message : t('notification.requestFailed');
+			txError = describeError(err) ?? t('notification.requestFailed');
+			reportError(err);
 		}
 	}
 

@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { page } from '$app/state';
 	import { t } from '$i18n';
+	import { describeError } from '$utils/errorReport';
 </script>
 
 <svelte:head>
@@ -12,7 +13,9 @@
 		{page.status}
 	</p>
 	<p class="text-sm text-muted">
-		{page.error?.message ?? t('common.notFound')}
+		{page.error
+			? (describeError(page.error.message) ?? t('common.notFound'))
+			: t('common.notFound')}
 	</p>
 	<a href="/" class="ui-btn ui-btn-primary">
 		{t('common.backHome')}

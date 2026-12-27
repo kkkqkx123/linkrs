@@ -4,6 +4,7 @@
 	import { connectionStore } from '$stores/connection';
 	import { notificationStore } from '$stores/notification';
 	import { usersService } from '$services/users';
+	import { describeError, reportError } from '$utils/errorReport';
 
 	let oldPassword = $state('');
 	let newPassword = $state('');
@@ -32,8 +33,8 @@
 			notificationStore.success('users.passwordChangedSuccess');
 			await goto('/');
 		} catch (err) {
-			errorMessage =
-				err instanceof Error ? err.message : t('notification.requestFailed');
+			errorMessage = describeError(err) ?? t('notification.requestFailed');
+			reportError(err);
 		} finally {
 			busy = false;
 		}

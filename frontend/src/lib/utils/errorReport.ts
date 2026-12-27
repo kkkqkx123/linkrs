@@ -1,10 +1,10 @@
 /**
  * Single entry point for reporting unexpected failures to the user.
- * Keeps the localized title in the notification store and caps the raw
- * backend detail appended as the toast description.
+ * Keeps the localized title in the notification store, maps known backend
+ * codes to localized descriptions, and caps raw backend details as a fallback.
  */
 
-import { type MessageKey } from '$i18n';
+import { type MessageKey, t } from '$i18n';
 import { ApiError, isAbortError, isSessionDead } from '$lib/api/errorCore';
 import { notificationStore } from '$stores/notification';
 
@@ -16,6 +16,24 @@ export interface ReportErrorOptions {
 
 const DEDUP_WINDOW_MS = 1000;
 const recentReports = new Map<string, number>();
+
+const CODE_MESSAGE_KEYS: Record<string, MessageKey> = {
+	NETWORK_ERROR: 'errors.code.networkError',
+	INVALID_JSON: 'errors.code.invalidJson',
+	MISSING_DATA: 'errors.code.missingData',
+	NOT_FOUND: 'errors.code.notFound',
+	BAD_REQUEST: 'errors.code.badRequest',
+	INTERNAL_ERROR: 'errors.code.internalError',
+	STORAGE_ERROR: 'errors.code.storageError',
+	QUERY_ERROR: 'errors.code.queryError',
+	UNAUTHORIZED: 'errors.code.unauthorized',
+	unauthenticated: 'errors.code.unauthenticated',
+	account_locked: 'errors.code.accountLocked',
+	password_change_required: 'errors.code.passwordChangeRequired',
+	STREAM_INTERRUPTED: 'errors.streamInterrupted',
+	STREAM_UNAVAILABLE: 'errors.code.streamUnavailable',
+	STREAM_CONNECTION_ERROR: 'errors.code.streamConnectionError',
+};
 
 /** Return a bounded, human-readable detail string from any thrown value. */
 export function describeError(error: unknown, maxLength = 300): string | undefined {
@@ -31,6 +49,13 @@ export function describeError(error: unknown, maxLength = 300): string | undefin
 		: message;
 }
 
+/** Return a localized description for a known backend or transport code. */
+export function describeErrorCode(error: unknown): string | undefined {
+	if (!(error instanceof ApiError) || !error.code) return undefined;
+	const key = CODE_MESSAGE_KEYS[error.code];
+	return key ? t(key) : undefined;
+}
+
 /** Show one localized toast for an error, suppressing repeats and cancellations. */
 export function reportError(
 	error: unknown,
@@ -39,15 +64,20 @@ export function reportError(
 ): void {
 	const { description, silent = false, maxLength = 300 } = options;
 	if (silent || isAbortError(error)) return;
-	if (error instanceof ApiError && isSessionDead(error.status, error.code))
-		return;
+	if (error instanceof ApiError) {
+		if (isSessionDead(error.status, error.code)) return;
+		if (error.code === 'password_change_required') return;
+	}
 
+	const localized = describeErrorCode(error);
+	const detail =
+		description ?? localized ?? describeError(error, maxLength);
 	const code =
 		error instanceof ApiError
 			? (error.code ?? `HTTP_${error.status}`)
 			: undefined;
 	const now = Date.now();
-	const dedupKey = `${key}:${code ?? ''}`;
+	const dedupKey = `${key}:${code ?? ''}:${detail ?? ''}`;
 	const last = recentReports.get(dedupKey);
 	if (last !== undefined && now - last < DEDUP_WINDOW_MS) return;
 	recentReports.set(dedupKey, now);
@@ -57,9 +87,5 @@ export function reportError(
 		}
 	}
 
-	notificationStore.error(
-		key,
-		undefined,
-		description ?? describeError(error, maxLength),
-	);
+	notificationStore.error(key, undefined, detail);
 }

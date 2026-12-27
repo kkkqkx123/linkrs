@@ -2,6 +2,7 @@
 	import { t } from '$i18n';
 	import IconButton from '$components/common/IconButton.svelte';
 	import { exportStreamViaServer } from '$utils/export';
+	import { describeError } from '$utils/errorReport';
 
 	// Shared server-side export buttons (CSV / JSONL). The statement is
 	// re-executed server-side; failures surface as an inline dismissible alert.
@@ -14,10 +15,7 @@
 		try {
 			await exportStreamViaServer(query, format);
 		} catch (error) {
-			exportError =
-				error instanceof Error
-					? error.message
-					: t('notification.serverExportFailed');
+			exportError = describeError(error) ?? t('notification.serverExportFailed');
 		}
 	}
 </script>

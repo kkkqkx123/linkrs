@@ -3,6 +3,7 @@
 	import ConfirmDialog from '$components/common/ConfirmDialog.svelte';
 	import { operationsService } from '$services/operations';
 	import { appendAuditLog } from '$utils/auditLog';
+	import { describeError, reportError } from '$utils/errorReport';
 
 	let opsLoading = $state(false);
 	let opsError = $state<string | null>(null);
@@ -77,8 +78,8 @@
 				configDrafts = {};
 			}
 		} catch (err) {
-			opsError =
-				err instanceof Error ? err.message : t('notification.requestFailed');
+			opsError = describeError(err) ?? t('notification.requestFailed');
+			reportError(err);
 		} finally {
 			opsLoading = false;
 		}
@@ -95,8 +96,8 @@
 			appendAuditLog('config', t('monitoring.configSaved', { id: entry }));
 			await loadOps();
 		} catch (err) {
-			opsError =
-				err instanceof Error ? err.message : t('notification.requestFailed');
+			opsError = describeError(err) ?? t('notification.requestFailed');
+			reportError(err);
 		} finally {
 			configBusy = { ...configBusy, [entry]: false };
 		}
@@ -116,10 +117,8 @@
 					appendAuditLog('config', t('monitoring.configReset', { id: entry }));
 					await loadOps();
 				} catch (err) {
-					opsError =
-						err instanceof Error
-							? err.message
-							: t('notification.requestFailed');
+					opsError = describeError(err) ?? t('notification.requestFailed');
+					reportError(err);
 				} finally {
 					configBusy = { ...configBusy, [entry]: false };
 				}

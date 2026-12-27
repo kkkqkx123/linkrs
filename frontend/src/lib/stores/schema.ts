@@ -1,5 +1,6 @@
 import { writable } from 'svelte/store';
 import { storage } from '$utils/storage';
+import { reportError } from '$utils/errorReport';
 import { schemaService } from '$services/schema';
 import { queryService } from '$services/query';
 import type {
@@ -112,6 +113,7 @@ function createSchemaStore() {
 				},
 				(err) => {
 					console.error('Fetch spaces error:', err);
+					reportError(err);
 					update((s) => ({ ...s, isLoadingSpaces: false }));
 				},
 			);
@@ -147,6 +149,7 @@ function createSchemaStore() {
 				},
 				(err) => {
 					console.error('Fetch tags error:', err);
+					reportError(err);
 					update((s) => ({ ...s, isLoadingTags: false }));
 				},
 			);
@@ -199,6 +202,7 @@ function createSchemaStore() {
 				},
 				(err) => {
 					console.error('Fetch edge types error:', err);
+					reportError(err);
 					update((s) => ({ ...s, isLoadingEdgeTypes: false }));
 				},
 			);
@@ -251,6 +255,7 @@ function createSchemaStore() {
 				},
 				(err) => {
 					console.error('Fetch indexes error:', err);
+					reportError(err);
 					update((s) => ({ ...s, isLoadingIndexes: false }));
 				},
 			);

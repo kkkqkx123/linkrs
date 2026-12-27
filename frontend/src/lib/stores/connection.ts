@@ -1,6 +1,7 @@
 import { writable, derived } from 'svelte/store';
 import { storage } from '$utils/storage';
 import { storeSessionId, clearSessionId } from '$utils/http';
+import { onSessionInvalidated } from '$lib/api/errors';
 import { connectionService } from '$services/connection';
 import { STORAGE_KEYS, DEFAULT_VALUES } from '$config/constants';
 import {
@@ -123,6 +124,25 @@ function createConnectionStore() {
 		expiryTimer = setTimeout(() => void logout(), Math.min(delay, 2_147_483_647));
 	};
 
+	const clearLocalSession = () => {
+		clearExpiryTimer();
+		const emptyState = {
+			isConnected: false,
+			isVerified: false,
+			sessionId: null,
+			role: null,
+			mustChangePassword: false,
+			expiresAt: null,
+			isLoading: false,
+			connectionInfo: { username: DEFAULT_VALUES.USERNAME },
+			rememberMe: false,
+			error: null,
+		};
+		set(emptyState);
+		persist(emptyState);
+		clearSessionId();
+	};
+
 	const doLogout = async () => {
 		clearExpiryTimer();
 		update((s) => ({ ...s, isLoading: true }));
@@ -147,23 +167,11 @@ function createConnectionStore() {
 		} catch (error) {
 			console.error('Logout error:', error);
 		} finally {
-			const emptyState = {
-				isConnected: false,
-				isVerified: false,
-				sessionId: null,
-				role: null,
-				mustChangePassword: false,
-				expiresAt: null,
-				isLoading: false,
-				connectionInfo: { username: DEFAULT_VALUES.USERNAME },
-				rememberMe: false,
-				error: null,
-			};
-			set(emptyState);
-			persist(emptyState);
-			clearSessionId();
+			clearLocalSession();
 		}
 	};
+
+	onSessionInvalidated(clearLocalSession);
 
 	if (!savedExpired && saved?.sessionId && typeof saved.expiresAt === 'number') {
 		scheduleExpiryLogout(saved.expiresAt, doLogout);
@@ -270,22 +278,8 @@ function createConnectionStore() {
 				});
 				return true;
 			} catch {
-				const emptyState = {
-					isConnected: false,
-					isVerified: false,
-					sessionId: null,
-					role: null,
-					mustChangePassword: false,
-					expiresAt: null,
-					connectionInfo: { username: DEFAULT_VALUES.USERNAME },
-					rememberMe: false,
-					isLoading: false,
-					error: t('errors.connectionLost'),
-				};
-				set(emptyState);
-				persist(emptyState);
-				clearExpiryTimer();
-				clearSessionId();
+				clearLocalSession();
+				update((s) => ({ ...s, error: t('errors.connectionLost') }));
 				return false;
 			}
 		},

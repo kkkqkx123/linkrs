@@ -16,6 +16,7 @@
 		formatLatencyMs,
 		formatLatencyUs,
 	} from '$utils/metricsFormat';
+	import { describeError, reportError } from '$utils/errorReport';
 
 	let {
 		overview,
@@ -215,8 +216,8 @@
 			degradedRows = degraded;
 			retentionText = stringifyPayload(retention);
 		} catch (err) {
-			syncError =
-				err instanceof Error ? err.message : t('notification.requestFailed');
+			syncError = describeError(err) ?? t('notification.requestFailed');
+			reportError(err);
 		} finally {
 			syncLoading = false;
 		}
@@ -240,8 +241,8 @@
 			syncMessage = stringifyPayload(result);
 			await loadSyncDiagnostics();
 		} catch (err) {
-			syncError =
-				err instanceof Error ? err.message : t('notification.requestFailed');
+			syncError = describeError(err) ?? t('notification.requestFailed');
+			reportError(err);
 		} finally {
 			syncLoading = false;
 		}
@@ -259,10 +260,8 @@
 					syncMessage = stringifyPayload(result);
 					await loadSyncDiagnostics();
 				} catch (err) {
-					syncError =
-						err instanceof Error
-							? err.message
-							: t('notification.requestFailed');
+					syncError = describeError(err) ?? t('notification.requestFailed');
+					reportError(err);
 				} finally {
 					syncLoading = false;
 				}
@@ -287,10 +286,8 @@
 					syncMessage = stringifyPayload(result);
 					await loadSyncDiagnostics();
 				} catch (err) {
-					syncError =
-						err instanceof Error
-							? err.message
-							: t('notification.requestFailed');
+					syncError = describeError(err) ?? t('notification.requestFailed');
+					reportError(err);
 				} finally {
 					syncLoading = false;
 				}
@@ -306,8 +303,8 @@
 			syncMessage = stringifyPayload(result);
 			await loadSyncDiagnostics();
 		} catch (err) {
-			syncError =
-				err instanceof Error ? err.message : t('notification.requestFailed');
+			syncError = describeError(err) ?? t('notification.requestFailed');
+			reportError(err);
 		} finally {
 			syncLoading = false;
 		}
@@ -344,10 +341,8 @@
 					syncMessage = stringifyPayload(result);
 					await loadSyncDiagnostics();
 				} catch (err) {
-					syncError =
-						err instanceof Error
-							? err.message
-							: t('notification.requestFailed');
+					syncError = describeError(err) ?? t('notification.requestFailed');
+					reportError(err);
 				} finally {
 					syncLoading = false;
 				}

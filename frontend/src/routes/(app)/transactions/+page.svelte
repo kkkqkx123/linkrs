@@ -20,7 +20,7 @@
 	import { formatLatencyMs } from '$utils/metricsFormat';
 	import { pageSlice } from '$utils/pagination';
 	import { DEFAULT_PAGE_SIZE } from '$config/pagination';
-	import { reportError } from '$utils/errorReport';
+	import { describeError, reportError } from '$utils/errorReport';
 
 	let overview = $state<OverviewResponse | null>(null);
 	let transactionSnapshot = $state<TransactionMetrics | null>(null);
@@ -102,8 +102,7 @@
 				savepoints = await operationsService.savepoints(savepointTxn);
 			}
 		} catch (err) {
-			listError =
-				err instanceof Error ? err.message : t('notification.requestFailed');
+			listError = describeError(err) ?? t('notification.requestFailed');
 			reportError(err);
 		} finally {
 			loading = false;

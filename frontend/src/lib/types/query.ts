@@ -9,6 +9,7 @@ export interface QueryResult {
 export interface QueryError {
 	code: string;
 	message: string;
+	status?: number;
 	position?: {
 		line: number;
 		column: number;
