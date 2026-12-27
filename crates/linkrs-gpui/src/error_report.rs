@@ -7,7 +7,7 @@
 //! applied in one place by [`handle_session_error`].
 
 use gpui_kit::component::{notification::Notification, WindowExt as _};
-use gpui_kit::{App, SharedString, Window};
+use gpui_kit::{App, Context, SharedString, Task, Window};
 use linkrs_client::{ClientError, GrpcErrorCode};
 
 use crate::i18n::t;
@@ -252,6 +252,26 @@ pub fn report_plain_error(
             .id1::<ErrorNotice>(message),
         cx,
     );
+}
+
+/// Spawn an async service task and run `on_done` on the UI thread once it
+/// completes. This centralizes the `spawn`/`update`/`detach` boilerplate that
+/// view refresh and action handlers otherwise repeat, so loading flags,
+/// `cx.notify()` calls and inline error reporting stay consistent.
+pub fn spawn_into<T, V, F>(
+    cx: &mut Context<V>,
+    task: Task<Result<T, ClientError>>,
+    on_done: F,
+) where
+    T: 'static,
+    V: 'static,
+    F: FnOnce(&mut V, Result<T, ClientError>, &mut Context<V>) + 'static,
+{
+    cx.spawn(async move |this, cx| {
+        let outcome = task.await;
+        this.update(cx, |this, cx| on_done(this, outcome, cx)).ok();
+    })
+    .detach();
 }
 
 #[cfg(test)]

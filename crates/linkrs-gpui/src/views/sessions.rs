@@ -126,42 +126,37 @@ impl SessionsPanel {
         self.loading = true;
         cx.notify();
         let task = server_session_service::list(cx, Some(SESSIONS_PAGE_SIZE), Some(offset), query);
-        cx.spawn(async move |this, cx| {
-            let outcome = task.await;
-            this.update(cx, |this, cx| {
-                this.loading = false;
-                let mut refetch = false;
-                match outcome {
-                    Ok((sessions, total)) => {
-                        this.total = total;
-                        let clamped = clamp_page(this.page, total, SESSIONS_PAGE_SIZE);
-                        if clamped != this.page {
-                            this.page = clamped;
-                            refetch = true;
-                        } else {
-                            this.sessions = sessions;
-                            this.error = None;
-                            if this.selected.is_some_and(|id| {
-                                !this.sessions.iter().any(|s| session_id(s) == Some(id))
-                            }) {
-                                this.selected = None;
-                                this.detail = serde_json::Value::Null;
-                                this.variables = serde_json::Value::Null;
-                            }
+        crate::error_report::spawn_into(cx, task, |this, outcome, cx| {
+            this.loading = false;
+            let mut refetch = false;
+            match outcome {
+                Ok((sessions, total)) => {
+                    this.total = total;
+                    let clamped = clamp_page(this.page, total, SESSIONS_PAGE_SIZE);
+                    if clamped != this.page {
+                        this.page = clamped;
+                        refetch = true;
+                    } else {
+                        this.sessions = sessions;
+                        this.error = None;
+                        if this.selected.is_some_and(|id| {
+                            !this.sessions.iter().any(|s| session_id(s) == Some(id))
+                        }) {
+                            this.selected = None;
+                            this.detail = serde_json::Value::Null;
+                            this.variables = serde_json::Value::Null;
                         }
                     }
-                    Err(error) => {
-                        crate::error_report::set_inline_error(&mut this.error, &error, cx);
-                    }
                 }
-                if refetch {
-                    this.refresh(cx);
+                Err(error) => {
+                    crate::error_report::set_inline_error(&mut this.error, &error, cx);
                 }
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
+            }
+            if refetch {
+                this.refresh(cx);
+            }
+            cx.notify();
+        });
     }
 
     fn prev_page(&mut self, cx: &mut Context<Self>) {

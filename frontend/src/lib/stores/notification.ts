@@ -22,7 +22,9 @@ function createNotificationStore() {
 		const id = `notif-${Date.now()}-${counter++}`;
 		const notif: Notification = { ...n, id };
 		update((list) => [...list, notif]);
-		const duration = n.duration ?? 4000;
+		// Errors stay until the user dismisses them so the detail can be read
+		// or copied; transient success/info/warning toasts auto-dismiss.
+		const duration = n.duration ?? (n.type === 'error' ? 0 : 4000);
 		if (duration > 0) {
 			setTimeout(() => {
 				update((list) => list.filter((item) => item.id !== id));

@@ -5,7 +5,7 @@
  * `SHOW USERS` and user DDL statements remain available so the users page
  * stays usable against older backends with limited fields.
  */
-import { call, client } from '$lib/api/client';
+import { ApiError, call, client } from '$lib/api/client';
 import { queryService } from '$services/query';
 
 export interface ManagedUser {
@@ -116,7 +116,11 @@ async function listViaHttp(
 async function listViaQuery(): Promise<ManagedUser[]> {
 	const response = await queryService.execute({ query: 'SHOW USERS' });
 	if (!response.success || !response.data) {
-		throw new Error(response.error?.message ?? 'SHOW USERS failed');
+		throw new ApiError(
+			response.error?.message ?? 'SHOW USERS failed',
+			0,
+			response.error?.code ?? 'EXECUTION_ERROR',
+		);
 	}
 	return rowsFromQueryResult(response.data);
 }
@@ -124,7 +128,11 @@ async function listViaQuery(): Promise<ManagedUser[]> {
 async function runAdminStatement(query: string): Promise<void> {
 	const response = await queryService.execute({ query });
 	if (!response.success) {
-		throw new Error(response.error?.message ?? 'Statement failed');
+		throw new ApiError(
+			response.error?.message ?? 'Statement failed',
+			0,
+			response.error?.code ?? 'EXECUTION_ERROR',
+		);
 	}
 }
 
@@ -238,7 +246,11 @@ export const usersService = {
 			query: `CHANGE PASSWORD ${quoteLiteral(oldPassword)} TO ${quoteLiteral(newPassword)}`,
 		});
 		if (!response.success) {
-			throw new Error(response.error?.message ?? 'Password change failed');
+			throw new ApiError(
+				response.error?.message ?? 'Password change failed',
+				0,
+				response.error?.code ?? 'EXECUTION_ERROR',
+			);
 		}
 	},
 };

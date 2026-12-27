@@ -477,7 +477,7 @@ impl ConsolePanel {
         ix: usize,
         result: Result<linkrs_client::QueryResult, ClientError>,
         elapsed_ms: u64,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
         let Some(tab) = self.tabs.get_mut(ix) else {
@@ -562,12 +562,6 @@ impl ConsolePanel {
                         trace_id: None,
                         timestamp_ms: settings::now_ms(),
                     },
-                );
-                crate::error_report::report_error(
-                    &error,
-                    t("console.queryFailed", crate::i18n::locale(cx)),
-                    window,
-                    cx,
                 );
                 false
             }

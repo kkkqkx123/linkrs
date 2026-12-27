@@ -102,8 +102,9 @@
 				savepoints = await operationsService.savepoints(savepointTxn);
 			}
 		} catch (err) {
+			// List load failures render inline only; a toast here would
+			// duplicate the same message on screen.
 			listError = describeError(err) ?? t('notification.requestFailed');
-			reportError(err);
 		} finally {
 			loading = false;
 		}
