@@ -9,6 +9,7 @@ import {
 	type ExecutionPreference,
 } from '$utils/autoRoute';
 import { t } from '$i18n';
+import { describeError } from '$utils/errorReport';
 import { storage } from '$utils/storage';
 import { streamStore, type StreamState } from '$stores/stream';
 import { cursorStore, type CursorState } from '$stores/cursor';
@@ -214,7 +215,7 @@ export function createConsoleStore() {
 				isExecuting: false,
 				error: {
 					code: 'EXECUTION_ERROR',
-					message: error instanceof Error ? error.message : t('errors.executeQuery'),
+					message: describeError(error) ?? t('errors.executeQuery'),
 				},
 			}));
 		}

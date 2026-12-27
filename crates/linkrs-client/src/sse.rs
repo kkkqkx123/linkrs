@@ -16,7 +16,8 @@ pub struct SseParser {
     rows: Vec<HashMap<String, serde_json::Value>>,
     execution_time_ms: u64,
     rows_scanned: u64,
-    stream_error: Option<String>,
+    stream_error: Option<(String, String)>,
+    done_seen: bool,
     current_event: String,
 }
 
@@ -28,6 +29,7 @@ impl SseParser {
             execution_time_ms: 0,
             rows_scanned: 0,
             stream_error: None,
+            done_seen: false,
             current_event: String::new(),
         }
     }
@@ -71,6 +73,9 @@ impl SseParser {
                 }
             }
             "metadata" | "done" => {
+                if self.current_event == "done" {
+                    self.done_seen = true;
+                }
                 if let Some(ms) = value.get("execution_time_ms").and_then(|v| v.as_u64()) {
                     self.execution_time_ms = ms;
                 }
@@ -87,8 +92,9 @@ impl SseParser {
                 let code = value
                     .get("code")
                     .and_then(|v| v.as_str())
-                    .unwrap_or("STREAM_ERROR");
-                self.stream_error = Some(format!("{}: {}", code, message));
+                    .unwrap_or("STREAM_ERROR")
+                    .to_string();
+                self.stream_error = Some((code, message));
             }
             _ => {}
         }
@@ -96,8 +102,14 @@ impl SseParser {
 
     /// Consume the parser into the collected result, or the stream error.
     pub fn finish(self) -> Result<QueryResult> {
-        if let Some(error) = self.stream_error {
-            return Err(ClientError::query(error));
+        if let Some((code, message)) = self.stream_error {
+            return Err(ClientError::StreamError { code, message });
+        }
+        if !self.done_seen {
+            return Err(ClientError::StreamError {
+                code: "STREAM_INTERRUPTED".to_string(),
+                message: "Stream ended without a completion marker".to_string(),
+            });
         }
 
         let row_count = self.rows.len();
@@ -137,7 +149,8 @@ mod tests {
         let result = parse(
             "event: schema\ndata: {\"columns\": [\"name\", \"age\"]}\n\
              event: row\ndata: {\"row\": {\"name\": \"Alice\", \"age\": 30}, \"index\": 0}\n\
-             event: metadata\ndata: {\"execution_time_ms\": 12, \"rows_scanned\": 42}\n",
+             event: metadata\ndata: {\"execution_time_ms\": 12, \"rows_scanned\": 42}\n\
+             event: done\ndata: {}\n",
         )
         .expect("stream should parse");
         assert_eq!(result.columns, vec!["name", "age"]);
@@ -148,10 +161,19 @@ mod tests {
     }
 
     #[test]
-    fn surfaces_stream_error() {
+    fn surfaces_structured_stream_error() {
         let err = parse("event: error\ndata: {\"code\": \"QUERY_ERROR\", \"message\": \"boom\"}\n")
             .expect_err("stream error should fail");
-        assert!(err.to_string().contains("QUERY_ERROR: boom"));
+        assert_eq!(err.code(), Some("QUERY_ERROR"));
+        assert!(err.to_string().contains("QUERY_ERROR"));
+        assert!(err.to_string().contains("boom"));
+    }
+
+    #[test]
+    fn rejects_truncated_streams() {
+        let err = parse("event: row\ndata: {\"row\": {\"id\": 1}}\n")
+            .expect_err("missing done marker should fail");
+        assert_eq!(err.code(), Some("STREAM_INTERRUPTED"));
     }
 
     #[test]

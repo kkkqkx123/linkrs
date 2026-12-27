@@ -17,7 +17,7 @@ use crate::components::{
     panel_header, render_json_block, selectable_text, selectable_text_with_id, skeleton_rows,
 };
 use crate::i18n::{locale, t, tf};
-use crate::services::{connection_service, monitoring_service, transaction_service};
+use crate::services::{monitoring_service, transaction_service};
 
 /// Transaction rows shown per page.
 const TXN_PAGE_SIZE: usize = 10;
@@ -164,10 +164,7 @@ impl TransactionsPanel {
                         this.refresh(window, cx);
                     }
                     Err(error) => {
-                        if connection_service::is_session_expired(&error) {
-                            connection_service::invalidate_session(cx);
-                        }
-                        this.error = Some(error.to_string().into());
+                        crate::error_report::set_inline_error(&mut this.error, &error, cx);
                     }
                 }
                 cx.notify();
@@ -193,10 +190,7 @@ impl TransactionsPanel {
                         this.refresh(window, cx);
                     }
                     Err(error) => {
-                        if connection_service::is_session_expired(&error) {
-                            connection_service::invalidate_session(cx);
-                        }
-                        this.error = Some(error.to_string().into());
+                        crate::error_report::set_inline_error(&mut this.error, &error, cx);
                     }
                 }
                 cx.notify();
@@ -222,10 +216,7 @@ impl TransactionsPanel {
                         this.refresh(window, cx);
                     }
                     Err(error) => {
-                        if connection_service::is_session_expired(&error) {
-                            connection_service::invalidate_session(cx);
-                        }
-                        this.error = Some(error.to_string().into());
+                        crate::error_report::set_inline_error(&mut this.error, &error, cx);
                     }
                 }
                 cx.notify();
@@ -263,10 +254,7 @@ impl TransactionsPanel {
                         this.list_savepoints_inner(txn_id, cx);
                     }
                     Err(error) => {
-                        if connection_service::is_session_expired(&error) {
-                            connection_service::invalidate_session(cx);
-                        }
-                        this.error = Some(error.to_string().into());
+                        crate::error_report::set_inline_error(&mut this.error, &error, cx);
                         cx.notify();
                     }
                 }
@@ -287,7 +275,7 @@ impl TransactionsPanel {
                             serde_json::to_value(&rows).unwrap_or(serde_json::Value::Null);
                     }
                     Err(error) => {
-                        this.error = Some(error.to_string().into());
+                        crate::error_report::set_inline_error(&mut this.error, &error, cx);
                     }
                 }
                 cx.notify();
@@ -332,10 +320,7 @@ impl TransactionsPanel {
                         this.refresh(window, cx);
                     }
                     Err(error) => {
-                        if connection_service::is_session_expired(&error) {
-                            connection_service::invalidate_session(cx);
-                        }
-                        this.error = Some(error.to_string().into());
+                        crate::error_report::set_inline_error(&mut this.error, &error, cx);
                     }
                 }
                 cx.notify();
@@ -370,10 +355,7 @@ impl TransactionsPanel {
                         this.list_savepoints_inner(txn_id, cx);
                     }
                     Err(error) => {
-                        if connection_service::is_session_expired(&error) {
-                            connection_service::invalidate_session(cx);
-                        }
-                        this.error = Some(error.to_string().into());
+                        crate::error_report::set_inline_error(&mut this.error, &error, cx);
                     }
                 }
                 cx.notify();
@@ -394,10 +376,7 @@ impl TransactionsPanel {
                         this.refresh(window, cx);
                     }
                     Err(error) => {
-                        if connection_service::is_session_expired(&error) {
-                            connection_service::invalidate_session(cx);
-                        }
-                        this.error = Some(error.to_string().into());
+                        crate::error_report::set_inline_error(&mut this.error, &error, cx);
                     }
                 }
                 cx.notify();
@@ -417,10 +396,7 @@ impl TransactionsPanel {
                             Some(tf("transactions.outboxRetried", locale(cx), txn_id).into());
                     }
                     Err(error) => {
-                        if connection_service::is_session_expired(&error) {
-                            connection_service::invalidate_session(cx);
-                        }
-                        this.error = Some(error.to_string().into());
+                        crate::error_report::set_inline_error(&mut this.error, &error, cx);
                     }
                 }
                 cx.notify();

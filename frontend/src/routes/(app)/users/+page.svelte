@@ -8,7 +8,7 @@
 	import { t, type MessageKey } from '$i18n';
 	import { canManageUsers } from '$stores/connection';
 	import { notificationStore } from '$stores/notification';
-import { reportError } from '$utils/errorReport';
+import { describeError, reportError } from '$utils/errorReport';
 	import PageHeader from '$components/layout/PageHeader.svelte';
 	import ConfirmDialog from '$components/common/ConfirmDialog.svelte';
 	import { usersService, type ManagedUser } from '$services/users';
@@ -167,8 +167,7 @@ import { reportError } from '$utils/errorReport';
 				if (serverPaged) await loadUsers();
 			}
 		} catch (err) {
-			listError =
-				err instanceof Error ? err.message : t('notification.requestFailed');
+			listError = describeError(err) ?? t('notification.requestFailed');
 		} finally {
 			loading = false;
 		}

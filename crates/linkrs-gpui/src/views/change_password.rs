@@ -89,10 +89,7 @@ impl ChangePasswordView {
                         );
                     }
                     Err(error) => {
-                        if connection_service::is_session_expired(&error) {
-                            connection_service::invalidate_session(cx);
-                        }
-                        this.message = Some(error.to_string().into());
+                        crate::error_report::set_inline_error(&mut this.message, &error, cx);
                     }
                 }
                 cx.notify();

@@ -136,6 +136,7 @@ mod tests {
                     "batch",
                     "transfer",
                     "dataBrowser",
+                    "error",
                     "schema",
                     "fulltext",
                     "functions",

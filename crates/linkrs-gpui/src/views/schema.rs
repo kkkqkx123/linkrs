@@ -357,9 +357,7 @@ impl SchemaPanel {
         let space_list = match spaces {
             Ok(list) => list,
             Err(error) => {
-                if connection_service::is_session_expired(&error) {
-                    connection_service::invalidate_session(cx);
-                }
+                crate::error_report::handle_session_error(&error, cx);
                 self.message = Some(schema_message(&error, crate::i18n::locale(cx)).into());
                 self.tree_state
                     .update(cx, |tree, cx| tree.set_items(Vec::new(), cx));
@@ -376,7 +374,8 @@ impl SchemaPanel {
             }
             Err(error) => {
                 self.tags.clear();
-                unfold_error(&error).0
+                crate::error_report::handle_session_error(&error, cx);
+                unfold_error(&error, crate::i18n::locale(cx)).0
             }
         };
         let edge_problem = match edge_types {
@@ -386,7 +385,8 @@ impl SchemaPanel {
             }
             Err(error) => {
                 self.edge_types.clear();
-                unfold_error(&error).0
+                crate::error_report::handle_session_error(&error, cx);
+                unfold_error(&error, crate::i18n::locale(cx)).0
             }
         };
         problem = problem.or(edge_problem);
@@ -409,11 +409,15 @@ impl SchemaPanel {
             Err(error) => {
                 self.indexes.clear();
                 self.selected_index = None;
+                crate::error_report::handle_session_error(&error, cx);
                 if !matches!(
                     error,
                     ClientError::NoSpaceSelected | ClientError::NotConnected
                 ) {
-                    problem = problem.or(Some(error.to_string()));
+                    problem = problem.or(Some(
+                        crate::error_report::describe_error(&error, crate::i18n::locale(cx))
+                            .to_string(),
+                    ));
                 }
             }
         }
@@ -697,9 +701,7 @@ impl SchemaPanel {
                         this.refresh(cx);
                     }
                     Err(error) => {
-                        if connection_service::is_session_expired(&error) {
-                            connection_service::invalidate_session(cx);
-                        }
+                        crate::error_report::handle_session_error(&error, cx);
                         this.message = Some(schema_message(&error, crate::i18n::locale(cx)).into());
                     }
                 }
@@ -1013,9 +1015,7 @@ impl SchemaPanel {
                         this.version_output = Some(value);
                     }
                     Err(error) => {
-                        if connection_service::is_session_expired(&error) {
-                            connection_service::invalidate_session(cx);
-                        }
+                        crate::error_report::handle_session_error(&error, cx);
                         this.message = Some(schema_message(&error, crate::i18n::locale(cx)).into());
                     }
                 }
@@ -1853,10 +1853,16 @@ fn edge_items(edge_types: &[EdgeTypeInfo]) -> Vec<TreeItem> {
 
 /// An empty item list plus a message when a schema call failed for a reason
 /// the user should see (`NoSpaceSelected` and `NotConnected` stay silent).
-fn unfold_error(error: &ClientError) -> (Option<String>, Vec<TreeItem>) {
+fn unfold_error(
+    error: &ClientError,
+    locale: crate::settings::Locale,
+) -> (Option<String>, Vec<TreeItem>) {
     match error {
         ClientError::NoSpaceSelected | ClientError::NotConnected => (None, Vec::new()),
-        other => (Some(other.to_string()), Vec::new()),
+        other => (
+            Some(crate::error_report::describe_error(other, locale).to_string()),
+            Vec::new(),
+        ),
     }
 }
 
@@ -1867,7 +1873,7 @@ fn schema_message(error: &ClientError, locale: crate::settings::Locale) -> Strin
         ClientError::NoSpaceSelected => {
             crate::i18n::t("schema.selectSpaceFirst", locale).to_string()
         }
-        _ => error.to_string(),
+        _ => crate::error_report::describe_error(error, locale).to_string(),
     }
 }
 

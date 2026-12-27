@@ -115,6 +115,16 @@ impl AppState {
         cx.notify();
     }
 
+    /// Flag the account as requiring a password change mid-session so the
+    /// shell switches to the change-password view without dropping the
+    /// session.
+    pub fn set_must_change_password(&mut self, cx: &mut gpui_kit::Context<Self>) {
+        if !self.must_change_password {
+            self.must_change_password = true;
+            cx.notify();
+        }
+    }
+
     /// Ask the main window to focus a panel by its stable panel name.
     pub fn request_panel(&mut self, name: &str, cx: &mut gpui_kit::Context<Self>) {
         self.panel_request = Some(SharedString::from(name.to_string()));

@@ -17,7 +17,7 @@ use crate::components::{
     panel_header, render_json_block, selectable_text, skeleton_rows,
 };
 use crate::i18n::{t, tf};
-use crate::services::{connection_service, server_session_service};
+use crate::services::server_session_service;
 use crate::state::AppState;
 
 /// Rows per sessions page, matching the web studio list default.
@@ -151,10 +151,7 @@ impl SessionsPanel {
                         }
                     }
                     Err(error) => {
-                        if connection_service::is_session_expired(&error) {
-                            connection_service::invalidate_session(cx);
-                        }
-                        this.error = Some(error.to_string().into());
+                        crate::error_report::set_inline_error(&mut this.error, &error, cx);
                     }
                 }
                 if refetch {
@@ -221,10 +218,7 @@ impl SessionsPanel {
                             Some(t("sessions.identityRefreshed", crate::i18n::locale(cx)).into());
                     }
                     Err(error) => {
-                        if connection_service::is_session_expired(&error) {
-                            connection_service::invalidate_session(cx);
-                        }
-                        this.error = Some(error.to_string().into());
+                        crate::error_report::set_inline_error(&mut this.error, &error, cx);
                     }
                 }
                 cx.notify();
@@ -251,7 +245,9 @@ impl SessionsPanel {
                 }
                 match outcome {
                     Ok(value) => this.variables = value,
-                    Err(error) => this.error = Some(error.to_string().into()),
+                    Err(error) => {
+                        crate::error_report::set_inline_error(&mut this.error, &error, cx)
+                    }
                 }
                 cx.notify();
             })
@@ -267,7 +263,9 @@ impl SessionsPanel {
                 }
                 match outcome {
                     Ok(value) => this.detail = value,
-                    Err(error) => this.error = Some(error.to_string().into()),
+                    Err(error) => {
+                        crate::error_report::set_inline_error(&mut this.error, &error, cx)
+                    }
                 }
                 cx.notify();
             })
@@ -293,10 +291,7 @@ impl SessionsPanel {
                         this.refresh(cx);
                     }
                     Err(error) => {
-                        if connection_service::is_session_expired(&error) {
-                            connection_service::invalidate_session(cx);
-                        }
-                        this.error = Some(error.to_string().into());
+                        crate::error_report::set_inline_error(&mut this.error, &error, cx);
                     }
                 }
                 cx.notify();
@@ -330,7 +325,9 @@ impl SessionsPanel {
                         this.message =
                             Some(tf("sessions.variableSet", crate::i18n::locale(cx), name).into());
                     }
-                    Err(error) => this.error = Some(error.to_string().into()),
+                    Err(error) => {
+                        crate::error_report::set_inline_error(&mut this.error, &error, cx)
+                    }
                 }
                 cx.notify();
             });
@@ -361,7 +358,9 @@ impl SessionsPanel {
                             tf("sessions.variableDeleted", crate::i18n::locale(cx), name).into(),
                         );
                     }
-                    Err(error) => this.error = Some(error.to_string().into()),
+                    Err(error) => {
+                        crate::error_report::set_inline_error(&mut this.error, &error, cx)
+                    }
                 }
                 cx.notify();
             });

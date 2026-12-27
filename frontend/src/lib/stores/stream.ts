@@ -1,6 +1,6 @@
 import { writable } from 'svelte/store';
 import type { QueryError } from '$types/query';
-import { ApiError } from '$lib/api/client';
+import { ApiError, toCodedApiError } from '$lib/api/client';
 import { streamQuery } from '$services/streamQuery';
 import { getStreamEligibility } from '$utils/gql';
 import { t } from '$i18n';
@@ -285,18 +285,28 @@ export function createStreamStore() {
 				return { cancelled: true, doneReceived: false, streamError: null, executionTimeMs: Date.now() - startedAt };
 			}
 			if (!outcome.doneReceived) {
-				const failure = new ApiError(t('errors.streamInterrupted'), 0, 'STREAM_INTERRUPTED');
-				failOverall(failure.code ?? 'STREAM_INTERRUPTED', failure.message, startedAt, true);
+				const failure = toCodedApiError(
+					outcome.streamError,
+					t('errors.streamInterrupted'),
+					'STREAM_INTERRUPTED',
+				);
+				failOverall(failure.code ?? 'STREAM_INTERRUPTED', failure.message, startedAt);
 				return { cancelled: false, doneReceived: false, streamError: failure, executionTimeMs: Date.now() - startedAt };
 			}
 			if (outcome.streamError && !batch) {
+				const failure = toCodedApiError(
+					outcome.streamError,
+					t('errors.queryFailed'),
+					'QUERY_ERROR',
+				);
 				update((s) => ({
 					...s,
 					status: 'failed',
+					error: s.error ?? { code: failure.code ?? 'QUERY_ERROR', message: failure.message },
 					doneReceived: true,
 					executionTime: s.executionTime || outcome.executionTimeMs || Date.now() - startedAt,
 				}));
-				return { cancelled: false, doneReceived: true, streamError: outcome.streamError, executionTimeMs: outcome.executionTimeMs || Date.now() - startedAt };
+				return { cancelled: false, doneReceived: true, streamError: failure, executionTimeMs: outcome.executionTimeMs || Date.now() - startedAt };
 			}
 
 			update((s) => ({
@@ -314,11 +324,10 @@ export function createStreamStore() {
 				failOverall('STREAM_CANCELLED', t('errors.streamCancelled'), startedAt, true);
 				return { cancelled: true, doneReceived: false, streamError: null, executionTimeMs: Date.now() - startedAt };
 			}
-			const failure = new ApiError(
-				error instanceof Error ? error.message : t('errors.openStream'),
-				0,
+			const failure = toCodedApiError(
+				error,
+				t('errors.openStream'),
 				'STREAM_CONNECTION_ERROR',
-				{ cause: error },
 			);
 			failOverall(failure.code ?? 'STREAM_CONNECTION_ERROR', failure.message, startedAt);
 			return { cancelled: false, doneReceived: false, streamError: failure, executionTimeMs: Date.now() - startedAt };

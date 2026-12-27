@@ -3,6 +3,7 @@ import type { QueryError } from '$types/query';
 import { cursorService } from '$services/cursor';
 import { getStreamEligibility } from '$utils/gql';
 import { t } from '$i18n';
+import { describeError } from '$utils/errorReport';
 
 export type CursorStatus =
 	'idle' | 'opening' | 'open' | 'fetching' | 'exhausted' | 'failed';
@@ -89,7 +90,7 @@ export function createCursorStore() {
 				status: 'failed',
 				error: {
 					code: 'CURSOR_OPEN_FAILED',
-					message: error instanceof Error ? error.message : t('errors.openCursor'),
+					message: describeError(error) ?? t('errors.openCursor'),
 				},
 			}));
 			return true;
@@ -129,7 +130,7 @@ export function createCursorStore() {
 				status: 'failed',
 				error: {
 					code: 'CURSOR_FETCH_FAILED',
-					message: error instanceof Error ? error.message : t('errors.fetchCursorPage'),
+					message: describeError(error) ?? t('errors.fetchCursorPage'),
 				},
 			}));
 		}

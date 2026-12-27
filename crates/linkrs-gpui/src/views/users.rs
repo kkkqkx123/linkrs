@@ -18,7 +18,7 @@ use crate::components::{
     confirm, empty_state, form_row, panel_header, selectable_text, skeleton_rows,
 };
 use crate::i18n::{t, tf};
-use crate::services::{connection_service, user_service};
+use crate::services::user_service;
 
 /// Row selection state shared between the delegate and the panel.
 #[derive(Default)]
@@ -280,10 +280,7 @@ impl UsersPanel {
                         this.apply_filters(cx);
                     }
                     Err(error) => {
-                        if connection_service::is_session_expired(&error) {
-                            connection_service::invalidate_session(cx);
-                        }
-                        this.error = Some(error.to_string().into());
+                        crate::error_report::set_inline_error(&mut this.error, &error, cx);
                     }
                 }
                 cx.notify();
@@ -315,10 +312,7 @@ impl UsersPanel {
                         this.refresh(cx);
                     }
                     Err(error) => {
-                        if connection_service::is_session_expired(&error) {
-                            connection_service::invalidate_session(cx);
-                        }
-                        this.error = Some(error.to_string().into());
+                        crate::error_report::set_inline_error(&mut this.error, &error, cx);
                     }
                 }
                 cx.notify();

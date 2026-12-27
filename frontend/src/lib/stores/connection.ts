@@ -11,6 +11,7 @@ import {
 	type UiRole,
 } from '$lib/auth/roles';
 import { t } from '$i18n';
+import { describeError } from '$utils/errorReport';
 
 export interface ConnectionInfo {
 	username: string;
@@ -215,9 +216,8 @@ function createConnectionStore() {
 					storage.set(STORAGE_KEYS.REMEMBER_ME, false);
 				}
 			} catch (err: unknown) {
-				const errorMessage =
-					err instanceof Error ? err.message : t('errors.loginFailed');
-			clearSessionId();
+				const errorMessage = describeError(err) ?? t('errors.loginFailed');
+				clearSessionId();
 			clearExpiryTimer();
 				set({
 					isConnected: false,

@@ -13,6 +13,7 @@ import {
 	type MonitoringStreamStatus,
 } from '$services/monitoringStream';
 import { t } from '$i18n';
+import { describeError } from '$utils/errorReport';
 import { storage } from '$utils/storage';
 import { rangeQueryBounds, type TrendRange } from '$utils/timeWindow';
 import type {
@@ -173,11 +174,7 @@ function createMonitoringStore() {
 		] = settled;
 		const errors = settled
 			.filter((r): r is PromiseRejectedResult => r.status === 'rejected')
-			.map((r) =>
-				r.reason instanceof Error
-					? r.reason.message
-					: t('notification.requestFailed'),
-			);
+			.map((r) => describeError(r.reason) ?? t('notification.requestFailed'));
 		update((s) => {
 			const next = { ...s.snapshots };
 			if (overview.status === 'fulfilled' && overview.value !== undefined)

@@ -5,7 +5,7 @@
 	import { t } from '$i18n';
 	import { queryService } from '$services/query';
 	import { notificationStore } from '$stores/notification';
-	import { reportError } from '$utils/errorReport';
+	import { describeError, reportError } from '$utils/errorReport';
 	import { parseQueryResult } from '$utils/parseData';
 
 	interface RunningQueryRow {
@@ -47,10 +47,7 @@
 			const parsed = parseQueryResult(response);
 			rows = (parsed?.rows ?? []) as unknown as RunningQueryRow[];
 		} catch (err) {
-			error =
-				err instanceof Error
-					? err.message
-					: t('monitoring.runningQueriesLoadFailed');
+			error = describeError(err) ?? t('monitoring.runningQueriesLoadFailed');
 		} finally {
 			loading = false;
 		}

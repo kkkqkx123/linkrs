@@ -15,7 +15,7 @@ use crate::components::{
     form_row, page_count, pager, panel_header, render_json_block, selectable_text, skeleton_rows,
 };
 use crate::i18n::{t, tf};
-use crate::services::{connection_service, sync_service};
+use crate::services::sync_service;
 
 /// Default and ceiling for the dead-letter page window, matching the
 /// server-side single-page cap.
@@ -175,10 +175,7 @@ impl SyncPanel {
                         this.refresh(window, cx);
                     }
                     Err(error) => {
-                        if connection_service::is_session_expired(&error) {
-                            connection_service::invalidate_session(cx);
-                        }
-                        this.error = Some(error.to_string().into());
+                        crate::error_report::set_inline_error(&mut this.error, &error, cx);
                     }
                 }
                 cx.notify();
@@ -199,10 +196,7 @@ impl SyncPanel {
                         this.refresh(window, cx);
                     }
                     Err(error) => {
-                        if connection_service::is_session_expired(&error) {
-                            connection_service::invalidate_session(cx);
-                        }
-                        this.error = Some(error.to_string().into());
+                        crate::error_report::set_inline_error(&mut this.error, &error, cx);
                     }
                 }
                 cx.notify();
@@ -228,10 +222,7 @@ impl SyncPanel {
                         this.refresh(window, cx);
                     }
                     Err(error) => {
-                        if connection_service::is_session_expired(&error) {
-                            connection_service::invalidate_session(cx);
-                        }
-                        this.error = Some(error.to_string().into());
+                        crate::error_report::set_inline_error(&mut this.error, &error, cx);
                     }
                 }
                 cx.notify();
@@ -251,10 +242,7 @@ impl SyncPanel {
                         this.refresh(window, cx);
                     }
                     Err(error) => {
-                        if connection_service::is_session_expired(&error) {
-                            connection_service::invalidate_session(cx);
-                        }
-                        this.error = Some(error.to_string().into());
+                        crate::error_report::set_inline_error(&mut this.error, &error, cx);
                     }
                 }
                 cx.notify();

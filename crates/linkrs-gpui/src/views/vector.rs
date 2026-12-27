@@ -13,7 +13,7 @@ use gpui_kit::{
 
 use crate::components::{confirm, form_row, panel_header, render_json_block, selectable_text};
 use crate::i18n::{locale, t, tf};
-use crate::services::{connection_service, graph_service, schema_service, vector_service};
+use crate::services::{graph_service, schema_service, vector_service};
 use crate::state::AppState;
 
 /// How often the rebuild status is re-polled after a rebuild starts.
@@ -204,10 +204,7 @@ impl VectorPanel {
                 self.error = None;
             }
             Err(error) => {
-                if connection_service::is_session_expired(&error) {
-                    connection_service::invalidate_session(cx);
-                }
-                self.error = Some(error.to_string().into());
+                crate::error_report::set_inline_error(&mut self.error, &error, cx);
             }
         }
         cx.notify();
@@ -408,10 +405,7 @@ impl VectorPanel {
                         }
                     }
                     Err(error) => {
-                        if connection_service::is_session_expired(&error) {
-                            connection_service::invalidate_session(cx);
-                        }
-                        this.error = Some(error.to_string().into());
+                        crate::error_report::set_inline_error(&mut this.error, &error, cx);
                     }
                 }
                 cx.notify();
@@ -464,7 +458,7 @@ impl VectorPanel {
                                 }
                             }
                             Err(error) => {
-                                this.error = Some(error.to_string().into());
+                                crate::error_report::set_inline_error(&mut this.error, &error, cx);
                                 return true;
                             }
                         }
@@ -583,10 +577,7 @@ impl VectorPanel {
                         this.error = None;
                     }
                     Err(error) => {
-                        if connection_service::is_session_expired(&error) {
-                            connection_service::invalidate_session(cx);
-                        }
-                        this.error = Some(error.to_string().into());
+                        crate::error_report::set_inline_error(&mut this.error, &error, cx);
                     }
                 }
                 cx.notify();

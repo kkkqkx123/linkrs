@@ -4,7 +4,7 @@
 	import { t } from '$i18n';
 	import { statisticsService } from '$services/statistics';
 	import { notificationStore } from '$stores/notification';
-	import { reportError } from '$utils/errorReport';
+	import { describeError, reportError } from '$utils/errorReport';
 	import { formatCount } from '$utils/metricsFormat';
 
 	interface FreezeStats {
@@ -33,10 +33,7 @@
 		try {
 			stats = (await statisticsService.freeze()) as FreezeStats;
 		} catch (err) {
-			error =
-				err instanceof Error
-					? err.message
-					: t('monitoring.freezeLoadFailed');
+			error = describeError(err) ?? t('monitoring.freezeLoadFailed');
 		} finally {
 			loading = false;
 		}

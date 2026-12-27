@@ -13,7 +13,7 @@ use gpui_kit::{
 
 use crate::components::{form_row, panel_header, render_json_block, selectable_text};
 use crate::i18n::{locale, t, tf};
-use crate::services::{connection_service, fulltext_service, graph_service, schema_service};
+use crate::services::{fulltext_service, graph_service, schema_service};
 use crate::state::AppState;
 
 /// Fulltext index panel: list, search, rebuild (with status polling),
@@ -151,10 +151,7 @@ impl FulltextPanel {
                 self.error = None;
             }
             Err(error) => {
-                if connection_service::is_session_expired(&error) {
-                    connection_service::invalidate_session(cx);
-                }
-                self.error = Some(error.to_string().into());
+                crate::error_report::set_inline_error(&mut self.error, &error, cx);
             }
         }
         cx.notify();

@@ -12,7 +12,7 @@ use crate::components::{
     card, card_body, card_head, card_stack, kpi_grid, page_body, page_column, panel_header, Kpi,
 };
 use crate::i18n::t;
-use crate::services::{connection_service, monitoring_service};
+use crate::services::monitoring_service;
 use crate::state::AppState;
 
 /// Landing overview: four live KPI tiles and shortcut entries into the main
@@ -73,10 +73,7 @@ impl OverviewPanel {
                     }
                     (overview, _, _, _) => {
                         if let Err(error) = &overview {
-                            if connection_service::is_session_expired(error) {
-                                connection_service::invalidate_session(cx);
-                            }
-                            this.error = Some(error.to_string().into());
+                            crate::error_report::set_inline_error(&mut this.error, error, cx);
                         }
                     }
                 }

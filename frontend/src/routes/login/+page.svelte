@@ -5,7 +5,7 @@
 	import { goto } from '$app/navigation';
 	import { connectionStore } from '$stores/connection';
 	import { connectionService } from '$services/connection';
-	import { ApiError } from '$lib/api/client';
+	import { describeError, describeErrorCode } from '$utils/errorReport';
 
 	let username = $state('');
 	let password = $state('');
@@ -50,11 +50,8 @@
 			await connectionStore.login(username, password, rememberMe);
 			goto('/');
 		} catch (err) {
-			if (err instanceof ApiError && err.status === 403) {
-				errorMsg = err.message || t('login.loginFailed');
-			} else {
-				errorMsg = err instanceof Error ? err.message : t('login.loginFailed');
-			}
+			errorMsg =
+				describeErrorCode(err) ?? describeError(err) ?? t('login.loginFailed');
 		} finally {
 			isLoading = false;
 		}

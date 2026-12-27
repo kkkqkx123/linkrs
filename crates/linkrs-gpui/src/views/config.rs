@@ -15,7 +15,7 @@ use crate::components::{
     card, card_body, card_head, confirm, empty_state, form_row, panel_header, render_json_block,
     selectable_text, skeleton_rows,
 };
-use crate::services::{config_service, connection_service};
+use crate::services::config_service;
 use crate::state::Capability;
 
 /// One editable row in a configuration section draft.
@@ -102,10 +102,7 @@ impl ConfigPanel {
                         this.rebuild_sections(window, cx);
                     }
                     Err(error) => {
-                        if connection_service::is_session_expired(&error) {
-                            connection_service::invalidate_session(cx);
-                        }
-                        this.error = Some(error.to_string().into());
+                        crate::error_report::set_inline_error(&mut this.error, &error, cx);
                     }
                 }
                 cx.notify();
@@ -225,10 +222,7 @@ impl ConfigPanel {
                         this.rebuild_sections(window, cx);
                     }
                     Err(error) => {
-                        if connection_service::is_session_expired(&error) {
-                            connection_service::invalidate_session(cx);
-                        }
-                        this.error = Some(error.to_string().into());
+                        crate::error_report::set_inline_error(&mut this.error, &error, cx);
                     }
                 }
                 cx.notify();
@@ -253,10 +247,7 @@ impl ConfigPanel {
                         this.rebuild_sections(window, cx);
                     }
                     Err(error) => {
-                        if connection_service::is_session_expired(&error) {
-                            connection_service::invalidate_session(cx);
-                        }
-                        this.error = Some(error.to_string().into());
+                        crate::error_report::set_inline_error(&mut this.error, &error, cx);
                     }
                 }
                 cx.notify();
@@ -282,10 +273,7 @@ impl ConfigPanel {
                         this.error = None;
                     }
                     Err(error) => {
-                        if connection_service::is_session_expired(&error) {
-                            connection_service::invalidate_session(cx);
-                        }
-                        this.error = Some(error.to_string().into());
+                        crate::error_report::set_inline_error(&mut this.error, &error, cx);
                     }
                 }
                 cx.notify();
@@ -322,10 +310,7 @@ impl ConfigPanel {
                         this.error = None;
                     }
                     Err(error) => {
-                        if connection_service::is_session_expired(&error) {
-                            connection_service::invalidate_session(cx);
-                        }
-                        this.error = Some(error.to_string().into());
+                        crate::error_report::set_inline_error(&mut this.error, &error, cx);
                     }
                 }
                 cx.notify();
@@ -359,10 +344,7 @@ impl ConfigPanel {
                         this.error = None;
                     }
                     Err(error) => {
-                        if connection_service::is_session_expired(&error) {
-                            connection_service::invalidate_session(cx);
-                        }
-                        this.error = Some(error.to_string().into());
+                        crate::error_report::set_inline_error(&mut this.error, &error, cx);
                     }
                 }
                 cx.notify();

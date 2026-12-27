@@ -13,7 +13,7 @@ use gpui_kit::{
 
 use crate::components::{form_row, panel_header, render_json_block, selectable_text};
 use crate::i18n::{t, tf};
-use crate::services::{connection_service, migration_service};
+use crate::services::migration_service;
 
 /// Schema migration panel: plan between two schema versions, dry-run /
 /// execute / rollback a plan document, and inspect history, status and
@@ -127,10 +127,7 @@ impl MigrationPanel {
                         this.message = Some(t("migration.planCreated", locale).into());
                     }
                     Err(error) => {
-                        if connection_service::is_session_expired(&error) {
-                            connection_service::invalidate_session(cx);
-                        }
-                        this.error = Some(error.to_string().into());
+                        crate::error_report::set_inline_error(&mut this.error, &error, cx);
                     }
                 }
                 cx.notify();
@@ -169,10 +166,7 @@ impl MigrationPanel {
                         window.push_notification(Notification::success(finished), cx);
                     }
                     Err(error) => {
-                        if connection_service::is_session_expired(&error) {
-                            connection_service::invalidate_session(cx);
-                        }
-                        this.error = Some(error.to_string().into());
+                        crate::error_report::set_inline_error(&mut this.error, &error, cx);
                     }
                 }
                 cx.notify();
@@ -204,7 +198,9 @@ impl MigrationPanel {
                             serde_json::to_value(&response).unwrap_or_default(),
                         );
                     }
-                    Err(error) => this.error = Some(error.to_string().into()),
+                    Err(error) => {
+                        crate::error_report::set_inline_error(&mut this.error, &error, cx)
+                    }
                 }
                 cx.notify();
             })
@@ -236,7 +232,9 @@ impl MigrationPanel {
                             serde_json::to_value(&response).unwrap_or_default(),
                         );
                     }
-                    Err(error) => this.error = Some(error.to_string().into()),
+                    Err(error) => {
+                        crate::error_report::set_inline_error(&mut this.error, &error, cx)
+                    }
                 }
                 cx.notify();
             })
@@ -268,7 +266,9 @@ impl MigrationPanel {
                             serde_json::Value::Array(events),
                         );
                     }
-                    Err(error) => this.error = Some(error.to_string().into()),
+                    Err(error) => {
+                        crate::error_report::set_inline_error(&mut this.error, &error, cx)
+                    }
                 }
                 cx.notify();
             })

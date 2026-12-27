@@ -17,6 +17,7 @@ use gpui_kit::{
     Context, Entity, EventEmitter, Focusable, Hsla, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _, Window,
 };
+use linkrs_client::ClientError;
 
 use crate::components::{
     card, card_body, card_head, card_stack, form_row, kpi_grid, kv_list, page_body, page_column,
@@ -24,8 +25,8 @@ use crate::components::{
 };
 use crate::i18n::t;
 use crate::services::{
-    config_service, connection_service, fulltext_service, monitoring_service, query_service,
-    stats_service, vector_service,
+    config_service, fulltext_service, monitoring_service, query_service, stats_service,
+    vector_service,
 };
 use crate::settings;
 
@@ -309,15 +310,20 @@ impl MonitoringPanel {
                 match overview {
                     Ok(value) => this.overview = value,
                     Err(error) => {
-                        if connection_service::is_session_expired(&error) {
-                            connection_service::invalidate_session(cx);
+                        let text = crate::error_report::inline_error(&error, cx).to_string();
+                        if !matches!(error, ClientError::QueryCancelled) {
+                            failed = Some(text);
                         }
-                        failed = Some(error.to_string());
                     }
                 }
                 match system {
                     Ok(value) => this.system = value,
-                    Err(error) => failed = failed.or_else(|| Some(error.to_string())),
+                    Err(error) => {
+                        let text = crate::error_report::inline_error(&error, cx).to_string();
+                        if failed.is_none() && !matches!(error, ClientError::QueryCancelled) {
+                            failed = Some(text);
+                        }
+                    }
                 }
                 match queries {
                     Ok(value) => {
@@ -328,11 +334,21 @@ impl MonitoringPanel {
                         );
                         this.queries = value;
                     }
-                    Err(error) => failed = failed.or_else(|| Some(error.to_string())),
+                    Err(error) => {
+                        let text = crate::error_report::inline_error(&error, cx).to_string();
+                        if failed.is_none() && !matches!(error, ClientError::QueryCancelled) {
+                            failed = Some(text);
+                        }
+                    }
                 }
                 match database {
                     Ok(value) => this.database = value,
-                    Err(error) => failed = failed.or_else(|| Some(error.to_string())),
+                    Err(error) => {
+                        let text = crate::error_report::inline_error(&error, cx).to_string();
+                        if failed.is_none() && !matches!(error, ClientError::QueryCancelled) {
+                            failed = Some(text);
+                        }
+                    }
                 }
                 // Best-effort extras: a failing section keeps its previous
                 // payload instead of failing the whole refresh.
@@ -355,7 +371,7 @@ impl MonitoringPanel {
                     crate::i18n::locale(cx),
                 );
                 if let Some(error) = failed.as_deref() {
-                    this.message = Some(error.to_string().into());
+                    this.message = Some(crate::error_report::bounded_detail(error));
                 } else {
                     this.message = None;
                 }
@@ -382,10 +398,7 @@ impl MonitoringPanel {
                         );
                     }
                     Err(error) => {
-                        if connection_service::is_session_expired(&error) {
-                            connection_service::invalidate_session(cx);
-                        }
-                        this.message = Some(error.to_string().into());
+                        crate::error_report::set_inline_error(&mut this.message, &error, cx);
                     }
                 }
                 cx.notify();
@@ -453,10 +466,7 @@ impl MonitoringPanel {
                             serde_json::to_value(&detail).unwrap_or(serde_json::Value::Null);
                     }
                     Err(error) => {
-                        if connection_service::is_session_expired(&error) {
-                            connection_service::invalidate_session(cx);
-                        }
-                        this.message = Some(error.to_string().into());
+                        crate::error_report::set_inline_error(&mut this.message, &error, cx);
                     }
                 }
                 cx.notify();

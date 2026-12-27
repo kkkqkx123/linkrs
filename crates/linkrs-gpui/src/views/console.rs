@@ -29,7 +29,7 @@ use crate::i18n::{t, tf};
 use crate::runtime;
 use crate::services::{
     completion_service::{LinkrsCompletionProvider, SchemaSnapshot, SharedSchemaSnapshot},
-    connection_service, cursor_service, graph_service, query_service, schema_service,
+    cursor_service, graph_service, query_service, schema_service,
 };
 use crate::settings::{self, ExecutionPreference, HistoryPath, QueryHistoryItem};
 use crate::state::AppState;
@@ -516,6 +516,10 @@ impl ConsolePanel {
                     true
                 }
                 Some(error) => {
+                    if matches!(error.code.as_str(), "QUERY_CANCELLED" | "STREAM_CANCELLED") {
+                        tab.status = TabStatus::Pending;
+                        return false;
+                    }
                     let code = error.code.clone();
                     tab.error = Some(error);
                     tab.status = TabStatus::Failed;
@@ -536,12 +540,13 @@ impl ConsolePanel {
                 }
             },
             Err(error) => {
-                if connection_service::is_session_expired(&error) {
-                    connection_service::invalidate_session(cx);
+                if matches!(error, ClientError::QueryCancelled) {
+                    tab.status = TabStatus::Pending;
+                    return false;
                 }
                 tab.error = Some(QueryErrorInfo {
                     code: "CLIENT_ERROR".into(),
-                    message: error.to_string(),
+                    message: crate::error_report::inline_error(&error, cx).to_string(),
                     details: None,
                 });
                 tab.status = TabStatus::Failed;
@@ -558,9 +563,10 @@ impl ConsolePanel {
                         timestamp_ms: settings::now_ms(),
                     },
                 );
-                window.push_notification(
-                    Notification::error(user_message(&error, crate::i18n::locale(cx)))
-                        .title(t("console.queryFailed", crate::i18n::locale(cx))),
+                crate::error_report::report_error(
+                    &error,
+                    t("console.queryFailed", crate::i18n::locale(cx)),
+                    window,
                     cx,
                 );
                 false
@@ -883,12 +889,10 @@ impl ConsolePanel {
                 self.inspect = Some(InspectOutput { title, payload });
             }
             Err(error) => {
-                if connection_service::is_session_expired(&error) {
-                    connection_service::invalidate_session(cx);
-                }
-                window.push_notification(
-                    Notification::error(user_message(&error, crate::i18n::locale(cx)))
-                        .title(t("console.inspectFailed", crate::i18n::locale(cx))),
+                crate::error_report::report_error(
+                    &error,
+                    t("console.inspectFailed", crate::i18n::locale(cx)),
+                    window,
                     cx,
                 );
             }
@@ -956,12 +960,10 @@ impl ConsolePanel {
                         this.active_tab = Some(this.tabs.len() - 1);
                     }
                     Err(error) => {
-                        if connection_service::is_session_expired(&error) {
-                            connection_service::invalidate_session(cx);
-                        }
-                        window.push_notification(
-                            Notification::error(user_message(&error, crate::i18n::locale(cx)))
-                                .title(t("console.explainFailed", crate::i18n::locale(cx))),
+                        crate::error_report::report_error(
+                            &error,
+                            t("console.explainFailed", crate::i18n::locale(cx)),
+                            window,
                             cx,
                         );
                     }
@@ -985,12 +987,10 @@ impl ConsolePanel {
                 match outcome {
                     Ok(payload) => this.running_payload = payload,
                     Err(error) => {
-                        if connection_service::is_session_expired(&error) {
-                            connection_service::invalidate_session(cx);
-                        }
-                        window.push_notification(
-                            Notification::error(user_message(&error, crate::i18n::locale(cx)))
-                                .title(t("console.runningFailed", crate::i18n::locale(cx))),
+                        crate::error_report::report_error(
+                            &error,
+                            t("console.runningFailed", crate::i18n::locale(cx)),
+                            window,
                             cx,
                         );
                     }
@@ -1030,12 +1030,10 @@ impl ConsolePanel {
                         );
                     }
                     Err(error) => {
-                        if connection_service::is_session_expired(&error) {
-                            connection_service::invalidate_session(cx);
-                        }
-                        window.push_notification(
-                            Notification::error(user_message(&error, crate::i18n::locale(cx)))
-                                .title(t("console.terminateFailed", crate::i18n::locale(cx))),
+                        crate::error_report::report_error(
+                            &error,
+                            t("console.terminateFailed", crate::i18n::locale(cx)),
+                            window,
                             cx,
                         );
                     }
@@ -1094,9 +1092,10 @@ impl ConsolePanel {
                 });
                 cx.notify();
             }
-            Err(message) => window.push_notification(
-                Notification::error(message)
-                    .title(t("console.saveFavoriteFailed", crate::i18n::locale(cx))),
+            Err(message) => crate::error_report::report_plain_error(
+                &message,
+                t("console.saveFavoriteFailed", crate::i18n::locale(cx)),
+                window,
                 cx,
             ),
         }
@@ -1156,10 +1155,7 @@ impl ConsolePanel {
                         this.fetch_cursor_page(window, cx);
                     }
                     Err(error) => {
-                        if connection_service::is_session_expired(&error) {
-                            connection_service::invalidate_session(cx);
-                        }
-                        this.cursor_error = Some(error.to_string().into());
+                        crate::error_report::set_inline_error(&mut this.cursor_error, &error, cx);
                     }
                 }
                 cx.notify();
@@ -1224,10 +1220,7 @@ impl ConsolePanel {
                         }
                     }
                     Err(error) => {
-                        if connection_service::is_session_expired(&error) {
-                            connection_service::invalidate_session(cx);
-                        }
-                        this.cursor_error = Some(error.to_string().into());
+                        crate::error_report::set_inline_error(&mut this.cursor_error, &error, cx);
                     }
                 }
                 cx.notify();
@@ -1302,9 +1295,10 @@ impl ConsolePanel {
                         Notification::success(tf("console.exportedTo", locale, path.display())),
                         cx,
                     ),
-                    Err(err) => window.push_notification(
-                        Notification::error(tf("console.exportFailed", locale, err))
-                            .title(t("console.export", locale)),
+                    Err(err) => crate::error_report::report_plain_error(
+                        &tf("console.exportFailed", locale, err),
+                        t("console.export", locale),
+                        window,
                         cx,
                     ),
                 }
@@ -2631,14 +2625,6 @@ fn auto_decision(
                 None => (true, t("console.autoStreamNoEstimate", locale).to_string()),
             }
         }
-    }
-}
-
-fn user_message(error: &ClientError, locale: crate::settings::Locale) -> String {
-    match error {
-        ClientError::NotConnected => t("console.notConnected", locale).to_string(),
-        ClientError::NoSpaceSelected => t("console.selectSpaceFirst", locale).to_string(),
-        _ => error.to_string(),
     }
 }
 

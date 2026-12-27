@@ -118,11 +118,33 @@ pub fn health(cx: &App) -> Task<bool> {
 }
 
 /// Whether an error means the session id is no longer valid and the UI should
-/// drop back to the login view.
+/// drop back to the login view. Mirrors the backend auth contract: any HTTP
+/// 401, auth errors, and HTTP 403 carrying the `account_locked` code. A
+/// `password_change_required` 403 keeps the session alive and is reported by
+/// [`is_password_change_required`] instead.
 pub fn is_session_expired(error: &ClientError) -> bool {
+    match error {
+        ClientError::AuthError(_) => true,
+        ClientError::Http { status: 401, .. } => true,
+        ClientError::Http {
+            status: 403,
+            code: Some(code),
+            ..
+        } => code == "account_locked",
+        _ => false,
+    }
+}
+
+/// Whether the server requires a mandatory password change before other work
+/// can continue. The session stays valid; the shell switches to the change
+/// password view.
+pub fn is_password_change_required(error: &ClientError) -> bool {
     matches!(
         error,
-        ClientError::AuthError(_) | ClientError::Http { status: 401, .. }
+        ClientError::Http {
+            code: Some(code),
+            ..
+        } if code == "password_change_required"
     )
 }
 
@@ -156,7 +178,7 @@ pub fn start_heartbeat(cx: &mut App) -> Task<()> {
     })
 }
 
-/// Handle a session the server no longer accepts (401 / auth error).
+/// Handle a session the server no longer accepts (401 / auth error / locked account).
 ///
 /// When the endpoint has a password saved in the OS keychain, a single silent
 /// re-login is attempted and the previous space is restored. Without a stored
@@ -251,4 +273,38 @@ fn drop_to_login(cx: &mut App) {
         Ok(())
     }));
     AppState::global(cx).update(cx, |state, cx| state.set_disconnected(cx));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unauthorized_and_locked_accounts_expire_the_session() {
+        assert!(is_session_expired(&ClientError::auth("expired")));
+        assert!(is_session_expired(&ClientError::http(401, "unauthorized")));
+        assert!(is_session_expired(&ClientError::http_coded(
+            403,
+            "account_locked",
+            "account is locked"
+        )));
+    }
+
+    #[test]
+    fn ordinary_forbidden_errors_keep_the_session() {
+        assert!(!is_session_expired(&ClientError::http(403, "forbidden")));
+        assert!(!is_session_expired(&ClientError::http_coded(
+            403,
+            "NOT_ELIGIBLE",
+            "not allowed"
+        )));
+        assert!(!is_session_expired(&ClientError::http(500, "boom")));
+    }
+
+    #[test]
+    fn password_change_required_is_separate_from_expiry() {
+        let error = ClientError::http_coded(403, "password_change_required", "rotate password");
+        assert!(is_password_change_required(&error));
+        assert!(!is_session_expired(&error));
+    }
 }

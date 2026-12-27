@@ -14,7 +14,7 @@ use crate::components::{
     confirm, empty_state, form_row, panel_header, render_json_block, selectable_text, skeleton_rows,
 };
 use crate::i18n::{locale, t, tf};
-use crate::services::{connection_service, function_service};
+use crate::services::function_service;
 
 /// Function registry panel: registered function list, detail inspection,
 /// registration and unregistration.
@@ -80,10 +80,7 @@ impl FunctionsPanel {
                         }
                     }
                     Err(error) => {
-                        if connection_service::is_session_expired(&error) {
-                            connection_service::invalidate_session(cx);
-                        }
-                        this.error = Some(error.to_string().into());
+                        crate::error_report::set_inline_error(&mut this.error, &error, cx);
                     }
                 }
                 cx.notify();
@@ -103,7 +100,9 @@ impl FunctionsPanel {
             _ = this.update_in(window, |this, _, cx| {
                 match outcome {
                     Ok(detail) => this.detail = detail,
-                    Err(error) => this.error = Some(error.to_string().into()),
+                    Err(error) => {
+                        crate::error_report::set_inline_error(&mut this.error, &error, cx)
+                    }
                 }
                 cx.notify();
             });
@@ -130,10 +129,7 @@ impl FunctionsPanel {
                         this.refresh(window, cx);
                     }
                     Err(error) => {
-                        if connection_service::is_session_expired(&error) {
-                            connection_service::invalidate_session(cx);
-                        }
-                        this.error = Some(error.to_string().into());
+                        crate::error_report::set_inline_error(&mut this.error, &error, cx);
                     }
                 }
                 cx.notify();
@@ -155,10 +151,7 @@ impl FunctionsPanel {
                         this.refresh(window, cx);
                     }
                     Err(error) => {
-                        if connection_service::is_session_expired(&error) {
-                            connection_service::invalidate_session(cx);
-                        }
-                        this.error = Some(error.to_string().into());
+                        crate::error_report::set_inline_error(&mut this.error, &error, cx);
                     }
                 }
                 cx.notify();

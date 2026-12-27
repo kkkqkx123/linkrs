@@ -267,3 +267,57 @@ describe('readFailure', () => {
 		assert.equal(info.message.length, 300);
 	});
 });
+
+describe('coded error preservation', () => {
+	it('keeps status and code when supplying a fallback code', () => {
+		const source = new ApiError('query rejected', 409, 'WRITE_CONFLICT');
+		const failure = toCodedApiError(source, 'stream failed', 'STREAM_INTERRUPTED');
+		assert.equal(failure, source);
+		assert.equal(failure.status, 409);
+		assert.equal(failure.code, 'WRITE_CONFLICT');
+
+		const fallback = toCodedApiError(new Error('broken'), 'stream failed', 'STREAM_INTERRUPTED');
+		assert.equal(fallback.status, 0);
+		assert.equal(fallback.code, 'STREAM_INTERRUPTED');
+	});
+
+	it('distinguishes locked accounts from password rotation requirements', async () => {
+		const dead: Array<[number, string | undefined]> = [];
+		const raw = createRawFetch({
+			baseUrl: 'http://api.test',
+			transport: async () =>
+				new Response(
+					JSON.stringify({ error: { code: 'account_locked', message: 'locked' } }),
+					{ status: 403 },
+				),
+			getSessionId: () => null,
+			onSessionDead: (status, code) => dead.push([status, code]),
+		});
+		await assert.rejects(raw('/v1/query'), (error: unknown) => {
+			assert.ok(error instanceof ApiError);
+			assert.equal(error.status, 403);
+			assert.equal(error.code, 'account_locked');
+			return true;
+		});
+		assert.deepEqual(dead, [[403, 'account_locked']]);
+
+		const password = createRawFetch({
+			baseUrl: 'http://api.test',
+			transport: async () =>
+				new Response(
+					JSON.stringify({
+						error: { code: 'password_change_required', message: 'rotate' },
+					}),
+					{ status: 403 },
+				),
+			getSessionId: () => null,
+			onSessionDead: (status, code) => dead.push([status, code]),
+		});
+		await assert.rejects(password('/v1/query'), (error: unknown) => {
+			assert.ok(error instanceof ApiError);
+			assert.equal(error.code, 'password_change_required');
+			return true;
+		});
+		assert.equal(dead.length, 1);
+	});
+});

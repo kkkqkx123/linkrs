@@ -16,7 +16,7 @@ use linkrs_wire::batch::{BatchItem, BatchStatus, BatchStatusResponse, BatchType}
 use crate::components::{
     form_row, kv_list, panel_header, render_json_block, selectable_text, selectable_text_with_id,
 };
-use crate::services::{batch_service, connection_service};
+use crate::services::batch_service;
 
 /// Batch job panel: create a bulk-load task, append JSON items, execute it
 /// and poll its status with a progress bar. Known task ids are kept in the
@@ -136,10 +136,7 @@ impl BatchPanel {
                         this.poll(cx);
                     }
                     Err(error) => {
-                        if connection_service::is_session_expired(&error) {
-                            connection_service::invalidate_session(cx);
-                        }
-                        this.error = Some(error.to_string().into());
+                        crate::error_report::set_inline_error(&mut this.error, &error, cx);
                     }
                 }
                 cx.notify();
@@ -237,10 +234,7 @@ impl BatchPanel {
                         this.poll(cx);
                     }
                     Err(error) => {
-                        if connection_service::is_session_expired(&error) {
-                            connection_service::invalidate_session(cx);
-                        }
-                        this.error = Some(error.to_string().into());
+                        crate::error_report::set_inline_error(&mut this.error, &error, cx);
                     }
                 }
                 cx.notify();
@@ -279,10 +273,7 @@ impl BatchPanel {
                         this.poll(cx);
                     }
                     Err(error) => {
-                        if connection_service::is_session_expired(&error) {
-                            connection_service::invalidate_session(cx);
-                        }
-                        this.error = Some(error.to_string().into());
+                        crate::error_report::set_inline_error(&mut this.error, &error, cx);
                     }
                 }
                 cx.notify();
@@ -319,10 +310,7 @@ impl BatchPanel {
                         }
                     }
                     Err(error) => {
-                        if connection_service::is_session_expired(&error) {
-                            connection_service::invalidate_session(cx);
-                        }
-                        this.error = Some(error.to_string().into());
+                        crate::error_report::set_inline_error(&mut this.error, &error, cx);
                     }
                 }
                 cx.notify();
@@ -348,7 +336,7 @@ impl BatchPanel {
                         this.poll(cx);
                     }
                     Err(error) => {
-                        this.error = Some(error.to_string().into());
+                        crate::error_report::set_inline_error(&mut this.error, &error, cx);
                     }
                 }
                 cx.notify();
@@ -405,7 +393,7 @@ impl BatchPanel {
                         this.status = None;
                     }
                     Err(error) => {
-                        this.error = Some(error.to_string().into());
+                        crate::error_report::set_inline_error(&mut this.error, &error, cx);
                     }
                 }
                 cx.notify();

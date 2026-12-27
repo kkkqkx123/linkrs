@@ -26,14 +26,35 @@ const CODE_MESSAGE_KEYS: Record<string, MessageKey> = {
 	INTERNAL_ERROR: 'errors.code.internalError',
 	STORAGE_ERROR: 'errors.code.storageError',
 	QUERY_ERROR: 'errors.code.queryError',
+	EXECUTION_ERROR: 'errors.code.executionError',
+	NO_SESSION: 'errors.code.noSession',
+	EMPTY_QUERY: 'errors.code.emptyQuery',
+	QUERY_CANCELLED: 'errors.code.queryCancelled',
+	MISSING_RESULT: 'errors.code.missingResult',
+	NOT_ELIGIBLE: 'errors.code.notEligible',
+	INVALID_VALUE: 'errors.code.invalidValue',
+	CURSOR_OPEN_FAILED: 'errors.code.cursorOpenFailed',
+	CURSOR_FETCH_FAILED: 'errors.code.cursorFetchFailed',
 	UNAUTHORIZED: 'errors.code.unauthorized',
 	unauthenticated: 'errors.code.unauthenticated',
 	account_locked: 'errors.code.accountLocked',
 	password_change_required: 'errors.code.passwordChangeRequired',
-	STREAM_INTERRUPTED: 'errors.streamInterrupted',
+	STREAM_INTERRUPTED: 'errors.code.streamInterrupted',
+	STREAM_CANCELLED: 'errors.code.streamCancelled',
 	STREAM_UNAVAILABLE: 'errors.code.streamUnavailable',
 	STREAM_CONNECTION_ERROR: 'errors.code.streamConnectionError',
 };
+
+const HTTP_STATUS_MESSAGE_KEYS: Record<number, MessageKey> = {
+	400: 'errors.code.badRequest',
+	401: 'errors.code.unauthorized',
+	403: 'errors.code.forbidden',
+	404: 'errors.code.notFound',
+	409: 'errors.code.conflict',
+	500: 'errors.code.internalError',
+};
+
+const SUPPRESSED_CODES = new Set(['QUERY_CANCELLED', 'STREAM_CANCELLED']);
 
 /** Return a bounded, human-readable detail string from any thrown value. */
 export function describeError(error: unknown, maxLength = 300): string | undefined {
@@ -51,8 +72,10 @@ export function describeError(error: unknown, maxLength = 300): string | undefin
 
 /** Return a localized description for a known backend or transport code. */
 export function describeErrorCode(error: unknown): string | undefined {
-	if (!(error instanceof ApiError) || !error.code) return undefined;
-	const key = CODE_MESSAGE_KEYS[error.code];
+	if (!(error instanceof ApiError)) return undefined;
+	const key =
+		(error.code ? CODE_MESSAGE_KEYS[error.code] : undefined) ??
+		HTTP_STATUS_MESSAGE_KEYS[error.status];
 	return key ? t(key) : undefined;
 }
 
@@ -67,6 +90,7 @@ export function reportError(
 	if (error instanceof ApiError) {
 		if (isSessionDead(error.status, error.code)) return;
 		if (error.code === 'password_change_required') return;
+		if (error.code && SUPPRESSED_CODES.has(error.code)) return;
 	}
 
 	const localized = describeErrorCode(error);

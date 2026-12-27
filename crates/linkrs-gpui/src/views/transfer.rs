@@ -12,7 +12,7 @@ use gpui_kit::{
 };
 
 use crate::components::{confirm, form_row, panel_header, render_json_block, selectable_text};
-use crate::services::{connection_service, transfer_service};
+use crate::services::transfer_service;
 
 /// Import/export panel: server-side multipart import with status polling and
 /// server-side export (`GET /v1/export`) saved through the file dialog.
@@ -167,10 +167,7 @@ impl TransferPanel {
                         }
                     }
                     Err(error) => {
-                        if connection_service::is_session_expired(&error) {
-                            connection_service::invalidate_session(cx);
-                        }
-                        this.error = Some(error.to_string().into());
+                        crate::error_report::set_inline_error(&mut this.error, &error, cx);
                     }
                 }
                 cx.notify();
@@ -190,7 +187,7 @@ impl TransferPanel {
                         this.import_result = value;
                     }
                     Err(error) => {
-                        this.error = Some(error.to_string().into());
+                        crate::error_report::set_inline_error(&mut this.error, &error, cx);
                     }
                 }
                 cx.notify();
@@ -277,7 +274,7 @@ impl TransferPanel {
                         }
                     },
                     (Err(error), _) => {
-                        this.error = Some(error.to_string().into());
+                        crate::error_report::set_inline_error(&mut this.error, &error, cx);
                     }
                     _ => {
                         this.message = Some(
@@ -327,10 +324,7 @@ impl TransferPanel {
                         );
                     }
                     Err(error) => {
-                        if connection_service::is_session_expired(&error) {
-                            connection_service::invalidate_session(cx);
-                        }
-                        this.error = Some(error.to_string().into());
+                        crate::error_report::set_inline_error(&mut this.error, &error, cx);
                     }
                 }
                 cx.notify();

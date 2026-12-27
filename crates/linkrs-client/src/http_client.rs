@@ -51,11 +51,14 @@ impl<T> ApiEnvelope<T> {
             self.data
                 .ok_or_else(|| ClientError::http(200, "Server returned success without data"))
         } else {
-            let body = self.error.map(|e| format!("{}: {}", e.code, e.message));
-            Err(ClientError::http(
-                200,
-                body.unwrap_or_else(|| "Request failed".to_string()),
-            ))
+            match self.error {
+                Some(error) => Err(ClientError::http_coded(
+                    200,
+                    error.code.clone(),
+                    format!("{}: {}", error.code, error.message),
+                )),
+                None => Err(ClientError::http(200, "Request failed")),
+            }
         }
     }
 }
@@ -111,6 +114,46 @@ pub struct HttpClient {
     base_url: String,
     config: ClientConfig,
     session: Arc<RwLock<SessionState>>,
+}
+
+/// Extract a structured error code and a bounded message from the three
+/// backend failure payload shapes; plain text is truncated to keep UI details
+/// bounded even when the server returns a large body.
+fn parse_error_body(body: &str, status: u16, context: &str) -> (Option<String>, String) {
+    let detail = if let Ok(value) = serde_json::from_str::<serde_json::Value>(body) {
+        let error = value.get("error");
+        if let Some(object) = error.and_then(|entry| entry.as_object()) {
+            let code = object
+                .get("code")
+                .and_then(|entry| entry.as_str())
+                .map(str::to_string);
+            let message = object
+                .get("message")
+                .and_then(|entry| entry.as_str())
+                .unwrap_or("Request failed");
+            return (code, format!("{}: {}", context, message));
+        }
+        if let Some(text) = error.and_then(|entry| entry.as_str()) {
+            text.to_string()
+        } else if let Some(text) = value.get("message").and_then(|entry| entry.as_str()) {
+            text.to_string()
+        } else {
+            format!("HTTP {status}")
+        }
+    } else {
+        let text = body.trim();
+        if text.is_empty() {
+            format!("HTTP {status}")
+        } else {
+            text.to_string()
+        }
+    };
+    let bounded = if detail.len() > 300 {
+        format!("{}...", &detail[..detail.floor_char_boundary(300)])
+    } else {
+        detail
+    };
+    (None, format!("{}: {}", context, bounded))
 }
 
 impl HttpClient {
@@ -210,8 +253,9 @@ impl HttpClient {
         }
     }
 
-    /// Reject non-2xx responses with a shared [`ClientError::Http`] carrying the
-    /// caller-supplied operation context plus the server body.
+    /// Reject non-2xx responses with a shared [`ClientError::Http`] carrying
+    /// the status, the structured backend code when present, and a bounded
+    /// human-readable message prefixed with the operation context.
     pub async fn check_response(
         response: reqwest::Response,
         context: impl Into<String>,
@@ -219,12 +263,13 @@ impl HttpClient {
         if response.status().is_success() {
             return Ok(response);
         }
-        let status = response.status();
+        let status = response.status().as_u16();
         let body = response.text().await.unwrap_or_default();
-        Err(ClientError::http(
-            status.as_u16(),
-            format!("{} ({}): {}", context.into(), status, body),
-        ))
+        let (code, message) = parse_error_body(&body, status, &context.into());
+        Err(match code {
+            Some(code) => ClientError::http_coded(status, code, message),
+            None => ClientError::http(status, message),
+        })
     }
 
     /// Drop the stored password so it does not linger after disconnect.
@@ -2581,7 +2626,31 @@ mod data_browser_tests {
         let raw = r#"{"success": false, "data": null, "error": {"code": "NOT_FOUND", "message": "no such space"}}"#;
         let envelope: ApiEnvelope<DataPage> = serde_json::from_str(raw).expect("valid envelope");
         let error = envelope.into_result().expect_err("failure maps to error");
+        assert_eq!(error.code(), Some("NOT_FOUND"));
         assert!(error.to_string().contains("NOT_FOUND"));
+    }
+
+    #[test]
+    fn parses_structured_auth_and_generic_error_bodies() {
+        let (code, message) = super::parse_error_body(
+            r#"{"error":{"code":"account_locked","message":"account alice is locked"},"status":403}"#,
+            403,
+            "Query failed",
+        );
+        assert_eq!(code.as_deref(), Some("account_locked"));
+        assert!(message.contains("account alice is locked"));
+
+        let (code, message) = super::parse_error_body(
+            r#"{"error":"Space 'demo' not found","status":404}"#,
+            404,
+            "Use space",
+        );
+        assert_eq!(code, None);
+        assert!(message.contains("Space 'demo' not found"));
+
+        let (code, message) = super::parse_error_body(&"x".repeat(500), 500, "Query failed");
+        assert_eq!(code, None);
+        assert!(message.len() <= 320);
     }
 
     #[test]

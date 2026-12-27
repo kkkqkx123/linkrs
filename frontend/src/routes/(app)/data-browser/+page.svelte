@@ -16,7 +16,7 @@
 	import { SvelteSet } from 'svelte/reactivity';
 	import { dataBrowserStore } from '$stores/dataBrowser';
 	import { notificationStore } from '$stores/notification';
-import { reportError } from '$utils/errorReport';
+import { describeError, reportError } from '$utils/errorReport';
 	import { graphStore } from '$stores/graph';
 	import { schemaStore } from '$stores/schema';
 	import PageHeader from '$components/layout/PageHeader.svelte';
@@ -139,9 +139,7 @@ import { reportError } from '$utils/errorReport';
 				vertexProperties = Object.keys(response.data[0].properties);
 		} catch (err) {
 			dataBrowserStore.setError(
-				err instanceof Error
-					? err.message
-					: t('notification.loadVerticesFailed'),
+				describeError(err) ?? t('notification.loadVerticesFailed'),
 			);
 		} finally {
 			dataBrowserStore.setLoading(false);
@@ -167,7 +165,7 @@ import { reportError } from '$utils/errorReport';
 				edgeProperties = Object.keys(response.data[0].properties);
 		} catch (err) {
 			dataBrowserStore.setError(
-				err instanceof Error ? err.message : t('notification.loadEdgesFailed'),
+				describeError(err) ?? t('notification.loadEdgesFailed'),
 			);
 		} finally {
 			dataBrowserStore.setLoading(false);
@@ -517,8 +515,7 @@ import { reportError } from '$utils/errorReport';
 			if (activeTab === 'vertices') loadVertices();
 			else loadEdges();
 		} catch (err) {
-			batchError =
-				err instanceof Error ? err.message : t('errors.executeBatch');
+			batchError = describeError(err) ?? t('errors.executeBatch');
 		} finally {
 			batchBusy = false;
 		}

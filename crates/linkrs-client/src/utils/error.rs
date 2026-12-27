@@ -52,7 +52,14 @@ pub enum ClientError {
     HttpError(#[from] reqwest::Error),
 
     #[error("HTTP {status}: {message}")]
-    Http { status: u16, message: String },
+    Http {
+        status: u16,
+        code: Option<String>,
+        message: String,
+    },
+
+    #[error("Stream error [{code}]: {message}")]
+    StreamError { code: String, message: String },
 
     #[error("gRPC error [{code:?}]: {message}")]
     GrpcError {
@@ -141,7 +148,33 @@ impl ClientError {
     pub fn http(status: u16, msg: impl Into<String>) -> Self {
         ClientError::Http {
             status,
+            code: None,
             message: msg.into(),
+        }
+    }
+
+    pub fn http_coded(status: u16, code: impl Into<String>, msg: impl Into<String>) -> Self {
+        ClientError::Http {
+            status,
+            code: Some(code.into()),
+            message: msg.into(),
+        }
+    }
+
+    /// Return the structured backend code carried by HTTP or stream failures.
+    pub fn code(&self) -> Option<&str> {
+        match self {
+            ClientError::Http { code, .. } => code.as_deref(),
+            ClientError::StreamError { code, .. } => Some(code.as_str()),
+            _ => None,
+        }
+    }
+
+    /// Return the HTTP status code when the failure came from an HTTP response.
+    pub fn status(&self) -> Option<u16> {
+        match self {
+            ClientError::Http { status, .. } => Some(*status),
+            _ => None,
         }
     }
 

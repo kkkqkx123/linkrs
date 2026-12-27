@@ -130,7 +130,7 @@ where
         tokio::select! {
             biased;
             _ = cancel_rx => {
-                let _ = tx.send(Err(ClientError::Other("request cancelled".into())));
+                let _ = tx.send(Err(ClientError::QueryCancelled));
             }
             result = future => {
                 let _ = tx.send(result);

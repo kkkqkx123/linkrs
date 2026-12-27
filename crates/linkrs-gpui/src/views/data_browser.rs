@@ -20,7 +20,7 @@ use crate::components::{
     skeleton_rows, CopyRow, FilterControls, QueryTableData, QueryTableDelegate,
 };
 use crate::i18n::{t, tf};
-use crate::services::{connection_service, data_browser_service, graph_service, schema_service};
+use crate::services::{data_browser_service, graph_service, schema_service};
 use crate::state::AppState;
 
 /// Pending row edit with the properties snapshot used for conflict checks.
@@ -172,9 +172,7 @@ impl DataBrowserPanel {
                         }
                     }
                     Err(error) => {
-                        if connection_service::is_session_expired(&error) {
-                            connection_service::invalidate_session(cx);
-                        }
+                        crate::error_report::handle_session_error(&error, cx);
                     }
                 }
                 match edge_types {
@@ -189,9 +187,7 @@ impl DataBrowserPanel {
                         }
                     }
                     Err(error) => {
-                        if connection_service::is_session_expired(&error) {
-                            connection_service::invalidate_session(cx);
-                        }
+                        crate::error_report::handle_session_error(&error, cx);
                     }
                 }
                 cx.notify();
@@ -292,10 +288,7 @@ impl DataBrowserPanel {
                         this.apply_page(page, cx);
                     }
                     Err(error) => {
-                        if connection_service::is_session_expired(&error) {
-                            connection_service::invalidate_session(cx);
-                        }
-                        this.message = Some(error.to_string().into());
+                        crate::error_report::set_inline_error(&mut this.message, &error, cx);
                     }
                 }
                 cx.notify();
@@ -397,10 +390,7 @@ impl DataBrowserPanel {
                         this.fetch(cx);
                     }
                     Err(error) => {
-                        if connection_service::is_session_expired(&error) {
-                            connection_service::invalidate_session(cx);
-                        }
-                        this.message = Some(error.to_string().into());
+                        crate::error_report::set_inline_error(&mut this.message, &error, cx);
                     }
                 }
                 cx.notify();
@@ -646,10 +636,7 @@ impl DataBrowserPanel {
                         this.fetch(cx);
                     }
                     Err(error) => {
-                        if connection_service::is_session_expired(&error) {
-                            connection_service::invalidate_session(cx);
-                        }
-                        this.message = Some(error.to_string().into());
+                        crate::error_report::set_inline_error(&mut this.message, &error, cx);
                     }
                 }
                 cx.notify();
@@ -746,10 +733,7 @@ impl DataBrowserPanel {
                 this.writing = false;
                 match failure {
                     Some(error) => {
-                        if connection_service::is_session_expired(&error) {
-                            connection_service::invalidate_session(cx);
-                        }
-                        this.message = Some(error.to_string().into());
+                        crate::error_report::set_inline_error(&mut this.message, &error, cx);
                     }
                     None => {
                         let locale = crate::i18n::locale(cx);
@@ -806,7 +790,7 @@ impl DataBrowserPanel {
                         );
                     }
                     Err(error) => {
-                        this.message = Some(error.to_string().into());
+                        crate::error_report::set_inline_error(&mut this.message, &error, cx);
                     }
                 }
                 cx.notify();
@@ -853,10 +837,7 @@ impl DataBrowserPanel {
                         this.message = Some(summary.into());
                     }
                     Err(error) => {
-                        if connection_service::is_session_expired(&error) {
-                            connection_service::invalidate_session(cx);
-                        }
-                        this.message = Some(error.to_string().into());
+                        crate::error_report::set_inline_error(&mut this.message, &error, cx);
                     }
                 }
                 cx.notify();

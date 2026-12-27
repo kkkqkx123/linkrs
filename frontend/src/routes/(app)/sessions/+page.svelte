@@ -13,7 +13,7 @@
 		connectionService,
 		type SessionListItem,
 	} from '$services/connection';
-	import { reportError } from '$utils/errorReport';
+	import { describeError, reportError } from '$utils/errorReport';
 	import { DEFAULT_PAGE_SIZE } from '$config/pagination';
 	import { pageCountOf } from '$utils/pagination';
 	import { readInt, writeQuery } from '$utils/queryState';
@@ -108,8 +108,7 @@
 				await loadSessions();
 			}
 		} catch (err) {
-			listError =
-				err instanceof Error ? err.message : t('notification.requestFailed');
+			listError = describeError(err) ?? t('notification.requestFailed');
 		} finally {
 			loading = false;
 		}

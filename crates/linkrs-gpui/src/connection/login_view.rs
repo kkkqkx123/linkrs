@@ -128,7 +128,10 @@ impl LoginView {
                     }
                     Err(error) => {
                         this.health = None;
-                        this.health_error = Some(error.to_string().into());
+                        this.health_error = Some(crate::error_report::describe_error(
+                            &error,
+                            crate::i18n::locale(cx),
+                        ));
                     }
                 }
                 cx.notify();
@@ -272,10 +275,13 @@ impl LoginView {
                             state.set_disconnected(cx);
                         });
                         let locale = AppState::global(cx).read(cx).locale;
-                        this.message = Some(user_message(&error, locale).into());
+                        this.message = Some(user_message(&error, locale));
                         window.push_notification(
-                            Notification::error(user_message(&error, locale))
-                                .title(t("login.connectionFailed", locale)),
+                            crate::error_report::error_notification(
+                                &error,
+                                t("login.connectionFailed", locale),
+                                locale,
+                            ),
                             cx,
                         );
                     }
@@ -477,14 +483,14 @@ impl LoginView {
     }
 }
 
-/// Map client errors onto short, user-facing sentences.
-fn user_message(error: &ClientError, locale: crate::settings::Locale) -> String {
+/// Map client errors onto short, user-facing sentences for the sign-in form.
+fn user_message(error: &ClientError, locale: crate::settings::Locale) -> SharedString {
     match error {
-        ClientError::AuthError(_) => t("login.authFailed", locale).to_string(),
+        ClientError::AuthError(_) => t("login.authFailed", locale).into(),
         ClientError::ConnectionError(_) | ClientError::HttpError(_) => {
-            t("login.unreachable", locale).to_string()
+            t("login.unreachable", locale).into()
         }
-        _ => error.to_string(),
+        _ => crate::error_report::describe_error(error, locale),
     }
 }
 

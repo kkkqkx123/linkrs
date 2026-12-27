@@ -23,8 +23,8 @@ use crate::components::{
     GraphModel,
 };
 use crate::i18n::t;
+use crate::services::graph_service;
 use crate::services::graph_service::{GraphEdge, GraphNode};
-use crate::services::{connection_service, graph_service};
 use crate::state::AppState;
 
 /// Upper bound for the search match list; the total is still reported.
@@ -227,8 +227,10 @@ impl GraphPanel {
                 Notification::success(crate::i18n::tf("graph.exported", locale, &path)),
                 cx,
             ),
-            Err(error) => window.push_notification(
-                Notification::error(error.to_string()).title(t("graph.exportJson", locale)),
+            Err(error) => crate::error_report::report_plain_error(
+                &error.to_string(),
+                t("graph.exportJson", locale),
+                window,
                 cx,
             ),
         }
@@ -246,8 +248,10 @@ impl GraphPanel {
         let raw = match std::fs::read_to_string(&path) {
             Ok(raw) => raw,
             Err(error) => {
-                window.push_notification(
-                    Notification::error(error.to_string()).title(t("graph.loadScene", locale)),
+                crate::error_report::report_plain_error(
+                    &error.to_string(),
+                    t("graph.loadScene", locale),
+                    window,
                     cx,
                 );
                 return;
@@ -256,8 +260,10 @@ impl GraphPanel {
         let parsed: serde_json::Value = match serde_json::from_str(&raw) {
             Ok(value) => value,
             Err(error) => {
-                window.push_notification(
-                    Notification::error(error.to_string()).title(t("graph.loadScene", locale)),
+                crate::error_report::report_plain_error(
+                    &error.to_string(),
+                    t("graph.loadScene", locale),
+                    window,
                     cx,
                 );
                 return;
@@ -386,10 +392,7 @@ impl GraphPanel {
                         }
                     }
                     Err(error) => {
-                        if connection_service::is_session_expired(&error) {
-                            connection_service::invalidate_session(cx);
-                        }
-                        this.message = Some(error.to_string().into());
+                        crate::error_report::set_inline_error(&mut this.message, &error, cx);
                     }
                 }
                 cx.notify();
