@@ -115,6 +115,33 @@ impl QueryTableData {
     pub fn row_text(&self, row: usize) -> Option<String> {
         self.rows.get(row).map(|cells| cells.join("\t"))
     }
+
+    /// Result snapshot as an array of objects for the JSON view.
+    ///
+    /// Cells keep their JSON shape when they parse (numbers, booleans,
+    /// nested objects), `NULL` cells map to JSON `null`, and any other text
+    /// stays a string, matching the console's JSON export behavior.
+    pub fn to_json(&self) -> serde_json::Value {
+        let items: Vec<serde_json::Value> = self
+            .rows
+            .iter()
+            .map(|row| {
+                let mut object = serde_json::Map::new();
+                for (ix, name) in self.columns.iter().enumerate() {
+                    let cell = row.get(ix).map(String::as_str).unwrap_or("NULL");
+                    let value = if cell == "NULL" {
+                        serde_json::Value::Null
+                    } else {
+                        serde_json::from_str(cell)
+                            .unwrap_or_else(|_| serde_json::Value::String(cell.to_string()))
+                    };
+                    object.insert(name.clone(), value);
+                }
+                serde_json::Value::Object(object)
+            })
+            .collect();
+        serde_json::Value::Array(items)
+    }
 }
 
 /// Format one cell: JSON `null` renders as `NULL`, strings stay verbatim,
@@ -329,5 +356,28 @@ pub fn on_copy_row(data: &Rc<RefCell<QueryTableData>>, cx: &mut App) {
         .and_then(|row| data.borrow().row_text(row));
     if let Some(text) = text {
         cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(text));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn to_json_keeps_cell_shapes() {
+        let data = QueryTableData::from_columns_rows(
+            vec!["id".into(), "name".into(), "meta".into()],
+            vec![
+                vec!["1".into(), "alice".into(), r#"{"ok":true}"#.into()],
+                vec!["2".into(), "NULL".into(), "NULL".into()],
+            ],
+        );
+        let json = data.to_json();
+        let rows = json.as_array().expect("array of rows");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["id"], serde_json::json!(1));
+        assert_eq!(rows[0]["name"], serde_json::json!("alice"));
+        assert_eq!(rows[0]["meta"], serde_json::json!({"ok": true}));
+        assert_eq!(rows[1]["name"], serde_json::Value::Null);
     }
 }

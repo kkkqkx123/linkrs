@@ -1,6 +1,3 @@
-#![allow(unused_imports)]
-#![allow(dead_code)]
-
 //! Shared presentation primitives.
 //!
 //! These wrap gpui-kit components so every panel keeps one card style, one

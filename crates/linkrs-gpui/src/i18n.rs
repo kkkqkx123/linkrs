@@ -129,6 +129,7 @@ mod tests {
                     "nav",
                     "header",
                     "status",
+                    "shortcuts",
                     "console",
                     "graph",
                     "config",
@@ -236,6 +237,48 @@ mod tests {
     /// Keys passed to `t`/`tf`/`tf_args` at call sites must exist in the
     /// catalogue, so a typo surfaces as a test failure instead of a raw key in
     /// the UI. Intentionally-absent keys from negative tests are skipped.
+    /// Navigation and shortcut labels must stay identical to the web studio
+    /// so a user moving between clients sees the same terminology. Desktop-only
+    /// keys (overview, local config, sidebar toggle, theme shortcuts) have no
+    /// web counterpart and stay local to this catalogue.
+    #[test]
+    fn navigation_and_shortcut_terms_match_web_catalogue() {
+        let web_en: HashMap<String, String> =
+            serde_json::from_str(include_str!("../../../frontend/messages/en.json"))
+                .expect("frontend english catalogue parses");
+        let web_zh: HashMap<String, String> =
+            serde_json::from_str(include_str!("../../../frontend/messages/zh.json"))
+                .expect("frontend chinese catalogue parses");
+        let desktop_only = ["nav.overview", "nav.config", "nav.toggle"];
+        for (locale, web) in [(Locale::En, &web_en), (Locale::Zh, &web_zh)] {
+            for key in EN.keys() {
+                let web_key = if key.starts_with("shortcuts.") {
+                    key.clone()
+                } else if key.starts_with("nav.") {
+                    if desktop_only.contains(&key.as_str()) {
+                        continue;
+                    }
+                    match key.as_str() {
+                        "nav.query" => "sidebar.group.explore".to_string(),
+                        "nav.data" => "sidebar.group.data".to_string(),
+                        "nav.management" => "sidebar.group.ops".to_string(),
+                        other => format!("sidebar.{}", &other["nav.".len()..]),
+                    }
+                } else {
+                    continue;
+                };
+                let Some(expected) = web.get(&web_key) else {
+                    continue;
+                };
+                assert_eq!(
+                    t(key, locale),
+                    expected.as_str(),
+                    "{key} diverged from web catalogue {web_key}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn call_site_keys_exist_in_catalogue() {
         const IGNORED: &[&str] = &["definitely.missing.key"];

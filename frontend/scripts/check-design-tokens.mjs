@@ -79,6 +79,14 @@ for (const section of ['theme', 'root', 'dense', 'dark']) {
 if (!tokens.desktop?.fontFamily)
 	failures.push('design/tokens.json is missing desktop.fontFamily');
 
+for (const field of ['monoFontSize', 'notificationWidth']) {
+	const value = tokens.desktop?.[field];
+	if (typeof value !== 'string' || !/^\d+(\.\d+)?px$/.test(value))
+		failures.push(
+			`design/tokens.json desktop.${field} must be a pixel value, got ${JSON.stringify(value)}`,
+		);
+}
+
 if (failures.length > 0) {
 	console.error(`design token check failed (${failures.length} problem(s)):`);
 	for (const failure of failures) console.error(`  ${failure}`);

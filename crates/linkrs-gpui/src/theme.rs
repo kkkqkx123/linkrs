@@ -207,10 +207,10 @@ pub fn apply(cx: &mut App) {
         // larger panels take the 12px tier.
         theme.radius = px(design_tokens::metric("--radius-sm"));
         theme.radius_lg = px(design_tokens::metric("--radius-lg"));
-        theme.mono_font_size = px(13.);
+        theme.mono_font_size = px(design_tokens::mono_font_size());
         theme.shadow = true;
         theme.focus_ring = true;
-        theme.notification.width = px(384.);
+        theme.notification.width = px(design_tokens::notification_width());
     });
 }
 

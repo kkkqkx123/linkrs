@@ -47,16 +47,6 @@ impl Cell {
         let tone = Tone::from_status(&text);
         Self::tone(text, tone)
     }
-
-    pub fn mono(mut self) -> Self {
-        self.mono = true;
-        self
-    }
-
-    pub fn color(mut self, color: Hsla) -> Self {
-        self.color = Some(color);
-        self
-    }
 }
 
 /// One column definition.
@@ -73,16 +63,6 @@ impl Column {
             width: None,
             right: false,
         }
-    }
-
-    pub fn width(mut self, width: f32) -> Self {
-        self.width = Some(width);
-        self
-    }
-
-    pub fn right(mut self) -> Self {
-        self.right = true;
-        self
     }
 }
 

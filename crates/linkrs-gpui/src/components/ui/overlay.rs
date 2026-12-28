@@ -3,7 +3,6 @@
 use std::rc::Rc;
 
 use gpui_kit::component::button::ButtonVariant;
-use gpui_kit::component::dialog::AlertDialog;
 use gpui_kit::component::sheet::Sheet;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::{px, App, ParentElement as _, SharedString, Styled as _, Window};

@@ -236,6 +236,11 @@ pub struct Settings {
     /// Table/card density preference.
     #[serde(default)]
     pub density: Density,
+    /// Whether the user picked the density manually. Without an explicit
+    /// choice the active panel decides the default density, matching the
+    /// web studio's route-based density.
+    #[serde(default)]
+    pub density_user_set: bool,
     /// Expanded sidebar width in logical pixels.
     #[serde(default)]
     pub sidebar_width: Option<f32>,
@@ -480,5 +485,12 @@ mod tests {
         let fresh: Settings = toml::from_str("").expect("empty document parses");
         assert!(fresh.tray_enabled);
         assert!(fresh.close_to_tray);
+    }
+
+    #[test]
+    fn density_stays_automatic_until_user_picks() {
+        let fresh: Settings = toml::from_str("").expect("empty document parses");
+        assert_eq!(fresh.density, Density::Comfortable);
+        assert!(!fresh.density_user_set);
     }
 }

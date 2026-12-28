@@ -1,4 +1,4 @@
-use gpui_kit::component::{h_flex, ActiveTheme as _, Theme};
+use gpui_kit::component::{ActiveTheme as _, Theme};
 use gpui_kit::{div, px, App, Div, Hsla, ParentElement as _, SharedString, Styled as _};
 
 use crate::design_tokens;
@@ -7,12 +7,10 @@ use crate::design_tokens;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tone {
     Neutral,
-    Primary,
     Info,
     Success,
     Warning,
     Danger,
-    Alt,
 }
 
 impl Tone {
@@ -34,12 +32,10 @@ impl Tone {
     fn light_token(self) -> Option<&'static str> {
         match self {
             Tone::Neutral => None,
-            Tone::Primary => Some("--color-primary-light"),
             Tone::Info => Some("--color-info-light"),
             Tone::Success => Some("--color-success-light"),
             Tone::Warning => Some("--color-warning-light"),
             Tone::Danger => Some("--color-error-light"),
-            Tone::Alt => Some("--color-alt-light"),
         }
     }
 
@@ -57,12 +53,10 @@ impl Tone {
 pub fn tone_color(theme: &Theme, tone: Tone) -> Hsla {
     match tone {
         Tone::Neutral => theme.muted_foreground,
-        Tone::Primary => theme.primary,
         Tone::Info => theme.info,
         Tone::Success => theme.success,
         Tone::Warning => theme.warning,
         Tone::Danger => theme.danger,
-        Tone::Alt => theme.chart_4,
     }
 }
 
@@ -98,47 +92,5 @@ pub fn pill(text: impl Into<SharedString>, tone: Tone, cx: &App) -> Div {
         .bg(tone_background(theme, tone))
         .text_size(px(14.))
         .text_color(tone_text(theme, tone))
-        .child(text.into())
-}
-
-/// Status dot followed by a label.
-pub fn status_dot(
-    text: impl Into<SharedString>,
-    tone: Tone,
-    cx: &App,
-) -> impl gpui_kit::IntoElement {
-    let theme = cx.theme();
-    let color = tone_color(theme, tone);
-    h_flex()
-        .items_center()
-        .gap_1p5()
-        .child(div().size(px(7.)).rounded_full().bg(color))
-        .child(
-            div()
-                .text_size(px(14.))
-                .text_color(theme.foreground)
-                .child(text.into()),
-        )
-}
-
-/// Toggleable filter chip.
-pub fn chip(text: impl Into<SharedString>, active: bool, cx: &App) -> Div {
-    let theme = cx.theme();
-    div()
-        .flex_shrink_0()
-        .px(px(10.))
-        .h(px(24.))
-        .flex()
-        .items_center()
-        .rounded(px(3.))
-        .border_1()
-        .border_color(if active { theme.primary } else { theme.border })
-        .bg(if active { theme.primary } else { theme.popover })
-        .text_size(px(12.))
-        .text_color(if active {
-            theme.primary_foreground
-        } else {
-            theme.muted_foreground
-        })
         .child(text.into())
 }

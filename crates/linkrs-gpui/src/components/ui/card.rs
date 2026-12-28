@@ -20,16 +20,6 @@ pub fn card(cx: &App) -> Div {
         .shadow(design_tokens::card_shadow(dark))
 }
 
-/// Card with the standard inner padding.
-pub fn card_padded(cx: &App, dense: bool) -> Div {
-    let pad = if dense {
-        crate::metrics::CARD_PAD_DENSE
-    } else {
-        CARD_PAD
-    };
-    card(cx).p(px(pad))
-}
-
 /// Card header: 16px title, optional trailing actions, hairline divider.
 pub fn card_head(title: impl Into<SharedString>, actions: Option<AnyElement>, cx: &App) -> Div {
     let theme = cx.theme();

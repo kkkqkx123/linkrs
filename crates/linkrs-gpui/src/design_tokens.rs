@@ -20,6 +20,8 @@ struct DesktopTokens {
     primary_active_light: String,
     primary_active_dark: String,
     font_family: String,
+    mono_font_size: String,
+    notification_width: String,
 }
 
 #[derive(Deserialize)]
@@ -123,6 +125,24 @@ pub fn font_family() -> &'static str {
     &token_file().desktop.font_family
 }
 
+/// Parse a pixel-valued desktop-only token such as the mono font size.
+fn desktop_metric(raw: &str) -> f32 {
+    let digits = raw.trim().trim_end_matches("px").trim();
+    digits
+        .parse::<f32>()
+        .expect("desktop pixel token in design tokens is numeric")
+}
+
+/// Monospace font size for code blocks, identifiers and result cells.
+pub fn mono_font_size() -> f32 {
+    desktop_metric(&token_file().desktop.mono_font_size)
+}
+
+/// Width of the in-app notification cards.
+pub fn notification_width() -> f32 {
+    desktop_metric(&token_file().desktop.notification_width)
+}
+
 /// Parse a pixel-valued metric from the shared token catalogue, preferring
 /// the `:root` block and falling back to the theme block that feeds the web
 /// build's utility classes.
@@ -223,6 +243,12 @@ mod tests {
         assert_eq!(CARD_PAD, metric("--size-8"));
         assert_eq!(CARD_PAD_DENSE, metric("--size-6"));
         assert_eq!(CARD_RADIUS, metric("--radius-card"));
+    }
+
+    #[test]
+    fn desktop_tokens_are_read_from_catalogue() {
+        assert_eq!(mono_font_size(), 13.0);
+        assert_eq!(notification_width(), 384.0);
     }
 
     #[test]

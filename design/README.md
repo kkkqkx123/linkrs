@@ -16,7 +16,7 @@
 - 前端同步检查：`frontend/scripts/check-design-tokens.mjs`
   作为 `npm run check:tokens` / `npm run check` 的一部分，校验 `tokens.json` 与 `frontend/src/app.css` 中的 CSS 变量保持一致。
 
-其中 `theme`、`root`、`dense`、`dark` 四块与 `frontend/src/app.css` 同步；`desktop` 块存放桌面端专属的字体栈与按下态颜色。
+其中 `theme`、`root`、`dense`、`dark` 四块与 `frontend/src/app.css` 同步；`desktop` 块存放桌面端专属的字体栈、按下态颜色、等宽字号（`monoFontSize`）与通知宽度（`notificationWidth`），后两者也会被 `check-design-tokens.mjs` 校验。
 
 四个块的划分不是按“客户端”而是按 **CSS 变量的声明位置**：
 

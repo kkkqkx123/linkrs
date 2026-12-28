@@ -1,4 +1,3 @@
-use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _};
 use gpui_kit::{
     div, px, AnyElement, App, Div, ElementId, FontWeight, IntoElement, ParentElement as _,
@@ -22,30 +21,6 @@ const MAX_VALUE_CHARS: usize = 240;
 pub fn render_json_block(value: &Value, cx: &App) -> AnyElement {
     let id = format!("json-{:x}", value as *const Value as usize);
     block(value, &id, 0, cx)
-}
-
-/// Render a payload as pretty-printed JSON inside a bordered code block.
-pub fn render_raw_json(value: &Value, cx: &App) -> AnyElement {
-    let theme = cx.theme();
-    let pretty = serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string());
-    let id = ElementId::Name(SharedString::from(format!(
-        "json-raw-{:x}",
-        value as *const Value as usize
-    )));
-    div()
-        .w_full()
-        .max_h(px(360.))
-        .overflow_y_scrollbar()
-        .p(px(12.))
-        .rounded(theme.radius)
-        .border_1()
-        .border_color(theme.table_row_border)
-        .bg(theme.muted)
-        .font_family(theme.mono_font_family.clone())
-        .text_size(px(12.))
-        .text_color(theme.foreground)
-        .child(selectable_text_with_id(id, pretty))
-        .into_any_element()
 }
 
 fn block(value: &Value, id: &str, depth: usize, cx: &App) -> AnyElement {

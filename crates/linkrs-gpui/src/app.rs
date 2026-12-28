@@ -10,7 +10,9 @@ use crate::services::connection_service;
 use crate::settings::{self, Settings};
 use crate::state;
 use crate::syntax;
-use crate::views::{RunQuery, Shell};
+use crate::views::{
+    FocusEditor, OpenHistory, ResultViewGraph, ResultViewJson, ResultViewTable, RunQuery, Shell,
+};
 
 pub mod actions {
     gpui_kit::actions!(
@@ -22,6 +24,7 @@ pub mod actions {
             ThemeDark,
             ThemeSystem,
             TogglePalette,
+            ToggleShortcutHelp,
             ToggleDensity,
             ToggleTray,
             ToggleCloseToTray
@@ -103,12 +106,18 @@ fn start_heartbeat(cx: &mut App) {
 fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("secondary-q", Quit, None),
-        KeyBinding::new("ctrl-k", TogglePalette, None),
+        KeyBinding::new("secondary-k", TogglePalette, None),
+        KeyBinding::new("f1", ToggleShortcutHelp, None),
         KeyBinding::new("secondary-shift-l", ThemeLight, None),
         KeyBinding::new("secondary-shift-d", ThemeDark, None),
         KeyBinding::new("secondary-shift-s", ThemeSystem, None),
-        KeyBinding::new("ctrl-enter", RunQuery, Some("Console")),
-        KeyBinding::new("ctrl-space", ShowCompletions, Some("Console")),
+        KeyBinding::new("secondary-enter", RunQuery, Some("Console")),
+        KeyBinding::new("secondary-space", ShowCompletions, Some("Console")),
+        KeyBinding::new("secondary-l", FocusEditor, Some("Console")),
+        KeyBinding::new("secondary-h", OpenHistory, Some("Console")),
+        KeyBinding::new("secondary-1", ResultViewTable, Some("Console")),
+        KeyBinding::new("secondary-2", ResultViewJson, Some("Console")),
+        KeyBinding::new("secondary-3", ResultViewGraph, Some("Console")),
     ]);
 }
 

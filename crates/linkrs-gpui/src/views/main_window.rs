@@ -12,7 +12,7 @@ use gpui_kit::component::{
     resizable::{h_resizable, resizable_panel, ResizableState},
     sidebar::{
         Sidebar, SidebarCollapsible, SidebarFooter, SidebarGroup, SidebarHeader, SidebarMenu,
-        SidebarMenuItem, SidebarToggleButton,
+        SidebarMenuItem,
     },
     status_bar::StatusBar,
     v_flex, ActiveTheme as _, Icon, IndexPath, Sizable as _,
@@ -26,7 +26,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::app::{
     Quit, ThemeDark, ThemeLight, ThemeSystem, ToggleCloseToTray, ToggleDensity, TogglePalette,
-    ToggleTray,
+    ToggleShortcutHelp, ToggleTray,
 };
 use crate::design_tokens;
 use crate::i18n::{self, t};
@@ -113,6 +113,7 @@ pub struct MainWindow {
     _save_layout_task: Option<Task<()>>,
     palette_open: bool,
     palette_state: Entity<CommandState>,
+    shortcut_help_open: bool,
 }
 
 impl MainWindow {
@@ -120,7 +121,14 @@ impl MainWindow {
         let window_handle = window.window_handle();
         let saved = settings::global(cx);
         let theme_mode = saved.theme_mode.unwrap_or_default();
-        let density = saved.density;
+        let density = if saved.density_user_set {
+            saved.density
+        } else {
+            default_density_for_panel(OverviewPanel::PANEL_NAME)
+        };
+        if !saved.density_user_set && saved.density != density {
+            settings::update(cx, |settings| settings.density = density);
+        }
         let sidebar_width = saved
             .sidebar_width
             .unwrap_or(SIDEBAR_W)
@@ -301,6 +309,7 @@ impl MainWindow {
             _save_layout_task: None,
             palette_open: false,
             palette_state,
+            shortcut_help_open: false,
         };
         window_state.probe_health(window, cx);
         window_state
@@ -347,6 +356,7 @@ impl MainWindow {
         cx: &mut Context<Self>,
     ) {
         self.active_panel = name;
+        self.apply_panel_density(name, cx);
         let id = PanelId::from(panel.entity_id());
         self.dock_area.update(cx, |area, cx| {
             if area.panel(id).is_some() {
@@ -416,24 +426,49 @@ impl MainWindow {
 
     // -- Command palette (Ctrl+K) --------------------------------------------
 
+    fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.shortcut_help_open = false;
+        self.palette_open = true;
+        let state = self.palette_state.clone();
+        window.defer(cx, move |window, cx| {
+            state.read(cx).focus_handle(cx).focus(window, cx);
+        });
+        cx.notify();
+    }
+
     fn on_toggle_palette(
         &mut self,
         _: &TogglePalette,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.palette_open = !self.palette_open;
         if self.palette_open {
-            let state = self.palette_state.clone();
-            window.defer(cx, move |window, cx| {
-                state.read(cx).focus_handle(cx).focus(window, cx);
-            });
+            self.close_palette(cx);
+        } else {
+            self.open_palette(window, cx);
         }
-        cx.notify();
     }
 
     fn close_palette(&mut self, cx: &mut Context<Self>) {
         self.palette_open = false;
+        cx.notify();
+    }
+
+    fn on_toggle_shortcut_help(
+        &mut self,
+        _: &ToggleShortcutHelp,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.shortcut_help_open = !self.shortcut_help_open;
+        if self.shortcut_help_open {
+            self.palette_open = false;
+        }
+        cx.notify();
+    }
+
+    fn close_shortcut_help(&mut self, cx: &mut Context<Self>) {
+        self.shortcut_help_open = false;
         cx.notify();
     }
 
@@ -549,6 +584,105 @@ impl MainWindow {
         }
     }
 
+    fn render_shortcut_help(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let locale = crate::i18n::locale(cx);
+        let row = |label_key: &'static str, keys: &'static str| {
+            h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap_4()
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(theme.foreground)
+                        .child(t(label_key, locale)),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .px_2()
+                        .py_0p5()
+                        .rounded(theme.radius)
+                        .border_1()
+                        .border_color(theme.border)
+                        .bg(theme.secondary)
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(keys),
+                )
+        };
+        let section_title = |key: &'static str| {
+            div()
+                .text_xs()
+                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                .text_color(theme.muted_foreground)
+                .child(t(key, locale))
+        };
+
+        div()
+            .id("shortcut-help-overlay")
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_start()
+            .justify_center()
+            .bg(theme.overlay)
+            .on_click(cx.listener(|this, _, _, cx| this.close_shortcut_help(cx)))
+            .child(
+                div()
+                    .w(px(540.))
+                    .mt(px(96.))
+                    .p(px(16.))
+                    .rounded(theme.radius_lg)
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.popover)
+                    .shadow(design_tokens::card_shadow(theme.mode.is_dark()))
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_base()
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .child(t("shortcuts.title", locale)),
+                            )
+                            .child(
+                                Button::new("shortcut-help-close")
+                                    .icon(IconName::X)
+                                    .xsmall()
+                                    .ghost()
+                                    .tooltip(t("common.close", locale))
+                                    .accessibility_label(t("common.close", locale))
+                                    .on_click(
+                                        cx.listener(|this, _, _, cx| this.close_shortcut_help(cx)),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .gap_2()
+                            .mt(px(12.))
+                            .child(section_title("shortcuts.global"))
+                            .child(row("shortcuts.palette", "Ctrl/Cmd K"))
+                            .child(row("shortcuts.help", "F1"))
+                            .child(row("shortcuts.themeLight", "Ctrl/Cmd Shift L"))
+                            .child(row("shortcuts.themeDark", "Ctrl/Cmd Shift D"))
+                            .child(row("shortcuts.themeSystem", "Ctrl/Cmd Shift S"))
+                            .child(section_title("shortcuts.console"))
+                            .child(row("shortcuts.execute", "Ctrl/Cmd Enter"))
+                            .child(row("shortcuts.focusEditor", "Ctrl/Cmd L"))
+                            .child(row("shortcuts.history", "Ctrl/Cmd H"))
+                            .child(row("shortcuts.views", "Ctrl/Cmd 1 / 2 / 3")),
+                    ),
+            )
+    }
+
     fn render_palette(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let state = self.palette_state.clone();
@@ -645,6 +779,21 @@ impl MainWindow {
                                             .action(Box::new(ToggleDensity)),
                                     ]),
                             )
+                            .group(
+                                CommandGroup::new()
+                                    .label(crate::i18n::t(
+                                        "shortcuts.title",
+                                        crate::i18n::locale(cx),
+                                    ))
+                                    .items(vec![CommandItem::new()
+                                        .label(crate::i18n::t(
+                                            "shortcuts.title",
+                                            crate::i18n::locale(cx),
+                                        ))
+                                        .icon(IconName::CircleQuestionMark)
+                                        .keywords(["shortcut", "keyboard", "help"])
+                                        .action(Box::new(ToggleShortcutHelp))]),
+                            )
                             .on_confirm(move |index, window, cx| {
                                 _ = owner.update(cx, |this, cx| {
                                     this.confirm_palette(index, window, cx);
@@ -722,12 +871,29 @@ impl MainWindow {
 
     fn set_density(&mut self, density: Density, cx: &mut Context<Self>) {
         self.density = density;
-        settings::update(cx, |settings| settings.density = density);
+        settings::update(cx, |settings| {
+            settings.density = density;
+            settings.density_user_set = true;
+        });
         cx.notify();
     }
 
     fn toggle_density(&mut self, cx: &mut Context<Self>) {
         self.set_density(self.density.toggled(), cx);
+    }
+
+    /// Apply the panel default density until the user picks one explicitly.
+    fn apply_panel_density(&mut self, panel: &str, cx: &mut Context<Self>) {
+        if settings::global(cx).density_user_set {
+            return;
+        }
+        let density = default_density_for_panel(panel);
+        if self.density == density && settings::global(cx).density == density {
+            return;
+        }
+        self.density = density;
+        settings::update(cx, |settings| settings.density = density);
+        cx.notify();
     }
 
     fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
@@ -885,21 +1051,6 @@ impl MainWindow {
                         .on_click(cx.listener(Self::on_console)),
                         self.nav_item(
                             NavEntry {
-                                label: crate::i18n::t("nav.schema", crate::i18n::locale(cx)).into(),
-                                icon: IconName::Database,
-                            },
-                            active == SchemaPanel::PANEL_NAME,
-                            cx,
-                        )
-                        .on_click(cx.listener(Self::on_schema)),
-                    ]),
-                ),
-            )
-            .child(
-                SidebarGroup::new(t("nav.data", locale)).child(
-                    SidebarMenu::new().children([
-                        self.nav_item(
-                            NavEntry {
                                 label: crate::i18n::t("nav.dataBrowser", crate::i18n::locale(cx))
                                     .into(),
                                 icon: IconName::Table,
@@ -920,36 +1071,19 @@ impl MainWindow {
                     ]),
                 ),
             )
-            .child(
-                SidebarGroup::new(t("nav.observability", locale)).child(
-                    SidebarMenu::new().children([self
-                        .nav_item(
-                            NavEntry {
-                                label: crate::i18n::t("nav.monitoring", crate::i18n::locale(cx))
-                                    .into(),
-                                icon: IconName::ChartLine,
-                            },
-                            active == MonitoringPanel::PANEL_NAME,
-                            cx,
-                        )
-                        .on_click(cx.listener(Self::on_monitoring))]),
-                ),
-            )
             .child({
                 let mut items = Vec::new();
-                if can_manage {
-                    items.push(
-                        self.nav_item(
-                            NavEntry {
-                                label: crate::i18n::t("nav.users", crate::i18n::locale(cx)).into(),
-                                icon: IconName::Users,
-                            },
-                            active == UsersPanel::PANEL_NAME,
-                            cx,
-                        )
-                        .on_click(cx.listener(Self::on_users)),
-                    );
-                }
+                items.push(
+                    self.nav_item(
+                        NavEntry {
+                            label: crate::i18n::t("nav.schema", crate::i18n::locale(cx)).into(),
+                            icon: IconName::Database,
+                        },
+                        active == SchemaPanel::PANEL_NAME,
+                        cx,
+                    )
+                    .on_click(cx.listener(Self::on_schema)),
+                );
                 if can_batch {
                     items.push(
                         self.nav_item(
@@ -1007,6 +1141,32 @@ impl MainWindow {
                     )
                     .on_click(cx.listener(Self::on_fulltext)),
                 );
+                items.push(
+                    self.nav_item(
+                        NavEntry {
+                            label: crate::i18n::t("nav.functions", crate::i18n::locale(cx)).into(),
+                            icon: IconName::Braces,
+                        },
+                        active == FunctionsPanel::PANEL_NAME,
+                        cx,
+                    )
+                    .on_click(cx.listener(Self::on_functions)),
+                );
+                SidebarGroup::new(t("nav.data", locale)).child(SidebarMenu::new().children(items))
+            })
+            .child({
+                let mut items = Vec::new();
+                items.push(
+                    self.nav_item(
+                        NavEntry {
+                            label: crate::i18n::t("nav.monitoring", crate::i18n::locale(cx)).into(),
+                            icon: IconName::ChartLine,
+                        },
+                        active == MonitoringPanel::PANEL_NAME,
+                        cx,
+                    )
+                    .on_click(cx.listener(Self::on_monitoring)),
+                );
                 if can_manage {
                     items.push(
                         self.nav_item(
@@ -1044,17 +1204,19 @@ impl MainWindow {
                     )
                     .on_click(cx.listener(Self::on_sync)),
                 );
-                items.push(
-                    self.nav_item(
-                        NavEntry {
-                            label: crate::i18n::t("nav.functions", crate::i18n::locale(cx)).into(),
-                            icon: IconName::Braces,
-                        },
-                        active == FunctionsPanel::PANEL_NAME,
-                        cx,
-                    )
-                    .on_click(cx.listener(Self::on_functions)),
-                );
+                if can_manage {
+                    items.push(
+                        self.nav_item(
+                            NavEntry {
+                                label: crate::i18n::t("nav.users", crate::i18n::locale(cx)).into(),
+                                icon: IconName::Users,
+                            },
+                            active == UsersPanel::PANEL_NAME,
+                            cx,
+                        )
+                        .on_click(cx.listener(Self::on_users)),
+                    );
+                }
                 items.push(
                     self.nav_item(
                         NavEntry {
@@ -1074,20 +1236,22 @@ impl MainWindow {
                     h_flex()
                         .w_full()
                         .items_center()
-                        .justify_between()
+                        .justify_end()
                         .gap_2()
                         .child(
-                            div()
-                                .text_size(px(12.))
-                                .text_color(cx.theme().sidebar_foreground.opacity(0.6))
-                                .child(SharedString::from(format!(
-                                    "v{}",
-                                    env!("CARGO_PKG_VERSION")
-                                ))),
-                        )
-                        .child(
-                            SidebarToggleButton::new()
-                                .collapsed(collapsed)
+                            Button::new("sidebar-toggle")
+                                .icon(
+                                    Icon::new(if collapsed {
+                                        IconName::PanelLeftOpen
+                                    } else {
+                                        IconName::PanelLeftClose
+                                    })
+                                    .size_4(),
+                                )
+                                .ghost()
+                                .small()
+                                .aria_expanded(!collapsed)
+                                .tooltip(t("nav.toggle", locale))
                                 .accessibility_label(t("nav.toggle", locale))
                                 .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx))),
                         ),
@@ -1142,6 +1306,7 @@ impl MainWindow {
             button
                 .ghost()
                 .small()
+                .tooltip(t("header.density", locale))
                 .accessibility_label(t("header.density", locale))
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_density(cx)))
         };
@@ -1161,6 +1326,7 @@ impl MainWindow {
             button
                 .ghost()
                 .small()
+                .tooltip(t("header.language", locale))
                 .accessibility_label(t("header.language", locale))
                 .on_click(cx.listener(|_, _, _, cx| {
                     let next = match AppState::global(cx).read(cx).locale {
@@ -1178,6 +1344,7 @@ impl MainWindow {
             .icon(IconName::Settings)
             .ghost()
             .small()
+            .tooltip(t("tray.preferences", locale))
             .accessibility_label(t("tray.preferences", locale))
             .dropdown_menu(move |menu, _, _| {
                 menu.menu_with_check(
@@ -1202,12 +1369,24 @@ impl MainWindow {
             } else {
                 button.label(theme_label)
             };
-            button.ghost().small().dropdown_menu(move |menu, _, _| {
-                menu.menu(t("status.themeLight", locale), Box::new(ThemeLight))
-                    .menu(t("status.themeDark", locale), Box::new(ThemeDark))
-                    .menu(t("status.themeSystem", locale), Box::new(ThemeSystem))
-            })
+            button
+                .ghost()
+                .small()
+                .tooltip(theme_label)
+                .dropdown_menu(move |menu, _, _| {
+                    menu.menu(t("status.themeLight", locale), Box::new(ThemeLight))
+                        .menu(t("status.themeDark", locale), Box::new(ThemeDark))
+                        .menu(t("status.themeSystem", locale), Box::new(ThemeSystem))
+                })
         };
+
+        let palette_button = Button::new("header-palette")
+            .icon(IconName::Search)
+            .ghost()
+            .small()
+            .tooltip(t("header.paletteHint", locale))
+            .accessibility_label(t("header.palette", locale))
+            .on_click(cx.listener(|this, _, window, cx| this.open_palette(window, cx)));
 
         h_flex()
             .h(px(crate::metrics::HEADER_H))
@@ -1229,10 +1408,12 @@ impl MainWindow {
                     )
                     .ghost()
                     .small()
+                    .tooltip(t("status.spaceHint", locale))
                     .accessibility_label(t("status.spaceHint", locale))
                     .on_click(cx.listener(Self::on_space_jump)),
             )
             .child(div().flex_1())
+            .child(palette_button)
             .child(
                 h_flex()
                     .id("header-health")
@@ -1308,24 +1489,19 @@ impl MainWindow {
                     .icon(IconName::LogOut)
                     .ghost()
                     .small()
+                    .tooltip(t("status.signOut", locale))
                     .accessibility_label(t("status.signOut", locale))
                     .on_click(cx.listener(Self::on_logout)),
             )
     }
 
-    /// Workspace context only: connection health and latency live in the top
-    /// bar's health capsule, so repeating them here would duplicate the same
-    /// information in two chrome rows.
+    /// Active panel breadcrumb and app version. Connection health, latency and
+    /// space stay in the workspace header so the two chrome rows never repeat
+    /// the same information.
     fn render_status_bar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let (space, locale) = {
-            let state = state::AppState::global(cx).read(cx);
-            (state.space.clone(), state.locale)
-        };
+        let locale = AppState::global(cx).read(cx).locale;
         let theme = cx.theme().clone();
-        let context: SharedString = match space {
-            Some(space) => space.into(),
-            None => t("header.noSpace", locale).into(),
-        };
+        let active_label: SharedString = t(panel_nav_key(self.active_panel), locale).into();
 
         StatusBar::new()
             .left(
@@ -1333,7 +1509,7 @@ impl MainWindow {
                     div()
                         .text_size(px(12.))
                         .text_color(theme.muted_foreground)
-                        .child(context),
+                        .child(active_label),
                 ),
             )
             .right(
@@ -1400,6 +1576,7 @@ impl Render for MainWindow {
             .on_action(cx.listener(Self::on_theme_dark))
             .on_action(cx.listener(Self::on_theme_system))
             .on_action(cx.listener(Self::on_toggle_palette))
+            .on_action(cx.listener(Self::on_toggle_shortcut_help))
             .on_action(cx.listener(Self::on_toggle_density))
             .on_action(cx.listener(Self::on_toggle_tray))
             .on_action(cx.listener(Self::on_toggle_close_to_tray))
@@ -1460,6 +1637,9 @@ impl Render for MainWindow {
             .when(self.palette_open, |root| {
                 root.child(self.render_palette(cx))
             })
+            .when(self.shortcut_help_open, |root| {
+                root.child(self.render_shortcut_help(cx))
+            })
     }
 }
 
@@ -1484,6 +1664,40 @@ fn nav_key(label: &'static str) -> &'static str {
         "Functions" => "nav.functions",
         "Config" => "nav.config",
         other => other,
+    }
+}
+
+/// Default density for a panel: ops-heavy monitoring and sessions start
+/// compact, everything else keeps the comfortable rhythm. Mirrors the web
+/// studio's route-based density defaults.
+fn default_density_for_panel(panel: &str) -> Density {
+    match panel {
+        MonitoringPanel::PANEL_NAME | SessionsPanel::PANEL_NAME => Density::Dense,
+        _ => Density::Comfortable,
+    }
+}
+
+/// Message key for a panel's stable dock name, used by the status bar.
+fn panel_nav_key(panel: &str) -> &'static str {
+    match panel {
+        "Overview" => "nav.overview",
+        "Console" => "nav.console",
+        "Schema" => "nav.schema",
+        "Data Browser" => "nav.dataBrowser",
+        "Graph" => "nav.graph",
+        "Monitoring" => "nav.monitoring",
+        "Users" => "nav.users",
+        "Batch" => "nav.batch",
+        "Transfer" => "nav.transfer",
+        "Migration" => "nav.migration",
+        "Vector" => "nav.vector",
+        "Fulltext" => "nav.fulltext",
+        "Sessions" => "nav.sessions",
+        "Transactions" => "nav.transactions",
+        "Sync" => "nav.sync",
+        "Functions" => "nav.functions",
+        "Config" => "nav.config",
+        _ => "nav.overview",
     }
 }
 
@@ -1701,5 +1915,42 @@ mod tests {
         assert!(!panels.contains(&PaletteTarget::Sessions));
         assert!(!panels.contains(&PaletteTarget::Batch));
         assert_eq!(panels[0], PaletteTarget::Overview);
+    }
+
+    #[test]
+    fn default_density_matches_route_defaults() {
+        assert_eq!(
+            default_density_for_panel(MonitoringPanel::PANEL_NAME),
+            Density::Dense
+        );
+        assert_eq!(
+            default_density_for_panel(SessionsPanel::PANEL_NAME),
+            Density::Dense
+        );
+        assert_eq!(
+            default_density_for_panel(OverviewPanel::PANEL_NAME),
+            Density::Comfortable
+        );
+        assert_eq!(
+            default_density_for_panel(ConsolePanel::PANEL_NAME),
+            Density::Comfortable
+        );
+    }
+
+    #[test]
+    fn panel_status_keys_cover_every_panel() {
+        assert_eq!(panel_nav_key(OverviewPanel::PANEL_NAME), "nav.overview");
+        assert_eq!(
+            panel_nav_key(DataBrowserPanel::PANEL_NAME),
+            "nav.dataBrowser"
+        );
+        assert_eq!(panel_nav_key(SessionsPanel::PANEL_NAME), "nav.sessions");
+        assert_eq!(panel_nav_key("unknown-panel"), "nav.overview");
+    }
+
+    #[test]
+    fn sidebar_width_constants_are_ordered() {
+        assert!(SIDEBAR_MIN <= SIDEBAR_W);
+        assert!(SIDEBAR_W <= SIDEBAR_MAX);
     }
 }

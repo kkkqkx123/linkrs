@@ -1,7 +1,5 @@
-use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, StyledExt as _};
-use gpui_kit::{
-    div, px, App, Div, FontWeight, IntoElement, ParentElement as _, SharedString, Styled as _,
-};
+use gpui_kit::component::{h_flex, ActiveTheme as _, StyledExt as _};
+use gpui_kit::{div, px, App, Div, FontWeight, ParentElement as _, SharedString, Styled as _};
 
 use super::card::card;
 use super::pill::Tone;
@@ -11,7 +9,6 @@ pub struct Kpi {
     pub label: SharedString,
     pub value: SharedString,
     pub tone: Option<Tone>,
-    pub hint: Option<SharedString>,
 }
 
 impl Kpi {
@@ -20,17 +17,11 @@ impl Kpi {
             label: label.into(),
             value: value.into(),
             tone: None,
-            hint: None,
         }
     }
 
     pub fn tone(mut self, tone: Tone) -> Self {
         self.tone = Some(tone);
-        self
-    }
-
-    pub fn hint(mut self, hint: impl Into<SharedString>) -> Self {
-        self.hint = Some(hint.into());
         self
     }
 }
@@ -67,37 +58,5 @@ pub fn kpi_grid(items: Vec<Kpi>, cx: &App) -> Div {
                         .text_color(value_color)
                         .child(item.value),
                 )
-                .children(item.hint.map(|hint| {
-                    div()
-                        .mt(px(4.))
-                        .text_size(px(12.))
-                        .text_color(theme.muted_foreground)
-                        .child(hint)
-                }))
         }))
-}
-
-/// Compact inline metric used in toolbars and card headers.
-pub fn metric_inline(
-    label: impl Into<SharedString>,
-    value: impl Into<SharedString>,
-    cx: &App,
-) -> impl IntoElement {
-    let theme = cx.theme();
-    h_flex()
-        .gap_1()
-        .items_center()
-        .child(
-            div()
-                .text_size(px(12.))
-                .text_color(theme.muted_foreground)
-                .child(label.into()),
-        )
-        .child(
-            div()
-                .text_size(px(12.))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(theme.foreground)
-                .child(value.into()),
-        )
 }

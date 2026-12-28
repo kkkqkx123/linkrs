@@ -12,6 +12,7 @@ mod state;
 mod syntax;
 mod theme;
 mod tray;
+mod ui_conventions;
 mod views;
 
 fn main() {

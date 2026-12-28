@@ -24,7 +24,7 @@ pub const HEADER_H: f32 = 58.0;
 pub const SIDEBAR_W: f32 = 176.0;
 /// Minimum expanded sidebar width while resizing. The desktop client switches
 /// to a dedicated icon rail instead of shrinking the expanded rail further.
-pub const SIDEBAR_MIN: f32 = 180.0;
+pub const SIDEBAR_MIN: f32 = 160.0;
 /// Maximum sidebar width while resizing.
 pub const SIDEBAR_MAX: f32 = 300.0;
 /// Comfortable table row height: 16px + 22px line height + 16px padding.

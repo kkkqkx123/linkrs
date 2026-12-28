@@ -34,7 +34,18 @@ use crate::services::{
 use crate::settings::{self, ExecutionPreference, HistoryPath, QueryHistoryItem};
 use crate::state::AppState;
 
-actions!(linkrs, [RunQuery, CancelQuery]);
+actions!(
+    linkrs,
+    [
+        RunQuery,
+        CancelQuery,
+        FocusEditor,
+        OpenHistory,
+        ResultViewTable,
+        ResultViewJson,
+        ResultViewGraph
+    ]
+);
 
 /// Page size for one cursor fetch in the console cursor pager.
 const CURSOR_PAGE_SIZE: usize = 200;
@@ -68,6 +79,15 @@ enum TabStatus {
     Running,
     Ok,
     Failed,
+}
+
+/// Presentation of the active result set, mirroring the web workbench views.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum ResultView {
+    #[default]
+    Table,
+    Json,
+    Graph,
 }
 
 /// Query console panel: SQL editor, multi-statement execution with
@@ -122,6 +142,8 @@ pub struct ConsolePanel {
     cursor_has_more: bool,
     cursor_loading: bool,
     cursor_error: Option<SharedString>,
+    /// Active presentation of the selected result tab.
+    result_view: ResultView,
     focus_handle: gpui_kit::FocusHandle,
     /// Schema names feeding statement completion, refreshed on space
     /// switches and after schema-changing runs.
@@ -204,6 +226,7 @@ impl ConsolePanel {
             cursor_has_more: false,
             cursor_loading: false,
             cursor_error: None,
+            result_view: ResultView::Table,
             focus_handle: cx.focus_handle(),
             completion_schema,
             completion_space: None,
@@ -255,6 +278,43 @@ impl ConsolePanel {
 
     fn on_cancel_query(&mut self, _: &CancelQuery, _: &mut Window, cx: &mut Context<Self>) {
         self.cancel(cx);
+    }
+
+    fn on_focus_editor(&mut self, _: &FocusEditor, window: &mut Window, cx: &mut Context<Self>) {
+        self.editor.update(cx, |state, cx| state.focus(window, cx));
+    }
+
+    fn on_open_history(&mut self, _: &OpenHistory, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_history_drawer(window, cx);
+    }
+
+    fn on_result_view_table(
+        &mut self,
+        _: &ResultViewTable,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_result_view(ResultView::Table, cx);
+    }
+
+    fn on_result_view_json(&mut self, _: &ResultViewJson, _: &mut Window, cx: &mut Context<Self>) {
+        self.set_result_view(ResultView::Json, cx);
+    }
+
+    fn on_result_view_graph(
+        &mut self,
+        _: &ResultViewGraph,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_result_view(ResultView::Graph, cx);
+    }
+
+    fn set_result_view(&mut self, view: ResultView, cx: &mut Context<Self>) {
+        if self.result_view != view {
+            self.result_view = view;
+            cx.notify();
+        }
     }
 
     /// Run the editor content; used by the command palette.
@@ -2342,6 +2402,8 @@ impl ConsolePanel {
         let active_sql_empty = self.tabs[active].data.borrow().columns().is_empty();
         let active_status = self.tabs[active].status;
         let active_table = self.tabs[active].table.clone();
+        let active_view = self.result_view;
+        let locale = crate::i18n::locale(cx);
         let summary = match active_status {
             TabStatus::Pending => "pending".to_string(),
             TabStatus::Running => "running…".to_string(),
@@ -2353,6 +2415,20 @@ impl ConsolePanel {
             TabStatus::Failed => "failed".to_string(),
         };
         let can_send = active_status == TabStatus::Ok && !self.tabs[active].raw_rows.is_empty();
+        let view_button = |id: &'static str,
+                           label_key: &'static str,
+                           hint_key: &'static str,
+                           view: ResultView,
+                           cx: &mut Context<Self>| {
+            Button::new(id)
+                .label(t(label_key, locale))
+                .xsmall()
+                .ghost()
+                .selected(active_view == view)
+                .tooltip(t(hint_key, locale))
+                .accessibility_label(t(hint_key, locale))
+                .on_click(cx.listener(move |this, _, _, cx| this.set_result_view(view, cx)))
+        };
 
         v_flex()
             .flex_1()
@@ -2367,27 +2443,48 @@ impl ConsolePanel {
                 h_flex()
                     .flex_shrink_0()
                     .items_center()
-                    .justify_end()
                     .gap_2()
                     .px_3()
                     .py_1()
                     .text_xs()
                     .text_color(theme.muted_foreground)
-                    .child(
-                        Button::new("send-to-graph")
-                            .label(crate::i18n::t("console.graph", crate::i18n::locale(cx)))
-                            .icon(IconName::Network)
-                            .xsmall()
-                            .ghost()
-                            .disabled(!can_send)
-                            .accessibility_label(t(
-                                "console.sendGraphHint",
-                                crate::i18n::locale(cx),
-                            ))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.send_to_graph(window, cx);
-                            })),
-                    )
+                    .child(view_button(
+                        "result-view-table",
+                        "console.viewTable",
+                        "console.viewTableHint",
+                        ResultView::Table,
+                        cx,
+                    ))
+                    .child(view_button(
+                        "result-view-json",
+                        "console.viewJson",
+                        "console.viewJsonHint",
+                        ResultView::Json,
+                        cx,
+                    ))
+                    .child(view_button(
+                        "result-view-graph",
+                        "console.viewGraph",
+                        "console.viewGraphHint",
+                        ResultView::Graph,
+                        cx,
+                    ))
+                    .child(div().flex_1())
+                    .when(active_view != ResultView::Graph, |bar| {
+                        bar.child(
+                            Button::new("send-to-graph")
+                                .label(t("console.sendToGraph", locale))
+                                .icon(IconName::Network)
+                                .xsmall()
+                                .ghost()
+                                .disabled(!can_send)
+                                .tooltip(t("console.sendGraphHint", locale))
+                                .accessibility_label(t("console.sendGraphHint", locale))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.send_to_graph(window, cx);
+                                })),
+                        )
+                    })
                     .child(SharedString::from(summary)),
             )
             .child(
@@ -2398,7 +2495,20 @@ impl ConsolePanel {
                         host.child(self.render_error(active, cx))
                     })
                     .when(
-                        active_status != TabStatus::Failed && !active_sql_empty,
+                        active_status != TabStatus::Failed && active_sql_empty,
+                        |host| {
+                            host.child(empty_state(
+                                IconName::Inbox,
+                                t("console.noRows", locale),
+                                Some(t("console.noRowsHint", locale).into()),
+                                cx,
+                            ))
+                        },
+                    )
+                    .when(
+                        active_status != TabStatus::Failed
+                            && !active_sql_empty
+                            && active_view == ResultView::Table,
                         |host| {
                             host.child(
                                 div().size_full().p_1().child(
@@ -2410,14 +2520,62 @@ impl ConsolePanel {
                         },
                     )
                     .when(
-                        active_status != TabStatus::Failed && active_sql_empty,
+                        active_status != TabStatus::Failed
+                            && !active_sql_empty
+                            && active_view == ResultView::Json,
                         |host| {
-                            host.child(empty_state(
-                                IconName::Inbox,
-                                t("console.noRows", crate::i18n::locale(cx)),
-                                Some(t("console.noRowsHint", crate::i18n::locale(cx)).into()),
-                                cx,
-                            ))
+                            let payload = self.tabs[active].data.borrow().to_json();
+                            host.child(
+                                div()
+                                    .size_full()
+                                    .p_2()
+                                    .child(render_json_block(&payload, cx)),
+                            )
+                        },
+                    )
+                    .when(
+                        active_status != TabStatus::Failed
+                            && !active_sql_empty
+                            && active_view == ResultView::Graph,
+                        |host| {
+                            if can_send {
+                                host.child(
+                                    v_flex()
+                                        .size_full()
+                                        .items_center()
+                                        .justify_center()
+                                        .gap_3()
+                                        .p_4()
+                                        .child(
+                                            Icon::new(IconName::Network)
+                                                .text_color(theme.muted_foreground),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .text_color(theme.muted_foreground)
+                                                .child(t("console.graphViewHint", locale)),
+                                        )
+                                        .child(
+                                            Button::new("graph-view-send")
+                                                .label(t("console.sendToGraph", locale))
+                                                .icon(IconName::Network)
+                                                .small()
+                                                .primary()
+                                                .tooltip(t("console.sendGraphHint", locale))
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.send_to_graph(window, cx);
+                                                })),
+                                        ),
+                                )
+                            } else {
+                                host.child(empty_state(
+                                    IconName::Network,
+                                    t("console.noGraphData", locale),
+                                    Some(t("console.noGraphDataHint", locale).into()),
+                                    cx,
+                                ))
+                            }
                         },
                     ),
             )
@@ -2507,6 +2665,11 @@ impl Render for ConsolePanel {
             .on_action(cx.listener(Self::on_run_query))
             .on_action(cx.listener(Self::on_cancel_query))
             .on_action(cx.listener(Self::on_copy_row))
+            .on_action(cx.listener(Self::on_focus_editor))
+            .on_action(cx.listener(Self::on_open_history))
+            .on_action(cx.listener(Self::on_result_view_table))
+            .on_action(cx.listener(Self::on_result_view_json))
+            .on_action(cx.listener(Self::on_result_view_graph))
             .child(self.render_toolbar(cx))
             .when(self.params_open, |panel| {
                 panel.child(self.render_params(window, cx))
