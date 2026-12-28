@@ -13,10 +13,12 @@ use gpui_kit::{
 use linkrs_client::TransactionOptions;
 
 use crate::components::{
-    can_next_page, can_prev_page, clamp_page, confirm, empty_state, form_row, page_count, pager,
-    panel_header, render_json_block, selectable_text, selectable_text_with_id, skeleton_rows,
+    can_next_page, can_prev_page, clamp_page, confirm, empty_state, form_row, page_body,
+    page_column, page_count, pager, panel_header, render_json_block, selectable_text,
+    selectable_text_with_id, skeleton_rows,
 };
 use crate::i18n::{locale, t, tf};
+use crate::metrics::PAGE_PAD_X;
 use crate::services::{monitoring_service, transaction_service};
 
 /// Transaction rows shown per page.
@@ -728,6 +730,7 @@ impl Render for TransactionsPanel {
                                     "common.refresh",
                                     crate::i18n::locale(cx),
                                 ))
+                                .tooltip(crate::i18n::t("common.refresh", crate::i18n::locale(cx)))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.refresh(window, cx);
                                 })),
@@ -738,7 +741,7 @@ impl Render for TransactionsPanel {
             ))
             .when_some(self.error.clone(), |panel, message| {
                 panel.child(
-                    div().px(px(20.)).py(px(8.)).child(
+                    div().px(px(PAGE_PAD_X)).py(px(8.)).child(
                         gpui_kit::component::alert::Alert::error("txn-error", message).small(),
                     ),
                 )
@@ -754,92 +757,96 @@ impl Render for TransactionsPanel {
                 )
             })
             .child(
-                div()
-                    .id("transactions-scroll")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .when(self.loading && self.transactions.is_empty(), |host| {
-                        host.child(skeleton_rows(8, cx))
-                    })
-                    .child(self.render_explicit(cx))
-                    .child(self.render_gauges(cx))
-                    .child({
-                        let filtered = self.filtered_transactions(cx);
-                        let total = filtered.len();
-                        let page = clamp_page(self.page, total as u64, TXN_PAGE_SIZE);
-                        let start = (page.saturating_sub(1)) * TXN_PAGE_SIZE;
-                        let page_rows: Vec<serde_json::Value> = filtered
-                            .into_iter()
-                            .skip(start)
-                            .take(TXN_PAGE_SIZE)
-                            .collect();
-                        let pages = page_count(total as u64, TXN_PAGE_SIZE);
-                        let label = crate::i18n::tf_args(
-                            "transactions.pageLabel",
-                            locale(cx),
-                            &[&page, &pages, &total],
-                        );
-                        v_flex()
-                            .flex_shrink_0()
-                            .px_2()
-                            .py_1()
-                            .child(
-                                h_flex()
-                                    .items_center()
-                                    .gap_1()
-                                    .flex_wrap()
-                                    .child(div().w(px(150.)).child(Input::new(&self.owner_filter)))
-                                    .child(div().w(px(150.)).child(Input::new(&self.status_filter)))
-                                    .child(
-                                        Button::new("transactions-only-blocking")
-                                            .label(t("transactions.onlyBlocking", locale(cx)))
-                                            .xsmall()
-                                            .ghost()
-                                            .selected(self.only_blocking)
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.only_blocking = !this.only_blocking;
-                                                this.page = 1;
-                                                cx.notify();
-                                            })),
-                                    )
-                                    .child(div().text_sm().text_color(theme.foreground).child(
-                                        SharedString::from(tf(
-                                            "transactions.activeCount",
-                                            locale(cx),
-                                            total,
+                page_body("transactions-body", cx).child(
+                    page_column()
+                        .when(self.loading && self.transactions.is_empty(), |host| {
+                            host.child(skeleton_rows(8, cx))
+                        })
+                        .child(self.render_explicit(cx))
+                        .child(self.render_gauges(cx))
+                        .child({
+                            let filtered = self.filtered_transactions(cx);
+                            let total = filtered.len();
+                            let page = clamp_page(self.page, total as u64, TXN_PAGE_SIZE);
+                            let start = (page.saturating_sub(1)) * TXN_PAGE_SIZE;
+                            let page_rows: Vec<serde_json::Value> = filtered
+                                .into_iter()
+                                .skip(start)
+                                .take(TXN_PAGE_SIZE)
+                                .collect();
+                            let pages = page_count(total as u64, TXN_PAGE_SIZE);
+                            let label = crate::i18n::tf_args(
+                                "transactions.pageLabel",
+                                locale(cx),
+                                &[&page, &pages, &total],
+                            );
+                            v_flex()
+                                .flex_shrink_0()
+                                .px_2()
+                                .py_1()
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .flex_wrap()
+                                        .child(
+                                            div().w(px(150.)).child(Input::new(&self.owner_filter)),
+                                        )
+                                        .child(
+                                            div()
+                                                .w(px(150.))
+                                                .child(Input::new(&self.status_filter)),
+                                        )
+                                        .child(
+                                            Button::new("transactions-only-blocking")
+                                                .label(t("transactions.onlyBlocking", locale(cx)))
+                                                .xsmall()
+                                                .ghost()
+                                                .selected(self.only_blocking)
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.only_blocking = !this.only_blocking;
+                                                    this.page = 1;
+                                                    cx.notify();
+                                                })),
+                                        )
+                                        .child(div().text_sm().text_color(theme.foreground).child(
+                                            SharedString::from(tf(
+                                                "transactions.activeCount",
+                                                locale(cx),
+                                                total,
+                                            )),
                                         )),
-                                    )),
-                            )
-                            .child(
-                                v_flex()
-                                    .children(page_rows.iter().enumerate().map(|(ix, txn)| {
-                                        render_transaction_row(txn, ix, &theme, cx)
-                                    }))
-                                    .when(total == 0, |list| {
-                                        list.child(empty_state(
-                                            IconName::Inbox,
-                                            t("transactions.emptyTitle", locale(cx)),
-                                            Some(
-                                                t("transactions.emptyBody", locale(cx))
-                                                    .to_string()
-                                                    .into(),
-                                            ),
-                                            cx,
-                                        ))
-                                    }),
-                            )
-                            .child(pager(
-                                "txn-list",
-                                label,
-                                can_prev_page(page),
-                                can_next_page(page, total as u64, TXN_PAGE_SIZE),
-                                None,
-                                |this, _, _, cx| this.step_page(false, cx),
-                                |this, _, _, cx| this.step_page(true, cx),
-                                cx,
-                            ))
-                    }),
+                                )
+                                .child(
+                                    v_flex()
+                                        .children(page_rows.iter().enumerate().map(|(ix, txn)| {
+                                            render_transaction_row(txn, ix, &theme, cx)
+                                        }))
+                                        .when(total == 0, |list| {
+                                            list.child(empty_state(
+                                                IconName::Inbox,
+                                                t("transactions.emptyTitle", locale(cx)),
+                                                Some(
+                                                    t("transactions.emptyBody", locale(cx))
+                                                        .to_string()
+                                                        .into(),
+                                                ),
+                                                cx,
+                                            ))
+                                        }),
+                                )
+                                .child(pager(
+                                    "txn-list",
+                                    label,
+                                    can_prev_page(page),
+                                    can_next_page(page, total as u64, TXN_PAGE_SIZE),
+                                    None,
+                                    |this, _, _, cx| this.step_page(false, cx),
+                                    |this, _, _, cx| this.step_page(true, cx),
+                                    cx,
+                                ))
+                        }),
+                ),
             )
     }
 }

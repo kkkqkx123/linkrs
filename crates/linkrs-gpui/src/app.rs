@@ -27,7 +27,8 @@ pub mod actions {
             ToggleShortcutHelp,
             ToggleDensity,
             ToggleTray,
-            ToggleCloseToTray
+            ToggleCloseToTray,
+            CloseOverlay
         ]
     );
 }
@@ -108,6 +109,7 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new("secondary-q", Quit, None),
         KeyBinding::new("secondary-k", TogglePalette, None),
         KeyBinding::new("f1", ToggleShortcutHelp, None),
+        KeyBinding::new("escape", CloseOverlay, Some("MainWindow")),
         KeyBinding::new("secondary-shift-l", ThemeLight, None),
         KeyBinding::new("secondary-shift-d", ThemeDark, None),
         KeyBinding::new("secondary-shift-s", ThemeSystem, None),

@@ -66,7 +66,10 @@
 			notificationStore.success('monitoring.killQuerySuccess');
 			onAudit?.(
 				'query-kill',
-				`query ${String(target.query_id)} on session ${String(target.session_id)}`,
+				t('monitoring.auditQueryKilled', {
+					queryId: target.query_id,
+					sessionId: target.session_id,
+				}),
 			);
 			await loadRunning();
 		} catch (err) {

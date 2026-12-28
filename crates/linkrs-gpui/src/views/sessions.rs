@@ -17,6 +17,7 @@ use crate::components::{
     panel_header, render_json_block, selectable_text, skeleton_rows,
 };
 use crate::i18n::{t, tf};
+use crate::metrics::{PAGE_PAD_X, PAGE_PAD_Y};
 use crate::services::server_session_service;
 use crate::state::AppState;
 
@@ -476,6 +477,7 @@ impl Render for SessionsPanel {
                                 .ghost()
                                 .disabled(self.loading)
                                 .accessibility_label(crate::i18n::t("common.refresh", crate::i18n::locale(cx)))
+                                .tooltip(crate::i18n::t("common.refresh", crate::i18n::locale(cx)))
                                 .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
                         )
                         .into_any_element(),
@@ -483,7 +485,7 @@ impl Render for SessionsPanel {
                 cx,
             ))
             .when_some(self.error.clone(), |panel, message| {
-                panel.child(div().px(px(20.)).py(px(8.)).child(
+                panel.child(div().px(px(PAGE_PAD_X)).py(px(8.)).child(
                     gpui_kit::component::alert::Alert::error("sessions-error", message).small(),
                 ))
             })
@@ -501,6 +503,9 @@ impl Render for SessionsPanel {
                 h_flex()
                     .flex_1()
                     .min_h_0()
+                    .w_full()
+                    .px(px(PAGE_PAD_X))
+                    .py(px(PAGE_PAD_Y))
                     .child(
                         v_flex()
                             .w(px(300.))
@@ -526,6 +531,10 @@ impl Render for SessionsPanel {
                                             .ghost()
                                             .disabled(self.loading)
                                             .accessibility_label(crate::i18n::t(
+                                                "common.search",
+                                                crate::i18n::locale(cx),
+                                            ))
+                                            .tooltip(crate::i18n::t(
                                                 "common.search",
                                                 crate::i18n::locale(cx),
                                             ))

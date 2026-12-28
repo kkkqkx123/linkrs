@@ -195,7 +195,7 @@ impl SimpleTable {
                 .overflow_hidden()
                 .whitespace_nowrap()
                 .text_ellipsis()
-                .text_size(px(if dense { 12. } else { 14. }))
+                .text_size(px(crate::metrics::TABLE_HEADER_TEXT))
                 .text_color(theme.table_head_foreground)
                 .child(column.title.clone());
             if let Some(width) = column.width {

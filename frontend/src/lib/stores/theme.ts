@@ -1,28 +1,53 @@
-import { writable } from 'svelte/store';
+import { get, writable } from 'svelte/store';
 import { storage } from '$utils/storage';
 
 export type Theme = 'light' | 'dark';
+export type ThemeMode = Theme | 'system';
 
 const STORAGE_KEY = 'appearance.theme';
+const media =
+	typeof window !== 'undefined'
+		? window.matchMedia('(prefers-color-scheme: dark)')
+		: null;
 
-function initialTheme(): Theme {
-	const saved = storage.get<Theme>(STORAGE_KEY);
-	if (saved === 'dark' || saved === 'light') return saved;
-	return window.matchMedia('(prefers-color-scheme: dark)').matches
-		? 'dark'
-		: 'light';
+function readMode(): ThemeMode {
+	const saved = storage.get<unknown>(STORAGE_KEY);
+	if (saved === 'dark' || saved === 'light' || saved === 'system') {
+		return saved;
+	}
+	return 'system';
 }
 
-export const theme = writable<Theme>(initialTheme());
+function resolveMode(mode: ThemeMode): Theme {
+	if (mode === 'system') return media?.matches ? 'dark' : 'light';
+	return mode;
+}
 
-// Persistence lives here so every writer gets it for free; the `dark` class on
-// the document is applied by the root layout.
-theme.subscribe((value) => storage.set(STORAGE_KEY, value));
+/** User preference: explicit light/dark or follow the operating system. */
+export const themeMode = writable<ThemeMode>(readMode());
+
+/** Resolved theme applied to the document. */
+export const theme = writable<Theme>(resolveMode(get(themeMode)));
+
+themeMode.subscribe((mode) => {
+	storage.set(STORAGE_KEY, mode);
+	theme.set(resolveMode(mode));
+});
+
+media?.addEventListener('change', (event) => {
+	if (get(themeMode) === 'system') {
+		theme.set(event.matches ? 'dark' : 'light');
+	}
+});
+
+export function setThemeMode(mode: ThemeMode): void {
+	themeMode.set(mode);
+}
 
 export function setTheme(next: Theme): void {
-	theme.set(next);
+	setThemeMode(next);
 }
 
 export function toggleTheme(): void {
-	theme.update((current) => (current === 'light' ? 'dark' : 'light'));
+	setThemeMode(get(theme) === 'light' ? 'dark' : 'light');
 }

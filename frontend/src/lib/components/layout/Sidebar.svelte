@@ -3,7 +3,7 @@
 	import { page } from '$app/state';
 	import { getLocale, t } from '$i18n';
 	import { canManageUsers } from '$stores/connection';
-	import { sidebarCollapsed } from '$stores/ui';
+	import { sidebarCollapsed, toggleSidebar } from '$stores/ui';
 	import { storage } from '$utils/storage';
 	import { fromStore } from 'svelte/store';
 	import {
@@ -183,7 +183,9 @@
 	);
 
 	function isActive(item: MenuItem): boolean {
-		return Boolean(item.route) && path.startsWith(item.route!);
+		if (!item.route) return false;
+		if (item.route === '/') return path === '/';
+		return path.startsWith(item.route);
 	}
 
 	// The graph canvas (cytoscape) is lazily imported on first use; hovering a
@@ -212,14 +214,15 @@
 			: ''}"
 	>
 		<div class="py-5 border-b border-nav-border {collapsed ? 'px-2' : 'px-5'}">
-			<p
-				class="text-base font-bold text-nav-brand truncate whitespace-nowrap overflow-hidden {collapsed
+			<a
+				href="/"
+				class="block text-base font-bold text-nav-brand truncate whitespace-nowrap overflow-hidden {collapsed
 					? 'text-center'
 					: ''}"
 				title="Linkrs"
 			>
 				{collapsed ? 'L' : 'Linkrs'}
-			</p>
+			</a>
 			{#if !collapsed}
 				<p class="text-xs mt-2 text-nav-muted">
 					{t('app.title')}
@@ -258,6 +261,39 @@
 				{/each}
 			</ul>
 		</nav>
+		<div
+			class="flex-shrink-0 border-t border-nav-border py-2 {collapsed
+				? 'px-2'
+				: 'px-4'} flex {collapsed ? 'justify-center' : 'justify-end'}"
+		>
+			<button
+				type="button"
+				class="text-nav-muted hover:text-nav-brand p-1 rounded-sm transition-colors"
+				title={t('sidebar.toggle')}
+				aria-label={t('sidebar.toggle')}
+				aria-pressed={collapsed}
+				onclick={toggleSidebar}
+			>
+				<svg
+					class="w-4 h-4"
+					xmlns="http://www.w3.org/2000/svg"
+					viewBox="0 0 24 24"
+					fill="none"
+					stroke="currentColor"
+					stroke-width="2"
+					stroke-linecap="round"
+					stroke-linejoin="round"
+				>
+					{#if collapsed}
+						<path d="m6 17 5-5-5-5" />
+						<path d="m13 17 5-5-5-5" />
+					{:else}
+						<path d="m11 17-5-5 5-5" />
+						<path d="m18 17-5-5 5-5" />
+					{/if}
+				</svg>
+			</button>
+		</div>
 	</aside>
 	{#if !collapsed}
 		<div

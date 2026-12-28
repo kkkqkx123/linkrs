@@ -25,8 +25,8 @@ use gpui_kit::{
 use serde::{Deserialize, Serialize};
 
 use crate::app::{
-    Quit, ThemeDark, ThemeLight, ThemeSystem, ToggleCloseToTray, ToggleDensity, TogglePalette,
-    ToggleShortcutHelp, ToggleTray,
+    CloseOverlay, Quit, ThemeDark, ThemeLight, ThemeSystem, ToggleCloseToTray, ToggleDensity,
+    TogglePalette, ToggleShortcutHelp, ToggleTray,
 };
 use crate::design_tokens;
 use crate::i18n::{self, t};
@@ -472,6 +472,14 @@ impl MainWindow {
         cx.notify();
     }
 
+    fn on_close_overlay(&mut self, _: &CloseOverlay, _: &mut Window, cx: &mut Context<Self>) {
+        if self.shortcut_help_open {
+            self.close_shortcut_help(cx);
+        } else if self.palette_open {
+            self.close_palette(cx);
+        }
+    }
+
     fn on_toggle_density(&mut self, _: &ToggleDensity, _: &mut Window, cx: &mut Context<Self>) {
         self.toggle_density(cx);
     }
@@ -587,7 +595,11 @@ impl MainWindow {
     fn render_shortcut_help(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let locale = crate::i18n::locale(cx);
-        let row = |label_key: &'static str, keys: &'static str| {
+        #[cfg(target_os = "macos")]
+        let modifier = "⌘";
+        #[cfg(not(target_os = "macos"))]
+        let modifier = "Ctrl";
+        let row = |label_key: &'static str, keys: String| {
             h_flex()
                 .w_full()
                 .items_center()
@@ -610,7 +622,7 @@ impl MainWindow {
                         .bg(theme.secondary)
                         .text_xs()
                         .text_color(theme.muted_foreground)
-                        .child(keys),
+                        .child(SharedString::from(keys)),
                 )
         };
         let section_title = |key: &'static str| {
@@ -669,16 +681,16 @@ impl MainWindow {
                             .gap_2()
                             .mt(px(12.))
                             .child(section_title("shortcuts.global"))
-                            .child(row("shortcuts.palette", "Ctrl/Cmd K"))
-                            .child(row("shortcuts.help", "F1"))
-                            .child(row("shortcuts.themeLight", "Ctrl/Cmd Shift L"))
-                            .child(row("shortcuts.themeDark", "Ctrl/Cmd Shift D"))
-                            .child(row("shortcuts.themeSystem", "Ctrl/Cmd Shift S"))
+                            .child(row("shortcuts.palette", format!("{modifier} K")))
+                            .child(row("shortcuts.help", "F1".to_string()))
+                            .child(row("shortcuts.themeLight", format!("{modifier} Shift L")))
+                            .child(row("shortcuts.themeDark", format!("{modifier} Shift D")))
+                            .child(row("shortcuts.themeSystem", format!("{modifier} Shift S")))
                             .child(section_title("shortcuts.console"))
-                            .child(row("shortcuts.execute", "Ctrl/Cmd Enter"))
-                            .child(row("shortcuts.focusEditor", "Ctrl/Cmd L"))
-                            .child(row("shortcuts.history", "Ctrl/Cmd H"))
-                            .child(row("shortcuts.views", "Ctrl/Cmd 1 / 2 / 3")),
+                            .child(row("shortcuts.execute", format!("{modifier} Enter")))
+                            .child(row("shortcuts.focusEditor", format!("{modifier} L")))
+                            .child(row("shortcuts.history", format!("{modifier} H")))
+                            .child(row("shortcuts.views", format!("{modifier} 1 / 2 / 3"))),
                     ),
             )
     }
@@ -1568,9 +1580,11 @@ impl Render for MainWindow {
         let narrow = f32::from(window.viewport_size().width) < WIDE_LAYOUT_MIN_W;
         let collapsed = self.sidebar_collapsed || narrow;
         v_flex()
+            .key_context("MainWindow")
             .size_full()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
+            .on_action(cx.listener(Self::on_close_overlay))
             .on_action(cx.listener(Self::on_quit))
             .on_action(cx.listener(Self::on_theme_light))
             .on_action(cx.listener(Self::on_theme_dark))

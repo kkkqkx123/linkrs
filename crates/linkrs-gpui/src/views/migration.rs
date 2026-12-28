@@ -13,6 +13,7 @@ use gpui_kit::{
 
 use crate::components::{form_row, panel_header, render_json_block, selectable_text};
 use crate::i18n::{t, tf};
+use crate::metrics::{PAGE_PAD_X, PAGE_PAD_Y};
 use crate::services::migration_service;
 
 /// Schema migration panel: plan between two schema versions, dry-run /
@@ -343,7 +344,7 @@ impl Render for MigrationPanel {
                 cx,
             ))
             .when_some(self.error.clone(), |panel, message| {
-                panel.child(div().px(px(20.)).py(px(8.)).child(
+                panel.child(div().px(px(PAGE_PAD_X)).py(px(8.)).child(
                     gpui_kit::component::alert::Alert::error("migration-error", message).small(),
                 ))
             })
@@ -361,6 +362,9 @@ impl Render for MigrationPanel {
                 h_flex()
                     .flex_1()
                     .min_h_0()
+                    .w_full()
+                    .px(px(PAGE_PAD_X))
+                    .py(px(PAGE_PAD_Y))
                     .child(
                         div()
                             .id("migration-side")

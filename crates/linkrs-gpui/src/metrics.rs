@@ -18,6 +18,16 @@ pub const CARD_PAD_DENSE: f32 = 16.0;
 pub const CARD_RADIUS: f32 = 6.0;
 /// Card header height.
 pub const CARD_HEAD_H: f32 = 52.0;
+/// Gap between a KPI label and its headline value.
+pub const KPI_LABEL_GAP: f32 = 6.0;
+/// Status pill corner radius.
+pub const BADGE_RADIUS: f32 = 3.0;
+/// Status pill horizontal padding.
+pub const BADGE_PAD_X: f32 = 8.0;
+/// Status pill vertical padding.
+pub const BADGE_PAD_Y: f32 = 2.0;
+/// Table header text size; density only changes row rhythm, not type size.
+pub const TABLE_HEADER_TEXT: f32 = 14.0;
 /// Workspace header height, matching `--comp-height-top` in the web studio.
 pub const HEADER_H: f32 = 58.0;
 /// Default expanded sidebar width, matching the web studio's default rail.

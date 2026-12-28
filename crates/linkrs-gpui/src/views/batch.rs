@@ -14,8 +14,10 @@ use gpui_kit::{
 use linkrs_wire::batch::{BatchItem, BatchStatus, BatchStatusResponse, BatchType};
 
 use crate::components::{
-    form_row, kv_list, panel_header, render_json_block, selectable_text, selectable_text_with_id,
+    form_row, kv_list, page_body, page_column, panel_header, render_json_block, selectable_text,
+    selectable_text_with_id,
 };
+use crate::metrics::PAGE_PAD_X;
 use crate::services::batch_service;
 
 /// Batch job panel: create a bulk-load task, append JSON items, execute it
@@ -717,7 +719,7 @@ impl Render for BatchPanel {
                 cx,
             ))
             .when_some(self.error.clone(), |panel, message| {
-                panel.child(div().px(px(20.)).py(px(8.)).child(
+                panel.child(div().px(px(PAGE_PAD_X)).py(px(8.)).child(
                     gpui_kit::component::alert::Alert::error("batch-error", message).small(),
                 ))
             })
@@ -732,73 +734,70 @@ impl Render for BatchPanel {
                 )
             })
             .child(
-                div()
-                    .id("batch-scroll")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .child(self.render_form(cx))
-                    .child(
-                        v_flex()
-                            .gap_1()
-                            .px_3()
-                            .child(div().text_sm().text_color(theme.foreground).child(
-                                SharedString::from(crate::i18n::t(
-                                    "batch.items",
-                                    crate::i18n::locale(cx),
-                                )),
-                            ))
-                            .child(
-                                div()
-                                    .min_h(px(96.))
-                                    .rounded(theme.radius)
-                                    .border_1()
-                                    .border_color(theme.border)
-                                    .p_1()
-                                    .child(Input::new(&self.items_text)),
-                            )
-                            .child(
-                                h_flex()
-                                    .gap_1()
-                                    .child(
-                                        Button::new("batch-load")
-                                            .label(crate::i18n::t(
-                                                "batch.loadFile",
-                                                crate::i18n::locale(cx),
-                                            ))
-                                            .icon(IconName::FolderOpen)
-                                            .xsmall()
-                                            .disabled(self.busy)
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.load_file(window, cx);
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("batch-add")
-                                            .label(crate::i18n::t(
-                                                "batch.addItems",
-                                                crate::i18n::locale(cx),
-                                            ))
-                                            .icon(IconName::Plus)
-                                            .xsmall()
-                                            .disabled(self.busy)
-                                            .on_click(cx.listener(Self::add_items)),
-                                    )
-                                    .child(
-                                        Button::new("batch-execute")
-                                            .label(crate::i18n::t(
-                                                "batch.execute",
-                                                crate::i18n::locale(cx),
-                                            ))
-                                            .icon(IconName::Play)
-                                            .primary()
-                                            .xsmall()
-                                            .disabled(self.busy)
-                                            .on_click(cx.listener(Self::execute)),
-                                    ),
-                            ),
-                    )
-                    .child(self.render_status(cx)),
+                page_body("batch-body", cx).child(
+                    page_column()
+                        .child(self.render_form(cx))
+                        .child(
+                            v_flex()
+                                .gap_1()
+                                .child(div().text_sm().text_color(theme.foreground).child(
+                                    SharedString::from(crate::i18n::t(
+                                        "batch.items",
+                                        crate::i18n::locale(cx),
+                                    )),
+                                ))
+                                .child(
+                                    div()
+                                        .min_h(px(96.))
+                                        .rounded(theme.radius)
+                                        .border_1()
+                                        .border_color(theme.border)
+                                        .p_1()
+                                        .child(Input::new(&self.items_text)),
+                                )
+                                .child(
+                                    h_flex()
+                                        .gap_1()
+                                        .child(
+                                            Button::new("batch-load")
+                                                .label(crate::i18n::t(
+                                                    "batch.loadFile",
+                                                    crate::i18n::locale(cx),
+                                                ))
+                                                .icon(IconName::FolderOpen)
+                                                .xsmall()
+                                                .disabled(self.busy)
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.load_file(window, cx);
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("batch-add")
+                                                .label(crate::i18n::t(
+                                                    "batch.addItems",
+                                                    crate::i18n::locale(cx),
+                                                ))
+                                                .icon(IconName::Plus)
+                                                .xsmall()
+                                                .disabled(self.busy)
+                                                .on_click(cx.listener(Self::add_items)),
+                                        )
+                                        .child(
+                                            Button::new("batch-execute")
+                                                .label(crate::i18n::t(
+                                                    "batch.execute",
+                                                    crate::i18n::locale(cx),
+                                                ))
+                                                .icon(IconName::Play)
+                                                .primary()
+                                                .xsmall()
+                                                .disabled(self.busy)
+                                                .on_click(cx.listener(Self::execute)),
+                                        ),
+                                ),
+                        )
+                        .child(self.render_status(cx)),
+                ),
             )
     }
 }

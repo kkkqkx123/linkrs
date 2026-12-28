@@ -144,6 +144,18 @@
 		auditLog = appendAuditLog(kind, summary);
 	}
 
+	const AUDIT_KIND_KEYS = {
+		threshold: 'monitoring.auditKindThreshold',
+		freeze: 'monitoring.auditKindFreeze',
+		'query-kill': 'monitoring.auditKindQueryKill',
+		'slow-query': 'monitoring.auditKindSlowQuery',
+	} as const satisfies Record<string, string>;
+
+	function auditKindLabel(kind: string): string {
+		const key = AUDIT_KIND_KEYS[kind as keyof typeof AUDIT_KIND_KEYS];
+		return key ? t(key) : kind;
+	}
+
 	onMount(() => {
 		monitoringStore.start();
 		return () => monitoringStore.stop();
@@ -214,7 +226,12 @@
 				onchange={() =>
 					logThreshold(
 						'threshold',
-						`cpu ${thresholds.cpuEnabled ? 'enabled' : 'disabled'} > ${thresholds.cpuPercent}%`,
+						t(
+							thresholds.cpuEnabled
+								? 'monitoring.auditCpuEnabled'
+								: 'monitoring.auditCpuDisabled',
+							{ value: thresholds.cpuPercent },
+						),
 					)}
 			/>
 			<input
@@ -224,7 +241,10 @@
 				class="basis-16 ui-input ui-input-sm font-mono"
 				bind:value={thresholds.cpuPercent}
 				onchange={() =>
-					logThreshold('threshold', `cpu > ${thresholds.cpuPercent}%`)}
+					logThreshold(
+						'threshold',
+						t('monitoring.auditCpuUpdated', { value: thresholds.cpuPercent }),
+					)}
 			/>%
 		</label>
 		<label class="flex items-center gap-1 text-xs text-muted">
@@ -235,7 +255,12 @@
 				onchange={() =>
 					logThreshold(
 						'threshold',
-						`memory ${thresholds.memEnabled ? 'enabled' : 'disabled'} > ${thresholds.memPercent}%`,
+						t(
+							thresholds.memEnabled
+								? 'monitoring.auditMemoryEnabled'
+								: 'monitoring.auditMemoryDisabled',
+							{ value: thresholds.memPercent },
+						),
 					)}
 			/>
 			<input
@@ -245,7 +270,10 @@
 				class="basis-16 ui-input ui-input-sm font-mono"
 				bind:value={thresholds.memPercent}
 				onchange={() =>
-					logThreshold('threshold', `memory > ${thresholds.memPercent}%`)}
+					logThreshold(
+						'threshold',
+						t('monitoring.auditMemoryUpdated', { value: thresholds.memPercent }),
+					)}
 			/>%
 		</label>
 		<label class="flex items-center gap-1 text-xs text-muted">
@@ -256,7 +284,12 @@
 				onchange={() =>
 					logThreshold(
 						'threshold',
-						`slow queries ${thresholds.slowEnabled ? 'enabled' : 'disabled'} > ${thresholds.slowMs}ms`,
+						t(
+							thresholds.slowEnabled
+								? 'monitoring.auditSlowEnabled'
+								: 'monitoring.auditSlowDisabled',
+							{ value: thresholds.slowMs },
+						),
 					)}
 			/>
 			<input
@@ -265,7 +298,10 @@
 				class="basis-20 ui-input ui-input-sm font-mono"
 				bind:value={thresholds.slowMs}
 				onchange={() =>
-					logThreshold('threshold', `slow queries > ${thresholds.slowMs}ms`)}
+					logThreshold(
+						'threshold',
+						t('monitoring.auditSlowUpdated', { value: thresholds.slowMs }),
+					)}
 			/>ms
 		</label>
 		{#if cpuExceeded || memExceeded}
@@ -379,7 +415,7 @@
 			>
 				<option value="">{t('common.all')} · {t('common.type')}</option>
 				{#each auditKinds as kind (kind)}
-					<option value={kind}>{kind}</option>
+					<option value={kind}>{auditKindLabel(kind)}</option>
 				{/each}
 			</select>
 		</ListToolbar>
@@ -400,7 +436,7 @@
 						>{new Date(event.at).toLocaleString()}</span
 					>
 				{:else if column.key === 'kind'}
-					{event.kind}
+					{auditKindLabel(event.kind)}
 				{:else}
 					<span class="break-all">{event.summary}</span>
 				{/if}

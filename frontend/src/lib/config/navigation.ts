@@ -13,6 +13,7 @@ import {
 	Activity,
 	RefreshCw,
 	Share2,
+	Home,
 } from '@lucide/svelte';
 
 export interface MenuItem {
@@ -46,6 +47,13 @@ export const groupLabels: Record<GroupKey, MessageKey> = {
 /** Single source of navigation entries, shared by the sidebar and the
  * command palette. */
 export const MENU_ITEMS: MenuItem[] = [
+	{
+		key: '/',
+		icon: Home,
+		label: 'sidebar.home',
+		route: '/',
+		group: 'explore',
+	},
 	{
 		key: '/console',
 		icon: Keyboard,

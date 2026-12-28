@@ -522,6 +522,7 @@ impl GraphPanel {
                     .ghost()
                     .disabled(self.history.is_empty())
                     .accessibility_label(t("graph.undo", crate::i18n::locale(cx)))
+                    .tooltip(t("graph.undo", crate::i18n::locale(cx)))
                     .on_click(cx.listener(|this, _, _, cx| this.undo_expand(cx))),
             )
             .child(
@@ -587,6 +588,7 @@ impl GraphPanel {
                     .xsmall()
                     .ghost()
                     .accessibility_label(t("graph.exportJson", crate::i18n::locale(cx)))
+                    .tooltip(t("graph.exportJson", crate::i18n::locale(cx)))
                     .on_click(cx.listener(|this, _, window, cx| this.export_json(window, cx))),
             )
             .child(
@@ -595,6 +597,7 @@ impl GraphPanel {
                     .xsmall()
                     .ghost()
                     .accessibility_label(t("graph.loadScene", crate::i18n::locale(cx)))
+                    .tooltip(t("graph.loadScene", crate::i18n::locale(cx)))
                     .on_click(cx.listener(|this, _, window, cx| this.load_scene(window, cx))),
             )
     }
@@ -623,8 +626,8 @@ impl GraphPanel {
                     .text_xs()
                     .text_color(theme.muted_foreground)
                     .child(SharedString::from(format!(
-                        "{} nodes · {} edges · {degree}",
-                        nodes, edges
+                        "{} · {degree}",
+                        crate::i18n::tf_args("graph.nodeEdgeSummary", locale, &[&nodes, &edges])
                     ))),
             )
             .child(div().w(px(160.)).child(Input::new(&self.search)))
@@ -636,6 +639,7 @@ impl GraphPanel {
                     .xsmall()
                     .ghost()
                     .accessibility_label(crate::i18n::t("common.zoomIn", crate::i18n::locale(cx)))
+                    .tooltip(crate::i18n::t("common.zoomIn", crate::i18n::locale(cx)))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.model.zoom_step(1.25);
                         cx.notify();
@@ -647,6 +651,7 @@ impl GraphPanel {
                     .xsmall()
                     .ghost()
                     .accessibility_label(crate::i18n::t("common.zoomOut", crate::i18n::locale(cx)))
+                    .tooltip(crate::i18n::t("common.zoomOut", crate::i18n::locale(cx)))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.model.zoom_step(0.8);
                         cx.notify();

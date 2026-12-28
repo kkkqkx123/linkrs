@@ -1081,6 +1081,7 @@ impl SchemaPanel {
                                 "common.refresh",
                                 crate::i18n::locale(cx),
                             ))
+                            .tooltip(crate::i18n::t("common.refresh", crate::i18n::locale(cx)))
                             .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
                     )
                     .into_any_element(),
@@ -1353,6 +1354,7 @@ impl SchemaPanel {
                                 "common.remove",
                                 crate::i18n::locale(cx),
                             ))
+                            .tooltip(crate::i18n::t("common.remove", crate::i18n::locale(cx)))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.remove_prop_row(ix, cx);
                             })),
@@ -2029,6 +2031,7 @@ impl SchemaPanel {
                                 "common.zoomIn",
                                 crate::i18n::locale(cx),
                             ))
+                            .tooltip(crate::i18n::t("common.zoomIn", crate::i18n::locale(cx)))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.er_model.zoom_step(1.25);
                                 cx.notify();
@@ -2043,6 +2046,7 @@ impl SchemaPanel {
                                 "common.zoomOut",
                                 crate::i18n::locale(cx),
                             ))
+                            .tooltip(crate::i18n::t("common.zoomOut", crate::i18n::locale(cx)))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.er_model.zoom_step(0.8);
                                 cx.notify();

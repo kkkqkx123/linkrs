@@ -18,6 +18,7 @@ use crate::components::{
     confirm, empty_state, form_row, panel_header, selectable_text, skeleton_rows,
 };
 use crate::i18n::{t, tf};
+use crate::metrics::{PAGE_PAD_X, PAGE_PAD_Y};
 use crate::services::user_service;
 
 /// Row selection state shared between the delegate and the panel.
@@ -385,6 +386,7 @@ impl Render for UsersPanel {
                                     "common.refresh",
                                     crate::i18n::locale(cx),
                                 ))
+                                .tooltip(crate::i18n::t("common.refresh", crate::i18n::locale(cx)))
                                 .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
                         )
                         .into_any_element(),
@@ -392,7 +394,7 @@ impl Render for UsersPanel {
                 cx,
             ))
             .when_some(self.error.clone(), |panel, message| {
-                panel.child(div().px(px(20.)).py(px(8.)).child(
+                panel.child(div().px(px(PAGE_PAD_X)).py(px(8.)).child(
                     gpui_kit::component::alert::Alert::error("users-error", message).small(),
                 ))
             })
@@ -410,6 +412,9 @@ impl Render for UsersPanel {
                 h_flex()
                     .flex_1()
                     .min_h_0()
+                    .w_full()
+                    .px(px(PAGE_PAD_X))
+                    .py(px(PAGE_PAD_Y))
                     .child(
                         v_flex()
                             .flex_1()
@@ -420,7 +425,6 @@ impl Render for UsersPanel {
                                     .flex_wrap()
                                     .items_center()
                                     .gap_1()
-                                    .px_2()
                                     .py_1()
                                     .border_b_1()
                                     .border_color(theme.border)

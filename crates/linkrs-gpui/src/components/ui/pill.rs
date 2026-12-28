@@ -84,13 +84,13 @@ pub fn pill(text: impl Into<SharedString>, tone: Tone, cx: &App) -> Div {
     let theme = cx.theme();
     div()
         .flex_shrink_0()
-        .px(px(12.))
-        .py(px(2.))
-        .rounded_full()
+        .px(px(crate::metrics::BADGE_PAD_X))
+        .py(px(crate::metrics::BADGE_PAD_Y))
+        .rounded(px(crate::metrics::BADGE_RADIUS))
         .border_1()
         .border_color(tone_color(theme, tone).opacity(0.4))
         .bg(tone_background(theme, tone))
-        .text_size(px(14.))
+        .text_size(px(12.))
         .text_color(tone_text(theme, tone))
         .child(text.into())
 }

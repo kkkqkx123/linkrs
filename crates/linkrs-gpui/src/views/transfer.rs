@@ -11,7 +11,10 @@ use gpui_kit::{
     SharedString, StatefulInteractiveElement as _, Styled as _, Window,
 };
 
-use crate::components::{confirm, form_row, panel_header, render_json_block, selectable_text};
+use crate::components::{
+    confirm, form_row, page_body, page_column, panel_header, render_json_block, selectable_text,
+};
+use crate::metrics::PAGE_PAD_X;
 use crate::services::transfer_service;
 
 /// Import/export panel: server-side multipart import with status polling and
@@ -639,7 +642,7 @@ impl Render for TransferPanel {
                 cx,
             ))
             .when_some(self.error.clone(), |panel, message| {
-                panel.child(div().px(px(20.)).py(px(8.)).child(
+                panel.child(div().px(px(PAGE_PAD_X)).py(px(8.)).child(
                     gpui_kit::component::alert::Alert::error("transfer-error", message).small(),
                 ))
             })
@@ -658,14 +661,12 @@ impl Render for TransferPanel {
                 )
             })
             .child(
-                div()
-                    .id("transfer-scroll")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .child(self.render_import(cx))
-                    .child(self.render_export(cx))
-                    .child(self.render_export_records(window, cx)),
+                page_body("transfer-body", cx).child(
+                    page_column()
+                        .child(self.render_import(cx))
+                        .child(self.render_export(cx))
+                        .child(self.render_export_records(window, cx)),
+                ),
             )
     }
 }

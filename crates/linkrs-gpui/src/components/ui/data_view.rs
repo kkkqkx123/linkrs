@@ -30,12 +30,13 @@ fn block(value: &Value, id: &str, depth: usize, cx: &App) -> AnyElement {
         Value::Null => muted(crate::i18n::t("common.noData", crate::i18n::locale(cx)), cx),
         _ => {
             let theme = cx.theme();
+            let empty = crate::i18n::t("common.emptyValue", crate::i18n::locale(cx));
             div()
                 .text_size(px(13.))
                 .text_color(theme.foreground)
                 .child(selectable_text_with_id(
                     ElementId::Name(SharedString::from(format!("{id}-{depth}-scalar"))),
-                    scalar(value),
+                    scalar(value, empty),
                 ))
                 .into_any_element()
         }
@@ -94,6 +95,7 @@ fn array_block(items: &[Value], key: Option<&str>, id: &str, depth: usize, cx: &
     if items.iter().all(Value::is_object) {
         let columns = table_columns(items);
         if !columns.is_empty() {
+            let empty = crate::i18n::t("common.emptyValue", crate::i18n::locale(cx));
             let table_rows = items
                 .iter()
                 .take(MAX_TABLE_ROWS)
@@ -102,7 +104,7 @@ fn array_block(items: &[Value], key: Option<&str>, id: &str, depth: usize, cx: &
                         .iter()
                         .map(|column| {
                             let value = item.get(column).unwrap_or(&Value::Null);
-                            cell_for(column, value)
+                            cell_for(column, value, empty)
                         })
                         .collect()
                 })
@@ -134,6 +136,7 @@ fn array_block(items: &[Value], key: Option<&str>, id: &str, depth: usize, cx: &
     }
 
     let theme = cx.theme();
+    let empty = crate::i18n::t("common.emptyValue", crate::i18n::locale(cx));
     let chips = h_flex()
         .w_full()
         .flex_wrap()
@@ -148,7 +151,7 @@ fn array_block(items: &[Value], key: Option<&str>, id: &str, depth: usize, cx: &
                 .text_color(theme.foreground)
                 .child(selectable_text_with_id(
                     ElementId::Name(SharedString::from(format!("{id}-{depth}-chip-{ix}"))),
-                    scalar(item),
+                    scalar(item, empty),
                 ))
         }))
         .into_any_element();
@@ -201,7 +204,8 @@ fn kv_row(key: SharedString, value: &Value, ix: usize, prefix: &str, cx: &App) -
                 )),
         )
         .child({
-            let text = scalar(value);
+            let empty = crate::i18n::t("common.emptyValue", crate::i18n::locale(cx));
+            let text = scalar(value, empty);
             let key_lower = key.to_ascii_lowercase();
             let is_status = key_lower.ends_with("status")
                 || key_lower.ends_with("state")
@@ -224,13 +228,13 @@ fn kv_row(key: SharedString, value: &Value, ix: usize, prefix: &str, cx: &App) -
         })
 }
 
-fn cell_for(column: &str, value: &Value) -> Cell {
-    let text = scalar(value);
+fn cell_for(column: &str, value: &Value, empty: &str) -> Cell {
+    let text = scalar(value, empty);
     let lower = column.to_ascii_lowercase();
     if lower.ends_with("status") || lower.ends_with("state") || lower == "result" {
         Cell::status(text)
     } else if value.is_null() {
-        Cell::muted("—")
+        Cell::muted(empty.to_string())
     } else {
         Cell::new(text)
     }
@@ -257,9 +261,9 @@ fn table_columns(items: &[Value]) -> Vec<String> {
     columns
 }
 
-fn scalar(value: &Value) -> String {
+fn scalar(value: &Value, empty: &str) -> String {
     let text = match value {
-        Value::Null => "—".to_string(),
+        Value::Null => empty.to_string(),
         Value::String(text) => text.clone(),
         Value::Bool(flag) => flag.to_string(),
         Value::Number(number) => number.to_string(),
@@ -288,9 +292,9 @@ mod tests {
 
     #[test]
     fn scalar_formats_nulls_and_strings() {
-        assert_eq!(scalar(&Value::Null), "—");
-        assert_eq!(scalar(&Value::String("ok".into())), "ok");
-        assert_eq!(scalar(&Value::Bool(true)), "true");
+        assert_eq!(scalar(&Value::Null, "—"), "—");
+        assert_eq!(scalar(&Value::String("ok".into()), "—"), "ok");
+        assert_eq!(scalar(&Value::Bool(true), "—"), "true");
     }
 
     #[test]

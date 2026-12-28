@@ -139,7 +139,7 @@
 			<li>
 				<button
 					class="w-full text-left flex items-center gap-2 rounded-sm px-2 py-1 hover:bg-hover cursor-pointer transition-colors"
-					onclick={() => goto('/console')}
+					onclick={() => goto('/graph')}
 				>
 					<span class="text-info"><Link2 size={18} /></span>
 					<strong>{t('sidebar.graph')}:</strong>

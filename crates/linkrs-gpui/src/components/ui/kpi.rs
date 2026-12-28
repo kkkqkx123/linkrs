@@ -52,7 +52,7 @@ pub fn kpi_grid(items: Vec<Kpi>, cx: &App) -> Div {
                 )
                 .child(
                     div()
-                        .mt(px(16.))
+                        .mt(px(crate::metrics::KPI_LABEL_GAP))
                         .text_size(px(24.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(value_color)

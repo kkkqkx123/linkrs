@@ -11,9 +11,11 @@ use gpui_kit::{
 use crate::components::{
     card, card_body, card_head, card_stack, kpi_grid, page_body, page_column, panel_header, Kpi,
 };
+use crate::format;
 use crate::i18n::t;
 use crate::services::monitoring_service;
 use crate::state::AppState;
+use linkrs_client::ClientError;
 
 /// Landing overview: four live KPI tiles and shortcut entries into the main
 /// panels. Mirrors the web studio dashboard.
@@ -63,20 +65,44 @@ impl OverviewPanel {
             let queries = queries.await;
             this.update(cx, |this, cx| {
                 this.loading = false;
-                match (overview, system, database, queries) {
-                    (Ok(overview), Ok(system), Ok(database), Ok(queries)) => {
-                        this.overview = overview;
-                        this.system = system;
-                        this.database = database;
-                        this.queries = queries;
-                        this.error = None;
-                    }
-                    (overview, _, _, _) => {
-                        if let Err(error) = &overview {
-                            crate::error_report::set_inline_error(&mut this.error, error, cx);
+                let mut failed: Option<String> = None;
+                match overview {
+                    Ok(value) => this.overview = value,
+                    Err(error) => {
+                        if failed.is_none() && !matches!(error, ClientError::QueryCancelled) {
+                            failed =
+                                Some(crate::error_report::inline_error(&error, cx).to_string());
                         }
                     }
                 }
+                match system {
+                    Ok(value) => this.system = value,
+                    Err(error) => {
+                        if failed.is_none() && !matches!(error, ClientError::QueryCancelled) {
+                            failed =
+                                Some(crate::error_report::inline_error(&error, cx).to_string());
+                        }
+                    }
+                }
+                match database {
+                    Ok(value) => this.database = value,
+                    Err(error) => {
+                        if failed.is_none() && !matches!(error, ClientError::QueryCancelled) {
+                            failed =
+                                Some(crate::error_report::inline_error(&error, cx).to_string());
+                        }
+                    }
+                }
+                match queries {
+                    Ok(value) => this.queries = value,
+                    Err(error) => {
+                        if failed.is_none() && !matches!(error, ClientError::QueryCancelled) {
+                            failed =
+                                Some(crate::error_report::inline_error(&error, cx).to_string());
+                        }
+                    }
+                }
+                this.error = failed.map(SharedString::from);
                 cx.notify();
             })
             .ok();
@@ -149,26 +175,13 @@ impl Render for OverviewPanel {
             .number(&self.queries, &["total_queries"])
             .or_else(|| self.number(&self.overview, &["total_queries"]));
         let empty = t("common.emptyValue", locale);
-        let format_count = |value: Option<f64>| {
-            value
-                .map(|number| format!("{number:.0}"))
-                .unwrap_or_else(|| empty.to_string())
-        };
-        let format_storage = |value: Option<f64>| match value {
-            Some(bytes) if bytes >= 1024.0 * 1024.0 * 1024.0 => {
-                format!("{:.2} GiB", bytes / (1024.0 * 1024.0 * 1024.0))
-            }
-            Some(bytes) if bytes >= 1024.0 * 1024.0 => {
-                format!("{:.2} MiB", bytes / (1024.0 * 1024.0))
-            }
-            Some(bytes) if bytes >= 1024.0 => format!("{:.2} KiB", bytes / 1024.0),
-            Some(bytes) => format!("{bytes:.0} B"),
-            None => empty.to_string(),
-        };
-        let uptime = self
-            .number(&self.system, &["uptime_secs", "uptime"])
-            .map(|secs| format!("{:.1} h", secs / 3600.0))
-            .unwrap_or_else(|| empty.to_string());
+        let format_count = |value: Option<f64>| format::count(value, empty);
+        let format_storage = |value: Option<f64>| format::bytes(value, empty);
+        let uptime = format::uptime(
+            self.number(&self.system, &["uptime_secs", "uptime"]),
+            locale,
+            empty,
+        );
         let active = self
             .number(&self.database, &["active_queries"])
             .or_else(|| self.number(&self.queries, &["active_queries"]));
@@ -183,6 +196,7 @@ impl Render for OverviewPanel {
                     .ghost()
                     .disabled(self.loading)
                     .accessibility_label(crate::i18n::t("common.refresh", crate::i18n::locale(cx)))
+                    .tooltip(crate::i18n::t("common.refresh", crate::i18n::locale(cx)))
                     .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
             )
             .into_any_element();
@@ -199,7 +213,7 @@ impl Render for OverviewPanel {
             ))
             .child(match self.error.clone() {
                 Some(message) => div()
-                    .px(px(20.))
+                    .px(px(crate::metrics::PAGE_PAD_X))
                     .py(px(8.))
                     .child(
                         gpui_kit::component::alert::Alert::error("overview-error", message).small(),
@@ -223,8 +237,7 @@ impl Render for OverviewPanel {
                                     ),
                                     Kpi::new(
                                         t("overview.kpiQps", locale),
-                                        qps.map(|value| format!("{value:.2}"))
-                                            .unwrap_or_else(|| empty.to_string()),
+                                        format::number(qps, 2, empty),
                                     ),
                                     Kpi::new(
                                         t("overview.kpiQueries", locale),

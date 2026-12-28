@@ -9,6 +9,7 @@
 	import HealthMonitor from '$components/business/monitoring/HealthMonitor.svelte';
 	import { toggleDensity, density, openCommandPalette } from '$stores/ui';
 	import { fromStore } from 'svelte/store';
+	import { modifierLabel } from '$utils/platform';
 	import { Rows3, Search, User, MoreHorizontal } from '@lucide/svelte';
 
 	const densityState = fromStore(density);
@@ -69,7 +70,7 @@
 			aria-label={t('palette.open')}
 		>
 			<Search size={16} />
-			<kbd class="ui-kbd hidden md:inline-flex">Ctrl K</kbd>
+			<kbd class="ui-kbd hidden md:inline-flex">{modifierLabel()} K</kbd>
 		</button>
 		<HealthMonitor />
 		<div class="hidden lg:flex items-center gap-3">

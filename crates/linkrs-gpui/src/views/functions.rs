@@ -14,6 +14,7 @@ use crate::components::{
     confirm, empty_state, form_row, panel_header, render_json_block, selectable_text, skeleton_rows,
 };
 use crate::i18n::{locale, t, tf};
+use crate::metrics::{PAGE_PAD_X, PAGE_PAD_Y};
 use crate::services::function_service;
 
 /// Function registry panel: registered function list, detail inspection,
@@ -208,6 +209,7 @@ impl Render for FunctionsPanel {
                                     "common.refresh",
                                     crate::i18n::locale(cx),
                                 ))
+                                .tooltip(crate::i18n::t("common.refresh", crate::i18n::locale(cx)))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.refresh(window, cx);
                                 })),
@@ -277,6 +279,9 @@ impl Render for FunctionsPanel {
                 h_flex()
                     .flex_1()
                     .min_h_0()
+                    .w_full()
+                    .px(px(PAGE_PAD_X))
+                    .py(px(PAGE_PAD_Y))
                     .child(
                         v_flex()
                             .w(px(260.))

@@ -15,6 +15,7 @@ use crate::components::{
     form_row, page_count, pager, panel_header, render_json_block, selectable_text, skeleton_rows,
 };
 use crate::i18n::{t, tf};
+use crate::metrics::{PAGE_PAD_X, PAGE_PAD_Y};
 use crate::services::sync_service;
 
 /// Default and ceiling for the dead-letter page window, matching the
@@ -349,6 +350,7 @@ impl Render for SyncPanel {
                                     "common.refresh",
                                     crate::i18n::locale(cx),
                                 ))
+                                .tooltip(crate::i18n::t("common.refresh", crate::i18n::locale(cx)))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.refresh(window, cx);
                                 })),
@@ -359,7 +361,7 @@ impl Render for SyncPanel {
             ))
             .when_some(self.error.clone(), |panel, message| {
                 panel.child(
-                    div().px(px(20.)).py(px(8.)).child(
+                    div().px(px(PAGE_PAD_X)).py(px(8.)).child(
                         gpui_kit::component::alert::Alert::error("sync-error", message).small(),
                     ),
                 )
@@ -379,8 +381,8 @@ impl Render for SyncPanel {
                     .flex_shrink_0()
                     .gap_1()
                     .items_center()
-                    .px_2()
-                    .py_1()
+                    .px(px(PAGE_PAD_X))
+                    .py(px(12.))
                     .border_b_1()
                     .border_color(theme.border)
                     .child(form_row(t("sync.target", locale), self.target.clone(), cx))
@@ -400,6 +402,9 @@ impl Render for SyncPanel {
                 h_flex()
                     .flex_1()
                     .min_h_0()
+                    .w_full()
+                    .px(px(PAGE_PAD_X))
+                    .py(px(PAGE_PAD_Y))
                     .child(
                         v_flex()
                             .id("sync-status")

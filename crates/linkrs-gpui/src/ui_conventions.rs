@@ -117,6 +117,33 @@ mod tests {
     }
 
     #[test]
+    fn doc_panels_use_the_shared_page_frame() {
+        const DOC_VIEWS: &[&str] = &[
+            "overview",
+            "monitoring",
+            "batch",
+            "transfer",
+            "transactions",
+            "users",
+            "sessions",
+            "config",
+            "sync",
+            "migration",
+            "functions",
+            "fulltext",
+            "vector",
+        ];
+        for view in DOC_VIEWS {
+            let path = manifest_dir().join("src/views").join(format!("{view}.rs"));
+            let source = std::fs::read_to_string(&path).expect("doc view source reads");
+            assert!(
+                source.contains("page_body") || source.contains("PAGE_PAD_X"),
+                "{view}.rs must use the shared page frame or page padding"
+            );
+        }
+    }
+
+    #[test]
     fn theme_reads_desktop_metrics_from_tokens() {
         let source = std::fs::read_to_string(manifest_dir().join("src/theme.rs"))
             .expect("theme source reads");

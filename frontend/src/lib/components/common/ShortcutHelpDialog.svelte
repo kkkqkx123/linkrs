@@ -2,18 +2,20 @@
 	import { fromStore } from 'svelte/store';
 	import Modal from '$components/common/Modal.svelte';
 	import { t } from '$i18n';
+	import { modifierLabel } from '$utils/platform';
 	import { closeShortcutHelp, shortcutHelpOpen } from '$stores/ui';
 
 	const open = fromStore(shortcutHelpOpen);
+	const mod = modifierLabel();
 
 	const globalRows: Array<{ keys: string[]; label: () => string }> = [
-		{ keys: ['Ctrl', 'K'], label: () => t('shortcuts.palette') },
+		{ keys: [mod, 'K'], label: () => t('shortcuts.palette') },
 		{ keys: ['?'], label: () => t('shortcuts.help') },
 	];
 	const consoleRows: Array<{ keys: string[]; label: () => string }> = [
-		{ keys: ['Ctrl', 'Enter'], label: () => t('shortcuts.execute') },
-		{ keys: ['Ctrl', 'L'], label: () => t('shortcuts.focusEditor') },
-		{ keys: ['Ctrl', 'H'], label: () => t('shortcuts.history') },
+		{ keys: [mod, 'Enter'], label: () => t('shortcuts.execute') },
+		{ keys: [mod, 'L'], label: () => t('shortcuts.focusEditor') },
+		{ keys: [mod, 'H'], label: () => t('shortcuts.history') },
 		{ keys: ['1', '2', '3'], label: () => t('shortcuts.views') },
 	];
 </script>

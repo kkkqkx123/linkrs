@@ -689,7 +689,7 @@ impl ConsolePanel {
                     return Ok(std::collections::HashMap::new());
                 }
                 let value: serde_json::Value = serde_json::from_str(&raw)
-                    .map_err(|_| format!("{what} must be a JSON object."))?;
+                    .map_err(|_| crate::i18n::tf("console.jsonObjectRequired", locale, what))?;
                 value
                     .as_object()
                     .map(|object| {
@@ -698,7 +698,7 @@ impl ConsolePanel {
                             .map(|(key, item)| (key.clone(), item.clone()))
                             .collect()
                     })
-                    .ok_or_else(|| format!("{what} must be a JSON object."))
+                    .ok_or_else(|| crate::i18n::tf("console.jsonObjectRequired", locale, what))
             };
             return Ok(ParsedBindings {
                 parameters: parse(&self.params, t("console.parameters", locale))?,
@@ -1464,6 +1464,7 @@ impl ConsolePanel {
                         .icon(IconName::StepForward)
                         .small()
                         .accessibility_label(t("console.runStmtHint", locale))
+                        .tooltip(t("console.runStmtHint", locale))
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.run_target(window, cx);
                         })),
@@ -1477,6 +1478,7 @@ impl ConsolePanel {
                     .ghost()
                     .disabled(running)
                     .accessibility_label(t("console.formatHint", locale))
+                    .tooltip(t("console.formatHint", locale))
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.format_editor(window, cx);
                     })),
@@ -1513,6 +1515,7 @@ impl ConsolePanel {
                     .selected(preference == ExecutionPreference::Materialized)
                     .disabled(running)
                     .accessibility_label(t("console.materializedHint", locale))
+                    .tooltip(t("console.materializedHint", locale))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.set_execution(ExecutionPreference::Materialized, cx);
                     })),
@@ -1525,6 +1528,7 @@ impl ConsolePanel {
                     .selected(preference == ExecutionPreference::Stream)
                     .disabled(running)
                     .accessibility_label(t("console.streamHint", locale))
+                    .tooltip(t("console.streamHint", locale))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.set_execution(ExecutionPreference::Stream, cx);
                     })),
@@ -1537,6 +1541,7 @@ impl ConsolePanel {
                     .selected(preference == ExecutionPreference::Auto)
                     .disabled(running)
                     .accessibility_label(t("console.autoHint", locale))
+                    .tooltip(t("console.autoHint", locale))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.set_execution(ExecutionPreference::Auto, cx);
                     })),
@@ -1559,6 +1564,7 @@ impl ConsolePanel {
                         .ghost()
                         .disabled(running || cursor_busy)
                         .accessibility_label(t("console.openCursorHint", locale))
+                        .tooltip(t("console.openCursorHint", locale))
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.open_cursor(window, cx);
                         })),
@@ -1598,6 +1604,7 @@ impl ConsolePanel {
                     .ghost()
                     .disabled(running || inspect_busy)
                     .accessibility_label(t("console.validateHint", locale))
+                    .tooltip(t("console.validateHint", locale))
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.validate(window, cx);
                     })),
@@ -1610,6 +1617,7 @@ impl ConsolePanel {
                     .ghost()
                     .disabled(running || inspect_busy)
                     .accessibility_label(t("console.explainHint", locale))
+                    .tooltip(t("console.explainHint", locale))
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.explain(window, cx);
                     })),
@@ -1622,6 +1630,7 @@ impl ConsolePanel {
                     .ghost()
                     .disabled(running || inspect_busy)
                     .accessibility_label(t("console.profileHint", locale))
+                    .tooltip(t("console.profileHint", locale))
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.profile_active(window, cx);
                     })),
@@ -1671,6 +1680,7 @@ impl ConsolePanel {
                     .selected(self.params_open)
                     .disabled(running)
                     .accessibility_label(t("console.paramsHint", locale))
+                    .tooltip(t("console.paramsHint", locale))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.params_open = !this.params_open;
                         cx.notify();
@@ -1825,6 +1835,7 @@ impl ConsolePanel {
                         .xsmall()
                         .ghost()
                         .accessibility_label(t("console.removeRow", locale))
+                        .tooltip(t("console.removeRow", locale))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.remove_binding_row(variables, ix, cx);
                         })),
@@ -1903,6 +1914,7 @@ impl ConsolePanel {
                     .xsmall()
                     .ghost()
                     .accessibility_label(t("console.rerunHint", locale))
+                    .tooltip(t("console.rerunHint", locale))
                     .on_click(move |_, window, cx| {
                         let sql = rerun_sql.clone();
                         view_rerun.update(cx, |this, cx| {
@@ -2191,6 +2203,7 @@ impl ConsolePanel {
                     .xsmall()
                     .ghost()
                     .accessibility_label(t("console.rerunFavHint", locale))
+                    .tooltip(t("console.rerunFavHint", locale))
                     .on_click(move |_, window, cx| {
                         let sql = rerun_sql.clone();
                         view_rerun.update(cx, |this, cx| {
@@ -2213,6 +2226,7 @@ impl ConsolePanel {
                     .xsmall()
                     .ghost()
                     .accessibility_label(t("console.deleteFavHint", locale))
+                    .tooltip(t("console.deleteFavHint", locale))
                     .on_click(move |_, _, cx| {
                         let name = delete_name.clone();
                         view_delete.update(cx, |_, cx| {
@@ -2326,6 +2340,7 @@ impl ConsolePanel {
                             .xsmall()
                             .ghost()
                             .accessibility_label(t("console.closeRunning", crate::i18n::locale(cx)))
+                            .tooltip(t("console.closeRunning", crate::i18n::locale(cx)))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.running_open = false;
                                 cx.notify();

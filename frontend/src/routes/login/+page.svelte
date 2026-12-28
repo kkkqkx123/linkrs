@@ -6,6 +6,8 @@
 	import { connectionStore } from '$stores/connection';
 	import { connectionService } from '$services/connection';
 	import { describeError, describeErrorCode } from '$utils/errorReport';
+	import LanguageSwitcher from '$components/common/LanguageSwitcher.svelte';
+	import ThemeToggle from '$components/common/ThemeToggle.svelte';
 
 	let username = $state('');
 	let password = $state('');
@@ -59,8 +61,12 @@
 </script>
 
 <div
-	class="min-h-dvh flex items-center justify-center bg-page transition-colors duration-300"
+	class="min-h-dvh relative flex items-center justify-center bg-page transition-colors duration-300"
 >
+	<div class="absolute top-4 right-4 z-20 flex items-center gap-2">
+		<LanguageSwitcher />
+		<ThemeToggle />
+	</div>
 	<div class="ui-card p-8 w-full max-w-[380px] transition-colors duration-300">
 		<h1 class="ui-section-title text-center">
 			{t('app.title')}

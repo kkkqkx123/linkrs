@@ -3,6 +3,7 @@ mod components;
 mod connection;
 mod design_tokens;
 mod error_report;
+mod format;
 mod i18n;
 mod metrics;
 mod runtime;

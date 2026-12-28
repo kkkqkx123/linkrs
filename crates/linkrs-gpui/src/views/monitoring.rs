@@ -228,21 +228,38 @@ impl MonitoringPanel {
     }
 
     fn persist_threshold(&mut self, kind: ThresholdKind, cx: &mut Context<Self>) {
+        let locale = crate::i18n::locale(cx);
+        let empty = t("common.emptyValue", locale);
         match kind {
             ThresholdKind::Cpu => {
                 let value = self.threshold(&self.cpu_threshold, cx, 80.0);
                 settings::update(cx, |settings| settings.monitor_cpu_limit = value);
-                settings::append_audit(cx, "threshold", format!("cpu > {value:.0}%"));
+                let summary = crate::i18n::tf(
+                    "monitoring.auditCpu",
+                    locale,
+                    crate::format::number(Some(value), 0, empty),
+                );
+                settings::append_audit(cx, "threshold", summary);
             }
             ThresholdKind::Memory => {
                 let value = self.threshold(&self.mem_threshold, cx, 80.0);
                 settings::update(cx, |settings| settings.monitor_mem_limit = value);
-                settings::append_audit(cx, "threshold", format!("memory > {value:.0}%"));
+                let summary = crate::i18n::tf(
+                    "monitoring.auditMemory",
+                    locale,
+                    crate::format::number(Some(value), 0, empty),
+                );
+                settings::append_audit(cx, "threshold", summary);
             }
             ThresholdKind::Slow => {
                 let value = self.threshold(&self.slow_threshold, cx, 100.0);
                 settings::update(cx, |settings| settings.monitor_slow_ms = value);
-                settings::append_audit(cx, "threshold", format!("slow queries > {value:.0}ms"));
+                let summary = crate::i18n::tf(
+                    "monitoring.auditSlow",
+                    locale,
+                    crate::format::number(Some(value), 0, empty),
+                );
+                settings::append_audit(cx, "threshold", summary);
             }
         }
     }
@@ -391,7 +408,14 @@ impl MonitoringPanel {
                 match outcome {
                     Ok(value) => {
                         this.freeze = value;
-                        settings::append_audit(cx, "freeze", "background freeze triggered");
+                        settings::append_audit(
+                            cx,
+                            "freeze",
+                            crate::i18n::t(
+                                "monitoring.auditFreezeTriggered",
+                                crate::i18n::locale(cx),
+                            ),
+                        );
                         this.message = Some(
                             crate::i18n::t("monitoring.freezeTriggered", crate::i18n::locale(cx))
                                 .into(),
@@ -948,7 +972,10 @@ impl MonitoringPanel {
                                 .flex_shrink_0()
                                 .text_size(px(12.))
                                 .text_color(theme.foreground)
-                                .child(SharedString::from(event.kind.clone())),
+                                .child(SharedString::from(crate::format::audit_kind_label(
+                                    &event.kind,
+                                    locale,
+                                ))),
                         )
                         .child(
                             div()
@@ -1007,7 +1034,10 @@ impl MonitoringPanel {
                     div()
                         .text_size(px(12.))
                         .text_color(theme.muted_foreground)
-                        .child(SharedString::from(format!("{total}")))
+                        .child(SharedString::from(crate::format::count(
+                            Some(total as f64),
+                            t("common.emptyValue", locale),
+                        )))
                         .into_any_element(),
                 ),
                 cx,
@@ -1036,11 +1066,8 @@ impl MonitoringPanel {
             .or_else(|| pick(&self.system, &["memory_usage_percent"]));
 
         let empty = crate::i18n::t("common.emptyValue", locale);
-        let value = |number: Option<i64>| {
-            number
-                .map(|value| value.to_string())
-                .unwrap_or_else(|| empty.to_string())
-        };
+        let value =
+            |number: Option<i64>| crate::format::count(number.map(|value| value as f64), empty);
 
         kpi_grid(
             vec![
@@ -1063,15 +1090,17 @@ impl MonitoringPanel {
                             .or_else(|| number(&self.queries, &["active_queries"])),
                     ),
                 ),
-                Kpi::new(label("monitoring.kpiQps"), format!("{qps:.2}")),
+                Kpi::new(
+                    label("monitoring.kpiQps"),
+                    crate::format::number(Some(qps), 2, empty),
+                ),
                 Kpi::new(
                     label("monitoring.kpiAvgLatency"),
-                    format!("{latency:.1} ms"),
+                    format!("{} ms", crate::format::number(Some(latency), 1, empty)),
                 ),
                 Kpi::new(
                     label("monitoring.kpiCpu"),
-                    cpu.map(|value| format!("{value:.1} %"))
-                        .unwrap_or_else(|| empty.to_string()),
+                    crate::format::percent(cpu, 1, empty),
                 )
                 .tone(if cpu.map(|value| value >= 80.0).unwrap_or(false) {
                     Tone::Danger
@@ -1080,8 +1109,7 @@ impl MonitoringPanel {
                 }),
                 Kpi::new(
                     label("monitoring.kpiMemory"),
-                    mem.map(|value| format!("{value:.1} %"))
-                        .unwrap_or_else(|| empty.to_string()),
+                    crate::format::percent(mem, 1, empty),
                 )
                 .tone(if mem.map(|value| value >= 80.0).unwrap_or(false) {
                     Tone::Danger
@@ -1182,6 +1210,7 @@ impl Render for MonitoringPanel {
                     .ghost()
                     .disabled(self.loading)
                     .accessibility_label(crate::i18n::t("common.refresh", crate::i18n::locale(cx)))
+                    .tooltip(crate::i18n::t("common.refresh", crate::i18n::locale(cx)))
                     .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
             )
             .into_any_element();
@@ -1200,7 +1229,7 @@ impl Render for MonitoringPanel {
             .when_some(self.message.clone(), |panel, message| {
                 panel.child(
                     div()
-                        .px(px(20.))
+                        .px(px(crate::metrics::PAGE_PAD_X))
                         .py(px(8.))
                         .child(Alert::error("monitoring-error", message).small()),
                 )

@@ -15,6 +15,7 @@ use crate::components::{
     card, card_body, card_head, confirm, empty_state, form_row, panel_header, render_json_block,
     selectable_text, skeleton_rows,
 };
+use crate::metrics::{PAGE_PAD_X, PAGE_PAD_Y};
 use crate::services::config_service;
 use crate::state::Capability;
 
@@ -403,6 +404,7 @@ impl Render for ConfigPanel {
                                     "common.refresh",
                                     crate::i18n::locale(cx),
                                 ))
+                                .tooltip(crate::i18n::t("common.refresh", crate::i18n::locale(cx)))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.reload(window, cx);
                                 })),
@@ -463,7 +465,7 @@ impl Render for ConfigPanel {
                 cx,
             ))
             .when_some(self.error.clone(), |panel, message| {
-                panel.child(div().px(px(20.)).py(px(8.)).child(
+                panel.child(div().px(px(PAGE_PAD_X)).py(px(8.)).child(
                     gpui_kit::component::alert::Alert::error("config-error", message).small(),
                 ))
             })
@@ -482,8 +484,8 @@ impl Render for ConfigPanel {
                     .flex_shrink_0()
                     .gap_1()
                     .items_center()
-                    .px_2()
-                    .py_1()
+                    .px(px(PAGE_PAD_X))
+                    .py(px(12.))
                     .border_b_1()
                     .border_color(theme.border)
                     .child(form_row(
@@ -507,6 +509,8 @@ impl Render for ConfigPanel {
                     .flex_1()
                     .min_h_0()
                     .w_full()
+                    .px(px(PAGE_PAD_X))
+                    .py(px(PAGE_PAD_Y))
                     .when(self.sections.is_empty(), |area| {
                         area.child(
                             v_flex()
@@ -692,6 +696,10 @@ impl Render for ConfigPanel {
                                                                         crate::i18n::locale(cx),
                                                                     ),
                                                                 )
+                                                                .tooltip(crate::i18n::t(
+                                                                    "common.reset",
+                                                                    crate::i18n::locale(cx),
+                                                                ))
                                                                 .on_click(cx.listener(
                                                                     move |this, _, window, cx| {
                                                                         this.reset_row(

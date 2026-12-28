@@ -1602,6 +1602,7 @@ impl Render for DataBrowserPanel {
                     .ghost()
                     .disabled(self.loading)
                     .accessibility_label(crate::i18n::t("common.refresh", crate::i18n::locale(cx)))
+                    .tooltip(crate::i18n::t("common.refresh", crate::i18n::locale(cx)))
                     .on_click(cx.listener(|this, _, _, cx| this.fetch(cx))),
             )
             .into_any_element();

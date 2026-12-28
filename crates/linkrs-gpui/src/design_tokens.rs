@@ -197,7 +197,10 @@ pub fn card_shadow(dark: bool) -> Vec<BoxShadow> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::metrics::{CARD_PAD, CARD_PAD_DENSE, CARD_RADIUS, HEADER_H, PAGE_PAD_X, PAGE_PAD_Y};
+    use crate::metrics::{
+        BADGE_PAD_X, BADGE_PAD_Y, BADGE_RADIUS, CARD_PAD, CARD_PAD_DENSE, CARD_RADIUS, HEADER_H,
+        KPI_LABEL_GAP, PAGE_PAD_X, PAGE_PAD_Y, TABLE_HEADER_TEXT,
+    };
 
     #[test]
     fn light_palette_matches_web_tokens() {
@@ -243,6 +246,11 @@ mod tests {
         assert_eq!(CARD_PAD, metric("--size-8"));
         assert_eq!(CARD_PAD_DENSE, metric("--size-6"));
         assert_eq!(CARD_RADIUS, metric("--radius-card"));
+        assert_eq!(KPI_LABEL_GAP, metric("--size-3"));
+        assert_eq!(BADGE_RADIUS, metric("--radius-sm"));
+        assert_eq!(BADGE_PAD_X, metric("--size-4"));
+        assert_eq!(BADGE_PAD_Y, metric("--size-1"));
+        assert_eq!(TABLE_HEADER_TEXT, metric("--text-base") - 2.0);
     }
 
     #[test]

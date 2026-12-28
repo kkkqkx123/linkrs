@@ -82,6 +82,10 @@ function isWideLayout(): boolean {
  */
 export const sidebarCollapsed = writable(!isWideLayout());
 
+export function toggleSidebar(): void {
+	sidebarCollapsed.update((collapsed) => !collapsed);
+}
+
 if (typeof window !== 'undefined') {
 	window.matchMedia(WIDE_LAYOUT).addEventListener('change', (event) => {
 		sidebarCollapsed.set(!event.matches);

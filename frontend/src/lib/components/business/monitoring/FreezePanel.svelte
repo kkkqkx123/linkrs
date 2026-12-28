@@ -45,7 +45,7 @@
 		try {
 			await statisticsService.triggerFreeze();
 			notificationStore.success('monitoring.freezeTriggered');
-			onAudit?.('freeze', 'background freeze triggered');
+			onAudit?.('freeze', t('monitoring.auditFreezeTriggered'));
 			await loadFreeze();
 		} catch (err) {
 			reportError(err);

@@ -90,6 +90,68 @@ mod tests {
     }
 
     #[test]
+    fn shared_glossary_matches_web_catalogue() {
+        const GLOSSARY: &[&str] = &[
+            "batch.spaceId",
+            "common.noProperties",
+            "console.explain",
+            "dataBrowser.op.contains",
+            "dataBrowser.op.endsWith",
+            "dataBrowser.op.eq",
+            "dataBrowser.op.ge",
+            "dataBrowser.op.gt",
+            "dataBrowser.op.le",
+            "dataBrowser.op.lt",
+            "dataBrowser.op.ne",
+            "dataBrowser.op.startsWith",
+            "fulltext.list",
+            "graph.fit",
+            "migration.dryRun",
+            "migration.fromVersion",
+            "migration.toVersion",
+            "monitoring.audit",
+            "monitoring.copyTrace",
+            "monitoring.overview",
+            "monitoring.resume",
+            "schema.createEdge",
+            "schema.createIndex",
+            "transfer.query",
+            "users.resetPassword",
+            "vector.count",
+            "vector.deletePayload",
+            "vector.getPoint",
+            "vector.list",
+            "vector.mergePayload",
+            "vector.pointId",
+            "vector.rebuildId",
+            "vector.rebuildStatus",
+            "vector.scroll",
+            "vector.search",
+            "vector.setPayload",
+            "vector.size",
+            "vector.spaceId",
+        ];
+        let fe_en: HashMap<String, String> =
+            serde_json::from_str(include_str!("../../../frontend/messages/en.json"))
+                .expect("web en catalogue parses");
+        let fe_zh: HashMap<String, String> =
+            serde_json::from_str(include_str!("../../../frontend/messages/zh.json"))
+                .expect("web zh catalogue parses");
+        for key in GLOSSARY {
+            assert_eq!(
+                t(key, Locale::En),
+                fe_en.get(*key).map(String::as_str).unwrap_or(""),
+                "English glossary drift for {key}"
+            );
+            assert_eq!(
+                t(key, Locale::Zh),
+                fe_zh.get(*key).map(String::as_str).unwrap_or(""),
+                "Chinese glossary drift for {key}"
+            );
+        }
+    }
+
+    #[test]
     fn unknown_keys_surface_as_is() {
         assert_eq!(
             t("definitely.missing.key", Locale::En),
