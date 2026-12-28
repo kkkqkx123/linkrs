@@ -627,7 +627,7 @@ impl MainWindow {
         }
     }
 
-    fn render_shortcut_help(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_shortcut_help(&mut self, width: f32, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let locale = crate::i18n::locale(cx);
         #[cfg(target_os = "macos")]
@@ -679,7 +679,7 @@ impl MainWindow {
             .on_click(cx.listener(|this, _, window, cx| this.close_shortcut_help(window, cx)))
             .child(
                 div()
-                    .w(px(540.))
+                    .w(px(width))
                     .mt(px(96.))
                     .p(px(16.))
                     .rounded(theme.radius_lg)
@@ -730,7 +730,7 @@ impl MainWindow {
             )
     }
 
-    fn render_palette(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_palette(&mut self, width: f32, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let state = self.palette_state.clone();
         let owner = cx.entity().downgrade();
@@ -745,7 +745,7 @@ impl MainWindow {
             .bg(theme.overlay)
             .child(
                 div()
-                    .w(px(560.))
+                    .w(px(width))
                     .mt(px(96.))
                     .rounded(theme.radius)
                     .border_1()
@@ -1319,11 +1319,7 @@ impl MainWindow {
                         .on_click(cx.listener(Self::on_overview)),
                         self.nav_item(
                             NavEntry {
-                                label: crate::i18n::t(
-                                    "common.consoleGroup",
-                                    crate::i18n::locale(cx),
-                                )
-                                .into(),
+                                label: "Console",
                                 icon: IconName::Keyboard,
                             },
                             active == ConsolePanel::PANEL_NAME,
@@ -1392,17 +1388,6 @@ impl MainWindow {
                 items.push(
                     self.nav_item(
                         NavEntry {
-                            label: crate::i18n::t("nav.migration", crate::i18n::locale(cx)).into(),
-                            icon: IconName::Route,
-                        },
-                        active == MigrationPanel::PANEL_NAME,
-                        cx,
-                    )
-                    .on_click(cx.listener(Self::on_migration)),
-                );
-                items.push(
-                    self.nav_item(
-                        NavEntry {
                             label: crate::i18n::t("nav.vector", crate::i18n::locale(cx)).into(),
                             icon: IconName::MemoryStick,
                         },
@@ -1448,20 +1433,6 @@ impl MainWindow {
                     )
                     .on_click(cx.listener(Self::on_monitoring)),
                 );
-                if can_manage {
-                    items.push(
-                        self.nav_item(
-                            NavEntry {
-                                label: crate::i18n::t("nav.sessions", crate::i18n::locale(cx))
-                                    .into(),
-                                icon: IconName::PlugZap,
-                            },
-                            active == SessionsPanel::PANEL_NAME,
-                            cx,
-                        )
-                        .on_click(cx.listener(Self::on_sessions)),
-                    );
-                }
                 items.push(
                     self.nav_item(
                         NavEntry {
@@ -1485,6 +1456,17 @@ impl MainWindow {
                     )
                     .on_click(cx.listener(Self::on_sync)),
                 );
+                items.push(
+                    self.nav_item(
+                        NavEntry {
+                            label: crate::i18n::t("nav.migration", crate::i18n::locale(cx)).into(),
+                            icon: IconName::Route,
+                        },
+                        active == MigrationPanel::PANEL_NAME,
+                        cx,
+                    )
+                    .on_click(cx.listener(Self::on_migration)),
+                );
                 if can_manage {
                     items.push(
                         self.nav_item(
@@ -1496,6 +1478,20 @@ impl MainWindow {
                             cx,
                         )
                         .on_click(cx.listener(Self::on_users)),
+                    );
+                }
+                if can_manage {
+                    items.push(
+                        self.nav_item(
+                            NavEntry {
+                                label: crate::i18n::t("nav.sessions", crate::i18n::locale(cx))
+                                    .into(),
+                                icon: IconName::PlugZap,
+                            },
+                            active == SessionsPanel::PANEL_NAME,
+                            cx,
+                        )
+                        .on_click(cx.listener(Self::on_sessions)),
                     );
                 }
                 items.push(
@@ -1854,6 +1850,7 @@ impl Render for MainWindow {
         self.apply_panel_request(window, cx);
         let narrow = f32::from(window.viewport_size().width) < WIDE_LAYOUT_MIN_W;
         let collapsed = self.sidebar_collapsed || narrow;
+        let overlay_width = (f32::from(window.viewport_size().width) - 32.).clamp(300., 560.);
         v_flex()
             .key_context("MainWindow")
             .size_full()
@@ -1924,10 +1921,10 @@ impl Render for MainWindow {
                 }
             })
             .when(self.palette_open, |root| {
-                root.child(self.render_palette(cx))
+                root.child(self.render_palette(overlay_width, cx))
             })
             .when(self.shortcut_help_open, |root| {
-                root.child(self.render_shortcut_help(cx))
+                root.child(self.render_shortcut_help(overlay_width.min(540.), cx))
             })
             .when(self.health_open, |root| {
                 root.child(self.render_health_popover(cx))

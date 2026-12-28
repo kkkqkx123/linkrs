@@ -6,7 +6,7 @@ use gpui_kit::{
 
 use crate::metrics::{CONTENT_MAX_W, PAGE_PAD_X, PAGE_PAD_Y};
 
-/// Panel header: 16px title, optional subtitle and trailing actions.
+/// Panel header: 24px title, optional subtitle and trailing actions.
 pub fn panel_header(
     title: impl Into<SharedString>,
     subtitle: Option<SharedString>,

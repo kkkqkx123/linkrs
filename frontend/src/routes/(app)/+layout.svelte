@@ -59,6 +59,11 @@
 			openCommandPalette();
 			return;
 		}
+		if (e.key === 'F1') {
+			e.preventDefault();
+			toggleShortcutHelp();
+			return;
+		}
 		if (e.key !== '?' || e.ctrlKey || e.metaKey || e.altKey) return;
 		const target = e.target as HTMLElement | null;
 		if (

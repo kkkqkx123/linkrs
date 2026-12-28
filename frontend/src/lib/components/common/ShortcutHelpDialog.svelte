@@ -10,7 +10,7 @@
 
 	const globalRows: Array<{ keys: string[]; label: () => string }> = [
 		{ keys: [mod, 'K'], label: () => t('shortcuts.palette') },
-		{ keys: ['?'], label: () => t('shortcuts.help') },
+		{ keys: ['?', 'F1'], label: () => t('shortcuts.help') },
 	];
 	const consoleRows: Array<{ keys: string[]; label: () => string }> = [
 		{ keys: [mod, 'Enter'], label: () => t('shortcuts.execute') },

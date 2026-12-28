@@ -81,6 +81,21 @@ enum TabStatus {
     Failed,
 }
 
+/// Localized status summary shown next to the result view controls.
+fn result_summary(
+    status: TabStatus,
+    rows: usize,
+    elapsed_ms: u64,
+    locale: crate::settings::Locale,
+) -> String {
+    match status {
+        TabStatus::Pending => t("console.pending", locale).to_string(),
+        TabStatus::Running => t("console.runningEllipsis", locale).to_string(),
+        TabStatus::Ok => crate::i18n::tf_args("console.rowsMs", locale, &[&rows, &elapsed_ms]),
+        TabStatus::Failed => t("console.failed", locale).to_string(),
+    }
+}
+
 /// Presentation of the active result set, mirroring the web workbench views.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum ResultView {
@@ -1428,6 +1443,7 @@ impl ConsolePanel {
 
         h_flex()
             .flex_shrink_0()
+            .flex_wrap()
             .items_center()
             .gap_1()
             .px_2()
@@ -2419,16 +2435,12 @@ impl ConsolePanel {
         let active_table = self.tabs[active].table.clone();
         let active_view = self.result_view;
         let locale = crate::i18n::locale(cx);
-        let summary = match active_status {
-            TabStatus::Pending => "pending".to_string(),
-            TabStatus::Running => "running…".to_string(),
-            TabStatus::Ok => format!(
-                "{} rows · {} ms",
-                self.tabs[active].data.borrow().row_count(),
-                self.tabs[active].elapsed_ms
-            ),
-            TabStatus::Failed => "failed".to_string(),
-        };
+        let summary = result_summary(
+            active_status,
+            self.tabs[active].data.borrow().row_count(),
+            self.tabs[active].elapsed_ms,
+            locale,
+        );
         let can_send = active_status == TabStatus::Ok && !self.tabs[active].raw_rows.is_empty();
         let view_button = |id: &'static str,
                            label_key: &'static str,
@@ -2457,6 +2469,7 @@ impl ConsolePanel {
             .child(
                 h_flex()
                     .flex_shrink_0()
+                    .flex_wrap()
                     .items_center()
                     .gap_2()
                     .px_3()
@@ -2875,5 +2888,35 @@ mod tests {
         assert!(!auto_decision(&invalid, 1000, crate::settings::Locale::En).0);
         let failed: Result<serde_json::Value, ClientError> = Err(ClientError::NotConnected);
         assert!(!auto_decision(&failed, 1000, crate::settings::Locale::En).0);
+    }
+
+    #[test]
+    fn result_summary_localizes_status() {
+        use crate::settings::Locale;
+        assert_eq!(
+            result_summary(TabStatus::Pending, 0, 0, Locale::En),
+            "Pending"
+        );
+        assert_eq!(
+            result_summary(TabStatus::Pending, 0, 0, Locale::Zh),
+            "等待执行"
+        );
+        assert_eq!(
+            result_summary(TabStatus::Running, 0, 0, Locale::En),
+            "Running…"
+        );
+        assert_eq!(
+            result_summary(TabStatus::Ok, 3, 12, Locale::En),
+            "3 rows · 12 ms"
+        );
+        assert_eq!(
+            result_summary(TabStatus::Ok, 3, 12, Locale::Zh),
+            "3 行 · 12 ms"
+        );
+        assert_eq!(
+            result_summary(TabStatus::Failed, 0, 0, Locale::En),
+            "failed"
+        );
+        assert_eq!(result_summary(TabStatus::Failed, 0, 0, Locale::Zh), "失败");
     }
 }

@@ -489,6 +489,7 @@ impl GraphPanel {
         let layout_name = self.model.layout_name();
         h_flex()
             .flex_shrink_0()
+            .flex_wrap()
             .items_center()
             .gap_1()
             .px_2()

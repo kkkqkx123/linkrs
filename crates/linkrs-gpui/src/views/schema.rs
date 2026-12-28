@@ -112,6 +112,7 @@ pub struct SchemaPanel {
     list_search: Entity<InputState>,
     list_page: usize,
     list_total: usize,
+    side_tab: SchemaSideTab,
 }
 
 /// Selected tree target for drop/alter actions.
@@ -119,6 +120,46 @@ pub struct SchemaPanel {
 struct SchemaTarget {
     is_edge: bool,
     name: String,
+}
+
+/// Sections rendered one at a time in the schema side panel.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SchemaSideTab {
+    Spaces,
+    Entry,
+    Alter,
+    Indexes,
+    Versions,
+}
+
+impl SchemaSideTab {
+    const ALL: [Self; 5] = [
+        Self::Spaces,
+        Self::Entry,
+        Self::Alter,
+        Self::Indexes,
+        Self::Versions,
+    ];
+
+    fn id(self) -> &'static str {
+        match self {
+            Self::Spaces => "schema-side-tab-spaces",
+            Self::Entry => "schema-side-tab-entry",
+            Self::Alter => "schema-side-tab-alter",
+            Self::Indexes => "schema-side-tab-indexes",
+            Self::Versions => "schema-side-tab-versions",
+        }
+    }
+
+    fn label_key(self) -> &'static str {
+        match self {
+            Self::Spaces => "schema.sectionSpaces",
+            Self::Entry => "schema.sectionTags",
+            Self::Alter => "schema.sectionAlter",
+            Self::Indexes => "schema.sectionIndexes",
+            Self::Versions => "schema.sectionVersions",
+        }
+    }
 }
 
 /// Destructive action awaiting inline confirmation.
@@ -258,6 +299,7 @@ impl SchemaPanel {
             list_search,
             list_page: 1,
             list_total: 0,
+            side_tab: SchemaSideTab::Spaces,
         };
         let list_search = panel.list_search.clone();
         cx.observe(&list_search, |this, _, cx| {
@@ -612,6 +654,7 @@ impl SchemaPanel {
                     name: name.to_string(),
                 });
                 self.drop_names.clear();
+                self.side_tab = SchemaSideTab::Alter;
                 cx.notify();
             }
             return;
@@ -623,6 +666,7 @@ impl SchemaPanel {
                     name: name.to_string(),
                 });
                 self.drop_names.clear();
+                self.side_tab = SchemaSideTab::Alter;
                 cx.notify();
             }
         }
@@ -1734,21 +1778,38 @@ impl SchemaPanel {
         })
     }
 
-    fn render_side(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_side(&mut self, width: f32, cx: &mut Context<Self>) -> impl IntoElement {
+        let locale = crate::i18n::locale(cx);
+        let active = self.side_tab;
+        let tabs = SchemaSideTab::ALL.into_iter().map(|tab| {
+            Button::new(tab.id())
+                .label(crate::i18n::t(tab.label_key(), locale))
+                .xsmall()
+                .ghost()
+                .selected(active == tab)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.side_tab = tab;
+                    cx.notify();
+                }))
+        });
+        let section = match active {
+            SchemaSideTab::Spaces => self.render_space_section(cx).into_any_element(),
+            SchemaSideTab::Entry => self.render_entry_section(cx).into_any_element(),
+            SchemaSideTab::Alter => self.render_alter_section(cx).into_any_element(),
+            SchemaSideTab::Indexes => self.render_index_section(cx).into_any_element(),
+            SchemaSideTab::Versions => self.render_version_section(cx).into_any_element(),
+        };
         v_flex()
             .id("schema-side")
-            .w(px(320.))
+            .w(px(width))
             .flex_shrink_0()
             .gap_3()
             .p_3()
             .border_l_1()
             .border_color(cx.theme().border)
             .overflow_y_scroll()
-            .child(self.render_space_section(cx))
-            .child(self.render_entry_section(cx))
-            .child(self.render_alter_section(cx))
-            .child(self.render_index_section(cx))
-            .child(self.render_version_section(cx))
+            .child(h_flex().flex_shrink_0().flex_wrap().gap_1().children(tabs))
+            .child(section)
     }
 }
 
@@ -2257,6 +2318,11 @@ impl Render for SchemaPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let er_open = self.er_open;
+        let side_width = if f32::from(window.viewport_size().width) < 1180. {
+            264.
+        } else {
+            320.
+        };
 
         v_flex()
             .id("schema-panel")
@@ -2275,7 +2341,7 @@ impl Render for SchemaPanel {
                 } else {
                     main.child(self.render_tree(cx))
                 };
-                main.child(self.render_side(cx))
+                main.child(self.render_side(side_width, cx))
             })
     }
 }

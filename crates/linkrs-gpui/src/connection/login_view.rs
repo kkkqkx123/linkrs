@@ -1,5 +1,6 @@
 use gpui_kit::base::Disableable as _;
 use gpui_kit::base::Selectable as _;
+use gpui_kit::component::menu::DropdownMenu as _;
 use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     checkbox::Checkbox,
@@ -16,10 +17,10 @@ use gpui_kit::{
 use linkrs_client::ClientError;
 
 use super::credentials;
-use crate::app::Quit;
+use crate::app::{Quit, ThemeDark, ThemeLight, ThemeSystem};
 use crate::i18n::{self, t};
 use crate::services::connection_service;
-use crate::settings::{self, LastConnection};
+use crate::settings::{self, LastConnection, ThemeModeSetting};
 use crate::state::AppState;
 
 /// Default endpoint shown before any connection has been persisted.
@@ -481,6 +482,12 @@ impl LoginView {
             )
             .child(Input::new(&field).w_full())
     }
+
+    fn apply_theme(&mut self, mode: ThemeModeSetting, window: &mut Window, cx: &mut Context<Self>) {
+        settings::update(cx, |settings| settings.theme_mode = Some(mode));
+        crate::theme::set_mode(mode, Some(window), cx);
+        cx.notify();
+    }
 }
 
 /// Map client errors onto short, user-facing sentences for the sign-in form.
@@ -501,9 +508,16 @@ impl Focusable for LoginView {
 }
 
 impl Render for LoginView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let locale = AppState::global(cx).read(cx).locale;
+        let theme_mode = settings::global(cx).theme_mode.unwrap_or_default();
+        let theme_label = match theme_mode {
+            ThemeModeSetting::System => t("status.themeSystem", locale),
+            ThemeModeSetting::Light => t("status.themeLight", locale),
+            ThemeModeSetting::Dark => t("status.themeDark", locale),
+        };
+        let card_width = (f32::from(window.viewport_size().width) - 32.).clamp(300., 380.);
 
         div()
             .id("login-view")
@@ -514,9 +528,18 @@ impl Render for LoginView {
             .bg(theme.background)
             .text_color(theme.foreground)
             .on_action(cx.listener(|_, _: &Quit, _, cx| crate::tray::quit(cx)))
+            .on_action(cx.listener(|this, _: &ThemeLight, window, cx| {
+                this.apply_theme(ThemeModeSetting::Light, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ThemeDark, window, cx| {
+                this.apply_theme(ThemeModeSetting::Dark, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ThemeSystem, window, cx| {
+                this.apply_theme(ThemeModeSetting::System, window, cx);
+            }))
             .child(
                 v_flex()
-                    .w(px(380.))
+                    .w(px(card_width))
                     .gap_4()
                     .p(px(32.))
                     .rounded(cx.theme().radius)
@@ -613,11 +636,39 @@ impl Render for LoginView {
                                     .gap_1()
                                     .items_center()
                                     .child(
+                                        Button::new("login-theme")
+                                            .icon(match theme_mode {
+                                                ThemeModeSetting::System => IconName::Monitor,
+                                                ThemeModeSetting::Light => IconName::Sun,
+                                                ThemeModeSetting::Dark => IconName::Moon,
+                                            })
+                                            .xsmall()
+                                            .ghost()
+                                            .tooltip(theme_label)
+                                            .accessibility_label(theme_label)
+                                            .dropdown_menu(move |menu, _, _| {
+                                                menu.menu(
+                                                    t("status.themeLight", locale),
+                                                    Box::new(ThemeLight),
+                                                )
+                                                .menu(
+                                                    t("status.themeDark", locale),
+                                                    Box::new(ThemeDark),
+                                                )
+                                                .menu(
+                                                    t("status.themeSystem", locale),
+                                                    Box::new(ThemeSystem),
+                                                )
+                                            }),
+                                    )
+                                    .child(
                                         Button::new("login-lang-en")
                                             .label(t("language.en", locale))
                                             .xsmall()
                                             .ghost()
                                             .selected(locale == crate::settings::Locale::En)
+                                            .tooltip(t("header.language", locale))
+                                            .accessibility_label(t("header.language", locale))
                                             .on_click(cx.listener(|_, _, _, cx| {
                                                 i18n::set_locale(crate::settings::Locale::En, cx);
                                                 crate::tray::refresh_menu(cx);
@@ -630,6 +681,8 @@ impl Render for LoginView {
                                             .xsmall()
                                             .ghost()
                                             .selected(locale == crate::settings::Locale::Zh)
+                                            .tooltip(t("header.language", locale))
+                                            .accessibility_label(t("header.language", locale))
                                             .on_click(cx.listener(|_, _, _, cx| {
                                                 i18n::set_locale(crate::settings::Locale::Zh, cx);
                                                 crate::tray::refresh_menu(cx);

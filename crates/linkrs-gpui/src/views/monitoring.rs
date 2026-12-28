@@ -1152,12 +1152,18 @@ impl Render for MonitoringPanel {
         } else {
             crate::i18n::t("monitoring.idle", locale)
         };
-        let mut actions_row = h_flex().items_center().gap_2().child(
-            div()
-                .text_size(px(12.))
-                .text_color(theme.muted_foreground)
-                .child(SharedString::from(status_text)),
-        );
+        let mut actions_row = h_flex()
+            .flex_wrap()
+            .min_w_0()
+            .justify_end()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(theme.muted_foreground)
+                    .child(SharedString::from(status_text)),
+            );
         for range in [
             TimeRange::Live,
             TimeRange::FiveMinutes,
