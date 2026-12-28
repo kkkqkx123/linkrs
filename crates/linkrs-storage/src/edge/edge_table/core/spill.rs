@@ -31,16 +31,13 @@ const RECOVERY_TAIL_ENTRY_BYTES: u64 = 4096;
 pub(crate) fn tail_gate_entries(budget_bytes: u64) -> u64 {
     budget_bytes.saturating_mul(8) / RECOVERY_TAIL_ENTRY_BYTES
 }
-/// Recovery-window spill state: armed at level zero, disarmed at
-/// the top level for the rest of the window. The level is binary:
-/// rematerialization thrash past the bound disarms outright
-/// instead of raising the watermark in steps, because a random
-/// tail that rematerializes spilled groups per spill cycle burns
-/// decode-plus-spill cycles at every watermark below its working
-/// set while buying no peak reduction (it finishes resident
-/// either way).
-static SPILL_LEVEL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-const SPILL_LEVEL_MAX: u32 = 3;
+/// Whether rematerialization thrash has disarmed spilling for the
+/// rest of the current recovery window. A random tail that
+/// rematerializes spilled groups per spill cycle burns decode-plus-
+/// spill cycles at every watermark below its working set while
+/// buying no peak reduction (it finishes resident either way), so
+/// the window disarms outright instead of escalating the watermark.
+static SPILL_DISARMED: AtomicBool = AtomicBool::new(false);
 /// Spilled groups rematerialized by a later touch in this window.
 static SPILL_REMAT: AtomicU64 = AtomicU64::new(0);
 
@@ -55,7 +52,7 @@ const SPILL_REMATTERIALIZE_LIMIT: u64 = 128;
 
 pub(crate) fn set_recovery_spill_global(active: bool, tail_entries: u64) {
     RECOVERY_SPILL_GLOBAL.store(active, Ordering::Relaxed);
-    SPILL_LEVEL.store(0, Ordering::Relaxed);
+    SPILL_DISARMED.store(false, Ordering::Relaxed);
     let budget = crate::engine::page_frames::gate_budget(
         crate::engine::page_frames::BudgetGate::RecoverySpill,
     );
@@ -87,12 +84,12 @@ pub(crate) fn note_spill_rematerialization() {
 pub(crate) fn effective_spill_threshold(
     explicit: usize,
     budget_hint_bytes: usize,
-    level: u32,
+    disarmed: bool,
 ) -> usize {
     if explicit > 0 {
         return explicit;
     }
-    if level >= SPILL_LEVEL_MAX {
+    if disarmed {
         return 0;
     }
     budget_hint_bytes.saturating_mul(8)
@@ -284,13 +281,11 @@ impl EdgeStore {
         // groups faster than spilling frees them, so past the bound
         // the window disarms outright instead of oscillating; the
         // rest of the replay finishes resident at baseline speed.
-        let mut level = SPILL_LEVEL.load(Ordering::Relaxed);
         if explicit == 0
-            && level < SPILL_LEVEL_MAX
+            && !SPILL_DISARMED.load(Ordering::Relaxed)
             && SPILL_REMAT.load(Ordering::Relaxed) > SPILL_REMATTERIALIZE_LIMIT
         {
-            level = SPILL_LEVEL_MAX;
-            SPILL_LEVEL.store(level, Ordering::Relaxed);
+            SPILL_DISARMED.store(true, Ordering::Relaxed);
             log::warn!(
                 "recovery spill rematerializations exceeded adaptive bound; window disarmed for the rest of the replay"
             );
@@ -300,7 +295,7 @@ impl EdgeStore {
             crate::engine::page_frames::gate_budget(
                 crate::engine::page_frames::BudgetGate::RecoverySpill,
             ) as usize,
-            level,
+            SPILL_DISARMED.load(Ordering::Relaxed),
         );
         if threshold == 0 {
             return Ok(());
@@ -310,7 +305,7 @@ impl EdgeStore {
 
     /// Write-path spill gate: bounds dirty residency during ordinary
     /// staging commits (batch deletes and updates included) at the
-    /// process soft budget. Recovery replay uses the recovery gate
+    /// write-spill gate budget. Recovery replay uses the recovery gate
     /// above with its own ceiling; both share the pass body so a
     /// dirty group spills the same way on either path. No cadence
     /// decimation here: the cheap dirty-edge estimate inside the
@@ -805,19 +800,24 @@ mod tests {
 
     #[test]
     fn explicit_threshold_always_wins() {
-        assert_eq!(effective_spill_threshold(1024, 64 * 1024 * 1024, 0), 1024);
-        assert_eq!(effective_spill_threshold(1024, 64 * 1024 * 1024, 3), 1024);
+        assert_eq!(
+            effective_spill_threshold(1024, 64 * 1024 * 1024, false),
+            1024
+        );
+        assert_eq!(
+            effective_spill_threshold(1024, 64 * 1024 * 1024, true),
+            1024
+        );
     }
 
     #[test]
     fn replay_window_arms_at_eight_budget_watermark() {
-        // The watermark arms for every tail size; the spill pass
-        // measures real dirty heap and stays idle below it, so
-        // small tails pay only the cheap estimate gate. No floor:
-        // the watermark scales with the configured budget.
+        // Once the tail-size gate arms the window, the spill pass
+        // measures real dirty heap and stays idle below the
+        // watermark; no floor, it scales with the configured budget.
         let budget = 64 * 1024 * 1024usize;
-        assert_eq!(effective_spill_threshold(0, budget, 0), budget * 8);
-        assert_eq!(effective_spill_threshold(0, 1024, 0), 1024 * 8);
+        assert_eq!(effective_spill_threshold(0, budget, false), budget * 8);
+        assert_eq!(effective_spill_threshold(0, 1024, false), 1024 * 8);
     }
 
     #[test]
@@ -830,20 +830,14 @@ mod tests {
         assert_eq!(super::tail_gate_entries(0), 0);
     }
 
+    #[test]
     fn watermark_disarms_instead_of_escalating() {
         let budget = 64 * 1024 * 1024usize;
-        // Armed levels share one watermark; thrash disarms outright
-        // (top level) rather than raising it in steps.
-        assert_eq!(effective_spill_threshold(0, budget, 0), budget * 8);
-        assert_eq!(effective_spill_threshold(0, budget, 1), budget * 8);
-        assert_eq!(
-            effective_spill_threshold(0, budget, super::SPILL_LEVEL_MAX),
-            0
-        );
+        // Thrash disarms outright instead of raising the watermark
+        // in steps.
+        assert_eq!(effective_spill_threshold(0, budget, false), budget * 8);
+        assert_eq!(effective_spill_threshold(0, budget, true), 0);
         // Explicit configuration always wins, disarm included.
-        assert_eq!(
-            effective_spill_threshold(1234, budget, super::SPILL_LEVEL_MAX),
-            1234
-        );
+        assert_eq!(effective_spill_threshold(1234, budget, true), 1234);
     }
 }

@@ -117,7 +117,7 @@ fn decode_column_values_at_ts(
                         values.push(v);
                         valid[i] = 1;
                     }
-                    Some(_) => return general_column_at_ts(column, rows, query_ts),
+                    Some(_) => return general_column_at_ts(&fetched),
                     None => values.push(0),
                 }
             }
@@ -132,7 +132,7 @@ fn decode_column_values_at_ts(
                         values.push(v);
                         valid[i] = 1;
                     }
-                    Some(_) => return general_column_at_ts(column, rows, query_ts),
+                    Some(_) => return general_column_at_ts(&fetched),
                     None => values.push(0.0),
                 }
             }
@@ -147,7 +147,7 @@ fn decode_column_values_at_ts(
                         values.push(v);
                         valid[i] = 1;
                     }
-                    Some(_) => return general_column_at_ts(column, rows, query_ts),
+                    Some(_) => return general_column_at_ts(&fetched),
                     None => values.push(0),
                 }
             }
@@ -162,7 +162,7 @@ fn decode_column_values_at_ts(
                         values.push(u8::from(v));
                         valid[i] = 1;
                     }
-                    Some(_) => return general_column_at_ts(column, rows, query_ts),
+                    Some(_) => return general_column_at_ts(&fetched),
                     None => values.push(0),
                 }
             }
@@ -177,7 +177,7 @@ fn decode_column_values_at_ts(
                         values.push(v);
                         valid[i] = 1;
                     }
-                    Some(_) => return general_column_at_ts(column, rows, query_ts),
+                    Some(_) => return general_column_at_ts(&fetched),
                     None => values.push(0),
                 }
             }
@@ -192,18 +192,18 @@ fn decode_column_values_at_ts(
                         values.push(v);
                         valid[i] = 1;
                     }
-                    Some(_) => return general_column_at_ts(column, rows, query_ts),
+                    Some(_) => return general_column_at_ts(&fetched),
                     None => values.push(0.0),
                 }
             }
             ColumnValues::F32 { values, valid }
         }
-        _ => general_column_at_ts(column, rows, query_ts),
+        _ => general_column_at_ts(&fetched),
     }
 }
 
-fn general_column_at_ts(column: &Column, rows: &[usize], query_ts: Timestamp) -> ColumnValues {
-    ColumnValues::General(column.get_many_at_ts(rows, query_ts))
+fn general_column_at_ts(fetched: &[Option<Value>]) -> ColumnValues {
+    ColumnValues::General(fetched.to_vec())
 }
 
 // ---------------------------------------------------------------------------

@@ -36,6 +36,7 @@ pub enum BudgetGate {
 }
 
 impl BudgetGate {
+    #[cfg(test)]
     const ALL: [Self; 5] = [
         Self::VertexDecodeEviction,
         Self::RecoverySpill,
