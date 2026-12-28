@@ -1155,6 +1155,24 @@ mod tests {
     }
 
     #[test]
+    fn test_evicted_flush_buffers_match_resident() {
+        let resident = encoded_two_chunk_column();
+        let expected = resident.get_flush_data();
+        let evicted = encoded_two_chunk_column();
+        let (count, _) = evicted.evict_cold_chunks(u64::MAX);
+        assert_eq!(count, 2);
+        // Page-grouped batch decode must emit byte-identical flush
+        // buffers to the resident path (including null bitmap).
+        let actual = evicted.get_flush_data();
+        assert_eq!(actual.0, expected.0);
+        assert_eq!(actual.1, expected.1);
+        assert_eq!(actual.2, expected.2);
+        // Profile rebuild stays read-only over evicted snapshots.
+        evicted.rebuild_chunk_profiles();
+        assert_eq!(evicted.buffer_ledger().evicted_chunks, 2);
+    }
+
+    #[test]
     fn test_raw_chunks_encode_then_evict_under_pressure() {
         // Freshly ingested rows sit raw (encoding undecided until flush).
         // Pressure eviction encodes them in place first, then releases

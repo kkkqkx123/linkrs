@@ -492,9 +492,10 @@ impl GraphStorageContext {
 
     /// Arm or disarm dirty-group spilling on every edge table. The
     /// recovery orchestration enables it around WAL replay and
-    /// disables it before the post-replay checkpoint.
-    pub(crate) fn set_recovery_spill_active(&self, active: bool) {
-        crate::edge::edge_table::core::spill::set_recovery_spill_global(active);
+    /// disables it before the post-replay checkpoint; the estimated
+    /// tail size decides whether the replay window spills at all.
+    pub(crate) fn set_recovery_spill_active(&self, active: bool, tail_entries: u64) {
+        crate::edge::edge_table::core::spill::set_recovery_spill_global(active, tail_entries);
         self.data_store().with_edge_tables(|tables| {
             for table in tables.values() {
                 table.write().set_recovery_spill_active(active);
@@ -569,7 +570,9 @@ mod tests {
         assert!(is_replayable_edge_duplicate(&underscored));
         let conflict = UndoLogError::UndoFailed("Write-write conflict: e".to_string());
         assert!(!is_replayable_edge_duplicate(&conflict));
-        assert!(is_replayable_duplicate_text("[vertex_already_exists] Int(1)"));
+        assert!(is_replayable_duplicate_text(
+            "[vertex_already_exists] Int(1)"
+        ));
         assert!(!is_replayable_duplicate_text("Write-write conflict: v"));
     }
 

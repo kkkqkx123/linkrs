@@ -156,13 +156,19 @@ impl GraphStoragePersistent {
     /// to test-scale defaults regardless of the configured memory
     /// budget.
     ///
-    /// The page-frame soft budget is intentionally left unseeded here:
-    /// its budgeted gates (recovery spill, write spill, vertex decode
-    /// eviction, open convergence, index hot-cache bound) stay disarmed
-    /// until each gate is activated and verified on its own. Maintenance
-    /// convergence derives its threshold directly from this context's
-    /// live resources and does not depend on the process-wide seed.
+    /// Engine page budgets are declared per gate: only the gates whose
+    /// prerequisites are verified receive this context's soft limit
+    /// (vertex decode eviction and recovery spill); write spill, open
+    /// convergence and index hot cache stay disarmed until separately
+    /// activated. Maintenance convergence derives its threshold directly
+    /// from this context's live resources, equal to the same soft limit.
     fn seed_engine_templates(config: &PropertyGraphConfig) {
+        use crate::engine::page_frames::{set_gate_budget, BudgetGate};
+        let soft_limit = (config.resources.max_memory_bytes as f64
+            * config.resources.memory_soft_ratio)
+            .round() as u64;
+        set_gate_budget(BudgetGate::VertexDecodeEviction, soft_limit);
+        set_gate_budget(BudgetGate::RecoverySpill, soft_limit);
         // Process-wide decoded-shell budget: every edge table and
         // direction shares this total, so multi-type databases stay
         // bounded by the configured budget instead of a multiple.

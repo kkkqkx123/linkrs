@@ -150,7 +150,9 @@ pub(super) const DISK_TIER_TEXT_HOLE: u64 = u64::MAX;
 /// budget when seeded (roughly one sixty-fourth of the soft budget at
 /// 32 bytes per entry), falling back to the fixed cap otherwise.
 fn disk_hot_cap() -> usize {
-    let budget = crate::engine::page_frames::soft_budget();
+    let budget = crate::engine::page_frames::gate_budget(
+        crate::engine::page_frames::BudgetGate::IndexHotCache,
+    );
     if budget == 0 {
         return DISK_HOT_CAP;
     }

@@ -17,25 +17,61 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-/// Process-wide soft page budget. The atomic rests at the unset
-/// sentinel so the first declaration wins through fetch-min (a zero
-/// resting value would win every fetch-min and silently disarm every
-/// budgeted path); reads map the sentinel back to zero, which callers
-/// treat as unset. Multiple declarations in one process share the
-/// smallest budget any of them made, so the ledger stays conservative.
-/// Context construction does not declare a budget yet, so budgeted
-/// gates stay disarmed until an explicit activation lands.
-static SOFT_BUDGET: AtomicU64 = AtomicU64::new(u64::MAX);
+/// Independently activatable process-wide soft budgets. Each gate
+/// rests at the unset sentinel so the first declaration wins through
+/// fetch-min (a zero resting value would win every fetch-min and
+/// silently disarm that gate); reads map the sentinel back to zero,
+/// which callers treat as disabled. Multiple instances in one process
+/// share the smallest budget any of them declared for each gate, so
+/// the ledger stays conservative. Context construction declares only
+/// the gates whose prerequisites have been verified; the remaining
+/// gates stay disarmed until separately activated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BudgetGate {
+    VertexDecodeEviction,
+    RecoverySpill,
+    WriteSpill,
+    OpenConvergence,
+    IndexHotCache,
+}
 
-pub fn set_soft_budget(bytes: u64) {
+impl BudgetGate {
+    const ALL: [Self; 5] = [
+        Self::VertexDecodeEviction,
+        Self::RecoverySpill,
+        Self::WriteSpill,
+        Self::OpenConvergence,
+        Self::IndexHotCache,
+    ];
+
+    const fn index(self) -> usize {
+        match self {
+            Self::VertexDecodeEviction => 0,
+            Self::RecoverySpill => 1,
+            Self::WriteSpill => 2,
+            Self::OpenConvergence => 3,
+            Self::IndexHotCache => 4,
+        }
+    }
+}
+
+static GATE_BUDGETS: [AtomicU64; 5] = [
+    AtomicU64::new(u64::MAX),
+    AtomicU64::new(u64::MAX),
+    AtomicU64::new(u64::MAX),
+    AtomicU64::new(u64::MAX),
+    AtomicU64::new(u64::MAX),
+];
+
+pub fn set_gate_budget(gate: BudgetGate, bytes: u64) {
     if bytes == 0 {
         return;
     }
-    SOFT_BUDGET.fetch_min(bytes, Ordering::Relaxed);
+    GATE_BUDGETS[gate.index()].fetch_min(bytes, Ordering::Relaxed);
 }
 
-pub fn soft_budget() -> u64 {
-    let stored = SOFT_BUDGET.load(Ordering::Relaxed);
+pub fn gate_budget(gate: BudgetGate) -> u64 {
+    let stored = GATE_BUDGETS[gate.index()].load(Ordering::Relaxed);
     if stored == u64::MAX {
         0
     } else {
@@ -492,12 +528,14 @@ mod tests {
     }
 
     #[test]
-    fn soft_budget_keeps_smallest_and_ignores_zero() {
-        let before = soft_budget();
-        set_soft_budget(0);
-        assert_eq!(soft_budget(), before);
-        set_soft_budget(u64::MAX);
-        assert_eq!(soft_budget(), before);
+    fn gate_budget_keeps_smallest_and_ignores_zero() {
+        for gate in BudgetGate::ALL {
+            let before = gate_budget(gate);
+            set_gate_budget(gate, 0);
+            assert_eq!(gate_budget(gate), before);
+            set_gate_budget(gate, u64::MAX);
+            assert_eq!(gate_budget(gate), before);
+        }
     }
 
     #[test]

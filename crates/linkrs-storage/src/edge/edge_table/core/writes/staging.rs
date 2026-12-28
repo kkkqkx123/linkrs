@@ -6,7 +6,6 @@ use linkrs_core::{StorageError, StorageResult};
 use std::collections::HashMap;
 
 impl EdgeStore {
-
     /// Create an empty staging batch for one atomic group of edge writes.
     pub fn staging_batch() -> EdgeStagingBatch {
         EdgeStagingBatch::new()
@@ -130,13 +129,7 @@ impl EdgeStore {
                         rank,
                         properties,
                         create_ts,
-                    } => (
-                        *src,
-                        *dst,
-                        *rank,
-                        *create_ts,
-                        std::mem::take(properties),
-                    ),
+                    } => (*src, *dst, *rank, *create_ts, std::mem::take(properties)),
                     _ => {
                         let err = self.rollback_applied_batch(
                             applied_deletes,
@@ -188,10 +181,7 @@ impl EdgeStore {
         // recovery window defers them to the post-replay flush.
         // Merging before the copy audit keeps the audit on the fully
         // stamped state, exactly like a directly applied delete.
-        if !defer_delete_merge
-            && !self.spill_applies()
-            && !self.pending_delete_deltas.is_empty()
-        {
+        if !defer_delete_merge && !self.spill_applies() && !self.pending_delete_deltas.is_empty() {
             if let Err(e) = self.merge_pending_delete_deltas() {
                 let err = self.rollback_applied_batch(applied_deletes, applied_inserts, e);
                 self.commit_scratch = scratch;
@@ -231,7 +221,9 @@ impl EdgeStore {
             // process soft budget. Groups this commit just touched
             // stay resident until the next check.
             if self.spill_applies()
-                || crate::engine::page_frames::soft_budget() > 0
+                || crate::engine::page_frames::gate_budget(
+                    crate::engine::page_frames::BudgetGate::WriteSpill,
+                ) > 0
             {
                 let mut touched_out: Vec<usize> = applied_inserts
                     .iter()

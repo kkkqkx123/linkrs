@@ -76,13 +76,13 @@ fn finish_recovery(
     // touches nearly every group, and spilling keeps heap proportional
     // to the budget (see edge table spill). Disarmed before the
     // checkpoint below absorbs the spill images.
-    ctx.set_recovery_spill_active(true);
+    ctx.set_recovery_spill_active(true, tail_entries);
     let replay_result = manager.recover_with_applier(ctx);
     let deferred_result = replay_result.and_then(|stats| {
         ctx.replay_deferred_edges()?;
         Ok(stats)
     });
-    ctx.set_recovery_spill_active(false);
+    ctx.set_recovery_spill_active(false, 0);
     // Engine-replayed deletes deferred as deltas stamp now, before
     // the stage snapshots and before any read: the checkpoint below
     // may be skipped (durable-outbox deferral), and visibility must

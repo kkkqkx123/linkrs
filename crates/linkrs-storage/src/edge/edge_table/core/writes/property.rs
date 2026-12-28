@@ -57,13 +57,14 @@ impl EdgeStore {
                 // columnar shard to patch: record only the group trace.
                 self.mark_properties_dirty_for_edge(src, dst);
             } else {
-                self.properties.set_property_for_edge(
-                    self.owner_gid_for(src, dst),
-                    nbr.edge_id,
-                    prop_name,
-                    Some(value.clone()),
-                    ts,
-                )
+                self.properties
+                    .set_property_for_edge(
+                        self.owner_gid_for(src, dst),
+                        nbr.edge_id,
+                        prop_name,
+                        Some(value.clone()),
+                        ts,
+                    )
                     .map_err(|_| StorageError::column_not_found(prop_name.to_string()))?;
                 self.mark_property_columns_dirty_for_edge(src, dst, &[prop_name.into()]);
             }
@@ -72,7 +73,11 @@ impl EdgeStore {
             // Property updates bypass staging, so the spill gate
             // runs here too: a property-heavy replay tail or write
             // batch must not grow dirty residency unchecked.
-            if self.spill_applies() || crate::engine::page_frames::soft_budget() > 0 {
+            if self.spill_applies()
+                || crate::engine::page_frames::gate_budget(
+                    crate::engine::page_frames::BudgetGate::WriteSpill,
+                ) > 0
+            {
                 let touched_out = self.out_csr.group_of(src).into_iter().collect::<Vec<_>>();
                 let touched_in = self.in_csr.group_of(dst).into_iter().collect::<Vec<_>>();
                 if self.spill_applies() {
@@ -134,13 +139,14 @@ impl EdgeStore {
                 })?;
                 self.write_bundled_property(params.src, params.dst, &prop_name, &params.value)?;
             } else {
-                self.properties.set_property_by_id_for_edge(
-                    self.owner_gid_for(params.src, params.dst),
-                    nbr.edge_id,
-                    PropertyId(params.prop_id),
-                    Some(params.value.clone()),
-                    params.ts,
-                )
+                self.properties
+                    .set_property_by_id_for_edge(
+                        self.owner_gid_for(params.src, params.dst),
+                        nbr.edge_id,
+                        PropertyId(params.prop_id),
+                        Some(params.value.clone()),
+                        params.ts,
+                    )
                     .map_err(|_| {
                         StorageError::column_not_found(format!("prop_id={}", params.prop_id))
                     })?;
@@ -174,7 +180,11 @@ impl EdgeStore {
                     .unwrap_or_default(),
                 params.value.clone(),
             )]);
-            if self.spill_applies() || crate::engine::page_frames::soft_budget() > 0 {
+            if self.spill_applies()
+                || crate::engine::page_frames::gate_budget(
+                    crate::engine::page_frames::BudgetGate::WriteSpill,
+                ) > 0
+            {
                 let touched_out = self
                     .out_csr
                     .group_of(params.src)

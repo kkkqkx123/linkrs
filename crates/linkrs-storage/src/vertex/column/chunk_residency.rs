@@ -494,14 +494,25 @@ impl EvictedSnapshot {
     /// bytes instead of re-decompressing the covering page per row.
     pub fn decode_rows(&self, rows: &[usize]) -> StorageResult<Vec<Option<Value>>> {
         let mut out: Vec<Option<Value>> = vec![None; rows.len()];
-        // Group positions by covering frame (keyed by frame offset,
-        // unique within the mapping).
+        // Group positions by covering frame (ordered by first row,
+        // unique within the mapping); sorting the touched frames
+        // keeps grouping linear even for shuffled input while output
+        // alignment uses the original positions.
+        let mut indexed: Vec<(u32, MappedFrame, usize)> = rows
+            .iter()
+            .enumerate()
+            .map(|(pos, &row)| {
+                self.pages
+                    .frame_for(row)
+                    .map(|frame| (frame.start_row, frame, pos))
+            })
+            .collect::<StorageResult<_>>()?;
+        indexed.sort_by_key(|&(start_row, _, _)| start_row);
         let mut groups: Vec<(MappedFrame, Vec<usize>)> = Vec::new();
-        for (pos, &row) in rows.iter().enumerate() {
-            let frame = self.pages.frame_for(row)?;
-            match groups.iter_mut().find(|(f, _)| f.offset == frame.offset) {
-                Some((_, positions)) => positions.push(pos),
-                None => groups.push((frame, vec![pos])),
+        for (_, frame, pos) in indexed {
+            match groups.last_mut() {
+                Some((last, positions)) if last.offset == frame.offset => positions.push(pos),
+                _ => groups.push((frame, vec![pos])),
             }
         }
         for (frame, positions) in &groups {

@@ -20,6 +20,17 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 /// lazily by the replay applier included) spill under the same
 /// window without depending on instance-arming order.
 static RECOVERY_SPILL_GLOBAL: AtomicBool = AtomicBool::new(false);
+/// Whether the estimated tail is large enough to justify spilling in
+/// this replay window. Small tails stay resident at baseline speed.
+static RECOVERY_TAIL_GATE_ARMED: AtomicBool = AtomicBool::new(false);
+/// Estimated dirty heap bytes per WAL entry, used to convert the
+/// eight-budget watermark into a tail-entry threshold.
+const RECOVERY_TAIL_ENTRY_BYTES: u64 = 4096;
+
+/// Tail-entry threshold above which recovery spilling arms.
+pub(crate) fn tail_gate_entries(budget_bytes: u64) -> u64 {
+    budget_bytes.saturating_mul(8) / RECOVERY_TAIL_ENTRY_BYTES
+}
 /// Recovery-window spill state: armed at level zero, disarmed at
 /// the top level for the rest of the window. The level is binary:
 /// rematerialization thrash past the bound disarms outright
@@ -42,9 +53,14 @@ static SPILL_REMAT: AtomicU64 = AtomicU64::new(0);
 /// returns to baseline speed.
 const SPILL_REMATTERIALIZE_LIMIT: u64 = 128;
 
-pub(crate) fn set_recovery_spill_global(active: bool) {
+pub(crate) fn set_recovery_spill_global(active: bool, tail_entries: u64) {
     RECOVERY_SPILL_GLOBAL.store(active, Ordering::Relaxed);
     SPILL_LEVEL.store(0, Ordering::Relaxed);
+    let budget = crate::engine::page_frames::gate_budget(
+        crate::engine::page_frames::BudgetGate::RecoverySpill,
+    );
+    let armed = active && budget > 0 && tail_entries >= tail_gate_entries(budget);
+    RECOVERY_TAIL_GATE_ARMED.store(armed, Ordering::Relaxed);
     if active {
         SPILL_REMAT.store(0, Ordering::Relaxed);
     }
@@ -84,6 +100,7 @@ pub(crate) fn effective_spill_threshold(
 
 pub(crate) fn recovery_spill_globally_active() -> bool {
     RECOVERY_SPILL_GLOBAL.load(Ordering::Relaxed)
+        && RECOVERY_TAIL_GATE_ARMED.load(Ordering::Relaxed)
 }
 
 use super::EdgeStore;
@@ -280,7 +297,9 @@ impl EdgeStore {
         }
         let threshold = effective_spill_threshold(
             explicit,
-            crate::engine::page_frames::soft_budget() as usize,
+            crate::engine::page_frames::gate_budget(
+                crate::engine::page_frames::BudgetGate::RecoverySpill,
+            ) as usize,
             level,
         );
         if threshold == 0 {
@@ -301,7 +320,9 @@ impl EdgeStore {
         exclude_out: &[usize],
         exclude_in: &[usize],
     ) -> StorageResult<()> {
-        let threshold = crate::engine::page_frames::soft_budget() as usize;
+        let threshold = crate::engine::page_frames::gate_budget(
+            crate::engine::page_frames::BudgetGate::WriteSpill,
+        ) as usize;
         if threshold == 0 {
             return Ok(());
         }
@@ -800,6 +821,15 @@ mod tests {
     }
 
     #[test]
+    fn tail_gate_separates_small_and_long_tails() {
+        let budget = 64 * 1024 * 1024u64;
+        let gate = super::tail_gate_entries(budget);
+        // A 20k delete tail stays resident; a 500k insert tail arms.
+        assert!(gate > 20_000);
+        assert!(gate < 500_000);
+        assert_eq!(super::tail_gate_entries(0), 0);
+    }
+
     fn watermark_disarms_instead_of_escalating() {
         let budget = 64 * 1024 * 1024usize;
         // Armed levels share one watermark; thrash disarms outright

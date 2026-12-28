@@ -184,7 +184,9 @@ impl ShardedVertexTable {
                 // the coldest evictable chunks now instead of waiting
                 // for the idle relief pass. Chunks with overlay writes
                 // or live version chains stay resident by construction.
-                let budget = crate::engine::page_frames::soft_budget();
+                let budget = crate::engine::page_frames::gate_budget(
+                    crate::engine::page_frames::BudgetGate::OpenConvergence,
+                );
                 if budget > 0 {
                     let target = vertex_open_convergence_target(budget);
                     let resident = self.eviction_stats().3 as u64;

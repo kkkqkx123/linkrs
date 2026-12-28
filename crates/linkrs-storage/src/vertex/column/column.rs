@@ -898,13 +898,20 @@ impl Column {
         let mut out: Vec<Option<Value>> = vec![None; rows.len()];
         let capacity = self.chunk_capacity();
         // Group positions by chunk so an evicted chunk decodes its
-        // pages once for every row the batch asks of it.
+        // pages once for every row the batch asks of it. Sorting by
+        // chunk index makes grouping a single linear pass even for
+        // shuffled input; output alignment uses the original positions.
+        let mut indexed: Vec<(usize, usize)> = rows
+            .iter()
+            .enumerate()
+            .map(|(pos, &row)| (row / capacity.max(1), pos))
+            .collect();
+        indexed.sort_by_key(|&(chunk_idx, _)| chunk_idx);
         let mut by_chunk: Vec<(usize, Vec<usize>)> = Vec::new();
-        for (pos, &row) in rows.iter().enumerate() {
-            let chunk_idx = row / capacity.max(1);
-            match by_chunk.iter_mut().find(|(idx, _)| *idx == chunk_idx) {
-                Some((_, positions)) => positions.push(pos),
-                None => by_chunk.push((chunk_idx, vec![pos])),
+        for (chunk_idx, pos) in indexed {
+            match by_chunk.last_mut() {
+                Some((last, positions)) if *last == chunk_idx => positions.push(pos),
+                _ => by_chunk.push((chunk_idx, vec![pos])),
             }
         }
         for (chunk_idx, positions) in &by_chunk {

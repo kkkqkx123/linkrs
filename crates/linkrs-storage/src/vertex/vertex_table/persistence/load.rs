@@ -353,7 +353,9 @@ impl VertexTable {
         // unlimited opens keep the resident fast path, budgeted opens
         // externalize each encoded chunk right after its decode so the
         // open peak is one chunk plus the page window.
-        let evict_on_decode = crate::engine::page_frames::soft_budget() > 0;
+        let evict_on_decode = crate::engine::page_frames::gate_budget(
+            crate::engine::page_frames::BudgetGate::VertexDecodeEviction,
+        ) > 0;
 
         for col_dir in &directory.columns {
             let name = &col_dir.name;
@@ -400,8 +402,7 @@ impl VertexTable {
             // the whole shard. The main column payload stays table-critical
             // and still fails the decode above.
             if overflow_present {
-                if let Err(e) =
-                    Self::load_overflow_sidecar(&mut self.columns, dir.as_deref(), name)
+                if let Err(e) = Self::load_overflow_sidecar(&mut self.columns, dir.as_deref(), name)
                 {
                     let reason = format!("overflow sidecar failed: {}", e);
                     log::warn!("column {} unavailable: {}", name, reason);
@@ -605,8 +606,7 @@ impl VertexTable {
         let row_count = read_u32_from(cursor)? as usize;
         let mut form = [0u8; 1];
         cursor.read_exact(&mut form)?;
-        if row_offset != entry.row_offset || row_count != entry.row_count || form[0] != entry.form
-        {
+        if row_offset != entry.row_offset || row_count != entry.row_count || form[0] != entry.form {
             return Err(StorageError::deserialize_error(format!(
                 "columns directory drifts from chunk record in column {} chunk {}: \
                  directory=({}, {}, form {}), record=({}, {}, form {})",
@@ -642,10 +642,12 @@ impl VertexTable {
                 } else {
                     (None, 0)
                 };
-                state
-                    .raw
-                    .as_storage_mut()
-                    .load_data_from_raw(data, offsets, bitmap_raw, bit_len as usize);
+                state.raw.as_storage_mut().load_data_from_raw(
+                    data,
+                    offsets,
+                    bitmap_raw,
+                    bit_len as usize,
+                );
             }
             1 => {
                 let meta_len = read_u32_from(cursor)?;
@@ -664,8 +666,7 @@ impl VertexTable {
                 }
                 let encoding_type = EncodingType::from_u8(enc_bytes[0]);
                 let mut enc_cursor = &enc_bytes[1..];
-                state.encoding =
-                    Self::decode_encoding(encoding_type, &mut enc_cursor, &data_type)?;
+                state.encoding = Self::decode_encoding(encoding_type, &mut enc_cursor, &data_type)?;
             }
             other => {
                 return Err(StorageError::deserialize_error(format!(
@@ -894,8 +895,8 @@ fn take_read_bytes(
         )));
     }
     let mut buf = vec![0u8; len as usize];
-    reader.read_exact(&mut buf).map_err(|e| {
-        StorageError::deserialize_error(format!("{} truncated: {}", field, e))
-    })?;
+    reader
+        .read_exact(&mut buf)
+        .map_err(|e| StorageError::deserialize_error(format!("{} truncated: {}", field, e)))?;
     Ok(buf)
 }
