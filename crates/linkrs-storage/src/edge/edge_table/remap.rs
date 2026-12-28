@@ -853,7 +853,11 @@ mod tests {
             // Edge width-reshard cost with group counts and follow-up flush.
             let old_bits = table.config.node_group_bits;
             assert!((1..=20).contains(&old_bits));
-            let target_bits = if old_bits > 1 { old_bits - 1 } else { old_bits + 1 };
+            let target_bits = if old_bits > 1 {
+                old_bits - 1
+            } else {
+                old_bits + 1
+            };
             let out_before = table.out_csr.group_count();
             let timer = Instant::now();
             let width_stats = table.reshard(target_bits).expect("width change");

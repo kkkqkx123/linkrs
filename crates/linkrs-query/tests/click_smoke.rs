@@ -76,11 +76,7 @@ fn setup_storage(nrows: u64, ncols: usize) -> Arc<RwLock<GraphStorage>> {
                     .map(|j| {
                         // Column zero is the primary key and must mirror the
                         // vertex id; the rest stay distinct per row.
-                        let value = if j == 0 {
-                            id
-                        } else {
-                            id * 1_000 + j as i64
-                        };
+                        let value = if j == 0 { id } else { id * 1_000 + j as i64 };
                         (Arc::from(prop_name(j).as_str()), Value::BigInt(value))
                     })
                     .collect();
@@ -136,7 +132,11 @@ fn click_single_block_count_uses_counts_only_collection() {
     let (first, _, first_profile) = pipeline
         .execute_query_with_profile(QUERY, 1, Some(space_info(&storage)))
         .expect("first count should succeed");
-    assert_eq!(count_of(first), nrows as i64, "count must match inserted rows");
+    assert_eq!(
+        count_of(first),
+        nrows as i64,
+        "count must match inserted rows"
+    );
     let first_us = first_profile.stages.statistics_us;
 
     let (second, _, second_profile) = pipeline
@@ -152,8 +152,7 @@ fn click_single_block_count_uses_counts_only_collection() {
     eprintln!(
         "CLICK-SMOKE rows={nrows} cols={ncols} first_statistics_us={first_us} \
          second_statistics_us={second_us} plan_cache_hit={}",
-        second_profile.stages.plan_cache_hit
-            || second_profile.stages.compiled_plan_memo_hit
+        second_profile.stages.plan_cache_hit || second_profile.stages.compiled_plan_memo_hit
     );
     assert_eq!(
         second_us, 0,
@@ -211,15 +210,17 @@ fn click_wide_projection_keeps_rows_and_reuses_the_plan() {
         ExecutionResult::DataSet { data, .. } => data.rows,
         other => panic!("unexpected result: {other:?}"),
     };
-    assert_eq!(rows_second, rows_first, "cached plan must emit the same rows");
+    assert_eq!(
+        rows_second, rows_first,
+        "cached plan must emit the same rows"
+    );
 
     eprintln!(
         "CLICK-PROJECTION rows={nrows} cols={ncols} first_statistics_us={} \
          second_statistics_us={} plan_cache_hit={}",
         first_profile.stages.statistics_us,
         second_profile.stages.statistics_us,
-        second_profile.stages.plan_cache_hit
-            || second_profile.stages.compiled_plan_memo_hit
+        second_profile.stages.plan_cache_hit || second_profile.stages.compiled_plan_memo_hit
     );
     assert_eq!(
         second_profile.stages.statistics_us, 0,

@@ -44,8 +44,7 @@ impl EdgeStore {
         &self,
         property_values: Vec<(std::sync::Arc<str>, Value)>,
     ) -> StorageResult<Vec<(usize, Value)>> {
-        let mut converted_values: Vec<(usize, Value)> =
-            Vec::with_capacity(property_values.len());
+        let mut converted_values: Vec<(usize, Value)> = Vec::with_capacity(property_values.len());
         for (name, value) in property_values {
             let prop_idx = self
                 .property_index_cache
@@ -313,10 +312,12 @@ impl EdgeStore {
         single_out: bool,
     ) -> StorageResult<()> {
         use std::collections::{HashMap, HashSet};
-        let mut groups: HashMap<(u32, linkrs_core::types::Timestamp), Vec<usize>> =
-            HashMap::new();
+        let mut groups: HashMap<(u32, linkrs_core::types::Timestamp), Vec<usize>> = HashMap::new();
         for (index, ins) in inserts.iter().enumerate() {
-            groups.entry((ins.src, ins.create_ts)).or_default().push(index);
+            groups
+                .entry((ins.src, ins.create_ts))
+                .or_default()
+                .push(index);
         }
         // Visit rows in ascending endpoint order: one physical row scan
         // per group keeps each shell group decoded once per pass, and
@@ -385,10 +386,12 @@ impl EdgeStore {
         check_existence: bool,
     ) -> StorageResult<()> {
         use std::collections::{HashMap, HashSet};
-        let mut groups: HashMap<(u32, linkrs_core::types::Timestamp), Vec<usize>> =
-            HashMap::new();
+        let mut groups: HashMap<(u32, linkrs_core::types::Timestamp), Vec<usize>> = HashMap::new();
         for (index, ins) in inserts.iter().enumerate() {
-            groups.entry((ins.dst, ins.create_ts)).or_default().push(index);
+            groups
+                .entry((ins.dst, ins.create_ts))
+                .or_default()
+                .push(index);
         }
         let mut ordered_keys: Vec<&(u32, linkrs_core::types::Timestamp)> = groups.keys().collect();
         ordered_keys.sort();

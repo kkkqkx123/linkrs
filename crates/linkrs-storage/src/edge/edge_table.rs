@@ -35,7 +35,9 @@ pub mod core;
 pub mod freeze;
 pub mod iterator;
 pub mod mvcc;
+pub(crate) mod owner_dense;
 pub mod persistence;
+pub(crate) mod property_store;
 pub mod record_form;
 pub mod record_form_auto;
 pub mod remap;
@@ -44,8 +46,6 @@ pub mod schema_drop_column;
 pub mod schema_rename_column;
 pub mod staging;
 pub mod stats;
-pub(crate) mod property_store;
-pub(crate) mod owner_dense;
 pub(crate) mod timestamp_dense;
 pub mod wal;
 

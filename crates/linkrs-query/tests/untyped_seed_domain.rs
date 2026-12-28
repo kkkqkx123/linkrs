@@ -188,7 +188,11 @@ fn plan_string(pipeline: &mut QueryPipelineManager<GraphStorage>, query: &str) -
         .expect("explain should succeed")
     {
         ExecutionResult::DataSet { data, .. } => {
-            assert_eq!(data.rows.len(), 1, "EXPLAIN ANALYZE returns one plan string");
+            assert_eq!(
+                data.rows.len(),
+                1,
+                "EXPLAIN ANALYZE returns one plan string"
+            );
             data.rows[0][0].to_string().unwrap_or_default()
         }
         other => panic!("unexpected explain result: {other:?}"),
@@ -229,7 +233,10 @@ fn untyped_schema_two_hop_count_matches_brute_force() {
     let serial_count = query_count(&mut serial, Q1_TWO_HOP_COUNT);
     let parallel_count = query_count(&mut parallel, Q1_TWO_HOP_COUNT);
     assert_eq!(serial_count, expected, "serial two-hop count mismatch");
-    assert_eq!(parallel_count, expected, "partitioned two-hop count mismatch");
+    assert_eq!(
+        parallel_count, expected,
+        "partitioned two-hop count mismatch"
+    );
 
     let plan = plan_string(&mut parallel, Q1_TWO_HOP_COUNT);
     assert!(
@@ -260,16 +267,18 @@ fn untyped_schema_anchored_one_hop_count_matches_brute_force() {
     let expected = adjacency.get(&ANCHOR).map(Vec::len).unwrap_or(0) as i64;
     assert!(expected > 0, "anchor must have out-edges");
 
-    let query = format!(
-        "MATCH (a:Person)-[:Knows]->(b:Person) WHERE id(a) == {ANCHOR} RETURN count(b)"
-    );
+    let query =
+        format!("MATCH (a:Person)-[:Knows]->(b:Person) WHERE id(a) == {ANCHOR} RETURN count(b)");
     let mut serial = build_pipeline(&storage, 1);
     let mut parallel = build_pipeline(&storage, 2);
 
     let serial_count = query_count(&mut serial, &query);
     let parallel_count = query_count(&mut parallel, &query);
     assert_eq!(serial_count, expected, "serial anchored count mismatch");
-    assert_eq!(parallel_count, expected, "partitioned anchored count mismatch");
+    assert_eq!(
+        parallel_count, expected,
+        "partitioned anchored count mismatch"
+    );
 }
 
 #[test]
@@ -282,7 +291,10 @@ fn mixed_label_untyped_stays_on_row_path_with_correct_counts() {
     // exact agreement between serial and partitioned execution.
     let serial_rows = query_rows(&mut serial, Q1_TWO_HOP_COUNT);
     let parallel_rows = query_rows(&mut parallel, Q1_TWO_HOP_COUNT);
-    assert_eq!(serial_rows, parallel_rows, "mixed serial/partitioned mismatch");
+    assert_eq!(
+        serial_rows, parallel_rows,
+        "mixed serial/partitioned mismatch"
+    );
     let plan = plan_string(&mut parallel, Q1_TWO_HOP_COUNT);
     assert!(
         plan.contains("closure-cert=[Knows:"),
@@ -391,23 +403,33 @@ fn untyped_single_step_group_and_entity_match_brute_force() {
     let mut parallel = build_pipeline(&storage, 2);
     let mut serial_rows = query_rows(&mut serial, group_query);
     let mut parallel_rows = query_rows(&mut parallel, group_query);
-    let mut serial_flat: Vec<String> =
-        serial_rows.drain(..).map(|row| format!("{row:?}")).collect();
+    let mut serial_flat: Vec<String> = serial_rows
+        .drain(..)
+        .map(|row| format!("{row:?}"))
+        .collect();
     let mut parallel_flat: Vec<String> = parallel_rows
         .drain(..)
         .map(|row| format!("{row:?}"))
         .collect();
     serial_flat.sort();
     parallel_flat.sort();
-    assert_eq!(serial_flat, expected, "serial group-by mismatch vs brute force");
-    assert_eq!(parallel_flat, expected, "partitioned group-by mismatch vs brute force");
+    assert_eq!(
+        serial_flat, expected,
+        "serial group-by mismatch vs brute force"
+    );
+    assert_eq!(
+        parallel_flat, expected,
+        "partitioned group-by mismatch vs brute force"
+    );
     let entity_query =
         "MATCH (a:Person)-[r:Knows]->(b:Person) WHERE a.value < 10 RETURN a.value, b.value";
     let mut serial_rows = query_rows(&mut serial, entity_query);
     let mut parallel_rows = query_rows(&mut parallel, entity_query);
     serial_rows.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
     parallel_rows.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
-    assert_eq!(serial_rows, parallel_rows, "entity 1-hop serial/partitioned mismatch");
+    assert_eq!(
+        serial_rows, parallel_rows,
+        "entity 1-hop serial/partitioned mismatch"
+    );
     assert!(!serial_rows.is_empty(), "entity query must return rows");
 }
-

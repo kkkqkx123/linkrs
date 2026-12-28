@@ -602,7 +602,11 @@ impl EdgeStore {
     /// not a frozen mapped variant). Only heap groups take deletes
     /// directly; every other shape defers to a delta.
     fn group_heap_resident(&self, outgoing: bool, gid: usize) -> bool {
-        let set = if outgoing { &self.out_csr } else { &self.in_csr };
+        let set = if outgoing {
+            &self.out_csr
+        } else {
+            &self.in_csr
+        };
         !set.group_is_shell(gid)
             && matches!(set.group_variant(gid), Some(variant) if !matches!(variant, crate::edge::CsrVariant::Frozen(_)))
     }
@@ -633,8 +637,7 @@ impl EdgeStore {
         } else {
             None
         };
-        let defers = (has_out
-            && out_gid.is_some_and(|gid| !self.group_heap_resident(true, gid)))
+        let defers = (has_out && out_gid.is_some_and(|gid| !self.group_heap_resident(true, gid)))
             || (has_in && in_gid.is_some_and(|gid| !self.group_heap_resident(false, gid)));
         if !defers {
             return None;
@@ -658,8 +661,8 @@ impl EdgeStore {
             // warns on misses. The merge overwrites the placeholder
             // id with the stamped copy's id.
             if self.spill_applies() {
-                self.pending_delete_deltas
-                    .push(crate::edge::edge_table::staging::PendingDeleteDelta {
+                self.pending_delete_deltas.push(
+                    crate::edge::edge_table::staging::PendingDeleteDelta {
                         src,
                         dst,
                         rank,
@@ -668,7 +671,8 @@ impl EdgeStore {
                         out_gid: if has_out { out_gid } else { None },
                         in_gid: if has_in { in_gid } else { None },
                         owner_gid: self.owner_gid_for(src, dst),
-                    });
+                    },
+                );
                 return Ok(Some(crate::edge::INVALID_EDGE_ID));
             }
             let mut candidates: Vec<EdgeId> = Vec::new();
@@ -691,9 +695,7 @@ impl EdgeStore {
             for candidate in candidates {
                 match self.mvcc.edge_timestamps.get(&candidate) {
                     Some(info) if info.delete_ts == ts => return Ok(None),
-                    Some(info)
-                        if info.delete_ts != Timestamp::MAX && info.delete_ts != ts =>
-                    {
+                    Some(info) if info.delete_ts != Timestamp::MAX && info.delete_ts != ts => {
                         return Err(StorageError::write_write_conflict(format!(
                             "edge {:?} already deleted at ts={}, attempted delete at ts={}",
                             candidate, info.delete_ts, ts
@@ -776,19 +778,13 @@ impl EdgeStore {
             }
             Err(error) => {
                 self.unwind_delta_entries(&entries);
-                self.pending_delete_deltas = entries
-                    .into_iter()
-                    .map(|entry| entry.delta)
-                    .collect();
+                self.pending_delete_deltas = entries.into_iter().map(|entry| entry.delta).collect();
                 Err(error)
             }
         }
     }
 
-    fn merge_delta_entries(
-        &mut self,
-        entries: &mut [DeltaMergeEntry],
-    ) -> StorageResult<usize> {
+    fn merge_delta_entries(&mut self, entries: &mut [DeltaMergeEntry]) -> StorageResult<usize> {
         let has_out = self.schema.has_out();
         let has_in = self.schema.has_in();
         // Out leg first, grouped by out group so each group decodes
@@ -804,9 +800,7 @@ impl EdgeStore {
                 if self.out_csr.is_frozen(gid) {
                     self.unfreeze_group(true, gid)?;
                 }
-                while cursor < order.len()
-                    && entries[order[cursor]].delta.out_gid == Some(gid)
-                {
+                while cursor < order.len() && entries[order[cursor]].delta.out_gid == Some(gid) {
                     let entry = &mut entries[order[cursor]];
                     let delta = entry.delta;
                     let dst_key = Self::edge_endpoint_key(delta.dst, delta.rank);
@@ -844,9 +838,7 @@ impl EdgeStore {
                 if self.in_csr.is_frozen(gid) {
                     self.unfreeze_group(false, gid)?;
                 }
-                while cursor < order.len()
-                    && entries[order[cursor]].delta.in_gid == Some(gid)
-                {
+                while cursor < order.len() && entries[order[cursor]].delta.in_gid == Some(gid) {
                     let entry = &mut entries[order[cursor]];
                     let delta = entry.delta;
                     let src_key = Self::edge_endpoint_key(delta.src, delta.rank);
@@ -917,7 +909,13 @@ impl EdgeStore {
                 }
                 if self.property_index.is_some() {
                     let props = self.properties_for_edge(delta.edge_id, delta.ts);
-                    self.update_property_index_on_delete(&Some(props), delta.src, delta.dst, delta.rank, delta.ts);
+                    self.update_property_index_on_delete(
+                        &Some(props),
+                        delta.src,
+                        delta.dst,
+                        delta.rank,
+                        delta.ts,
+                    );
                 }
                 self.mvcc.record_edge_deletion(delta.edge_id, delta.ts);
                 entry.tombstoned = true;
@@ -974,7 +972,8 @@ impl EdgeStore {
                 {
                     log::warn!(
                         "edge table '{}' merge unwind could not revert out stamp for edge {:?}",
-                        self.label_name, delta.edge_id
+                        self.label_name,
+                        delta.edge_id
                     );
                 }
             }
@@ -985,7 +984,8 @@ impl EdgeStore {
                 {
                     log::warn!(
                         "edge table '{}' merge unwind could not revert in stamp for edge {:?}",
-                        self.label_name, delta.edge_id
+                        self.label_name,
+                        delta.edge_id
                     );
                 }
             }

@@ -572,9 +572,7 @@ impl crate::AutoCommitGroupOps for GraphStorage {
     ) -> Option<(u64, u64)> {
         let txid = *window.group_transaction_id.lock();
         let staged = txid
-            .map(|id| {
-                self.ctx.staging_bytes_for(id) + self.ctx.staged_wal_bytes_for(id)
-            })
+            .map(|id| self.ctx.staging_bytes_for(id) + self.ctx.staged_wal_bytes_for(id))
             .unwrap_or(0);
         let hard = self.ctx.hard_limit_bytes();
         Some((staged, hard))

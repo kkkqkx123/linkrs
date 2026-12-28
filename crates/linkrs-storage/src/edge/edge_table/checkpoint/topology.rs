@@ -67,7 +67,11 @@ impl EdgeStore {
             // is missing in this directory or whose dirt must persist
             // materializes first, so the empty placeholder never writes.
             let needs_materialize = {
-                let gate = if outgoing { &self.out_csr } else { &self.in_csr };
+                let gate = if outgoing {
+                    &self.out_csr
+                } else {
+                    &self.in_csr
+                };
                 gate.group_is_shell(gid)
                     && (gate.needs_checkpoint(gid)
                         || gate.group_has_append_log(gid)
@@ -95,11 +99,17 @@ impl EdgeStore {
                     // skip the snapshot backfill a placeholder would
                     // corrupt.
                     if outgoing {
-                        self.out_csr
-                            .refresh_shell_locator(gid, base_path.clone(), append_path.clone());
+                        self.out_csr.refresh_shell_locator(
+                            gid,
+                            base_path.clone(),
+                            append_path.clone(),
+                        );
                     } else {
-                        self.in_csr
-                            .refresh_shell_locator(gid, base_path.clone(), append_path.clone());
+                        self.in_csr.refresh_shell_locator(
+                            gid,
+                            base_path.clone(),
+                            append_path.clone(),
+                        );
                     }
                     continue;
                 }
@@ -378,8 +388,7 @@ impl EdgeStore {
                 // decoded ops are discarded; materialization replays
                 // them onto the decoded base.
                 if has_append_delta {
-                    let (raw, _) =
-                        super::super::persistence::read_pages_from_file(&append_path)?;
+                    let (raw, _) = super::super::persistence::read_pages_from_file(&append_path)?;
                     let carried = Self::unwrap_append_sidecar(&raw, append_section)?;
                     decode_append_ops(&carried, manifest)?;
                 }

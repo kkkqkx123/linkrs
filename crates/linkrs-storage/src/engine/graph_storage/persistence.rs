@@ -123,8 +123,6 @@ fn read_version_high_water(data_dir: &Path) -> StorageResult<u64> {
     ))
 }
 
-
-
 pub(crate) fn bootstrap_from_disk(ctx: &GraphStorageContext) -> StorageResult<()> {
     load_schema_and_index_metadata(ctx)?;
     super::schema_writer::ensure_graph_types_from_schema(ctx)?;

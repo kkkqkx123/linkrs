@@ -99,9 +99,7 @@ fn bulk_import_outgrows_budget_succeeds() {
         .unwrap();
 
     let csv_dir = tempfile::tempdir().expect("csv dir");
-    let rows: Vec<String> = (0..1_000_000)
-        .map(|id| format!("{id},c{id:07}"))
-        .collect();
+    let rows: Vec<String> = (0..1_000_000).map(|id| format!("{id},c{id:07}")).collect();
     let path = write_csv(csv_dir.path(), "narrow.csv", &rows);
     drop(rows);
     db.execute_query(&format!(
@@ -109,7 +107,12 @@ fn bulk_import_outgrows_budget_succeeds() {
     ))
     .expect("narrow bulk copy outgrows budget");
 
-    assert_count_eq(&mut db, "MATCH (n:n) RETURN COUNT(*)", 1_000_000, "all rows");
+    assert_count_eq(
+        &mut db,
+        "MATCH (n:n) RETURN COUNT(*)",
+        1_000_000,
+        "all rows",
+    );
     let dir_size: u64 = walkdir_size(db.db_dir());
     let hard_limit = 32 * 1024 * 1024 * 95 / 100;
     assert!(
@@ -127,7 +130,8 @@ fn edge_bulk_tight_budget_matches_count() {
     db.execute_query("CREATE SPACE IF NOT EXISTS bulk (vid_type=INT64)")
         .unwrap();
     db.execute_query("USE bulk").unwrap();
-    db.execute_query("CREATE TAG IF NOT EXISTS n(id: INT64)").unwrap();
+    db.execute_query("CREATE TAG IF NOT EXISTS n(id: INT64)")
+        .unwrap();
     db.execute_query("CREATE EDGE IF NOT EXISTS e() FROM n TO n")
         .unwrap();
 
@@ -152,7 +156,12 @@ fn edge_bulk_tight_budget_matches_count() {
     ))
     .expect("edge copy under tight budget");
 
-    assert_count_eq(&mut db, "MATCH ()-[e:e]->() RETURN COUNT(*)", 30_000, "all edges");
+    assert_count_eq(
+        &mut db,
+        "MATCH ()-[e:e]->() RETURN COUNT(*)",
+        30_000,
+        "all edges",
+    );
     assert_count_eq(
         &mut db,
         "MATCH (a:n)-[e:e]->(b:n) RETURN COUNT(*)",

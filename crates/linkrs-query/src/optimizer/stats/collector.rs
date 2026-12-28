@@ -113,9 +113,7 @@ impl StatisticsCollector {
         if num_columns == 0 {
             return sample_limit;
         }
-        Self::MIN_SAMPLE_ROWS.max(
-            sample_limit.min(Self::MAX_SAMPLE_CELLS / num_columns.max(1)),
-        )
+        Self::MIN_SAMPLE_ROWS.max(sample_limit.min(Self::MAX_SAMPLE_CELLS / num_columns.max(1)))
     }
 
     /// Deterministic offset into a total of `n` rows, given `sample_size`
@@ -271,8 +269,7 @@ impl StatisticsCollector {
             let wanted = table_allowlist
                 .as_ref()
                 .is_none_or(|allow| allow.contains(&tag_info.tag_name));
-            let (avg_out_degree, avg_in_degree) =
-                if wanted && tag_has_edges(&tag_info.tag_name) {
+            let (avg_out_degree, avg_in_degree) = if wanted && tag_has_edges(&tag_info.tag_name) {
                 Self::sample_tag_degrees(
                     &*storage,
                     space,
@@ -456,7 +453,8 @@ impl StatisticsCollector {
         sample_limit: usize,
         offset: usize,
     ) -> Result<(f64, f64), String> {
-        let vertices = Self::sample_vertices_by_tag(storage, space, tag_name, sample_limit, offset, None);
+        let vertices =
+            Self::sample_vertices_by_tag(storage, space, tag_name, sample_limit, offset, None);
         let sample_len = vertices.len();
         if sample_len == 0 {
             return Ok((0.0, 0.0));
@@ -640,8 +638,7 @@ impl StatisticsCollector {
                     )
                 })?;
 
-            let edge_sample_limit =
-                Self::capped_sample_limit(sample_limit, info.properties.len());
+            let edge_sample_limit = Self::capped_sample_limit(sample_limit, info.properties.len());
             // Query-scoped sampling: unreferenced edge types keep counts
             // and snapshots fresh but reuse their previously sampled
             // degree fields and census instead of paying a new survey.
@@ -687,8 +684,7 @@ impl StatisticsCollector {
                     &info.dst_tag_name,
                     edge_count,
                 );
-            } else if let Some(existing) = manager.get_edge_stats(space, &info.edge_type_name)
-            {
+            } else if let Some(existing) = manager.get_edge_stats(space, &info.edge_type_name) {
                 stats.avg_out_degree = existing.avg_out_degree;
                 stats.avg_in_degree = existing.avg_in_degree;
                 stats.max_out_degree = existing.max_out_degree;
@@ -740,8 +736,7 @@ impl StatisticsCollector {
         let tag_infos = storage.list_tags(space).ok()?;
         // Scan every vertex once; the scan side's label is known by
         // construction, only the far end needs resolving.
-        let mut tag_vids: Vec<(String, Vec<VertexId>)> =
-            Vec::with_capacity(tag_infos.len());
+        let mut tag_vids: Vec<(String, Vec<VertexId>)> = Vec::with_capacity(tag_infos.len());
         for tag_info in &tag_infos {
             let vids: Vec<VertexId> = storage
                 .scan_vertices_by_tag(space, &tag_info.tag_name)
@@ -1082,10 +1077,8 @@ impl StatisticsCollector {
             let total = storage.count_vertices_by_tag(space, tag_name).unwrap_or(0) as usize;
             let prop_sample_limit =
                 Self::capped_sample_limit(sample_limit, tag_info.properties.len());
-            let offset =
-                Self::vertex_tag_offset(total, prop_sample_limit, data_epoch, tag_name);
-            let kept_names: Vec<String> =
-                kept_props.iter().map(|prop| prop.name.clone()).collect();
+            let offset = Self::vertex_tag_offset(total, prop_sample_limit, data_epoch, tag_name);
+            let kept_names: Vec<String> = kept_props.iter().map(|prop| prop.name.clone()).collect();
 
             // Sample a window of vertices for this tag (no full materialization).
             // Env-gated sample timing for statistics-collection attribution.
@@ -1123,10 +1116,7 @@ impl StatisticsCollector {
                 samples_per_prop.insert(prop.name.clone(), Vec::new());
             }
             let mut joint_set: std::collections::HashSet<String> = std::collections::HashSet::new();
-            let mut prop_names: Vec<String> = kept_props
-                .iter()
-                .map(|p| p.name.clone())
-                .collect();
+            let mut prop_names: Vec<String> = kept_props.iter().map(|p| p.name.clone()).collect();
             prop_names.sort();
             for vertex in &vertices {
                 let tag_props = &vertex.tag.properties;
@@ -1228,27 +1218,22 @@ impl StatisticsCollector {
             // referenced property skip sampling; the row scan itself has
             // no projection pushdown, so pruning saves the NDV, envelope
             // and histogram work per skipped column.
-            let kept_edge_props: Vec<&linkrs_core::types::PropertyDef> =
-                match property_allowlist {
-                    Some(allow) => edge_info
-                        .properties
-                        .iter()
-                        .filter(|prop| allow.contains(&prop.name))
-                        .collect(),
-                    None => edge_info.properties.iter().collect(),
-                };
+            let kept_edge_props: Vec<&linkrs_core::types::PropertyDef> = match property_allowlist {
+                Some(allow) => edge_info
+                    .properties
+                    .iter()
+                    .filter(|prop| allow.contains(&prop.name))
+                    .collect(),
+                None => edge_info.properties.iter().collect(),
+            };
             if property_allowlist.is_some() && kept_edge_props.is_empty() {
                 continue;
             }
             let total = storage.count_edges_by_type(space, edge_type).unwrap_or(0) as usize;
             let edge_prop_sample_limit =
                 Self::capped_sample_limit(sample_limit, edge_info.properties.len());
-            let offset = Self::edge_type_offset(
-                total,
-                edge_prop_sample_limit,
-                data_epoch,
-                edge_type,
-            );
+            let offset =
+                Self::edge_type_offset(total, edge_prop_sample_limit, data_epoch, edge_type);
 
             let edges = storage
                 .scan_edges_by_type_paginated(space, edge_type, offset, edge_prop_sample_limit)
@@ -1275,10 +1260,8 @@ impl StatisticsCollector {
                 samples_per_prop.insert(prop.name.clone(), Vec::new());
             }
             let mut joint_set: std::collections::HashSet<String> = std::collections::HashSet::new();
-            let mut prop_names: Vec<String> = kept_edge_props
-                .iter()
-                .map(|p| p.name.clone())
-                .collect();
+            let mut prop_names: Vec<String> =
+                kept_edge_props.iter().map(|p| p.name.clone()).collect();
             prop_names.sort();
             for edge in &edges {
                 let mut joint_parts: Vec<String> = Vec::with_capacity(prop_names.len());

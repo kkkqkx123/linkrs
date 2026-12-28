@@ -251,7 +251,7 @@ impl StorageReader for MockStorage {
         count_visible_edges(
             _space: &str,
             _edge_type: &str,
-            _direction: EdgeDirection
+            _direction: EdgeDirection,
         ) -> Result<u64, StorageError>,
         Ok(0)
     );

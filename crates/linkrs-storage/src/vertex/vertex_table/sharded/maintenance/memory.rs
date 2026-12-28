@@ -37,13 +37,16 @@ impl ShardedVertexTable {
         crate::vertex::column::ColumnUsedPartition,
         usize,
     ) {
-        let (mut id_indexer_bytes, mut timestamp_bytes, mut total) = (0usize, 0usize, std::mem::size_of::<Self>());
+        let (mut id_indexer_bytes, mut timestamp_bytes, mut total) =
+            (0usize, 0usize, std::mem::size_of::<Self>());
         let mut partition = crate::vertex::column::ColumnUsedPartition::default();
         for shard in &self.shards {
             let shard = shard.read();
             id_indexer_bytes = id_indexer_bytes.saturating_add(shard.id_indexer.memory_size());
-            timestamp_bytes = timestamp_bytes
-                .saturating_add(shard.timestamps.read().size() * std::mem::size_of::<linkrs_core::types::Timestamp>());
+            timestamp_bytes = timestamp_bytes.saturating_add(
+                shard.timestamps.read().size()
+                    * std::mem::size_of::<linkrs_core::types::Timestamp>(),
+            );
             partition.add(shard.columns.used_partition());
             total = total.saturating_add(shard.used_memory_size());
         }

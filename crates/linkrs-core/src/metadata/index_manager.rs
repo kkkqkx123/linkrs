@@ -184,7 +184,8 @@ impl IndexManager {
         // Publish atomically so a crash never leaves a torn truncate.
         let tmp_path = path.with_extension("tmp");
         {
-            let mut tmp = File::create(&tmp_path).map_err(|e| StorageError::io_error(e.to_string()))?;
+            let mut tmp =
+                File::create(&tmp_path).map_err(|e| StorageError::io_error(e.to_string()))?;
             tmp.write_all(json.as_bytes())
                 .map_err(|e| StorageError::io_error(e.to_string()))?;
             tmp.sync_all()

@@ -409,7 +409,8 @@ mod tests {
 
     #[test]
     fn test_snapshot_interval_override() {
-        let config = DatabaseConfig::file("/tmp/test.db").with_snapshot_interval(Duration::from_secs(120));
+        let config =
+            DatabaseConfig::file("/tmp/test.db").with_snapshot_interval(Duration::from_secs(120));
         assert_eq!(config.snapshot_interval, Some(Duration::from_secs(120)));
         assert_eq!(config.snapshot_retention_count, 10);
     }

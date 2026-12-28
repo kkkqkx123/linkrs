@@ -89,10 +89,7 @@ pub async fn get<
             min_iteration_rounds: config.common.optimizer.min_iteration_rounds,
             statistics_sample_limit: config.common.optimizer.statistics_sample_limit,
             statistics_min_epoch_delta: config.common.optimizer.statistics_min_epoch_delta,
-            ordered_existence_batch_limit: config
-                .common
-                .optimizer
-                .ordered_existence_batch_limit,
+            ordered_existence_batch_limit: config.common.optimizer.ordered_existence_batch_limit,
             storage_cost_profile: serde_json::to_value(
                 &config.common.optimizer.storage_cost_profile,
             )

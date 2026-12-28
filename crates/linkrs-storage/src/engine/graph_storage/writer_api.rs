@@ -49,8 +49,7 @@ impl StorageWriter for GraphStorage {
         tag: &str,
         ids: &[VertexId],
     ) -> Result<usize, StorageError> {
-        self.ctx
-            .check_write_admission_weighted(ids.len() as u64)?;
+        self.ctx.check_write_admission_weighted(ids.len() as u64)?;
         let result = writer::batch_delete_vertices_with_edges(&self.ctx, space, tag, ids)?;
         self.commit_auto_if_needed()?;
         Ok(result)

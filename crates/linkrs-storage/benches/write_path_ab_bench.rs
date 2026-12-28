@@ -23,11 +23,7 @@ use bench_group::{create_benchmark_group, quick_mode};
 
 const SAMPLE_SIZE: usize = 30;
 
-fn setup_storage(
-    interval: u64,
-    window: u64,
-    vertex_count: u64,
-) -> (GraphStorage, Vec<Edge>) {
+fn setup_storage(interval: u64, window: u64, vertex_count: u64) -> (GraphStorage, Vec<Edge>) {
     let mut cfg = PropertyGraphConfig::default();
     cfg.resources.write_admission_check_interval = interval;
     cfg.resources.memory_window_cache_statements = window;

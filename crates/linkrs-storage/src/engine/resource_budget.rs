@@ -844,7 +844,10 @@ mod tests {
         accounting.report_usage(MemoryCategory::PinnedMapped, 30);
         let summary = accounting.snapshot().category_summary();
         assert!(summary.contains("data=70/120"), "summary: {summary}");
-        assert!(summary.contains("pinned_mapped=30/30"), "summary: {summary}");
+        assert!(
+            summary.contains("pinned_mapped=30/30"),
+            "summary: {summary}"
+        );
         assert!(summary.contains("index=0/0"), "summary: {summary}");
         assert!(summary.contains("total_current=100"), "summary: {summary}");
         assert!(summary.contains("total_peak=120"), "summary: {summary}");

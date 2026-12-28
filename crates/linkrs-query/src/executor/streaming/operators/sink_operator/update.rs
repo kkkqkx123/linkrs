@@ -31,13 +31,9 @@ fn flush_pending_vertex_updates(
     }
     if !updates.is_empty() {
         let drained = std::mem::take(updates);
-        let updated = StorageWriter::batch_update_vertices(
-            writer,
-            space_name,
-            drained,
-            replace_properties,
-        )
-        .map_err(|e| QueryError::execution(e.to_string()))?;
+        let updated =
+            StorageWriter::batch_update_vertices(writer, space_name, drained, replace_properties)
+                .map_err(|e| QueryError::execution(e.to_string()))?;
         *rows_updated += updated as u64;
         update_keys.clear();
     }

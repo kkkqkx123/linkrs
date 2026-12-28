@@ -52,9 +52,27 @@ struct EconConfig {
 }
 
 const CONFIGS: [EconConfig; 3] = [
-    EconConfig { name: "C0_zero", fixed: 0, per_part: 0, per_mille: 0, scan_fixed: 0 },
-    EconConfig { name: "C0s_scan16k", fixed: 0, per_part: 0, per_mille: 0, scan_fixed: 16_000 },
-    EconConfig { name: "C1_2048_256_50", fixed: 2048, per_part: 256, per_mille: 50, scan_fixed: 2048 },
+    EconConfig {
+        name: "C0_zero",
+        fixed: 0,
+        per_part: 0,
+        per_mille: 0,
+        scan_fixed: 0,
+    },
+    EconConfig {
+        name: "C0s_scan16k",
+        fixed: 0,
+        per_part: 0,
+        per_mille: 0,
+        scan_fixed: 16_000,
+    },
+    EconConfig {
+        name: "C1_2048_256_50",
+        fixed: 2048,
+        per_part: 256,
+        per_mille: 50,
+        scan_fixed: 2048,
+    },
 ];
 
 fn setup_data() -> Arc<RwLock<GraphStorage>> {
@@ -156,7 +174,10 @@ fn build_pipeline(
 }
 
 fn space_info(storage: &Arc<RwLock<GraphStorage>>) -> SpaceInfo {
-    let id = storage.read().get_space_id(SPACE).expect("resolve space id");
+    let id = storage
+        .read()
+        .get_space_id(SPACE)
+        .expect("resolve space id");
     let mut info = SpaceInfo::new(SPACE.to_string());
     info.space_id = id;
     info
@@ -230,7 +251,10 @@ fn explain_decision(
 
 fn main() {
     println!("== small-graph partition overhead ==");
-    println!("vertices={VERTEX_COUNT}, min_rows={MIN_ROWS}, iterations={}", iterations());
+    println!(
+        "vertices={VERTEX_COUNT}, min_rows={MIN_ROWS}, iterations={}",
+        iterations()
+    );
     let storage = setup_data();
     let space = space_info(&storage);
     let mut bypass_candidates = 0u32;
@@ -240,8 +264,7 @@ fn main() {
         ("S3 filtered count", S3),
     ] {
         for cfg in CONFIGS {
-            println!("\n### {s_name} [{cfg_name}]",
-                cfg_name = cfg.name);
+            println!("\n### {s_name} [{cfg_name}]", cfg_name = cfg.name);
             println!("workers | actual | T(1)/T(n) |  T(n) us | ledger / fallback");
             let mut serial = 0u64;
             for workers in WORKERS {
@@ -264,17 +287,17 @@ fn main() {
                 let fell_back = !fallback.is_empty();
                 let detail = if fell_back { fallback } else { ledger };
                 let mut flag = String::new();
-                if workers > 1
-                    && !fell_back
-                    && speedup < 1.0
-                    && cfg.fixed == 0
-                {
+                if workers > 1 && !fell_back && speedup < 1.0 && cfg.fixed == 0 {
                     bypass_candidates += 1;
                     flag = " BYPASS-CANDIDATE".to_string();
                 }
-                println!("{workers:>7} | {actual:>6} | {speedup:>9.2} | {timing:>8} | {detail}{flag}");
+                println!(
+                    "{workers:>7} | {actual:>6} | {speedup:>9.2} | {timing:>8} | {detail}{flag}"
+                );
             }
         }
     }
-    println!("\n== verdict: {bypass_candidates} bypass candidates (C0 allows but measures slower) ==");
+    println!(
+        "\n== verdict: {bypass_candidates} bypass candidates (C0 allows but measures slower) =="
+    );
 }

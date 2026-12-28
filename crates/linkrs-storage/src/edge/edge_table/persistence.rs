@@ -617,10 +617,11 @@ mod tests {
             )
             .expect("flush should succeed");
 
-        std::fs::write(temp_dir.path().join("timestamps.dense"), b"bad")
-            .expect("corrupt sidecar");
+        std::fs::write(temp_dir.path().join("timestamps.dense"), b"bad").expect("corrupt sidecar");
         let mut loaded = create_edge_table();
-        loaded.load(temp_dir.path()).expect("fallback load should succeed");
+        loaded
+            .load(temp_dir.path())
+            .expect("fallback load should succeed");
         assert_eq!(loaded.mvcc.edge_timestamps.len(), 1);
         assert_eq!(
             loaded.mvcc.creation_ts_of(linkrs_core::types::EdgeId(0)),

@@ -22,10 +22,10 @@
 
 use super::super::{CsrShardSet, EdgeSchema};
 use super::mvcc::MVCCManager;
+use super::property_store::ShardedPropertyStore;
 use super::schema_add_column::PendingAddColumn;
 use super::schema_drop_column::PendingDropColumn;
 use super::stats::GroupSegmentStats;
-use super::property_store::ShardedPropertyStore;
 use crate::edge::IndexConsistency;
 use crate::index::edge_index_manager::EdgePropertyIndex;
 use crate::schema::LabelVersionHistory;

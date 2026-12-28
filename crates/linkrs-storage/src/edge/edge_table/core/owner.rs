@@ -39,10 +39,7 @@ impl EdgeOwnerMap {
 
     /// Install a loaded dense baseline, dropping every heap segment:
     /// the mapping carries the full baseline by construction.
-    pub(crate) fn attach_backing(
-        &mut self,
-        backing: super::super::owner_dense::OwnerDenseBacking,
-    ) {
+    pub(crate) fn attach_backing(&mut self, backing: super::super::owner_dense::OwnerDenseBacking) {
         self.segments.clear();
         self.removed.clear();
         self.backing = Some(std::sync::Arc::new(backing));
@@ -58,7 +55,9 @@ impl EdgeOwnerMap {
 
     /// Mapped dense file length in bytes, or zero without a backing.
     pub(crate) fn dense_file_bytes(&self) -> usize {
-        self.backing.as_ref().map_or(0, |backing| backing.file_bytes())
+        self.backing
+            .as_ref()
+            .map_or(0, |backing| backing.file_bytes())
     }
 
     /// Freshly sampled resident bytes of the dense backing mapping,
@@ -222,15 +221,19 @@ impl EdgeOwnerMap {
     }
 
     pub(crate) fn iter(&self) -> impl Iterator<Item = (EdgeId, u32)> + '_ {
-        let overlay = self.segments.iter().enumerate().filter_map(|(seg, segment)| {
-            segment.as_ref().map(|values| {
-                let base = seg * Self::SEGMENT_ROWS;
-                values.iter().enumerate().filter_map(move |(off, owner)| {
-                    (*owner != Self::UNASSIGNED)
-                        .then_some((EdgeId((base + off) as u64), *owner))
+        let overlay = self
+            .segments
+            .iter()
+            .enumerate()
+            .filter_map(|(seg, segment)| {
+                segment.as_ref().map(|values| {
+                    let base = seg * Self::SEGMENT_ROWS;
+                    values.iter().enumerate().filter_map(move |(off, owner)| {
+                        (*owner != Self::UNASSIGNED)
+                            .then_some((EdgeId((base + off) as u64), *owner))
+                    })
                 })
-            })
-        });
+            });
         let baseline = (0..=self
             .backing
             .as_ref()
@@ -289,12 +292,9 @@ impl EdgeStore {
     /// gone (reclaimed groups) file under the smallest existing
     /// owner, mirroring the flush fallback.
     pub(crate) fn property_owner_of(&self, edge_id: EdgeId) -> u32 {
-        self.edge_owner.get(&edge_id).unwrap_or_else(|| {
-            self.owner_group_ids()
-                .first()
-                .copied()
-                .unwrap_or(0)
-        })
+        self.edge_owner
+            .get(&edge_id)
+            .unwrap_or_else(|| self.owner_group_ids().first().copied().unwrap_or(0))
     }
 
     pub(crate) fn owner_gid_for(&self, src: u32, dst: u32) -> u32 {
@@ -372,8 +372,7 @@ impl EdgeStore {
             return;
         }
         let build = (|| -> linkrs_core::StorageResult<()> {
-            let mut builder =
-                super::super::owner_dense::OwnerDenseBuilder::create(path)?;
+            let mut builder = super::super::owner_dense::OwnerDenseBuilder::create(path)?;
             for (edge_id, owner) in self.edge_owner.iter() {
                 builder.insert(edge_id, owner)?;
             }

@@ -395,7 +395,9 @@ impl GraphStorageContext {
             .data_store
             .catalog_read_snapshot()
             .with_edge_tables(|tables| {
-                tables.get(&key).map(|table| table.read().config.node_group_bits)
+                tables
+                    .get(&key)
+                    .map(|table| table.read().config.node_group_bits)
             })
     }
 
@@ -499,8 +501,11 @@ impl GraphStorageContext {
                 self.persistent
                     .data_store
                     .with_single_edge_table_mut(&key, |edge_table| {
-                        let count =
-                            edge_table.delete_edges_batch(&keys, params.ts, params.defer_delete_merge)?;
+                        let count = edge_table.delete_edges_batch(
+                            &keys,
+                            params.ts,
+                            params.defer_delete_merge,
+                        )?;
                         Ok((count, edge_table.needs_background_maintenance()))
                     })?;
             applied += count;
@@ -1515,11 +1520,7 @@ impl GraphStorageContext {
             for chunk in segment.chunks(PROJECTED_MULTI_SEGMENT_SEEDS) {
                 let internals: Vec<u32> = chunk.iter().map(|&(_, src)| src).collect();
                 let batches = table.out_edges_with_gate_projected_multi(
-                    &internals,
-                    ts,
-                    &gate,
-                    projection,
-                    dst_groups,
+                    &internals, ts, &gate, projection, dst_groups,
                 );
                 for ((seed_idx, _), records) in chunk.iter().zip(batches) {
                     staged[*seed_idx].extend(records.into_iter().map(|record| (far_label, record)));
@@ -1569,11 +1570,7 @@ impl GraphStorageContext {
             for chunk in segment.chunks(PROJECTED_MULTI_SEGMENT_SEEDS) {
                 let internals: Vec<u32> = chunk.iter().map(|&(_, dst)| dst).collect();
                 let batches = table.in_edges_with_gate_projected_multi(
-                    &internals,
-                    ts,
-                    &gate,
-                    projection,
-                    src_groups,
+                    &internals, ts, &gate, projection, src_groups,
                 );
                 for ((seed_idx, _), records) in chunk.iter().zip(batches) {
                     staged[*seed_idx].extend(records.into_iter().map(|record| (far_label, record)));
@@ -1613,8 +1610,7 @@ impl GraphStorageContext {
         for (label, positions) in by_label {
             let internals: Vec<u32> = positions.iter().map(|&(_, _, id)| id).collect();
             let resolved_ids = ctx.external_ids_by_internal_batch(label, &internals, ts);
-            for ((seed_idx, rec_idx, internal), external) in
-                positions.into_iter().zip(resolved_ids)
+            for ((seed_idx, rec_idx, internal), external) in positions.into_iter().zip(resolved_ids)
             {
                 let external_vid = external.unwrap_or_else(|| VertexId::from_u32(internal));
                 let record = &mut staged[seed_idx][rec_idx].1;

@@ -6,7 +6,6 @@ use crate::edge::node_group::TableShardManifest;
 use linkrs_core::{StorageError, StorageResult};
 use std::path::Path;
 
-
 impl EdgeStore {
     /// Load an incremental checkpoint. Damage detection only: section and
     /// trailing-byte mismatches fail the load. Crash consistency comes from
@@ -135,8 +134,7 @@ impl EdgeStore {
         // so discard it, rebuild from topology, and audit once more
         // before refusing anything.
         let (mut orphan_mappings, mut orphan_csr_rows, mut live_orphans) = self.copy_audit();
-        if orphan_mappings + orphan_csr_rows + live_orphans > 0 && self.edge_owner.has_backing()
-        {
+        if orphan_mappings + orphan_csr_rows + live_orphans > 0 && self.edge_owner.has_backing() {
             log::warn!(
                 "discarding owner dense sidecar mismatching topology for table {}: \
                  orphan property mappings={}, orphan CSR rows={}, live authority orphans={}",
@@ -239,10 +237,7 @@ impl EdgeStore {
                 "edge table {} replayed WAL with copy mismatches: \
                  orphan property mappings={}, orphan CSR rows={}, \
                  live authority orphans={}",
-                self.label_name,
-                orphan_mappings,
-                orphan_csr_rows,
-                live_orphans,
+                self.label_name, orphan_mappings, orphan_csr_rows, live_orphans,
             )));
         }
         // Deferred deletes from the replay stamp in now, after the
@@ -302,7 +297,8 @@ impl EdgeStore {
                 // entries already present in the authority map.
                 log::warn!(
                     "EdgeTable[{}] group {} has edges but no timestamp shard; keeping topology",
-                    self.label_name, gid
+                    self.label_name,
+                    gid
                 );
                 continue;
             }

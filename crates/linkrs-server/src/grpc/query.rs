@@ -65,11 +65,7 @@ impl Drop for StreamQueryRecord {
                 session_id: self.session_id,
                 query_text: &self.query,
                 trace_id: &self.trace_id,
-                elapsed_us: self
-                    .started
-                    .elapsed()
-                    .as_micros()
-                    .min(u64::MAX as u128) as u64,
+                elapsed_us: self.started.elapsed().as_micros().min(u64::MAX as u128) as u64,
                 rows: self.rows.load(std::sync::atomic::Ordering::Relaxed),
                 error: error.as_deref(),
             },

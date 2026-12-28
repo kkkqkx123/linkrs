@@ -134,33 +134,36 @@ impl ChainSidecarFile {
                     .to_string(),
             ));
         }
-        let segment_count = u32::from_le_bytes(bytes[8..12].try_into().expect("width checked")) as usize;
+        let segment_count =
+            u32::from_le_bytes(bytes[8..12].try_into().expect("width checked")) as usize;
         let mut cursor = 12usize;
-        let take = |bytes: &[u8], cursor: &mut usize, len: usize, field: &str| -> StorageResult<()> {
-            if len > bytes.len().saturating_sub(*cursor) {
-                return Err(sidecar_error(format!(
-                    "{} length {} exceeds remaining {}",
-                    field,
-                    len,
-                    bytes.len().saturating_sub(*cursor)
-                )));
-            }
-            *cursor += len;
-            Ok(())
-        };
+        let take =
+            |bytes: &[u8], cursor: &mut usize, len: usize, field: &str| -> StorageResult<()> {
+                if len > bytes.len().saturating_sub(*cursor) {
+                    return Err(sidecar_error(format!(
+                        "{} length {} exceeds remaining {}",
+                        field,
+                        len,
+                        bytes.len().saturating_sub(*cursor)
+                    )));
+                }
+                *cursor += len;
+                Ok(())
+            };
         let take_u32 = |bytes: &[u8], cursor: &mut usize| -> StorageResult<u32> {
             take(bytes, cursor, 4, "index field")?;
             Ok(u32::from_le_bytes(
-                bytes[*cursor - 4..*cursor].try_into().expect("width checked"),
+                bytes[*cursor - 4..*cursor]
+                    .try_into()
+                    .expect("width checked"),
             ))
         };
         let mut segments = Vec::with_capacity(segment_count.min(1 << 16));
         for seg_no in 0..segment_count {
             let chunk_idx = take_u32(bytes, &mut cursor)?;
             take(bytes, &mut cursor, 8, "segment offset")?;
-            let offset = u64::from_le_bytes(
-                bytes[cursor - 8..cursor].try_into().expect("width checked"),
-            );
+            let offset =
+                u64::from_le_bytes(bytes[cursor - 8..cursor].try_into().expect("width checked"));
             let len = take_u32(bytes, &mut cursor)?;
             let crc32 = take_u32(bytes, &mut cursor)?;
             let entry_count = take_u32(bytes, &mut cursor)?;
@@ -226,9 +229,10 @@ impl ChainSidecarFile {
 
     /// Body bytes of one segment, bounds-checked against the mapping.
     pub fn body(&self, seg_idx: usize) -> StorageResult<&[u8]> {
-        let seg = self.segments.get(seg_idx).ok_or_else(|| {
-            sidecar_error(format!("segment index {} out of range", seg_idx))
-        })?;
+        let seg = self
+            .segments
+            .get(seg_idx)
+            .ok_or_else(|| sidecar_error(format!("segment index {} out of range", seg_idx)))?;
         let start = seg.offset as usize;
         let end = start.saturating_add(seg.len as usize);
         self.map.get(start..end).ok_or_else(|| {

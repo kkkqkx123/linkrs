@@ -8,7 +8,10 @@
 use linkrs_core::types::{EdgeTypeInfo, PropertyDef, SpaceInfo, TagInfo, VertexId};
 use linkrs_core::vertex_edge_path::Tag;
 use linkrs_core::{DataType, Edge, Value, Vertex};
-use linkrs_storage::{GraphStorage, PersistenceConfig, StorageAdmin, StoragePersistenceOps, StorageSchemaOps, StorageWriter};
+use linkrs_storage::{
+    GraphStorage, PersistenceConfig, StorageAdmin, StoragePersistenceOps, StorageSchemaOps,
+    StorageWriter,
+};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -73,9 +76,7 @@ fn report(stage: &str, root: &Path) -> u64 {
     areas.sort_by_key(|(_, _, bytes)| std::cmp::Reverse(*bytes));
     let delta_dirs = files
         .iter()
-        .filter(|(p, _)| {
-            p.components().any(|c| c.as_os_str() == "columns_pages")
-        })
+        .filter(|(p, _)| p.components().any(|c| c.as_os_str() == "columns_pages"))
         .count();
 
     println!("=== {stage} ===");
@@ -108,9 +109,8 @@ fn main() {
 
     let mut persist_config = PersistenceConfig::for_work_dir(&root);
     persist_config.async_checkpoint_enabled = false;
-    let mut storage =
-        GraphStorage::open_with_persistence_config(root.clone(), persist_config)
-            .expect("open storage");
+    let mut storage = GraphStorage::open_with_persistence_config(root.clone(), persist_config)
+        .expect("open storage");
     let empty_open = report("empty open, before save", &root);
 
     let mut space = SpaceInfo::new("bench".into()).with_vid_type(DataType::BigInt);

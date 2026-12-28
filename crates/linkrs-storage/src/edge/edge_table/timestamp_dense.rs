@@ -7,7 +7,7 @@
 //! creation timestamps are never zero).
 
 use crate::edge::edge_table::mvcc::EdgeTimestamps;
-use crate::engine::page_frames::{FrameGuard, FrameKind, register_frame_at};
+use crate::engine::page_frames::{register_frame_at, FrameGuard, FrameKind};
 use linkrs_core::types::{EdgeId, Timestamp};
 use linkrs_core::{StorageError, StorageResult};
 use std::fs::{File, OpenOptions};
@@ -54,7 +54,9 @@ impl DenseBacking {
         })?;
         let len = file
             .metadata()
-            .map_err(|e| StorageError::io_error(format!("Failed to stat {}: {}", path.display(), e)))?
+            .map_err(|e| {
+                StorageError::io_error(format!("Failed to stat {}: {}", path.display(), e))
+            })?
             .len();
         if len < HEADER_SIZE {
             return Err(StorageError::deserialize_error(format!(
@@ -65,8 +67,9 @@ impl DenseBacking {
         }
         // SAFETY: the sidecar is a read-only derived file replaced by
         // atomic rename; no writer mutates a mapped inode in place.
-        let mmap = unsafe { memmap2::Mmap::map(&file) }
-            .map_err(|e| StorageError::io_error(format!("Failed to map {}: {}", path.display(), e)))?;
+        let mmap = unsafe { memmap2::Mmap::map(&file) }.map_err(|e| {
+            StorageError::io_error(format!("Failed to map {}: {}", path.display(), e))
+        })?;
         let header = decode_header(&mmap[..HEADER_SIZE as usize])?;
         // An empty sidecar (no entries were ever inserted) is header
         // only: its zeroed max_edge_id addresses nothing.
@@ -74,7 +77,12 @@ impl DenseBacking {
             HEADER_SIZE
         } else {
             HEADER_SIZE
-                .checked_add(header.max_edge_id.saturating_add(1).saturating_mul(ENTRY_SIZE))
+                .checked_add(
+                    header
+                        .max_edge_id
+                        .saturating_add(1)
+                        .saturating_mul(ENTRY_SIZE),
+                )
                 .unwrap_or(u64::MAX)
         };
         if len < needed || (len - HEADER_SIZE) % ENTRY_SIZE != 0 {
@@ -86,13 +94,7 @@ impl DenseBacking {
             )));
         }
         let addr = mmap.as_ptr() as usize;
-        let guard = register_frame_at(
-            FrameKind::EdgeMappedGroup,
-            len,
-            false,
-            addr,
-            len,
-        );
+        let guard = register_frame_at(FrameKind::EdgeMappedGroup, len, false, addr, len);
         Ok(Some(Self {
             mmap,
             path: path.to_path_buf(),
@@ -127,7 +129,10 @@ impl DenseBacking {
     /// feed the global sampled total under the edge-mapped kind, so
     /// this reading is attribution, never an addition to it.
     pub(crate) fn sampled_resident_bytes(&self) -> u64 {
-        crate::engine::page_frames::sample_resident_range(self.mmap.as_ptr() as usize, self.mmap.len() as u64)
+        crate::engine::page_frames::sample_resident_range(
+            self.mmap.as_ptr() as usize,
+            self.mmap.len() as u64,
+        )
     }
 }
 
@@ -332,11 +337,7 @@ pub(crate) fn sync_dense_to(
     };
     if let Some(parent) = target.parent() {
         std::fs::create_dir_all(parent).map_err(|e| {
-            StorageError::io_error(format!(
-                "Failed to create {}: {}",
-                parent.display(),
-                e
-            ))
+            StorageError::io_error(format!("Failed to create {}: {}", parent.display(), e))
         })?;
     }
     // Checkpoint trees share inodes through carryover hardlinks, so
@@ -352,11 +353,7 @@ pub(crate) fn sync_dense_to(
         let tmp = target.with_extension(format!("densepatch.tmp.{}", std::process::id()));
         if tmp.exists() {
             std::fs::remove_file(&tmp).map_err(|e| {
-                StorageError::io_error(format!(
-                    "Failed to clear {}: {}",
-                    tmp.display(),
-                    e
-                ))
+                StorageError::io_error(format!("Failed to clear {}: {}", tmp.display(), e))
             })?;
         }
         std::fs::copy(source, &tmp).map_err(|e| {
@@ -371,11 +368,7 @@ pub(crate) fn sync_dense_to(
     } else {
         if target.exists() {
             std::fs::remove_file(target).map_err(|e| {
-                StorageError::io_error(format!(
-                    "Failed to replace {}: {}",
-                    target.display(),
-                    e
-                ))
+                StorageError::io_error(format!("Failed to replace {}: {}", target.display(), e))
             })?;
         }
         std::fs::copy(source, target).map_err(|e| {
@@ -388,7 +381,12 @@ pub(crate) fn sync_dense_to(
         })?;
         target.to_path_buf()
     };
-    let patched = patch_dense_file(&work_path, overlay.iter().copied(), removed.iter().copied(), header);
+    let patched = patch_dense_file(
+        &work_path,
+        overlay.iter().copied(),
+        removed.iter().copied(),
+        header,
+    );
     match patched {
         Ok(()) => {
             if same_path {
@@ -459,7 +457,9 @@ mod tests {
 
     fn build(path: &Path) {
         let mut builder = DenseBuilder::create(path).expect("builder");
-        builder.insert(EdgeId(0), ts(10, Timestamp::MAX)).expect("insert 0");
+        builder
+            .insert(EdgeId(0), ts(10, Timestamp::MAX))
+            .expect("insert 0");
         builder.insert(EdgeId(2), ts(11, 50)).expect("insert 2");
         builder.insert(EdgeId(5), ts(12, 30)).expect("insert 5");
         builder.finish().expect("finish");
@@ -491,7 +491,9 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("timestamps.dense");
         let mut builder = DenseBuilder::create(&path).expect("builder");
-        builder.insert(EdgeId(1), ts(10, Timestamp::MAX)).expect("insert");
+        builder
+            .insert(EdgeId(1), ts(10, Timestamp::MAX))
+            .expect("insert");
         assert!(builder.insert(EdgeId(1), ts(11, Timestamp::MAX)).is_err());
     }
 

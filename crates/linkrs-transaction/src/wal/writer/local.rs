@@ -171,10 +171,7 @@ impl WalWriter for LocalWalWriter {
                         .store(parsed_lsn.as_u64(), Ordering::SeqCst);
                 }
                 Err(error) => {
-                    log::error!(
-                        "WAL OPEN PROBE failed: {}, continuing from LSN zero",
-                        error
-                    );
+                    log::error!("WAL OPEN PROBE failed: {}, continuing from LSN zero", error);
                 }
             }
         }

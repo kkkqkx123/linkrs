@@ -15,7 +15,10 @@ impl EdgeStore {
         // and the deleted flag a vector index, so one map probe per edge
         // is the whole table-size-dependent cost here.
         let gid = self.property_owner_of(edge_id);
-        let row_deleted = self.properties.row_deleted_for_edge(gid, edge_id).unwrap_or(None);
+        let row_deleted = self
+            .properties
+            .row_deleted_for_edge(gid, edge_id)
+            .unwrap_or(None);
         let authority = self.mvcc.edge_timestamps.get(&edge_id);
         match (row_deleted, authority) {
             (Some(_), None) => {
@@ -66,8 +69,7 @@ impl EdgeStore {
                 {
                     let expected_deleted = info.delete_ts != Timestamp::MAX;
                     debug_assert_eq!(
-                        deleted,
-                        expected_deleted,
+                        deleted, expected_deleted,
                         "property deleted-state drift from authority"
                     );
                 }

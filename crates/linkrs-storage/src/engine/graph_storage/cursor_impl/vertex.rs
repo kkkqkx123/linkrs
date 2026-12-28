@@ -902,7 +902,10 @@ impl GraphVertexCursor {
                     }
                     scratch.topology_ids.clear();
                     scratch.topology_ids.extend(
-                        scratch.selection.iter().map(|&row| scratch.run_internal[row]),
+                        scratch
+                            .selection
+                            .iter()
+                            .map(|&row| scratch.run_internal[row]),
                     );
                     preselected = true;
                 }

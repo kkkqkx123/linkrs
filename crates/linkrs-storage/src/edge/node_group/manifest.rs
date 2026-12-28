@@ -85,7 +85,10 @@ impl TableShardManifest {
         let out_dirs = sorted_dirs(&self.out_dirs, &out_groups);
         let in_dirs = sorted_dirs(&self.in_dirs, &in_groups);
         let mut out = Vec::with_capacity(
-            1 + 4 + (out_groups.len() + in_groups.len()) * 4 + (out_dirs.len() + in_dirs.len()) * 17 + 8,
+            1 + 4
+                + (out_groups.len() + in_groups.len()) * 4
+                + (out_dirs.len() + in_dirs.len()) * 17
+                + 8,
         );
         out.push(GROUP_MANIFEST_VERSION);
         out.extend_from_slice(&self.group_bits.to_le_bytes());

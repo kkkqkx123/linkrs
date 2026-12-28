@@ -1,10 +1,10 @@
 use futures::Stream;
+use log::{debug, error};
 use std::pin::Pin;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::metadata::Ascii;
 use tonic::metadata::MetadataValue;
-use log::{debug, error};
 
 use crate::engine::grpc::convert::scored_point_from_proto;
 use crate::engine::grpc::proto;

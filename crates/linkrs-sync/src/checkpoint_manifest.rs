@@ -980,17 +980,16 @@ mod tests {
         });
         storage_ref.files.sort_by(|a, b| a.path.cmp(&b.path));
         storage_ref.size_bytes += 8;
-        let manifest = CheckpointManifest::new(
-            1,
-            CommitLsn::new(100),
-            storage_ref,
-            None,
-            Vec::new(),
-        )
-        .expect("checkpoint manifest should be created");
+        let manifest =
+            CheckpointManifest::new(1, CommitLsn::new(100), storage_ref, None, Vec::new())
+                .expect("checkpoint manifest should be created");
         assert!(manifest.validate().is_ok());
         std::fs::write(&dense, b"dense-v2-rebuilt").unwrap();
-        std::fs::write(snapshot_path.join("edges").join("timestamps.dense.tmp.42"), b"tmp").unwrap();
+        std::fs::write(
+            snapshot_path.join("edges").join("timestamps.dense.tmp.42"),
+            b"tmp",
+        )
+        .unwrap();
         std::fs::write(snapshot_path.join("edges").join("id_indexer.disk"), b"tier").unwrap();
         std::fs::write(snapshot_path.join("edges").join("name.snapshot"), b"cache").unwrap();
         std::fs::write(snapshot_path.join("edges").join("edge_wal.bin"), b"redo").unwrap();
@@ -1140,10 +1139,12 @@ mod tests {
         let snapshot2_path = temp_dir.path().join("storage_snapshot_2");
         let storage_ref2 = create_storage_snapshot_ref(temp_dir.path(), 2);
 
-        let manifest1 = CheckpointManifest::new(1, CommitLsn::new(100), storage_ref1, None, Vec::new())
-            .expect("checkpoint manifest should be created");
-        let manifest2 = CheckpointManifest::new(2, CommitLsn::new(100), storage_ref2, None, Vec::new())
-            .expect("checkpoint manifest should be created");
+        let manifest1 =
+            CheckpointManifest::new(1, CommitLsn::new(100), storage_ref1, None, Vec::new())
+                .expect("checkpoint manifest should be created");
+        let manifest2 =
+            CheckpointManifest::new(2, CommitLsn::new(100), storage_ref2, None, Vec::new())
+                .expect("checkpoint manifest should be created");
         manager.publish(&manifest1).unwrap();
         manager.publish(&manifest2).unwrap();
 

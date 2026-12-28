@@ -79,9 +79,13 @@ pub fn quantization_config(settings: &QuantizationSettings) -> Option<simvec::Qu
     // true means "keep the quantized codes resident", false means "follow the
     // collection placement" (cached). `Cold` has no boolean equivalent and is
     // only reachable through the engine's own API.
-    let memory = settings
-        .always_ram
-        .map(|always_ram| if always_ram { simvec::Memory::Pinned } else { simvec::Memory::Cached });
+    let memory = settings.always_ram.map(|always_ram| {
+        if always_ram {
+            simvec::Memory::Pinned
+        } else {
+            simvec::Memory::Cached
+        }
+    });
     match kind.as_str() {
         "scalar" => {
             let mut cfg = simvec::QuantizationConfig::scalar(settings.quantile.unwrap_or(0.99));

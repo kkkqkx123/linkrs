@@ -86,7 +86,8 @@ impl EdgeStore {
         // Recovery spill enforcement lives in the staging commit:
         // this single-insert path funnels through it like every
         // other commit shape.
-        self.commit_staging_batch_with_sync(batch, wal_sync).map(|_| ())
+        self.commit_staging_batch_with_sync(batch, wal_sync)
+            .map(|_| ())
     }
 
     /// Commit many inserts of one edge type in a single staging batch.
@@ -320,8 +321,7 @@ impl EdgeStore {
                     edge_id,
                     &converted[i],
                     *ts,
-                )
-                {
+                ) {
                     for (j, (rsrc, rdst, rrank, _, rts)) in entries.iter().enumerate() {
                         self.erase_applied_insert(*rsrc, *rdst, *rrank, ids[j], *rts);
                     }
@@ -636,8 +636,7 @@ impl EdgeStore {
             edge_id,
             &converted_values,
             ts,
-        )
-        {
+        ) {
             self.mvcc.remove_edge_timestamps(edge_id);
             return Err(e);
         }
@@ -666,15 +665,12 @@ impl EdgeStore {
                 if has_out && !self.out_csr.rollback_insert(src, edge_id) {
                     let _ = self.out_csr.delete_edge(src, edge_id, ts);
                 }
-                let _ = self.properties.remove_row_for_edge(
-                    self.owner_gid_for(src, dst),
-                    edge_id,
-                );
-                let _ = self.properties.mark_deleted(
-                    self.owner_gid_for(src, dst),
-                    edge_id,
-                    ts,
-                );
+                let _ = self
+                    .properties
+                    .remove_row_for_edge(self.owner_gid_for(src, dst), edge_id);
+                let _ = self
+                    .properties
+                    .mark_deleted(self.owner_gid_for(src, dst), edge_id, ts);
                 self.mvcc.remove_edge_timestamps(edge_id);
                 self.mark_properties_dirty();
                 self.debug_assert_copies_consistent(edge_id);

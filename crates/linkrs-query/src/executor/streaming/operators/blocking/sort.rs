@@ -285,11 +285,7 @@ pub(crate) fn sort_columnar_batch(
 /// `F64` uses order-preserving bits and bails to the comparison path when
 /// a NaN is present (NaN ordering stays on the `Value` semantics path).
 /// Returns `true` when the fast path was taken.
-fn try_radix_sort(
-    batch: &mut ColumnarBatch,
-    col_idx: usize,
-    direction: SortDirection,
-) -> bool {
+fn try_radix_sort(batch: &mut ColumnarBatch, col_idx: usize, direction: SortDirection) -> bool {
     let col = batch.column(col_idx);
     let mut perm: Option<Vec<usize>> = None;
     match col {

@@ -134,10 +134,7 @@ impl PersistenceCoordinator {
         let mut reuse = std::collections::HashMap::new();
         // Carried table names come from the shard manifest the flush just
         // wrote into the new tree; anything unreadable disables reuse.
-        let manifest_path = root
-            .join("data")
-            .join("edges")
-            .join("_shard_manifest.json");
+        let manifest_path = root.join("data").join("edges").join("_shard_manifest.json");
         let Ok(bytes) = std::fs::read(&manifest_path) else {
             return reuse;
         };
@@ -207,8 +204,7 @@ impl PersistenceCoordinator {
                         ))
                     })?;
                     if let Some(previous) = reuse.get(relative) {
-                        if matches!(std::fs::metadata(&path), Ok(m) if m.len() == previous.size)
-                        {
+                        if matches!(std::fs::metadata(&path), Ok(m) if m.len() == previous.size) {
                             entries.push(previous.clone());
                             continue;
                         }

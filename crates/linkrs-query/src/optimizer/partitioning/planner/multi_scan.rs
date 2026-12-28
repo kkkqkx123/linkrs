@@ -116,7 +116,8 @@ pub(crate) fn decide_multi_scan(
     let strategy = multi_scan_join_strategy(root);
 
     let layout_version = planner.layout_signature_with_layout(&source, &strategy, layout);
-    let build = |strategy: &PartitionStrategy| match strategy {
+    let build = |strategy: &PartitionStrategy| {
+        match strategy {
         PartitionStrategy::Range => {
             PartitionSpec::try_new(ranges.clone(), source.clone(), Some(layout_version)).map(
                 |spec| PartitioningDecision {
@@ -143,6 +144,7 @@ pub(crate) fn decide_multi_scan(
         PartitionStrategy::RoundRobin => {
             unreachable!("multi-scan decisions never emit round-robin layouts")
         }
+    }
     };
     match build(&strategy) {
         Ok(decision) => decision,

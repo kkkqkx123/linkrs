@@ -634,11 +634,7 @@ pub(super) fn expand_count_only(
             // Raw adjacency cannot evaluate TTL; materialized edges can.
             ctx.record_count_fallback("count frontier: TTL on edge type");
             let batches = reader.get_node_edges_projected_batch(
-                space_name,
-                &seed_vids,
-                direction,
-                edge_types,
-                None,
+                space_name, &seed_vids, direction, edge_types, None,
             )?;
             return Ok(batches.iter().map(|edges| edges.len() as i64).sum());
         }

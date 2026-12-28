@@ -1214,7 +1214,9 @@ fn test_reshard_verify_probe_offline_baseline() {
         let mut checked_props = 0usize;
         for i in 0..n {
             let name = format!("probe_{i:06}");
-            let old_id = table.get_internal_id(&name, TEST_TS).expect("old row present");
+            let old_id = table
+                .get_internal_id(&name, TEST_TS)
+                .expect("old row present");
             let new_id = *mapping.get(&old_id).expect("mapping covers every live row");
             assert_eq!(rebuilt.get_internal_id(&name, TEST_TS), Some(new_id));
             let old_record = table
@@ -1248,19 +1250,22 @@ fn test_reshard_verify_probe_offline_baseline() {
         let new_dir = unique_dir(&format!("new_{n}"));
         let compression = crate::compression::CompressionType::Zstd { level: 3 };
         let timer = Instant::now();
-        table.flush(&old_dir, compression).expect("flush old lineage");
+        table
+            .flush(&old_dir, compression)
+            .expect("flush old lineage");
         let old_flush_ms = timer.elapsed().as_secs_f64() * 1e3;
         let old_bytes = dir_bytes(&old_dir);
         let timer = Instant::now();
-        rebuilt.flush(&new_dir, compression).expect("flush new lineage");
+        rebuilt
+            .flush(&new_dir, compression)
+            .expect("flush new lineage");
         let new_flush_ms = timer.elapsed().as_secs_f64() * 1e3;
         let new_bytes = dir_bytes(&new_dir);
         let table_manifest = ShardedVertexTable::read_table_manifest(&new_dir)
             .expect("manifest readable")
             .expect("table manifest present");
         assert_eq!(table_manifest.generation, rebuilt.generation());
-        let health =
-            ShardedVertexTable::inspect_commit_health(&new_dir).expect("health readable");
+        let health = ShardedVertexTable::inspect_commit_health(&new_dir).expect("health readable");
         assert!(health.is_healthy());
 
         // Crash-recovery proxy: reopen the new lineage from disk and recheck.
@@ -1272,7 +1277,9 @@ fn test_reshard_verify_probe_offline_baseline() {
             .get_internal_id("probe_000000", TEST_TS)
             .expect("reopened row");
         assert!(
-            reopened.get_by_internal_id_offline(sample, TEST_TS).is_some(),
+            reopened
+                .get_by_internal_id_offline(sample, TEST_TS)
+                .is_some(),
             "reopened lineage must serve point reads"
         );
 

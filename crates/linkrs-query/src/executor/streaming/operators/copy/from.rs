@@ -215,9 +215,9 @@ fn run_import(
         let window = storage.begin_auto_commit_group().map_err(|e| {
             QueryError::execution(format!("COPY FROM failed to open write window: {e}"))
         })?;
-        let writer = storage.bind_auto_commit_writer(&window).map_err(|e| {
-            QueryError::execution(format!("COPY FROM failed to bind writer: {e}"))
-        })?;
+        let writer = storage
+            .bind_auto_commit_writer(&window)
+            .map_err(|e| QueryError::execution(format!("COPY FROM failed to bind writer: {e}")))?;
         Ok((window, writer))
     };
     let (mut window, mut writer) = open_window()?;
@@ -296,10 +296,7 @@ fn run_import(
             if chunk_rows >= commit_threshold {
                 let commit_start = phases_report.then(Instant::now);
                 storage
-                    .finalize_auto_commit_group(
-                        &window,
-                        linkrs_core::types::DurabilityLevel::Sync,
-                    )
+                    .finalize_auto_commit_group(&window, linkrs_core::types::DurabilityLevel::Sync)
                     .map_err(|e| {
                         QueryError::execution(format!("COPY FROM chunk commit failed: {e}"))
                     })?;
@@ -582,8 +579,7 @@ fn build_column_mapping(
             KeyLayout::Vertex => 1usize,
             KeyLayout::Edge => 2,
         };
-        let mut property_indices: Vec<(usize, String)> =
-            Vec::with_capacity(schema_props.len());
+        let mut property_indices: Vec<(usize, String)> = Vec::with_capacity(schema_props.len());
         let mut next_index = key_count;
         let mut id_pos = None;
         for name in schema_props {
@@ -797,10 +793,7 @@ mod tests {
         let m =
             build_column_mapping(&[], false, Some(&schema), KeyLayout::Vertex).expect("mapping");
         assert_eq!(m.vid_index, 0);
-        assert_eq!(
-            m.property_indices,
-            vec![(1, "id".to_string())]
-        );
+        assert_eq!(m.property_indices, vec![(1, "id".to_string())]);
         assert_eq!(m.expected_width, 2);
         let alias = m.compact_alias.expect("key-only schema keeps compact form");
         assert_eq!(alias.expected_width, 1);
@@ -865,7 +858,10 @@ mod tests {
     #[test]
     fn adaptive_threshold_clamps_and_scales() {
         // Empty chunk keeps the fixed cap.
-        assert_eq!(adaptive_commit_threshold(0, 0, 1 << 30), DEFAULT_COMMIT_ROWS);
+        assert_eq!(
+            adaptive_commit_threshold(0, 0, 1 << 30),
+            DEFAULT_COMMIT_ROWS
+        );
         // 1KB rows under a 1GB hard limit: quarter/1KB = 262144 rows.
         assert_eq!(
             adaptive_commit_threshold(500_000 * 1024, 500_000, 1 << 30),

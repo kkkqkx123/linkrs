@@ -588,8 +588,7 @@ impl EdgeStore {
         }
         hots.retain(|hot| {
             allow.contains(
-                &((hot.endpoint
-                    >> linkrs_core::types::storage_ids::INTERNAL_ID_GROUP_BITS)
+                &((hot.endpoint >> linkrs_core::types::storage_ids::INTERNAL_ID_GROUP_BITS)
                     as usize),
             )
         });
@@ -656,9 +655,8 @@ impl EdgeStore {
             all_ids.extend(scratch.iter().map(|hot| hot.edge_id));
             per_seed.push(std::mem::take(&mut scratch));
         }
-        let decoded = self.properties_for_edge_projected_columnar_batch_assume_visible(
-            &all_ids, ts, projection,
-        );
+        let decoded = self
+            .properties_for_edge_projected_columnar_batch_assume_visible(&all_ids, ts, projection);
         let mut cursor = decoded.into_iter();
         per_seed
             .into_iter()
@@ -735,9 +733,8 @@ impl EdgeStore {
             all_ids.extend(scratch.iter().map(|hot| hot.edge_id));
             per_seed.push(std::mem::take(&mut scratch));
         }
-        let decoded = self.properties_for_edge_projected_columnar_batch_assume_visible(
-            &all_ids, ts, projection,
-        );
+        let decoded = self
+            .properties_for_edge_projected_columnar_batch_assume_visible(&all_ids, ts, projection);
         let mut cursor = decoded.into_iter();
         per_seed
             .into_iter()
@@ -1105,12 +1102,10 @@ impl EdgeStore {
         }
         for (gid, members) in by_group {
             let ids: Vec<EdgeId> = members.iter().map(|(_, id)| *id).collect();
-            let rows = match self.properties.get_projected_physical_batch_by_edge_ids(
-                gid,
-                &ids,
-                query_ts,
-                projection,
-            ) {
+            let rows = match self
+                .properties
+                .get_projected_physical_batch_by_edge_ids(gid, &ids, query_ts, projection)
+            {
                 Ok(rows) => rows,
                 Err(e) => {
                     log::warn!("property batch read failed for group {gid}: {e}");
@@ -1206,12 +1201,10 @@ impl EdgeStore {
         }
         if by_group.len() <= 1 {
             let gid = by_group.keys().next().copied().unwrap_or(0);
-            return match self.properties.get_typed_columns_batch_by_edge_ids(
-                gid,
-                edge_ids,
-                query_ts,
-                projection,
-            ) {
+            return match self
+                .properties
+                .get_typed_columns_batch_by_edge_ids(gid, edge_ids, query_ts, projection)
+            {
                 Ok(columns) => columns.into_iter().collect(),
                 Err(e) => {
                     log::warn!("typed property batch failed for group {gid}: {e}");
@@ -1223,17 +1216,17 @@ impl EdgeStore {
             u32,
             Vec<(Arc<str>, crate::cursor::ColumnValues)>,
         > = std::collections::HashMap::new();
-        let mut local_index: std::collections::HashMap<u32, std::collections::HashMap<usize, usize>> =
-            std::collections::HashMap::new();
+        let mut local_index: std::collections::HashMap<
+            u32,
+            std::collections::HashMap<usize, usize>,
+        > = std::collections::HashMap::new();
         let mut column_names: Vec<Arc<str>> = Vec::new();
         for (gid, members) in &by_group {
             let ids: Vec<EdgeId> = members.iter().map(|(_, id)| *id).collect();
-            let columns = match self.properties.get_typed_columns_batch_by_edge_ids(
-                *gid,
-                &ids,
-                query_ts,
-                projection,
-            ) {
+            let columns = match self
+                .properties
+                .get_typed_columns_batch_by_edge_ids(*gid, &ids, query_ts, projection)
+            {
                 Ok(columns) => columns,
                 Err(e) => {
                     log::warn!("typed property batch failed for group {gid}: {e}");
@@ -1256,12 +1249,8 @@ impl EdgeStore {
             for (pos, edge_id) in edge_ids.iter().enumerate() {
                 let gid = self.property_owner_of(*edge_id);
                 if let Some(columns) = per_group.get(&gid) {
-                    if let Some((_, column)) =
-                        columns.iter().find(|(n, _)| n == name)
-                    {
-                        if let Some(local) =
-                            local_index.get(&gid).and_then(|m| m.get(&pos))
-                        {
+                    if let Some((_, column)) = columns.iter().find(|(n, _)| n == name) {
+                        if let Some(local) = local_index.get(&gid).and_then(|m| m.get(&pos)) {
                             values[pos] = column.value_at(*local);
                         }
                     }
@@ -1993,9 +1982,8 @@ impl EdgeStore {
                 let Some(src) = src_vid.as_internal_u32() else {
                     continue;
                 };
-                let record = self.edge_record_from_nbr_projected_assume_visible(
-                    src, nbr, ts, projection,
-                );
+                let record =
+                    self.edge_record_from_nbr_projected_assume_visible(src, nbr, ts, projection);
                 if !visit(record) {
                     return;
                 }
@@ -2009,8 +1997,7 @@ impl EdgeStore {
             let Some(dst) = dst_vid.as_internal_u32() else {
                 continue;
             };
-            let record =
-                self.edge_record_from_in_nbr_assume_visible(dst, nbr, ts, projection);
+            let record = self.edge_record_from_in_nbr_assume_visible(dst, nbr, ts, projection);
             if !visit(record) {
                 return;
             }

@@ -327,7 +327,9 @@ impl<S: QueryStorage + 'static> crate::pipeline::QueryPipelineManager<S> {
         } else {
             self.bind_parsed_statement(parser_result.ast, query_context.clone())?
         };
-        let statement_bind_us = bind_start.map(|start| start.elapsed().as_micros() as u64).unwrap_or(0);
+        let statement_bind_us = bind_start
+            .map(|start| start.elapsed().as_micros() as u64)
+            .unwrap_or(0);
         if timing_enabled {
             let bind_us = Some(statement_bind_us);
             log::debug!(

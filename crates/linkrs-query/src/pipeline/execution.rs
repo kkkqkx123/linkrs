@@ -17,7 +17,6 @@ use parking_lot::RwLock;
 use std::sync::Arc;
 use std::time::Instant;
 
-
 /// Keeps the active-query gauges (global and per space) in step with execution.
 ///
 /// Owns the counter for the whole statement, so cancellation, early return and
@@ -138,10 +137,7 @@ impl<S: QueryStorage + 'static> QueryPipelineManager<S> {
         space_info: Option<SpaceInfo>,
         transaction_id: Option<TransactionId>,
     ) -> DBResult<(ExecutionResult, QueryProfile)> {
-        let _guard = ActiveQueryGuard::new(
-            self.stats_manager.clone(),
-            rctx.space_name.as_deref(),
-        );
+        let _guard = ActiveQueryGuard::new(self.stats_manager.clone(), rctx.space_name.as_deref());
 
         let total_start = Instant::now();
         let mut metrics = QueryMetrics::new();

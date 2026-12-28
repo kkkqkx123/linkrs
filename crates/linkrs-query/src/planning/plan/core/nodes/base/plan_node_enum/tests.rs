@@ -348,4 +348,3 @@ fn plan_type_sizes_stay_stack_friendly() {
         "ExecutionPlan grew past 1216 bytes; pass by &mut instead of by value"
     );
 }
-

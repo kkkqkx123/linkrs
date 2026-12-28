@@ -61,8 +61,7 @@ impl EdgeStore {
             return Ok(false);
         }
         std::fs::create_dir_all(new_dir)?;
-        let entries = std::fs::read_dir(prev_dir)?
-            .collect::<Result<Vec<_>, _>>()?;
+        let entries = std::fs::read_dir(prev_dir)?.collect::<Result<Vec<_>, _>>()?;
         for entry in entries {
             let name = entry.file_name();
             let name_str = name.to_string_lossy();
@@ -257,13 +256,11 @@ impl EdgeStore {
             }
         }
         let mut live_orphans = 0usize;
-        self.mvcc
-            .edge_timestamps
-            .for_each_entry(|edge_id, ts| {
-                if ts.delete_ts == Timestamp::MAX && !csr_bits.get(edge_id.0) {
-                    live_orphans += 1;
-                }
-            });
+        self.mvcc.edge_timestamps.for_each_entry(|edge_id, ts| {
+            if ts.delete_ts == Timestamp::MAX && !csr_bits.get(edge_id.0) {
+                live_orphans += 1;
+            }
+        });
         (orphan_mappings, orphan_csr_rows, live_orphans)
     }
 
@@ -781,7 +778,9 @@ mod tests {
             .unwrap();
         table.set_recovery_spill_active(false);
         assert_eq!(
-            std::fs::metadata(&wal_path).expect("table log readable").len(),
+            std::fs::metadata(&wal_path)
+                .expect("table log readable")
+                .len(),
             appended,
             "replay window must not grow the table log"
         );
@@ -791,7 +790,10 @@ mod tests {
             .insert_edge(0, 3, 0, &[("weight".into(), Value::Double(3.0))], 120)
             .unwrap();
         assert!(
-            std::fs::metadata(&wal_path).expect("table log readable").len() > appended,
+            std::fs::metadata(&wal_path)
+                .expect("table log readable")
+                .len()
+                > appended,
             "normal appends resume after the window disarms"
         );
     }
@@ -836,7 +838,10 @@ mod tests {
             .unwrap();
         assert!(table.audit_copy_drift().is_empty());
 
-        assert!(table.properties.mark_deleted(0, EdgeId(0), 120).expect("mark deleted"));
+        assert!(table
+            .properties
+            .mark_deleted(0, EdgeId(0), 120)
+            .expect("mark deleted"));
         let drift = table.audit_copy_drift();
         assert!(
             !drift.is_empty(),

@@ -571,9 +571,7 @@ fn point_core_value(point: &VectorPoint) -> linkrs_core::Value {
         Some(VectorData::Sparse { indices, values }) => linkrs_core::Value::Vector(
             linkrs_core::value::VectorValue::sparse(indices.clone(), values.clone()),
         ),
-        Some(VectorData::Multi(vectors)) => {
-            linkrs_core::Value::vector(vectors.flat.clone())
-        }
+        Some(VectorData::Multi(vectors)) => linkrs_core::Value::vector(vectors.flat.clone()),
         Some(VectorData::Dense(values)) => linkrs_core::Value::vector(values.clone()),
         None => linkrs_core::Value::vector(point.vector().to_vec()),
     }

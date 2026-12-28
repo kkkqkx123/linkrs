@@ -320,8 +320,7 @@ fn get_edge_impl(
         PROBE_LOOKUP_NS.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
         let calls = PROBE_CALLS.fetch_add(1, Ordering::Relaxed) + 1;
         if calls % 10_000 == 0 {
-            let (resolve_ns, table_ns) =
-                crate::engine::graph_storage::context::probe_phase_stats();
+            let (resolve_ns, table_ns) = crate::engine::graph_storage::context::probe_phase_stats();
             eprintln!(
                 "[probe-phases] calls={calls} schema_ms={} lookup_ms={} resolve_ms={} table_ms={}",
                 PROBE_SCHEMA_NS.load(Ordering::Relaxed) / 1_000_000,
@@ -2598,8 +2597,7 @@ mod tests {
             (state >> 32) as u32
         };
         for len in [0usize, 1, 3, 100, 16_383, 16_384, 20_000] {
-            let mut pairs: Vec<(u32, u32)> =
-                (0..len).map(|seed| (next(), seed as u32)).collect();
+            let mut pairs: Vec<(u32, u32)> = (0..len).map(|seed| (next(), seed as u32)).collect();
             // Duplicate keys exercise the unspecified within-key order:
             // compare endpoint sequences and per-key seed multisets.
             for pair in pairs.iter_mut().take(len / 7 + 1) {

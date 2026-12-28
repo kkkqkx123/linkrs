@@ -114,11 +114,9 @@ impl AuthorityMap {
             self.delete_max = None;
             self.delete_bounds_known = false;
         } else {
-            self.delete_min = (header.min_delete != Timestamp::MAX)
-                .then_some(header.min_delete);
+            self.delete_min = (header.min_delete != Timestamp::MAX).then_some(header.min_delete);
             self.delete_max = (header.max_delete != 0).then_some(header.max_delete);
-            self.delete_bounds_known =
-                self.delete_min.is_some() && self.delete_max.is_some();
+            self.delete_bounds_known = self.delete_min.is_some() && self.delete_max.is_some();
         }
         self.max_create = header.max_create;
         self.max_edge_id = header.max_edge_id;
@@ -449,10 +447,7 @@ impl AuthorityMap {
         Ok(())
     }
 
-    pub(crate) fn sync_dense_to(
-        &self,
-        target: &std::path::Path,
-    ) -> StorageResult<bool> {
+    pub(crate) fn sync_dense_to(&self, target: &std::path::Path) -> StorageResult<bool> {
         let Some(backing) = self.backing.as_ref() else {
             return Ok(false);
         };
@@ -534,7 +529,9 @@ impl AuthorityMap {
     /// Mapped dense file length in bytes, or zero without a backing.
     /// File-backed size: resident pages are sampled separately.
     pub fn dense_file_bytes(&self) -> usize {
-        self.backing.as_ref().map_or(0, |backing| backing.file_bytes())
+        self.backing
+            .as_ref()
+            .map_or(0, |backing| backing.file_bytes())
     }
 
     /// Freshly sampled resident bytes of the dense backing mapping,
@@ -1409,7 +1406,10 @@ mod tests {
         assert_eq!(stats.count, 2);
         assert_eq!(stats.oldest_delete_ts, Some(150));
         assert_eq!(stats.newest_delete_ts, Some(250));
-        assert_eq!(authority.get(&EdgeId(1)).expect("baseline hit").delete_ts, 150);
+        assert_eq!(
+            authority.get(&EdgeId(1)).expect("baseline hit").delete_ts,
+            150
+        );
         assert!(authority.get(&EdgeId(9)).is_none());
     }
 

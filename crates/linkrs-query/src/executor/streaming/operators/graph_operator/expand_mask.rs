@@ -180,14 +180,10 @@ fn conjunct_as_condition(
             _ => None,
         }
     };
-    if let (Some(prop), Some(literal)) =
-        (as_property_of_edge(left), resolve_constant(right, env))
-    {
+    if let (Some(prop), Some(literal)) = (as_property_of_edge(left), resolve_constant(right, env)) {
         return MaskOp::from_binary(op, false).map(|op| MaskCondition { prop, op, literal });
     }
-    if let (Some(literal), Some(prop)) =
-        (resolve_constant(left, env), as_property_of_edge(right))
-    {
+    if let (Some(literal), Some(prop)) = (resolve_constant(left, env), as_property_of_edge(right)) {
         return MaskOp::from_binary(op, true).map(|op| MaskCondition { prop, op, literal });
     }
     None
@@ -563,10 +559,7 @@ mod tests {
 
     #[test]
     fn build_key_set_prunes_groups_and_falls_back_on_unknown() {
-        let ids = vec![
-            VertexId::from_u32(1),
-            VertexId::from_u32(5000),
-        ];
+        let ids = vec![VertexId::from_u32(1), VertexId::from_u32(5000)];
         let set = BuildKeySet::from_vids(&ids).expect("key set");
         assert_eq!(set.len(), 2);
         assert!(set.contains(&VertexId::from_u32(1)));
@@ -651,9 +644,12 @@ mod tests {
             right: Box::new(Expression::Parameter("ids".to_string())),
         });
         let env = env_with(
-            &[("ids", Value::List(Box::new(linkrs_core::value::list::List {
-                values: vec![Value::Int(1), Value::Int(2)],
-            })))],
+            &[(
+                "ids",
+                Value::List(Box::new(linkrs_core::value::list::List {
+                    values: vec![Value::Int(1), Value::Int(2)],
+                })),
+            )],
             &[],
         );
         let set = compile_dst_key_set(&in_filter, &template(), Some(&env))

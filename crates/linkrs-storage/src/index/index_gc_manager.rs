@@ -212,9 +212,11 @@ impl IndexGcManager {
         }
 
         let compact = self.needs_compaction();
-        let outcome = self
-            .index_manager
-            .gc_index_generations(safe_ts, compact, self.config.batch_size.max(1));
+        let outcome = self.index_manager.gc_index_generations(
+            safe_ts,
+            compact,
+            self.config.batch_size.max(1),
+        );
         let stats = GcStats {
             vertex_entries_removed: outcome.tombstones_removed,
             edge_entries_removed: 0,
@@ -254,9 +256,11 @@ impl IndexGcManager {
 
         let mut total_removed = 0usize;
         loop {
-            let outcome = self
-                .index_manager
-                .gc_index_generations(safe_ts, true, self.config.batch_size.max(1));
+            let outcome = self.index_manager.gc_index_generations(
+                safe_ts,
+                true,
+                self.config.batch_size.max(1),
+            );
             total_removed += outcome.tombstones_removed;
             if outcome.compacted == 0 && outcome.retired == 0 {
                 break;

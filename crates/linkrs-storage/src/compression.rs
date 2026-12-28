@@ -389,9 +389,9 @@ impl PageFileIndex {
         let mut entries = Vec::with_capacity(header.page_count as usize);
         let mut logical_offset = 0u64;
         for page_no in 0..header.page_count {
-            let file_offset = file.stream_position().map_err(|e| {
-                StorageError::io_error(format!("page scan position failed: {}", e))
-            })?;
+            let file_offset = file
+                .stream_position()
+                .map_err(|e| StorageError::io_error(format!("page scan position failed: {}", e)))?;
             let page = PageHeader::deserialize(&mut file)?;
             if page.page_size == 0 || page.page_size as usize > header.page_size {
                 return Err(StorageError::deserialize_error(format!(
@@ -520,10 +520,18 @@ impl PageWindowCursor {
             if !still_windowed {
                 self.window.clear();
             } else {
-                while self.window.front().is_some_and(|(page_idx, _)| *page_idx < idx) {
+                while self
+                    .window
+                    .front()
+                    .is_some_and(|(page_idx, _)| *page_idx < idx)
+                {
                     self.window.pop_front();
                 }
-                while self.window.back().is_some_and(|(page_idx, _)| *page_idx > idx) {
+                while self
+                    .window
+                    .back()
+                    .is_some_and(|(page_idx, _)| *page_idx > idx)
+                {
                     self.window.pop_back();
                 }
             }
@@ -583,13 +591,14 @@ impl std::io::Read for PageWindowCursor {
         if buf.is_empty() || self.pos >= self.index.total_logical {
             return Ok(0);
         }
-        let idx = self
-            .index
-            .page_for(self.pos)
-            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "logical offset outside page index"))?;
-        self.load_page(idx).map_err(|e| {
-            std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string())
+        let idx = self.index.page_for(self.pos).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "logical offset outside page index",
+            )
         })?;
+        self.load_page(idx)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
         let entry = self.index.entries[idx];
         let within = (self.pos - entry.logical_offset) as usize;
         let page = &self
@@ -647,9 +656,9 @@ impl<W: std::io::Write> PageStreamWriter<W> {
             let tail = std::mem::take(&mut self.buf);
             self.page_writer.write_page(&mut self.inner, &tail)?;
         }
-        self.inner.flush().map_err(|e| {
-            StorageError::io_error(format!("streaming page flush failed: {}", e))
-        })?;
+        self.inner
+            .flush()
+            .map_err(|e| StorageError::io_error(format!("streaming page flush failed: {}", e)))?;
         Ok(self.page_writer.page_count())
     }
 }
@@ -963,8 +972,9 @@ mod tests {
             Ok(())
         })
         .expect("streaming write");
-        let (data, total_rows) = crate::vertex::vertex_table::core::VertexTable::read_pages_from_file(&path)
-            .expect("streamed file reads back through the legacy whole reader");
+        let (data, total_rows) =
+            crate::vertex::vertex_table::core::VertexTable::read_pages_from_file(&path)
+                .expect("streamed file reads back through the legacy whole reader");
         assert_eq!(total_rows, 3);
         assert_eq!(data, payload);
     }

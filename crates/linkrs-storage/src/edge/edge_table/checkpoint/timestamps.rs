@@ -191,9 +191,7 @@ impl EdgeStore {
             )?;
         }
         builder.finish()?;
-        let Some(backing) =
-            super::super::timestamp_dense::DenseBacking::open(&dense_path)?
-        else {
+        let Some(backing) = super::super::timestamp_dense::DenseBacking::open(&dense_path)? else {
             return Err(StorageError::io_error(
                 "timestamp dense sidecar missing after build".to_string(),
             ));

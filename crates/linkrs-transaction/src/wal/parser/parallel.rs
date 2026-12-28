@@ -130,8 +130,7 @@ impl ParallelWalParser {
                 match stream.next() {
                     Some(Ok(entry)) => {
                         stats.last_lsn = stats.last_lsn.max(entry.lsn);
-                        stats.last_timestamp =
-                            stats.last_timestamp.max(entry.header.timestamp);
+                        stats.last_timestamp = stats.last_timestamp.max(entry.header.timestamp);
                         stats.entries_seen += 1;
                         if !visit(&entry) {
                             stats.corrupted_count += stream.corrupted_count();

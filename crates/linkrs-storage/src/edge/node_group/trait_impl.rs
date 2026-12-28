@@ -23,7 +23,10 @@ impl CsrBase for CsrShardSet {
     }
 
     fn edge_count(&self) -> u64 {
-        self.shards.keys().map(|gid| self.group_edge_count(*gid)).sum()
+        self.shards
+            .keys()
+            .map(|gid| self.group_edge_count(*gid))
+            .sum()
     }
 
     /// Whole-direction dump is rejected by design: persistence moves through
@@ -345,9 +348,8 @@ impl MutableCsrTrait for CsrShardSet {
                 if let Some(mapped) = &shard.mapped {
                     return mapped.physical_edges_of(local);
                 }
-                return self.with_effective_variant(gid, |variant| {
-                    variant.physical_edges_of(local)
-                });
+                return self
+                    .with_effective_variant(gid, |variant| variant.physical_edges_of(local));
             })
             .unwrap_or_default()
     }
@@ -465,9 +467,7 @@ impl MutableCsrTrait for CsrShardSet {
                 if let Some(mapped) = &shard.mapped {
                     return mapped.edges_of(local, ts);
                 }
-                return self.with_effective_variant(gid, |variant| {
-                    variant.edges_of(local, ts)
-                });
+                return self.with_effective_variant(gid, |variant| variant.edges_of(local, ts));
             })
             .unwrap_or_default()
     }

@@ -94,13 +94,19 @@ fn test_delete_marks_properties_deleted() {
     let nbr = table.out_csr.get_edge(0, dst_key, 100).unwrap();
     let gid = table.property_owner_of(nbr.edge_id);
     assert_eq!(
-        table.properties.row_deleted_for_edge(gid, nbr.edge_id).unwrap(),
+        table
+            .properties
+            .row_deleted_for_edge(gid, nbr.edge_id)
+            .unwrap(),
         Some(false)
     );
 
     assert!(table.delete_edge(0, 1, 0, 200).unwrap());
     assert_eq!(
-        table.properties.row_deleted_for_edge(gid, nbr.edge_id).unwrap(),
+        table
+            .properties
+            .row_deleted_for_edge(gid, nbr.edge_id)
+            .unwrap(),
         Some(true)
     );
 }
@@ -120,14 +126,20 @@ fn test_revert_delete_restores_properties() {
 
     assert!(table.delete_edge(0, 1, 0, 200).unwrap());
     assert_eq!(
-        table.properties.row_deleted_for_edge(gid, nbr.edge_id).unwrap(),
+        table
+            .properties
+            .row_deleted_for_edge(gid, nbr.edge_id)
+            .unwrap(),
         Some(true)
     );
 
     let reverted = table.revert_delete_edge(0, 1, 0, 250).unwrap();
     assert!(reverted);
     assert_eq!(
-        table.properties.row_deleted_for_edge(gid, nbr.edge_id).unwrap(),
+        table
+            .properties
+            .row_deleted_for_edge(gid, nbr.edge_id)
+            .unwrap(),
         Some(false)
     );
 
@@ -494,13 +506,19 @@ fn predicate_prune_stays_sound_across_stats_rebuild() {
     table
         .insert_edge(0, 1, 0, &[("weight".into(), Value::Double(5.0))], 100)
         .unwrap();
-    table.properties.refresh_column_stats().expect("refresh stats");
+    table
+        .properties
+        .refresh_column_stats()
+        .expect("refresh stats");
     // Overwrite then rebuild: bounds must keep the old extreme so the
     // pre-rebuild snapshot still prunes soundly.
     table
         .update_edge_property(0, 1, 0, "weight", &Value::Double(100.0), 200)
         .unwrap();
-    table.properties.refresh_column_stats().expect("refresh stats");
+    table
+        .properties
+        .refresh_column_stats()
+        .expect("refresh stats");
 
     let covering_old = ScanPredicate::ColumnRange {
         column: "weight".into(),
@@ -575,7 +593,10 @@ fn chunk_zone_skip_matches_full_walk_across_chunks() {
             )
             .unwrap();
     }
-    table.properties.refresh_column_stats().expect("refresh stats");
+    table
+        .properties
+        .refresh_column_stats()
+        .expect("refresh stats");
     let selective = ScanPredicate::ColumnRange {
         column: "weight".into(),
         lower: Some(Value::Double(2000.0)),
@@ -675,8 +696,7 @@ fn multi_projected_matches_single_and_prefilters_groups() {
     }
     // Group pre-filter keeps group 0 only: seed 0 loses the 4103 edge.
     let g0: HashSet<usize> = [0].into_iter().collect();
-    let filtered =
-        table.out_edges_with_gate_projected_multi(&[0, 9], 200, &gate, None, Some(&g0));
+    let filtered = table.out_edges_with_gate_projected_multi(&[0, 9], 200, &gate, None, Some(&g0));
     assert_eq!(filtered[0].len(), 1);
     assert_eq!(filtered[0][0].dst_vid.as_internal_u32(), Some(1));
     assert_eq!(filtered[1].len(), 1);
@@ -689,12 +709,10 @@ fn multi_projected_matches_single_and_prefilters_groups() {
     let in_multi = table.in_edges_with_gate_projected_multi(&[1], 200, &gate, None, None);
     assert_eq!(in_multi.len(), 1);
     assert_eq!(in_multi[0].len(), 2);
-    let in_filtered =
-        table.in_edges_with_gate_projected_multi(&[1], 200, &gate, None, Some(&g0));
+    let in_filtered = table.in_edges_with_gate_projected_multi(&[1], 200, &gate, None, Some(&g0));
     assert_eq!(in_filtered[0].len(), 2);
     let g5: HashSet<usize> = [5].into_iter().collect();
-    let in_dropped =
-        table.in_edges_with_gate_projected_multi(&[1], 200, &gate, None, Some(&g5));
+    let in_dropped = table.in_edges_with_gate_projected_multi(&[1], 200, &gate, None, Some(&g5));
     assert!(in_dropped[0].is_empty());
 }
 
@@ -716,8 +734,7 @@ fn chunked_fanin_retouch_stays_orphan_bounded() {
         schema_version: 1,
         record_form: crate::edge::RecordForm::default(),
     };
-    let mut table =
-        EdgeTable::with_config(schema, EdgeTableConfig::default()).unwrap();
+    let mut table = EdgeTable::with_config(schema, EdgeTableConfig::default()).unwrap();
     // Few enough distinct dsts per commit to stay on the narrow path and
     // retouch the same rows every commit; srcs stay distinct so no commit
     // ever trips the duplicate guard.

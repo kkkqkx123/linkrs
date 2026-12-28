@@ -106,7 +106,6 @@ impl Spiller {
     pub fn spill_dir(&self) -> &Path {
         &self.spill_dir
     }
-
 }
 
 impl Clone for Spiller {

@@ -22,10 +22,9 @@ impl EdgeStore {
         let in_done = !has_in || in_ok;
         if out_done && in_done && (out_ok || in_ok || (!has_out && !has_in)) {
             self.mvcc.edge_timestamps.revive(&edge_id);
-            let _ = self.properties.revert_deletion_for_edge(
-                self.property_owner_of(edge_id),
-                edge_id,
-            );
+            let _ = self
+                .properties
+                .revert_deletion_for_edge(self.property_owner_of(edge_id), edge_id);
             // Trace the owning group so the revived row reaches its shard
             // even when no other write marked that group.
             if let Some(owner) = self.edge_owner.get(&edge_id) {
@@ -41,10 +40,9 @@ impl EdgeStore {
         }
         if (!has_out || out_ok) && (!has_in || in_ok) {
             self.mvcc.edge_timestamps.revive(&edge_id);
-            let _ = self.properties.revert_deletion_for_edge(
-                self.property_owner_of(edge_id),
-                edge_id,
-            );
+            let _ = self
+                .properties
+                .revert_deletion_for_edge(self.property_owner_of(edge_id), edge_id);
             if let Some(owner) = self.edge_owner.get(&edge_id) {
                 self.mark_properties_dirty_for_owner(owner);
             } else {

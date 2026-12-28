@@ -35,18 +35,17 @@ impl IndexDataManagerImpl {
                 let gate = self.rebuild_gate();
                 let _guard = gate.write();
                 self.publish_pending_delta(identity)?;
-                let needs_materialize = match self
-                    .manifest_catalog(identity.space_id, identity.index_id)
-                {
-                    Some(catalog) => {
-                        let active = catalog.acquire().manifest().generation;
-                        self.runtime(identity.space_id, identity.index_id)
-                            .ok()
-                            .and_then(|runtime| runtime.generation(active))
-                            .is_some_and(|gen| !gen.self_contained)
-                    }
-                    None => false,
-                };
+                let needs_materialize =
+                    match self.manifest_catalog(identity.space_id, identity.index_id) {
+                        Some(catalog) => {
+                            let active = catalog.acquire().manifest().generation;
+                            self.runtime(identity.space_id, identity.index_id)
+                                .ok()
+                                .and_then(|runtime| runtime.generation(active))
+                                .is_some_and(|gen| !gen.self_contained)
+                        }
+                        None => false,
+                    };
                 if needs_materialize {
                     self.compact_native_index_impl(identity, Timestamp::MAX, true)?;
                 }

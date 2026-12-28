@@ -192,8 +192,9 @@ impl<
         );
         let mut optimizer_engine = crate::query::OptimizerEngine::new(cost_config);
         optimizer_engine.set_partitioning_config(Self::partitioning_config_from(&config));
-        optimizer_engine
-            .set_ordered_existence_batch_limit(config.common.optimizer.ordered_existence_batch_limit);
+        optimizer_engine.set_ordered_existence_batch_limit(
+            config.common.optimizer.ordered_existence_batch_limit,
+        );
         {
             let rules = &config.common.optimizer.rules;
             for name in rules

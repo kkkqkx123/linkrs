@@ -439,8 +439,7 @@ impl CsrShardSet {
                 // Shells hold no heap rows to judge emptiness by; their
                 // persisted form decides, and dropping one would orphan
                 // committed edges.
-                (shard.shell.is_none() && shard.variant.iter_all().next().is_none())
-                    .then_some(*gid)
+                (shard.shell.is_none() && shard.variant.iter_all().next().is_none()).then_some(*gid)
             })
             .collect();
         let mut removed: Vec<usize> = Vec::new();

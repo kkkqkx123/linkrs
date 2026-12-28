@@ -940,7 +940,14 @@ fn retire_generations_reclaims_retired_checkpoint_dirs() {
     // This fixture has no tombstones, so force the merge that creates the
     // self-contained barrier generation.
     let compacted = manager
-        .compact_native_index_impl(IndexIdentity { space_id: 1, index_id: 1 }, 300, true)
+        .compact_native_index_impl(
+            IndexIdentity {
+                space_id: 1,
+                index_id: 1,
+            },
+            300,
+            true,
+        )
         .expect("force compaction");
     assert!(compacted, "compaction must create the barrier");
     manager.retire_generations(300);

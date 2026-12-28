@@ -108,7 +108,8 @@ impl<S: StorageClient + Clone + 'static> QueryApi<S> {
         stats_manager: Arc<StatsManager>,
         optimizer_engine: Arc<OptimizerEngine>,
     ) -> QueryPipelineManager<S> {
-        let pipeline = QueryPipelineManager::with_optimizer(storage, stats_manager, optimizer_engine);
+        let pipeline =
+            QueryPipelineManager::with_optimizer(storage, stats_manager, optimizer_engine);
         // Query-side caches are optional accelerations: mirror their resident
         // bytes into the process watermark for every real API instance.
         pipeline.plan_cache().enable_memory_accounting();
@@ -655,7 +656,10 @@ mod tests {
         let limiter = QueryConcurrencyLimiter::new(2).expect("gate enabled");
         let first = limiter.try_acquire().expect("first slot");
         let second = limiter.try_acquire().expect("second slot");
-        assert!(limiter.try_acquire().is_none(), "limit must reject admission");
+        assert!(
+            limiter.try_acquire().is_none(),
+            "limit must reject admission"
+        );
         drop(first);
         assert!(
             limiter.try_acquire().is_some(),

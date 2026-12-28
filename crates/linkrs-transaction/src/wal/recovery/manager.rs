@@ -11,8 +11,8 @@ use linkrs_core::wal::types::WalRecoveryMode;
 use linkrs_core::{StorageError, StorageResult};
 
 use super::config::{RecoveryConfig, RecoveryStats};
-use crate::wal::commit::CommitBatchScanner;
 use super::RecoveryApplier;
+use crate::wal::commit::CommitBatchScanner;
 
 pub struct RecoveryManager {
     pub(super) config: RecoveryConfig,
@@ -117,19 +117,18 @@ impl RecoveryManager {
             ReplayMode::Empty => {}
             ReplayMode::Direct => {
                 let mut apply_error: Option<linkrs_core::StorageError> = None;
-                let stream_result =
-                    parser.for_each_entry(&wal_dir, true, &mut |entry| {
-                        if apply_error.is_some() {
-                            return false;
-                        }
-                        if let Err(error) =
-                            self.replay_parsed_entries(std::slice::from_ref(entry), applier)
-                        {
-                            apply_error = Some(error);
-                            return false;
-                        }
-                        true
-                    });
+                let stream_result = parser.for_each_entry(&wal_dir, true, &mut |entry| {
+                    if apply_error.is_some() {
+                        return false;
+                    }
+                    if let Err(error) =
+                        self.replay_parsed_entries(std::slice::from_ref(entry), applier)
+                    {
+                        apply_error = Some(error);
+                        return false;
+                    }
+                    true
+                });
                 if let Some(error) = apply_error {
                     return Err(error);
                 }
@@ -141,8 +140,7 @@ impl RecoveryManager {
                 let mut pending: Vec<ParsedWalEntry> = Vec::new();
                 let mut apply_error: Option<linkrs_core::StorageError> = None;
                 let skip_lsn = self.config.start_lsn.unwrap_or(Lsn::ZERO);
-                let stream_result =
-                    parser.for_each_entry(&wal_dir, true, &mut |entry| {
+                let stream_result = parser.for_each_entry(&wal_dir, true, &mut |entry| {
                     if apply_error.is_some() || entry.lsn > consistent_end {
                         return false;
                     }
@@ -173,9 +171,7 @@ impl RecoveryManager {
                                     )
                                 })
                                 .collect();
-                            if let Err(error) =
-                                self.replay_parsed_entries(&redo, applier)
-                            {
+                            if let Err(error) = self.replay_parsed_entries(&redo, applier) {
                                 apply_error = Some(error);
                                 return false;
                             }
@@ -184,7 +180,7 @@ impl RecoveryManager {
                         _ => pending.push(entry.clone()),
                     }
                     true
-                    });
+                });
                 if let Some(error) = apply_error {
                     return Err(error);
                 }

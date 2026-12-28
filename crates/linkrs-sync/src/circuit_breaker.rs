@@ -152,20 +152,14 @@ impl CircuitBreaker {
             CircuitState::Open => {
                 if let Some(opened_at) = state.opened_at {
                     if opened_at.elapsed() >= self.config.recovery_timeout {
-                        debug!(
-                            "Circuit breaker {} transitioning to half-open",
-                            self.name
-                        );
+                        debug!("Circuit breaker {} transitioning to half-open", self.name);
                         state.state = CircuitState::HalfOpen;
                         state.success_count = 0;
                         return true;
                     }
                 }
                 self.total_rejected.fetch_add(1, Ordering::Relaxed);
-                debug!(
-                    "Request rejected - circuit {} is open",
-                    self.name
-                );
+                debug!("Request rejected - circuit {} is open", self.name);
                 false
             }
             CircuitState::HalfOpen => true,

@@ -52,12 +52,7 @@ impl Column {
                 return Ok(false);
             };
             let start = chunk.row_offset;
-            (
-                start,
-                start
-                    .saturating_add(chunk.row_count)
-                    .min(self.len()),
-            )
+            (start, start.saturating_add(chunk.row_count).min(self.len()))
         };
         let values: Vec<Option<Value>> =
             (start..end).map(|r| self.encoding_base_value(r)).collect();

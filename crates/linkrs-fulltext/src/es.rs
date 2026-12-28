@@ -38,7 +38,7 @@ use linkrs_config::fulltext::EsConfig;
 use linkrs_core::Value;
 use parking_lot::Mutex;
 use reqwest::{Client, RequestBuilder, StatusCode};
-use serde_json::{Value as JsonValue, json};
+use serde_json::{json, Value as JsonValue};
 
 use crate::engine::FulltextSearchEngine;
 use crate::error::SearchError;
@@ -146,9 +146,7 @@ impl EsSearchEngine {
     /// is created lazily by [`Self::ensure_index`] from the manager's create
     /// path.
     pub fn new(config: EsConfig, logical_index: String) -> Result<Self, SearchError> {
-        config
-            .validate()
-            .map_err(SearchError::ConfigError)?;
+        config.validate().map_err(SearchError::ConfigError)?;
         let base_index = Self::sanitize_index_name(&config.index_name);
         let mut builder = Client::builder()
             .timeout(Duration::from_millis(config.request_timeout_ms))
@@ -281,9 +279,9 @@ impl EsSearchEngine {
         match body {
             RequestBody::None => builder,
             RequestBody::Json(value) => builder.json(&value),
-            RequestBody::Ndjson(text) => {
-                builder.header("Content-Type", "application/x-ndjson").body(text)
-            }
+            RequestBody::Ndjson(text) => builder
+                .header("Content-Type", "application/x-ndjson")
+                .body(text),
         }
     }
 
@@ -420,20 +418,29 @@ impl EsSearchEngine {
                 if !must.is_empty() {
                     clause.insert(
                         "must".to_string(),
-                        json!(must.iter().map(|q| self.structured_query(q)).collect::<Vec<_>>()),
+                        json!(must
+                            .iter()
+                            .map(|q| self.structured_query(q))
+                            .collect::<Vec<_>>()),
                     );
                 }
                 if !should.is_empty() {
                     clause.insert(
                         "should".to_string(),
-                        json!(should.iter().map(|q| self.structured_query(q)).collect::<Vec<_>>()),
+                        json!(should
+                            .iter()
+                            .map(|q| self.structured_query(q))
+                            .collect::<Vec<_>>()),
                     );
                     clause.insert("minimum_should_match".to_string(), json!(1));
                 }
                 if !must_not.is_empty() {
                     clause.insert(
                         "must_not".to_string(),
-                        json!(must_not.iter().map(|q| self.structured_query(q)).collect::<Vec<_>>()),
+                        json!(must_not
+                            .iter()
+                            .map(|q| self.structured_query(q))
+                            .collect::<Vec<_>>()),
                     );
                 }
                 json!({ "bool": clause })
@@ -472,7 +479,10 @@ impl EsSearchEngine {
             .unwrap_or(&empty);
         let mut results = Vec::with_capacity(entries.len());
         for entry in entries {
-            let score = entry.get("_score").and_then(JsonValue::as_f64).unwrap_or(0.0) as f32;
+            let score = entry
+                .get("_score")
+                .and_then(JsonValue::as_f64)
+                .unwrap_or(0.0) as f32;
             let doc_id = entry
                 .pointer("/_source/doc_id")
                 .and_then(JsonValue::as_str)
@@ -501,12 +511,15 @@ impl EsSearchEngine {
             .await?;
         let payload: JsonValue = serde_json::from_str(&text)
             .map_err(|e| SearchError::SerializationError(format!("es bulk parse failed: {e}")))?;
-        if payload.get("errors").and_then(JsonValue::as_bool).unwrap_or(false) {
+        if payload
+            .get("errors")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false)
+        {
             return Err(SearchError::EngineUnavailable);
         }
         Ok(())
     }
-
 }
 
 #[async_trait]
@@ -541,7 +554,9 @@ impl FulltextSearchEngine for EsSearchEngine {
     async fn search(&self, query: &str, limit: usize) -> Result<Vec<SearchResult>, SearchError> {
         let body = self.search_body(query, limit);
         let url = format!("{}/_search", self.index_url());
-        let (_, text) = self.request(Method::Post, url, RequestBody::Json(body)).await?;
+        let (_, text) = self
+            .request(Method::Post, url, RequestBody::Json(body))
+            .await?;
         let payload: JsonValue = serde_json::from_str(&text)
             .map_err(|e| SearchError::SerializationError(format!("es search parse failed: {e}")))?;
         Ok(Self::parse_hits(&payload))
@@ -559,7 +574,9 @@ impl FulltextSearchEngine for EsSearchEngine {
             "_source": ["doc_id"],
         });
         let url = format!("{}/_search", self.index_url());
-        let (_, text) = self.request(Method::Post, url, RequestBody::Json(body)).await?;
+        let (_, text) = self
+            .request(Method::Post, url, RequestBody::Json(body))
+            .await?;
         let payload: JsonValue = serde_json::from_str(&text)
             .map_err(|e| SearchError::SerializationError(format!("es search parse failed: {e}")))?;
         Ok(Self::parse_hits(&payload))
@@ -616,10 +633,15 @@ impl FulltextSearchEngine for EsSearchEngine {
     async fn stats(&self) -> Result<IndexStats, SearchError> {
         let body = json!({ "query": { "bool": { "filter": self.scope_filters() } } });
         let url = format!("{}/_count", self.index_url());
-        let (_, text) = self.request(Method::Post, url, RequestBody::Json(body)).await?;
+        let (_, text) = self
+            .request(Method::Post, url, RequestBody::Json(body))
+            .await?;
         let payload: JsonValue = serde_json::from_str(&text)
             .map_err(|e| SearchError::SerializationError(format!("es count parse failed: {e}")))?;
-        let count = payload.get("count").and_then(JsonValue::as_u64).unwrap_or(0) as usize;
+        let count = payload
+            .get("count")
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(0) as usize;
         Ok(IndexStats::new(count, 0))
     }
 
@@ -632,7 +654,8 @@ impl FulltextSearchEngine for EsSearchEngine {
     }
 
     fn mark_inconsistent(&self) {
-        self.consistency.store(STATE_INCONSISTENT, Ordering::Release);
+        self.consistency
+            .store(STATE_INCONSISTENT, Ordering::Release);
     }
 
     fn mark_consistent(&self) {
@@ -673,7 +696,10 @@ mod tests {
 
     #[test]
     fn index_name_is_sanitized() {
-        assert_eq!(EsSearchEngine::sanitize_index_name("LinkRS.Fulltext"), "linkrs_fulltext");
+        assert_eq!(
+            EsSearchEngine::sanitize_index_name("LinkRS.Fulltext"),
+            "linkrs_fulltext"
+        );
     }
 
     #[test]
@@ -695,9 +721,18 @@ mod tests {
         assert_eq!(lines.len(), 2);
         let action: J = serde_json::from_str(lines[0]).expect("action is json");
         let source: J = serde_json::from_str(lines[1]).expect("source is json");
-        assert_eq!(action.pointer("/index/_id").and_then(J::as_str).unwrap(), e.scoped_id("d1"));
-        assert_eq!(source.get("doc_type").and_then(J::as_str), Some(DOC_TYPE_DOCUMENT));
-        assert_eq!(source.get("content").and_then(J::as_str), Some("hello world"));
+        assert_eq!(
+            action.pointer("/index/_id").and_then(J::as_str).unwrap(),
+            e.scoped_id("d1")
+        );
+        assert_eq!(
+            source.get("doc_type").and_then(J::as_str),
+            Some(DOC_TYPE_DOCUMENT)
+        );
+        assert_eq!(
+            source.get("content").and_then(J::as_str),
+            Some("hello world")
+        );
     }
 
     #[test]
@@ -716,7 +751,10 @@ mod tests {
         let e = engine(true);
         let body = e.search_body("rust es", 7);
         assert_eq!(body.get("size").and_then(J::as_u64), Some(7));
-        let filters = body.pointer("/query/bool/filter").and_then(J::as_array).expect("filters");
+        let filters = body
+            .pointer("/query/bool/filter")
+            .and_then(J::as_array)
+            .expect("filters");
         let text = serde_json::to_string(filters).expect("filters serialize");
         assert!(text.contains(DOC_TYPE_DOCUMENT));
         assert!(text.contains("space_ft_1_6_person_4_name"));

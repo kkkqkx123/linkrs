@@ -1297,8 +1297,12 @@ fn cost_gate_allows_profitable_partition() {
 fn scan_fixed_overhead_zero_inherits_base_triple() {
     use super::config::PartitionCostShape;
     let planner = costed_planner(2_048, 256, 50);
-    let (_, _, fixed, _, _, _) = planner.cost_gate_details(19_217, 19_217, 2, PartitionCostShape::Scan);
-    assert_eq!(fixed, 2_048, "zero scan knob must inherit the base fixed term");
+    let (_, _, fixed, _, _, _) =
+        planner.cost_gate_details(19_217, 19_217, 2, PartitionCostShape::Scan);
+    assert_eq!(
+        fixed, 2_048,
+        "zero scan knob must inherit the base fixed term"
+    );
 }
 
 #[test]
@@ -1310,11 +1314,17 @@ fn scan_fixed_overhead_denies_where_base_allows() {
     let scanned = costed_scan_planner(2_048, 256, 50, 16_000);
     let (_, _, _, _, _, base_allow) =
         scanned.cost_gate_details(19_217, 19_217, 2, PartitionCostShape::Traversal);
-    assert!(base_allow.is_none(), "traversal shapes keep the base triple");
+    assert!(
+        base_allow.is_none(),
+        "traversal shapes keep the base triple"
+    );
     let (saving, overhead, fixed, _, _, scan_deny) =
         scanned.cost_gate_details(19_217, 19_217, 2, PartitionCostShape::Scan);
     assert_eq!(fixed, 16_000);
-    assert!(scan_deny.is_some(), "scan fixed term must deny Q1 work, got saving={saving} overhead={overhead}");
+    assert!(
+        scan_deny.is_some(),
+        "scan fixed term must deny Q1 work, got saving={saving} overhead={overhead}"
+    );
 }
 
 #[test]

@@ -247,8 +247,7 @@ impl TxnStaging {
 
     /// Approximate staged bytes, including spilled runs already on disk.
     pub(crate) fn staged_bytes(&self) -> u64 {
-        self.staged_bytes
-            + self.spilled_runs.iter().map(|run| run.bytes).sum::<u64>()
+        self.staged_bytes + self.spilled_runs.iter().map(|run| run.bytes).sum::<u64>()
     }
 
     /// Piece budget for one commit apply step.
@@ -391,12 +390,12 @@ impl TxnStaging {
             .filter(|(held, _)| *held != reserved)
             .map(|(held, _)| *held);
         self.record_inserts(pair.clone());
-        self.staged_bytes = self.staged_bytes.saturating_add(
-            estimated_row_bytes(&properties).saturating_add(match &key {
-                IdKey::Int(_) => 16,
-                IdKey::Text(s) => 40 + s.len() as u64,
-            }),
-        );
+        self.staged_bytes =
+            self.staged_bytes
+                .saturating_add(estimated_row_bytes(&properties).saturating_add(match &key {
+                    IdKey::Int(_) => 16,
+                    IdKey::Text(s) => 40 + s.len() as u64,
+                }));
         self.inserts.insert(pair, (reserved, properties));
         self.spill_if_needed()?;
         Ok(superseded)
@@ -509,8 +508,8 @@ impl TxnStaging {
             let Some((reserved, properties)) = self.inserts.remove(&pair) else {
                 continue;
             };
-            run_bytes = run_bytes
-                .saturating_add(estimated_row_bytes(&properties).saturating_add(16));
+            run_bytes =
+                run_bytes.saturating_add(estimated_row_bytes(&properties).saturating_add(16));
             // Resolutions of spilled keys are dead weight: any later
             // mutation of them is rejected, and apply replays the run
             // with its own reserved ids.
@@ -534,9 +533,8 @@ impl TxnStaging {
             .map_err(|e| StorageError::serialize_error(e.to_string()))?;
         let dir = self.spill_dir()?;
         let path = dir.join(format!("run-{}-{}.spill", label, self.spilled_runs.len()));
-        std::fs::write(&path, &bytes).map_err(|e| {
-            StorageError::io_error(format!("staging spill write failed: {e}"))
-        })?;
+        std::fs::write(&path, &bytes)
+            .map_err(|e| StorageError::io_error(format!("staging spill write failed: {e}")))?;
         let row_count = file.rows.len();
         self.staged_bytes = self.staged_bytes.saturating_sub(run_bytes);
         self.spilled_runs.push(SpilledRun {
@@ -1487,7 +1485,10 @@ impl super::GraphStorageContext {
 
     /// Hard-limit budget bytes backing this context's staging bounds.
     pub(crate) fn hard_limit_bytes(&self) -> u64 {
-        self.persistent.resource_accounting.budget().hard_limit_bytes
+        self.persistent
+            .resource_accounting
+            .budget()
+            .hard_limit_bytes
     }
 
     /// Approximate staged-WAL redo bytes held for one transaction. Edge
@@ -1564,11 +1565,8 @@ impl super::GraphStorageContext {
         for label in labels {
             // Spilled runs replay first, in spill order, one commit piece
             // per run. Memory drains after, in budgeted pieces.
-            let spilled_paths: Vec<PathBuf> = buffer
-                .lock()
-                .spilled_run_paths(label)
-                .into_iter()
-                .collect();
+            let spilled_paths: Vec<PathBuf> =
+                buffer.lock().spilled_run_paths(label).into_iter().collect();
             for path in spilled_paths {
                 let file_bytes = std::fs::read(&path).map_err(|e| {
                     self.undo_applied_staging(&applied);
@@ -1633,8 +1631,7 @@ impl super::GraphStorageContext {
                     }
                     pairs
                 };
-                let mut scope = match buffer.lock().take_label_scope_budgeted(label, piece_rows)
-                {
+                let mut scope = match buffer.lock().take_label_scope_budgeted(label, piece_rows) {
                     Ok(scope) => scope,
                     Err(error) => {
                         self.undo_applied_staging(&applied);
@@ -1963,7 +1960,9 @@ mod tests {
     fn budgeted_take_drains_label_in_pieces() {
         let mut staging = TxnStaging::new(10);
         for id in 0..5 {
-            staging.stage_insert(1, key(id), id as u32, props("a")).unwrap();
+            staging
+                .stage_insert(1, key(id), id as u32, props("a"))
+                .unwrap();
         }
         let mut scope = staging.take_label_scope_budgeted(1, 2).unwrap();
         assert_eq!(scope.take_inserts_for_label(1).len(), 2);
@@ -1978,7 +1977,9 @@ mod tests {
         let mut staging = TxnStaging::new(10);
         let mark = staging.mark();
         for id in 0..3 {
-            staging.stage_insert(1, key(id), id as u32, props("a")).unwrap();
+            staging
+                .stage_insert(1, key(id), id as u32, props("a"))
+                .unwrap();
         }
         let mut scope = staging.take_label_scope_budgeted(1, 1).unwrap();
         assert_eq!(scope.take_inserts_for_label(1).len(), 1);
@@ -1991,7 +1992,9 @@ mod tests {
     fn byte_threshold_spills_integer_label_to_disk() {
         let mut staging = TxnStaging::new_with_memory(10, 1, 1 << 20);
         for id in 0..3 {
-            staging.stage_insert(1, key(id), id as u32, props("a")).unwrap();
+            staging
+                .stage_insert(1, key(id), id as u32, props("a"))
+                .unwrap();
         }
         // Threshold 1 spills on every insert; integer keys make the label
         // eligible. All three rows end up on disk, none in memory.
@@ -2021,7 +2024,9 @@ mod tests {
     fn text_keyed_labels_keep_count_wall() {
         let mut staging = TxnStaging::new_with_memory(10, 1, 1 << 20);
         let tkey = IdKey::Text("n".to_string());
-        staging.stage_insert(1, tkey.clone(), 7, props("a")).unwrap();
+        staging
+            .stage_insert(1, tkey.clone(), 7, props("a"))
+            .unwrap();
         // Text keys never spill: the range guard cannot cover them.
         assert!(staging.spilled_runs.is_empty());
         assert!(staging.pending_insert_row(1, &tkey).is_some());

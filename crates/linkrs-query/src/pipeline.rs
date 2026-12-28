@@ -576,11 +576,7 @@ impl<S: QueryStorage + 'static> QueryPipelineManager<S> {
                 );
             }
             Err(error) => {
-                log::warn!(
-                    "Counts collection for space '{}' failed: {}",
-                    space,
-                    error
-                );
+                log::warn!("Counts collection for space '{}' failed: {}", space, error);
             }
         }
         result

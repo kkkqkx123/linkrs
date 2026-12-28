@@ -62,9 +62,9 @@ pub(crate) fn decide_anchored_traversal(
         _ => true,
     });
     if !hops_ok {
-        if let Some(decision) = decide_unanchored_seed_partition(
-            planner, &chain, statistics, range, layout, snapshot,
-        ) {
+        if let Some(decision) =
+            decide_unanchored_seed_partition(planner, &chain, statistics, range, layout, snapshot)
+        {
             return Some(decision);
         }
         return Some(fallback(
@@ -105,8 +105,8 @@ pub(crate) fn decide_anchored_traversal(
     // startup. Other shapes keep the volume gates.
     if count_frontier_gate {
         let seeds_per_worker = 32u64;
-        let min_seeds = (planner.config().max_workers.max(2) as u64)
-            .saturating_mul(seeds_per_worker);
+        let min_seeds =
+            (planner.config().max_workers.max(2) as u64).saturating_mul(seeds_per_worker);
         if filtered < min_seeds {
             return Some(fallback(format!(
                 "estimated anchor seeds ({filtered}) are below the count-frontier seed threshold ({min_seeds}); {}",
@@ -166,32 +166,32 @@ pub(crate) fn decide_anchored_traversal(
     let layout_version =
         planner.layout_signature_with_layout(&source, &PartitionStrategy::Range, layout);
     match PartitionSpec::try_new(ranges, source, Some(layout_version)) {
-            Ok(spec) => Some(PartitioningDecision {
-                partition_spec: Some(spec),
-                reason: {
-                    let ledger = PartitioningPlanner::profit_ledger(
-                        saving,
-                        fixed,
-                        per_partition,
-                        desired,
-                        exchange,
-                        overhead,
-                        true,
-                    );
-                    let mut reason = format!(
+        Ok(spec) => Some(PartitioningDecision {
+            partition_spec: Some(spec),
+            reason: {
+                let ledger = PartitioningPlanner::profit_ledger(
+                    saving,
+                    fixed,
+                    per_partition,
+                    desired,
+                    exchange,
+                    overhead,
+                    true,
+                );
+                let mut reason = format!(
                         "partitioned anchored traversal by '{tag}' vertex-id ranges into {desired} {weighting} partitions; {ledger}"
                     );
-                    if count_frontier_gate {
-                        reason.push_str("; ");
-                        reason.push_str(&closure_certificates(statistics, &chain));
-                    }
-                    reason
-                },
-            }),
-            Err(error) => Some(fallback(format!(
-                "invalid configured partition layout: {error}"
-            ))),
-        }
+                if count_frontier_gate {
+                    reason.push_str("; ");
+                    reason.push_str(&closure_certificates(statistics, &chain));
+                }
+                reason
+            },
+        }),
+        Err(error) => Some(fallback(format!(
+            "invalid configured partition layout: {error}"
+        ))),
+    }
 }
 
 /// Unanchored seed-partitioned expansion for materialized Walk hops.
@@ -223,10 +223,7 @@ fn decide_unanchored_seed_partition(
         PlanNodeEnum::ExpandAll(expand) => {
             expand.filter().is_none()
                 && expand.src_vids().is_empty()
-                && matches!(
-                    expand.path_semantic(),
-                    None | Some(PathSemantic::Walk)
-                )
+                && matches!(expand.path_semantic(), None | Some(PathSemantic::Walk))
                 && expand.step_limit().unwrap_or(1) == 1
         }
         PlanNodeEnum::ScanVertices(_)
@@ -375,10 +372,12 @@ fn closure_certificates(statistics: &StatsView, chain: &[&PlanNodeEnum]) -> Stri
     }
     edge_types
         .into_iter()
-        .map(|edge_type| match statistics.edge_endpoint_census(edge_type) {
-            Some(census) => format!("closure-cert=[{}]", census.summary(edge_type)),
-            None => format!("closure-cert=[{edge_type}: unknown]"),
-        })
+        .map(
+            |edge_type| match statistics.edge_endpoint_census(edge_type) {
+                Some(census) => format!("closure-cert=[{}]", census.summary(edge_type)),
+                None => format!("closure-cert=[{edge_type}: unknown]"),
+            },
+        )
         .collect::<Vec<_>>()
         .join("; ")
 }

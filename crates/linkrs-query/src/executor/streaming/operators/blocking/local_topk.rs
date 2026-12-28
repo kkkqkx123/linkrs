@@ -33,7 +33,9 @@ impl TypedKeyKind {
     fn emit(self, key: i64) -> Value {
         match self {
             TypedKeyKind::I64 => Value::BigInt(key),
-            TypedKeyKind::I32 => i32::try_from(key).map(Value::Int).unwrap_or(Value::BigInt(key)),
+            TypedKeyKind::I32 => i32::try_from(key)
+                .map(Value::Int)
+                .unwrap_or(Value::BigInt(key)),
         }
     }
 }
@@ -204,7 +206,9 @@ impl LocalTopKDistinctState {
             }
             _ => return None,
         };
-        let values_len = values_i64.map(<[i64]>::len).or(values_i32.map(<[i32]>::len))?;
+        let values_len = values_i64
+            .map(<[i64]>::len)
+            .or(values_i32.map(<[i32]>::len))?;
         let len = if chunk.rows.is_empty() {
             values_len
         } else {
@@ -250,7 +254,9 @@ impl LocalTopKDistinctState {
     }
 }
 
-fn packed_typed_keys(payload: &crate::executor::streaming::chunk::PackedExpandPayload) -> Option<(Vec<Option<i64>>, TypedKeyKind)> {
+fn packed_typed_keys(
+    payload: &crate::executor::streaming::chunk::PackedExpandPayload,
+) -> Option<(Vec<Option<i64>>, TypedKeyKind)> {
     let mut kind: Option<TypedKeyKind> = None;
     let mut keys = Vec::with_capacity(payload.keys.len());
     for value in &payload.keys {
@@ -669,8 +675,7 @@ mod tests {
         );
 
         let mut nullable = DataChunk::new_with_layout(Vec::new(), Arc::clone(&layout));
-        nullable.typed_columns =
-            Some(vec![TypedColumn::NullableI32(vec![5, 1, 9], vec![0b101])]);
+        nullable.typed_columns = Some(vec![TypedColumn::NullableI32(vec![5, 1, 9], vec![0b101])]);
         assert_eq!(
             LocalTopKDistinctState::typed_keys(&mut nullable, "k"),
             Some((vec![Some(5), None, Some(9)], TypedKeyKind::I32))
@@ -683,7 +688,9 @@ mod tests {
 
         let mut tracker = MemoryTracker::new(MemoryBudget::default_budget());
         let mut state = LocalTopKDistinctState::new(2, SortDirection::Ascending, "k".into());
-        state.check_key_kind(TypedKeyKind::I32).expect("set i32 kind");
+        state
+            .check_key_kind(TypedKeyKind::I32)
+            .expect("set i32 kind");
         state
             .accept_typed_keys(vec![Some(5), Some(1), Some(9)], &mut tracker)
             .expect("accept i32 keys");

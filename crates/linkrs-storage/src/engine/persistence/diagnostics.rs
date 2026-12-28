@@ -89,7 +89,10 @@ impl crate::engine::persistence_coordinator::PersistenceCoordinator {
     /// an unreadable meta also ends it (recovery would already fail closed
     /// there, so retention gains nothing by pinning blindly). A corrupt
     /// self-cycle ends the walk instead of looping.
-    fn incremental_ancestry(checkpoint_dir: &std::path::Path, latest: u64) -> std::collections::HashSet<u64> {
+    fn incremental_ancestry(
+        checkpoint_dir: &std::path::Path,
+        latest: u64,
+    ) -> std::collections::HashSet<u64> {
         let mut pinned = std::collections::HashSet::new();
         let mut cursor = latest;
         loop {

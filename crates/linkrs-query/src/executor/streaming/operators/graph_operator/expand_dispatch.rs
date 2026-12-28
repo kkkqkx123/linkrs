@@ -459,7 +459,9 @@ pub(super) fn expand_on_chunk(
     if step_limit == 1
         && matches!(
             ctx.path_semantic.clone(),
-            None | Some(PathSemantic::Walk) | Some(PathSemantic::Trail) | Some(PathSemantic::Acyclic)
+            None | Some(PathSemantic::Walk)
+                | Some(PathSemantic::Trail)
+                | Some(PathSemantic::Acyclic)
         )
         && seed_vertices.iter().all(|v| v.is_some())
     {
@@ -655,12 +657,7 @@ fn expand_single_layer_batched(
         (!groups.is_empty()).then_some(groups)
     });
     let batches = match reader.get_node_edges_projected_batch_with_dst_groups(
-        space_name,
-        seed_vids,
-        direction,
-        edge_types,
-        None,
-        dst_groups,
+        space_name, seed_vids, direction, edge_types, None, dst_groups,
     ) {
         Ok(batches) => batches,
         Err(_) => return Ok(None),
@@ -706,7 +703,11 @@ fn expand_single_layer_batched(
                     continue;
                 }
             }
-            kept.push(KeptEdge { seed_idx, edge, dst });
+            kept.push(KeptEdge {
+                seed_idx,
+                edge,
+                dst,
+            });
         }
         let _ = seed_vertices.get(seed_idx);
     }

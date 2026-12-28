@@ -116,7 +116,9 @@ impl HttpMetrics {
             .collect();
         samples.sort();
 
-        out.push_str("# HELP linkrs_http_requests_total HTTP requests by route, method and status.\n");
+        out.push_str(
+            "# HELP linkrs_http_requests_total HTTP requests by route, method and status.\n",
+        );
         out.push_str("# TYPE linkrs_http_requests_total counter\n");
         for (route, method, status, count) in &samples {
             out.push_str(&format!(

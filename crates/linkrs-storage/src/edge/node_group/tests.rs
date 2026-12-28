@@ -158,10 +158,22 @@ fn manifest_rejects_corrupt_and_trailing() {
         out_groups: vec![0, 1],
         in_groups: vec![0],
         out_dirs: vec![
-            crate::edge::node_group::GroupDirEntry { gid: 0, frozen: false, edge_count: 0 },
-            crate::edge::node_group::GroupDirEntry { gid: 1, frozen: false, edge_count: 0 },
+            crate::edge::node_group::GroupDirEntry {
+                gid: 0,
+                frozen: false,
+                edge_count: 0,
+            },
+            crate::edge::node_group::GroupDirEntry {
+                gid: 1,
+                frozen: false,
+                edge_count: 0,
+            },
         ],
-        in_dirs: vec![crate::edge::node_group::GroupDirEntry { gid: 0, frozen: false, edge_count: 0 }],
+        in_dirs: vec![crate::edge::node_group::GroupDirEntry {
+            gid: 0,
+            frozen: false,
+            edge_count: 0,
+        }],
     };
     let payload = manifest.encode();
     assert_eq!(TableShardManifest::decode(&payload).unwrap(), manifest);
@@ -496,8 +508,16 @@ fn append_log_encode_replay_roundtrip() {
         group_bits: 9,
         out_groups: vec![0],
         in_groups: vec![0],
-        out_dirs: vec![crate::edge::node_group::GroupDirEntry { gid: 0, frozen: false, edge_count: 0 }],
-        in_dirs: vec![crate::edge::node_group::GroupDirEntry { gid: 0, frozen: false, edge_count: 0 }],
+        out_dirs: vec![crate::edge::node_group::GroupDirEntry {
+            gid: 0,
+            frozen: false,
+            edge_count: 0,
+        }],
+        in_dirs: vec![crate::edge::node_group::GroupDirEntry {
+            gid: 0,
+            frozen: false,
+            edge_count: 0,
+        }],
     };
     let payload = set.encode_group_append_log(0, &manifest);
 
@@ -518,8 +538,16 @@ fn append_log_rejects_version_manifest_and_trailing() {
         group_bits: 9,
         out_groups: vec![0],
         in_groups: vec![0],
-        out_dirs: vec![crate::edge::node_group::GroupDirEntry { gid: 0, frozen: false, edge_count: 0 }],
-        in_dirs: vec![crate::edge::node_group::GroupDirEntry { gid: 0, frozen: false, edge_count: 0 }],
+        out_dirs: vec![crate::edge::node_group::GroupDirEntry {
+            gid: 0,
+            frozen: false,
+            edge_count: 0,
+        }],
+        in_dirs: vec![crate::edge::node_group::GroupDirEntry {
+            gid: 0,
+            frozen: false,
+            edge_count: 0,
+        }],
     };
     let payload = set.encode_group_append_log(0, &manifest);
 
@@ -532,8 +560,16 @@ fn append_log_rejects_version_manifest_and_trailing() {
         group_bits: 10,
         out_groups: vec![0],
         in_groups: vec![0],
-        out_dirs: vec![crate::edge::node_group::GroupDirEntry { gid: 0, frozen: false, edge_count: 0 }],
-        in_dirs: vec![crate::edge::node_group::GroupDirEntry { gid: 0, frozen: false, edge_count: 0 }],
+        out_dirs: vec![crate::edge::node_group::GroupDirEntry {
+            gid: 0,
+            frozen: false,
+            edge_count: 0,
+        }],
+        in_dirs: vec![crate::edge::node_group::GroupDirEntry {
+            gid: 0,
+            frozen: false,
+            edge_count: 0,
+        }],
     };
     assert!(loaded.replay_group_append_log(0, &payload, &other).is_err());
 
@@ -602,7 +638,12 @@ fn shell_cache_evicts_lru_past_byte_budget() {
         let mut variant = set.fresh_variant().unwrap();
         for i in 0..edges {
             variant
-                .insert_edge(i as u32, endpoint(1000 + i as u32, 0), EdgeId(i as u64), 100)
+                .insert_edge(
+                    i as u32,
+                    endpoint(1000 + i as u32, 0),
+                    EdgeId(i as u64),
+                    100,
+                )
                 .unwrap();
         }
         variant
@@ -637,7 +678,12 @@ fn shell_cache_evict_to_shrinks_on_demand() {
         let mut variant = set.fresh_variant().unwrap();
         for i in 0..edges {
             variant
-                .insert_edge(i as u32, endpoint(1000 + i as u32, 0), EdgeId(i as u64), 100)
+                .insert_edge(
+                    i as u32,
+                    endpoint(1000 + i as u32, 0),
+                    EdgeId(i as u64),
+                    100,
+                )
                 .unwrap();
         }
         variant

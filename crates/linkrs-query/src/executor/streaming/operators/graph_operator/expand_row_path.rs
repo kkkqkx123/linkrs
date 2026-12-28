@@ -87,11 +87,7 @@ pub(super) fn expand_single_step(
         // raw-id output shape (VertexId + Null edge) is preserved.
         let neighbors: Vec<Vec<VertexId>> = if ctx.edge_ttl_active(reader)? {
             let edge_batches = reader.get_node_edges_projected_batch(
-                space_name,
-                &seed_vids,
-                direction,
-                edge_types,
-                None,
+                space_name, &seed_vids, direction, edge_types, None,
             )?;
             let mut out = Vec::with_capacity(seed_vids.len());
             for (vid, edges) in seed_vids.iter().zip(edge_batches.iter()) {
@@ -156,13 +152,8 @@ pub(super) fn expand_single_step(
     // storage round-trip per source vertex, while the batched form amortizes
     // it across all seeds with identical edge semantics (`None` projection
     // keeps full `Edge` objects, matching `get_node_edges`).
-    let edge_batches = reader.get_node_edges_projected_batch(
-        space_name,
-        &seed_vids,
-        direction,
-        edge_types,
-        None,
-    )?;
+    let edge_batches = reader
+        .get_node_edges_projected_batch(space_name, &seed_vids, direction, edge_types, None)?;
     // Move edges out of the owned batch into pending; the batch has no
     // other consumer, so surviving edges pay no clone here.
     for ((seed_idx, vid), edges) in seed_vids.iter().enumerate().zip(edge_batches) {

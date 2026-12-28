@@ -224,7 +224,6 @@ impl VertexTable {
         &mut self,
         path: &Path,
     ) -> StorageResult<Vec<(String, crate::encoding::EncodingType)>> {
-
         let column_count = self.columns.column_count() as u32;
         let total_rows = self.columns.row_count() as u32;
         let page_size = crate::compression::DEFAULT_PAGE_SIZE;
@@ -232,71 +231,65 @@ impl VertexTable {
         let mut selections = Vec::with_capacity(col_names.len());
         let dir = path.parent().unwrap_or(Path::new(".")).to_path_buf();
 
-        crate::compression::write_paged_file_streaming(
-            path,
-            page_size,
-            3,
-            total_rows,
-            |writer| {
-                writer
-                    .write_all(&crate::persistence::PERSISTENCE_MAGIC)
-                    .and_then(|()| {
-                        writer.write_all(&section::VERTEX_COLUMNS.to_le_bytes())
-                    })
-                    .map_err(|e| {
-                        StorageError::io_error(format!("Failed to write columns header: {}", e))
-                    })?;
-                writer
-                    .write_all(&column_count.to_le_bytes())
-                    .map_err(|e| StorageError::io_error(format!("columns header write: {}", e)))?;
-                writer
-                    .write_all(&[COLUMNS_FORMAT_VERSION])
-                    .map_err(|e| StorageError::io_error(format!("columns version write: {}", e)))?;
+        crate::compression::write_paged_file_streaming(path, page_size, 3, total_rows, |writer| {
+            writer
+                .write_all(&crate::persistence::PERSISTENCE_MAGIC)
+                .and_then(|()| writer.write_all(&section::VERTEX_COLUMNS.to_le_bytes()))
+                .map_err(|e| {
+                    StorageError::io_error(format!("Failed to write columns header: {}", e))
+                })?;
+            writer
+                .write_all(&column_count.to_le_bytes())
+                .map_err(|e| StorageError::io_error(format!("columns header write: {}", e)))?;
+            writer
+                .write_all(&[COLUMNS_FORMAT_VERSION])
+                .map_err(|e| StorageError::io_error(format!("columns version write: {}", e)))?;
 
-                for name in &col_names {
-                    let snapshot = self
+            for name in &col_names {
+                let snapshot = self
+                    .columns
+                    .get_column(name)
+                    .map(|col| col.clone())
+                    .ok_or_else(|| StorageError::column_not_found(name.clone()))?;
+                // Rebuild overflow sidecars from live rows so deleted payloads shrink.
+                snapshot.rebuild_overflow()?;
+                // Evicted chunks promote on the snapshot only: persisted output
+                // keeps full fidelity while the live table stays evicted.
+                // Promotion failures fail the flush: persisting a partial
+                // snapshot would drop the unpromoted rows from the baseline.
+                match snapshot.ensure_all_resident() {
+                    Ok(0) => {}
+                    Ok(loaded) => {
+                        log::debug!("flush promoted {} evicted chunks", loaded);
+                    }
+                    Err(e) => {
+                        return Err(StorageError::io_error(format!(
+                            "flush chunk promotion failed for column {}: {}",
+                            name, e
+                        )));
+                    }
+                }
+                // Version-chain sidecar first: encoding application below
+                // rebuilds chunk state and would drop the histories.
+                {
+                    let live = self
                         .columns
                         .get_column(name)
-                        .map(|col| col.clone())
                         .ok_or_else(|| StorageError::column_not_found(name.clone()))?;
-                    // Rebuild overflow sidecars from live rows so deleted payloads shrink.
-                    snapshot.rebuild_overflow()?;
-                    // Evicted chunks promote on the snapshot only: persisted output
-                    // keeps full fidelity while the live table stays evicted.
-                    // Promotion failures fail the flush: persisting a partial
-                    // snapshot would drop the unpromoted rows from the baseline.
-                    match snapshot.ensure_all_resident() {
-                        Ok(0) => {}
-                        Ok(loaded) => {
-                            log::debug!("flush promoted {} evicted chunks", loaded);
-                        }
-                        Err(e) => {
-                            return Err(StorageError::io_error(format!(
-                                "flush chunk promotion failed for column {}: {}",
-                                name, e
-                            )));
-                        }
-                    }
-                    // Version-chain sidecar first: encoding application below
-                    // rebuilds chunk state and would drop the histories.
-                    {
-                        let live = self.columns.get_column(name).ok_or_else(|| {
-                            StorageError::column_not_found(name.clone())
-                        })?;
-                        Self::write_version_chain_sidecar_live(&dir, name, &snapshot, &live)?;
-                    }
-                    // Use the persistent encoding selector so compression feedback
-                    // accumulates across flushes, enabling the re-encoding detector.
-                    // Selection is streaming per chunk: each chunk profiles its own
-                    // rows without materializing a column-wide value vector.
-                    let selection = snapshot.select_encoding(&self.encoding_selector);
-                    if selection != EncodingType::None {
-                        snapshot.apply_selected_encoding(
-                            selection,
-                            self.encoding_selector.thresholds().fsst_max_symbols,
-                        )?;
-                        if let Ok(stats) = snapshot.compute_stats() {
-                            log::debug!(
+                    Self::write_version_chain_sidecar_live(&dir, name, &snapshot, &live)?;
+                }
+                // Use the persistent encoding selector so compression feedback
+                // accumulates across flushes, enabling the re-encoding detector.
+                // Selection is streaming per chunk: each chunk profiles its own
+                // rows without materializing a column-wide value vector.
+                let selection = snapshot.select_encoding(&self.encoding_selector);
+                if selection != EncodingType::None {
+                    snapshot.apply_selected_encoding(
+                        selection,
+                        self.encoding_selector.thresholds().fsst_max_symbols,
+                    )?;
+                    if let Ok(stats) = snapshot.compute_stats() {
+                        log::debug!(
                                 "flush column={} encoding={:?} ratio={:.2}% savings={:.2}% raw={} compressed={}",
                                 name,
                                 selection,
@@ -305,51 +298,49 @@ impl VertexTable {
                                 stats.raw_size,
                                 stats.compressed_size,
                             );
-                            let family: crate::encoding::DataTypeFamily =
-                                crate::encoding::data_type_family(&snapshot.data_type);
-                            self.encoding_selector.record_compression_result_for(
-                                selection,
-                                family,
-                                stats.compression_ratio(),
-                            );
-                            if self
-                                .encoding_selector
-                                .should_reencode_for(selection, family)
-                            {
-                                log::debug!(
-                                    "column={} encoding={:?} avg_ratio={:.2} exceeds threshold, \
+                        let family: crate::encoding::DataTypeFamily =
+                            crate::encoding::data_type_family(&snapshot.data_type);
+                        self.encoding_selector.record_compression_result_for(
+                            selection,
+                            family,
+                            stats.compression_ratio(),
+                        );
+                        if self
+                            .encoding_selector
+                            .should_reencode_for(selection, family)
+                        {
+                            log::debug!(
+                                "column={} encoding={:?} avg_ratio={:.2} exceeds threshold, \
                              future flushes keep re-evaluating selection",
-                                    name,
-                                    selection,
-                                    self.encoding_selector.thresholds().reencode_threshold,
-                                );
-                            }
+                                name,
+                                selection,
+                                self.encoding_selector.thresholds().reencode_threshold,
+                            );
                         }
                     }
-                    Self::append_column_payload(writer, &snapshot)?;
-                    if crate::vertex::column::overflow::OverflowStore::routes_for(
-                        &snapshot.data_type,
-                    ) && snapshot.has_overflow()
-                    {
-                        let bytes = snapshot.serialize_overflow().map_err(|e| {
-                            StorageError::serialize_error(format!(
-                                "failed to serialize overflow for {}: {}",
-                                name, e
-                            ))
-                        })?;
-                        let sidecar = dir.join(format!("{}.overflow", name));
-                        crate::compression::write_shadow_file(&sidecar, &bytes).map_err(|e| {
-                            StorageError::io_error(format!(
-                                "failed to write overflow sidecar for {}: {}",
-                                name, e
-                            ))
-                        })?;
-                    }
-                    selections.push((name.clone(), selection));
                 }
-                Ok(())
-            },
-        )?;
+                Self::append_column_payload(writer, &snapshot)?;
+                if crate::vertex::column::overflow::OverflowStore::routes_for(&snapshot.data_type)
+                    && snapshot.has_overflow()
+                {
+                    let bytes = snapshot.serialize_overflow().map_err(|e| {
+                        StorageError::serialize_error(format!(
+                            "failed to serialize overflow for {}: {}",
+                            name, e
+                        ))
+                    })?;
+                    let sidecar = dir.join(format!("{}.overflow", name));
+                    crate::compression::write_shadow_file(&sidecar, &bytes).map_err(|e| {
+                        StorageError::io_error(format!(
+                            "failed to write overflow sidecar for {}: {}",
+                            name, e
+                        ))
+                    })?;
+                }
+                selections.push((name.clone(), selection));
+            }
+            Ok(())
+        })?;
 
         Ok(selections)
     }
@@ -511,40 +502,32 @@ impl VertexTable {
         let timestamps = self.timestamps.read().dump();
         let count = timestamps.len() as u32;
         let page_size = crate::compression::DEFAULT_PAGE_SIZE;
-        crate::compression::write_paged_file_streaming(
-            path,
-            page_size,
-            3,
-            count,
-            |writer| {
-                writer
-                    .write_all(&crate::persistence::PERSISTENCE_MAGIC)
-                    .and_then(|()| {
-                        writer.write_all(&section::VERTEX_TIMESTAMPS.to_le_bytes())
-                    })
-                    .map_err(|e| {
-                        StorageError::io_error(format!("Failed to write timestamps header: {}", e))
-                    })?;
-                writer
-                    .write_all(&count.to_le_bytes())
-                    .map_err(|e| StorageError::io_error(format!("timestamps count write: {}", e)))?;
-                // Stream in blocks: the dump vector is the resident form,
-                // the page stream never holds a second whole-file copy.
-                let mut block = Vec::with_capacity(4096 * 8);
-                for ts in &timestamps {
-                    block.extend_from_slice(&ts.to_le_bytes());
-                    if block.len() >= 4096 * 8 {
-                        writer
-                            .write_all(&block)
-                            .map_err(|e| StorageError::io_error(format!("timestamps write: {}", e)))?;
-                        block.clear();
-                    }
+        crate::compression::write_paged_file_streaming(path, page_size, 3, count, |writer| {
+            writer
+                .write_all(&crate::persistence::PERSISTENCE_MAGIC)
+                .and_then(|()| writer.write_all(&section::VERTEX_TIMESTAMPS.to_le_bytes()))
+                .map_err(|e| {
+                    StorageError::io_error(format!("Failed to write timestamps header: {}", e))
+                })?;
+            writer
+                .write_all(&count.to_le_bytes())
+                .map_err(|e| StorageError::io_error(format!("timestamps count write: {}", e)))?;
+            // Stream in blocks: the dump vector is the resident form,
+            // the page stream never holds a second whole-file copy.
+            let mut block = Vec::with_capacity(4096 * 8);
+            for ts in &timestamps {
+                block.extend_from_slice(&ts.to_le_bytes());
+                if block.len() >= 4096 * 8 {
+                    writer
+                        .write_all(&block)
+                        .map_err(|e| StorageError::io_error(format!("timestamps write: {}", e)))?;
+                    block.clear();
                 }
-                writer
-                    .write_all(&block)
-                    .map_err(|e| StorageError::io_error(format!("timestamps write: {}", e)))?;
-                Ok(())
-            },
-        )
+            }
+            writer
+                .write_all(&block)
+                .map_err(|e| StorageError::io_error(format!("timestamps write: {}", e)))?;
+            Ok(())
+        })
     }
 }

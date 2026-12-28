@@ -3,9 +3,9 @@
 use super::super::super::{CsrShardSet, EdgeSchema, RecordForm, RecordFormPreference};
 use super::super::config::EdgeTableConfig;
 use super::super::mvcc::MVCCManager;
+use super::super::property_store::ShardedPropertyStore;
 use super::EdgeStore;
 use crate::edge::property_schema::PropertySchema;
-use super::super::property_store::ShardedPropertyStore;
 use crate::schema::{LabelVersionHistory, SchemaObjectType};
 use linkrs_core::types::{EdgeId, EdgeStrategy, LabelId, Timestamp};
 use linkrs_core::{StorageError, StorageResult};
@@ -132,7 +132,9 @@ impl EdgeStore {
         // Inline forms keep a schema-only stub: the single scalar (or no
         // property at all) lives in the CSR value column, never in columns.
         let properties = match record_form {
-            RecordForm::Pure | RecordForm::Bundled => ShardedPropertyStore::inline_stub(prop_schemas),
+            RecordForm::Pure | RecordForm::Bundled => {
+                ShardedPropertyStore::inline_stub(prop_schemas)
+            }
             RecordForm::Columnar => ShardedPropertyStore::new(prop_schemas),
         };
         properties.set_clean_cache_limits(config.property_clean_cache_bytes);

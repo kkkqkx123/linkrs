@@ -218,17 +218,14 @@ fn auto_commit_ddl_and_insert_survive_reopen_without_checkpoint() {
     bound.finalize_operation(true).expect("space commit");
 
     let bound = window.bind_statement().expect("statement should bind");
-    let tag = TagInfo::new("Person".to_string()).with_properties(vec![PropertyDef::new(
-        "id".into(),
-        DataType::BigInt,
-    )]);
+    let tag = TagInfo::new("Person".to_string())
+        .with_properties(vec![PropertyDef::new("id".into(), DataType::BigInt)]);
     let tag_id = create_tag(&bound, "test_space", &tag).expect("create tag should succeed");
     bound.finalize_operation(true).expect("tag commit");
 
     let bound = window.bind_statement().expect("statement should bind");
     let vid = VertexId::try_from_int64(1001).expect("test vertex id");
-    let properties: Vec<(std::sync::Arc<str>, Value)> =
-        vec![("id".into(), Value::BigInt(1001))];
+    let properties: Vec<(std::sync::Arc<str>, Value)> = vec![("id".into(), Value::BigInt(1001))];
     bound
         .data_store()
         .with_vertex_tables_mut(|tables| {

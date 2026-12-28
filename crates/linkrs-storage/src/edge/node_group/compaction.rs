@@ -296,10 +296,7 @@ impl CsrShardSet {
         if self.group_shell_frozen(gid) {
             return 0;
         }
-        let shell_locator = self
-            .shards
-            .get(&gid)
-            .and_then(|shard| shard.shell.clone());
+        let shell_locator = self.shards.get(&gid).and_then(|shard| shard.shell.clone());
         if !self.materialize_best_effort(gid) {
             return 0;
         }
@@ -325,7 +322,11 @@ impl CsrShardSet {
                 // base-plus-append, so the locator alone carries the
                 // group again and reads reload through the cache.
                 if let Err(error) = self.demote_group_to_shell(gid, locator) {
-                    log::warn!("group {} shell restore after compact failed: {}", gid, error);
+                    log::warn!(
+                        "group {} shell restore after compact failed: {}",
+                        gid,
+                        error
+                    );
                 }
             }
         }
@@ -345,12 +346,8 @@ impl CsrShardSet {
         let gids: Vec<usize> = self.shards.keys().copied().collect();
         let mut removed = 0usize;
         for gid in gids {
-            removed += self.compact_group_with_reporting(
-                gid,
-                cutoff,
-                reserve_ratio,
-                on_edge_removed,
-            );
+            removed +=
+                self.compact_group_with_reporting(gid, cutoff, reserve_ratio, on_edge_removed);
         }
         removed
     }

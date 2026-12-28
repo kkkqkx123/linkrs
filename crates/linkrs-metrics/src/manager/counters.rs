@@ -30,10 +30,7 @@ pub(crate) struct CounterStore {
 
 impl CounterStore {
     pub(crate) fn new() -> Self {
-        let slots: Vec<AtomicU64> = MetricType::ALL
-            .iter()
-            .map(|_| AtomicU64::new(0))
-            .collect();
+        let slots: Vec<AtomicU64> = MetricType::ALL.iter().map(|_| AtomicU64::new(0)).collect();
         Self {
             slots: slots.into_boxed_slice(),
         }
@@ -52,11 +49,11 @@ impl CounterStore {
     /// Saturating decrement: gauges that count in-flight work never go below 0.
     #[inline]
     pub(crate) fn dec(&self, metric_type: MetricType) {
-        let _ = self.slot(metric_type).fetch_update(
-            Ordering::Relaxed,
-            Ordering::Relaxed,
-            |value| Some(value.saturating_sub(1)),
-        );
+        let _ =
+            self.slot(metric_type)
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+                    Some(value.saturating_sub(1))
+                });
     }
 
     #[inline]
@@ -101,11 +98,9 @@ fn scoped_set(map: &SpaceMetrics, metric_type: MetricType, value: u64) {
 
 fn scoped_dec(map: &SpaceMetrics, metric_type: MetricType) {
     if let Some(counter) = map.get(&metric_type) {
-        let _ = counter.fetch_update(
-            Ordering::Relaxed,
-            Ordering::Relaxed,
-            |value| Some(value.saturating_sub(1)),
-        );
+        let _ = counter.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+            Some(value.saturating_sub(1))
+        });
     }
 }
 
@@ -340,10 +335,8 @@ impl StatsManager {
     /// Change the tracked-scope limits. Existing scopes are never dropped:
     /// lowering a limit only stops new ones from being created.
     pub fn set_scope_limits(&self, spaces: usize, indexes: usize) {
-        self.space_limit
-            .store(spaces.max(1), Ordering::Relaxed);
-        self.index_limit
-            .store(indexes.max(1), Ordering::Relaxed);
+        self.space_limit.store(spaces.max(1), Ordering::Relaxed);
+        self.index_limit.store(indexes.max(1), Ordering::Relaxed);
     }
 
     pub fn scope_limits(&self) -> (usize, usize) {

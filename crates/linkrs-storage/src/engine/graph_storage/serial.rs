@@ -254,8 +254,8 @@ pub(crate) fn seed_serial_allocators(ctx: &GraphStorageContext) -> StorageResult
                     continue;
                 }
                 let key = SerialKey::new(space_id, tag.tag_name.clone());
-                if let Some(max) = max_vertex_serial_column(ctx, tag.tag_id, &prop.name)?
-                    .filter(|max| *max >= 0)
+                if let Some(max) =
+                    max_vertex_serial_column(ctx, tag.tag_id, &prop.name)?.filter(|max| *max >= 0)
                 {
                     allocator.seed(&key, (max as u64).saturating_add(1));
                 }

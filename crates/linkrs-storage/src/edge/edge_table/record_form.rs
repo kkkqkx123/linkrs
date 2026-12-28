@@ -269,7 +269,7 @@ impl EdgeStore {
             return Ok(RebuiltForm {
                 out_new: self.out_csr.clone(),
                 in_new: self.in_csr.clone(),
-                properties_new: self.properties.clone_snapshot()?, 
+                properties_new: self.properties.clone_snapshot()?,
                 owner_new: EdgeOwnerMap::new(),
                 dropped: Vec::new(),
                 stats: MigrateStats {

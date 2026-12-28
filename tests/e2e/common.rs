@@ -141,8 +141,7 @@ impl TestDb {
         // floor: tests deliberately run below it, and with_memory_budget
         // keeps every coupled knob valid at any size.
         let max_memory_bytes = budget_mb * 1024 * 1024;
-        let property_config =
-            PropertyGraphConfig::default().with_memory_budget(max_memory_bytes);
+        let property_config = PropertyGraphConfig::default().with_memory_budget(max_memory_bytes);
         let storage = Arc::new(RwLock::new(
             GraphStorage::open_with_config(db_path, property_config)
                 .expect("Failed to create storage"),
@@ -150,10 +149,7 @@ impl TestDb {
         Self::from_storage(temp_dir, storage)
     }
 
-    fn from_storage(
-        temp_dir: tempfile::TempDir,
-        storage: Arc<RwLock<GraphStorage>>,
-    ) -> Self {
+    fn from_storage(temp_dir: tempfile::TempDir, storage: Arc<RwLock<GraphStorage>>) -> Self {
         let stats_manager = Arc::new(StatsManager::new());
         let schema_manager = storage
             .read()
@@ -251,10 +247,7 @@ impl TestDb {
     /// Get a reference to the storage
     /// Directory holding the file-backed test database.
     pub fn db_dir(&self) -> &std::path::Path {
-        self.temp_dir
-            .as_ref()
-            .expect("file-backed test db")
-            .path()
+        self.temp_dir.as_ref().expect("file-backed test db").path()
     }
 
     pub fn storage(&self) -> Arc<RwLock<GraphStorage>> {

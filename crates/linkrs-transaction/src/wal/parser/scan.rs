@@ -282,8 +282,7 @@ impl WalFileStream {
         retain_payloads: bool,
     ) -> WalResult<Self> {
         use std::io::{Read, Seek, SeekFrom};
-        let metadata =
-            std::fs::metadata(path).map_err(|e| WalError::IoError(e.to_string()))?;
+        let metadata = std::fs::metadata(path).map_err(|e| WalError::IoError(e.to_string()))?;
         let mut file = std::fs::File::open(path).map_err(|e| WalError::IoError(e.to_string()))?;
         let file_len = metadata.len();
         if file_len == 0 {
@@ -307,8 +306,8 @@ impl WalFileStream {
         let mut header_buf = vec![0u8; WAL_FILE_HEADER_SIZE];
         file.read_exact(&mut header_buf)
             .map_err(|e| WalError::IoError(e.to_string()))?;
-        let file_header = WalFileHeader::from_bytes(&header_buf)
-            .ok_or(WalError::InvalidFileHeader)?;
+        let file_header =
+            WalFileHeader::from_bytes(&header_buf).ok_or(WalError::InvalidFileHeader)?;
         if !file_header.is_valid() {
             return Err(WalError::InvalidFileHeader);
         }
@@ -504,8 +503,11 @@ impl Iterator for WalFileStream {
             let is_complete = self.fragment_buffer.add_fragment(header, final_payload);
             if is_complete {
                 let assembled = self.fragment_buffer.assemble().unwrap_or_default();
-                let first_header =
-                    self.fragment_buffer.get_first_header().cloned().unwrap_or(header);
+                let first_header = self
+                    .fragment_buffer
+                    .get_first_header()
+                    .cloned()
+                    .unwrap_or(header);
                 self.fragment_buffer.reset();
                 return Some(Ok(ParsedWalEntry {
                     header: first_header,

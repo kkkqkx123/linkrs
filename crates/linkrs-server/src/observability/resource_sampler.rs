@@ -59,11 +59,7 @@ impl ResourceSampler {
     ///
     /// `interval_secs` of 0 disables background sampling; handlers then fall
     /// back to one on-demand sample without the old sleep-based CPU probe.
-    pub fn start(
-        stats: Arc<StatsManager>,
-        storage_path: PathBuf,
-        interval_secs: u64,
-    ) -> Arc<Self> {
+    pub fn start(stats: Arc<StatsManager>, storage_path: PathBuf, interval_secs: u64) -> Arc<Self> {
         let sampler = Arc::new(Self {
             snapshot: RwLock::new(None),
         });
@@ -117,19 +113,11 @@ impl ResourceSampler {
                 .map(|last| last.elapsed() >= DIR_SCAN_INTERVAL)
                 .unwrap_or(true);
             if scan_due {
-                directory_sizes = (
-                    dir_size(&storage_path),
-                    dir_size(&storage_path.join("wal")),
-                );
+                directory_sizes = (dir_size(&storage_path), dir_size(&storage_path.join("wal")));
                 last_scan = Some(Instant::now());
             }
 
-            let snapshot = sample_from(
-                &system,
-                pid.as_ref(),
-                directory_sizes.0,
-                directory_sizes.1,
-            );
+            let snapshot = sample_from(&system, pid.as_ref(), directory_sizes.0, directory_sizes.1);
             stats.record_resource_sample(
                 snapshot.memory_used_bytes,
                 snapshot.memory_total_bytes,

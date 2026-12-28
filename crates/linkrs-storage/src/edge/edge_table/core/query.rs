@@ -75,12 +75,10 @@ impl EdgeStore {
         }
         let mut hits = Vec::new();
         for (gid, ids) in by_group {
-            match self.properties.filter_edge_ids_in_group(
-                gid,
-                predicates,
-                query_ts,
-                Some(&ids),
-            ) {
+            match self
+                .properties
+                .filter_edge_ids_in_group(gid, predicates, query_ts, Some(&ids))
+            {
                 Ok(group_hits) => hits.extend(group_hits),
                 Err(e) => log::warn!("property filter failed for group {gid}: {e}"),
             }
@@ -331,15 +329,12 @@ impl EdgeStore {
             }
             if let Some(edges) = owned {
                 for edge_id in edges {
-                    if let Ok(Some(cells)) = self
-                        .properties
-                        .get_projected_physical_by_edge_id(
-                            group,
-                            *edge_id,
-                            linkrs_core::types::MAX_TIMESTAMP,
-                            None,
-                        )
-                    {
+                    if let Ok(Some(cells)) = self.properties.get_projected_physical_by_edge_id(
+                        group,
+                        *edge_id,
+                        linkrs_core::types::MAX_TIMESTAMP,
+                        None,
+                    ) {
                         let cell_map: HashMap<&Arc<str>, &Option<Value>> =
                             cells.iter().map(|(name, value)| (name, value)).collect();
                         for name in &column_names {
@@ -383,17 +378,12 @@ impl EdgeStore {
         for gid in self.out_csr.existing_group_ids() {
             if let Some(mapped) = self.out_csr.group_mapped(gid) {
                 for (name, encoding, plain, encoded) in mapped.topology_encoding_report() {
-                    report.push((
-                        format!("out_g{}:{}", gid, name),
-                        encoding,
-                        plain,
-                        encoded,
-                    ));
+                    report.push((format!("out_g{}:{}", gid, name), encoding, plain, encoded));
                 }
                 continue;
             }
-            self.out_csr.with_effective_variant(gid, |variant| {
-                match variant {
+            self.out_csr
+                .with_effective_variant(gid, |variant| match variant {
                     super::super::super::CsrVariant::Multiple(csr) => {
                         for (name, encoding, plain, encoded) in csr.topology_encoding_report() {
                             report.push((
@@ -415,23 +405,17 @@ impl EdgeStore {
                         }
                     }
                     _ => {}
-                }
-            });
+                });
         }
         for gid in self.in_csr.existing_group_ids() {
             if let Some(mapped) = self.in_csr.group_mapped(gid) {
                 for (name, encoding, plain, encoded) in mapped.topology_encoding_report() {
-                    report.push((
-                        format!("in_g{}:{}", gid, name),
-                        encoding,
-                        plain,
-                        encoded,
-                    ));
+                    report.push((format!("in_g{}:{}", gid, name), encoding, plain, encoded));
                 }
                 continue;
             }
-            self.in_csr.with_effective_variant(gid, |variant| {
-                match variant {
+            self.in_csr
+                .with_effective_variant(gid, |variant| match variant {
                     super::super::super::CsrVariant::Multiple(csr) => {
                         for (name, encoding, plain, encoded) in csr.topology_encoding_report() {
                             report.push((
@@ -453,8 +437,7 @@ impl EdgeStore {
                         }
                     }
                     _ => {}
-                }
-            });
+                });
         }
         report
     }

@@ -30,13 +30,9 @@ fn flush_vertex_delete_batches(
             continue;
         }
         let drained = std::mem::take(ids);
-        deleted += StorageWriter::batch_delete_vertices_with_edges(
-            writer,
-            space_name,
-            tag,
-            &drained,
-        )
-        .map_err(|e| QueryError::execution(e.to_string()))? as u64;
+        deleted +=
+            StorageWriter::batch_delete_vertices_with_edges(writer, space_name, tag, &drained)
+                .map_err(|e| QueryError::execution(e.to_string()))? as u64;
     }
     batches.clear();
     Ok(deleted)
@@ -87,9 +83,8 @@ pub(super) fn handle_delete_vertices(
                     if matches!(vid_val, Value::Null(_)) {
                         continue;
                     }
-                    let vid = VertexId::try_from(&vid_val).map_err(|e| {
-                        QueryError::execution(format!("Invalid vertex id: {}", e))
-                    })?;
+                    let vid = VertexId::try_from(&vid_val)
+                        .map_err(|e| QueryError::execution(format!("Invalid vertex id: {}", e)))?;
                     batches.entry(tag.clone()).or_default().push(vid);
                     if pending_vertex_deletes(&batches) >= DELETE_BATCH_LIMIT {
                         *rows_deleted +=

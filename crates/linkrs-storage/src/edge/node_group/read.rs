@@ -24,9 +24,7 @@ impl CsrShardSet {
             if let Some(mapped) = &shard.mapped {
                 return mapped.primary_contains(local, edge_id);
             }
-            self.with_effective_variant(gid, |variant| {
-                variant.primary_contains(local, edge_id)
-            })
+            self.with_effective_variant(gid, |variant| variant.primary_contains(local, edge_id))
         })
     }
 

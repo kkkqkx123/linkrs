@@ -316,8 +316,7 @@ impl CommitBatchScanner {
                                     .enumerate()
                                     .all(|(expected, seq)| *seq as usize == expected);
                                 if !contiguous {
-                                    invalid =
-                                        Some("intent sequence is not contiguous".to_string());
+                                    invalid = Some("intent sequence is not contiguous".to_string());
                                 }
                             }
                         }
@@ -352,12 +351,7 @@ impl CommitBatchScanner {
                 outcome
             }
             WalOpType::OutboxIntent => {
-                checksum_entry(
-                    &mut self.hasher,
-                    op,
-                    entry.header.timestamp,
-                    &entry.payload,
-                );
+                checksum_entry(&mut self.hasher, op, entry.header.timestamp, &entry.payload);
                 match postcard::from_bytes::<OutboxIntent>(&entry.payload) {
                     Ok(intent) => {
                         self.max_transaction_id =
@@ -383,12 +377,7 @@ impl CommitBatchScanner {
                 None
             }
             _ => {
-                checksum_entry(
-                    &mut self.hasher,
-                    op,
-                    entry.header.timestamp,
-                    &entry.payload,
-                );
+                checksum_entry(&mut self.hasher, op, entry.header.timestamp, &entry.payload);
                 self.redo_count = self.redo_count.saturating_add(1);
                 None
             }
@@ -430,12 +419,9 @@ pub fn stream_committed_batches(
         true
     });
     match invalid {
-        Some(reason) if recovery_mode != WalRecoveryMode::SkipCorruption => {
-            Err(WalError::Corrupted(format!(
-                "invalid committed WAL batch: {}",
-                reason
-            )))
-        }
+        Some(reason) if recovery_mode != WalRecoveryMode::SkipCorruption => Err(
+            WalError::Corrupted(format!("invalid committed WAL batch: {}", reason)),
+        ),
         _ => stats,
     }
 }

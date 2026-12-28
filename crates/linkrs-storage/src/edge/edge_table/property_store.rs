@@ -220,7 +220,9 @@ impl ShardedPropertyStore {
     }
 
     fn group(&self, gid: u32) -> Option<Arc<GroupState>> {
-        lock(&self.groups, "property groups poisoned").get(&gid).cloned()
+        lock(&self.groups, "property groups poisoned")
+            .get(&gid)
+            .cloned()
     }
 
     fn group_or_create(&self, gid: u32) -> Arc<GroupState> {
@@ -232,7 +234,10 @@ impl ShardedPropertyStore {
     }
 
     pub(crate) fn group_ids(&self) -> Vec<u32> {
-        lock(&self.groups, "property groups poisoned").keys().copied().collect()
+        lock(&self.groups, "property groups poisoned")
+            .keys()
+            .copied()
+            .collect()
     }
 
     pub(crate) fn is_group_dirty(&self, gid: u32) -> bool {
@@ -371,7 +376,8 @@ impl ShardedPropertyStore {
         }
         // Load outside the lock so a slow shard read does not stall
         // sibling groups; recheck under the write lock before install.
-        let shell_path = lock(&state.shell_path, "property shell path poisoned").clone()
+        let shell_path = lock(&state.shell_path, "property shell path poisoned")
+            .clone()
             .and_then(|recorded| resolve_existing(&recorded));
         let mut loaded = match &shell_path {
             Some(path) => {
@@ -445,8 +451,10 @@ impl ShardedPropertyStore {
     pub(crate) fn set_clean_cache_limits(&self, bytes: usize) {
         let bytes = if bytes == 0 { usize::MAX / 4 } else { bytes };
         self.clean_bytes_limit.store(bytes, Ordering::Relaxed);
-        self.clean_group_limit
-            .store((bytes / (2 * 1024 * 1024)).max(DEFAULT_CLEAN_GROUP_LIMIT), Ordering::Relaxed);
+        self.clean_group_limit.store(
+            (bytes / (2 * 1024 * 1024)).max(DEFAULT_CLEAN_GROUP_LIMIT),
+            Ordering::Relaxed,
+        );
     }
 
     pub(crate) fn clean_cache_bytes(&self) -> usize {
@@ -694,7 +702,9 @@ impl ShardedPropertyStore {
         };
         let out = f(store)?;
         state.rows.store(store.row_count(), Ordering::Relaxed);
-        state.bytes.store(store.used_memory_size(), Ordering::Relaxed);
+        state
+            .bytes
+            .store(store.used_memory_size(), Ordering::Relaxed);
         Ok(Some(out))
     }
 
@@ -727,10 +737,7 @@ impl ShardedPropertyStore {
             .any(|schema| schema.name.as_ref() == name)
     }
 
-    pub(crate) fn get_property_id(
-        &self,
-        name: &str,
-    ) -> Option<crate::types::PropertyId> {
+    pub(crate) fn get_property_id(&self, name: &str) -> Option<crate::types::PropertyId> {
         lock(&self.schemas, "property schemas poisoned")
             .iter()
             .find(|schema| schema.name.as_ref() == name)
@@ -803,7 +810,10 @@ impl ShardedPropertyStore {
         }
         let prop_id = {
             let mut schemas = lock_w(&self.schemas, "property schemas poisoned");
-            if schemas.iter().any(|schema| schema.name.as_ref() == name.as_str()) {
+            if schemas
+                .iter()
+                .any(|schema| schema.name.as_ref() == name.as_str())
+            {
                 return Err(StorageError::column_already_exists(name));
             }
             let prop_id = self.next_prop_id.fetch_add(1, Ordering::Relaxed);
@@ -816,12 +826,8 @@ impl ShardedPropertyStore {
         for gid in self.group_ids() {
             let mut group_dirty = false;
             self.with_group_write(gid, true, |store| {
-                let result = store.add_property_with_id(
-                    name.clone(),
-                    data_type.clone(),
-                    nullable,
-                    prop_id,
-                );
+                let result =
+                    store.add_property_with_id(name.clone(), data_type.clone(), nullable, prop_id);
                 group_dirty = result.is_ok();
                 result.map(|_| ())
             })?;
@@ -872,7 +878,10 @@ impl ShardedPropertyStore {
         }
         {
             let mut schemas = lock_w(&self.schemas, "property schemas poisoned");
-            if schemas.iter().any(|schema| schema.name.as_ref() == new_name) {
+            if schemas
+                .iter()
+                .any(|schema| schema.name.as_ref() == new_name)
+            {
                 return Err(StorageError::column_already_exists(new_name.to_string()));
             }
             let Some(schema) = schemas
@@ -1141,9 +1150,7 @@ impl ShardedPropertyStore {
         edge_id: EdgeId,
     ) -> StorageResult<Option<Vec<(Arc<str>, Value)>>> {
         if self.inline {
-            return Ok(
-                self.with_stub_read(|store| store.latest_properties_by_edge_id(edge_id)),
-            );
+            return Ok(self.with_stub_read(|store| store.latest_properties_by_edge_id(edge_id)));
         }
         match self.with_group_read(gid, |store| store.latest_properties_by_edge_id(edge_id))? {
             Some(row) => Ok(row),
@@ -1391,9 +1398,7 @@ impl ShardedPropertyStore {
         values: &[(Arc<str>, Option<Value>)],
     ) -> StorageResult<()> {
         if self.inline {
-            self.with_stub_write(|store| {
-                store.import_row(edge_id, create_ts, delete_ts, values)
-            })?;
+            self.with_stub_write(|store| store.import_row(edge_id, create_ts, delete_ts, values))?;
             return Ok(());
         }
         self.with_group_write(gid, true, |store| {
@@ -1419,9 +1424,7 @@ impl ShardedPropertyStore {
             }
             return Ok(());
         }
-        let ids = match self.with_group_read(gid, |store| {
-            store.edge_ids().collect::<Vec<_>>()
-        })? {
+        let ids = match self.with_group_read(gid, |store| store.edge_ids().collect::<Vec<_>>())? {
             Some(ids) => ids,
             None => Vec::new(),
         };
@@ -1434,10 +1437,7 @@ impl ShardedPropertyStore {
 
     /// Visit every edge id in every group sequentially; peak residency
     /// is one group plus the visitor's own state.
-    pub(crate) fn for_each_edge_id(
-        &self,
-        visit: &mut dyn FnMut(EdgeId),
-    ) -> StorageResult<()> {
+    pub(crate) fn for_each_edge_id(&self, visit: &mut dyn FnMut(EdgeId)) -> StorageResult<()> {
         if self.inline {
             return self.for_each_edge_id_in_group(0, visit);
         }
@@ -1454,10 +1454,7 @@ impl ShardedPropertyStore {
         Ok(ids)
     }
 
-    pub(crate) fn edge_mappings_in_group(
-        &self,
-        gid: u32,
-    ) -> StorageResult<Vec<(EdgeId, u32)>> {
+    pub(crate) fn edge_mappings_in_group(&self, gid: u32) -> StorageResult<Vec<(EdgeId, u32)>> {
         if self.inline {
             return Ok(self.with_stub_read(|store| store.edge_mappings().collect()));
         }
@@ -1503,9 +1500,7 @@ impl ShardedPropertyStore {
         }
         let mut out = Vec::new();
         for gid in self.group_ids() {
-            out.extend(
-                self.filter_edge_ids_in_group(gid, predicates, query_ts, None)?,
-            );
+            out.extend(self.filter_edge_ids_in_group(gid, predicates, query_ts, None)?);
         }
         Ok(out)
     }
@@ -1550,9 +1545,7 @@ impl ShardedPropertyStore {
                 if let Some((prev_create, prev_delete, prev_values)) =
                     self.export_row(fallback, edge_id)?
                 {
-                    if prev_create != create_ts
-                        || prev_delete != delete_ts
-                        || prev_values != values
+                    if prev_create != create_ts || prev_delete != delete_ts || prev_values != values
                     {
                         return Err(StorageError::data_corruption(format!(
                             "duplicate property shard entry for edge {:?}",
@@ -1638,9 +1631,7 @@ impl ShardedPropertyStore {
         (mapping, rows)
     }
 
-    pub(crate) fn compaction_stats(
-        &self,
-    ) -> crate::edge::property_schema::PropertyCompactionStats {
+    pub(crate) fn compaction_stats(&self) -> crate::edge::property_schema::PropertyCompactionStats {
         if self.inline {
             return self.with_stub_read(|store| store.compaction_stats());
         }
@@ -1650,8 +1641,9 @@ impl ShardedPropertyStore {
                 total.tombstone_count = total.tombstone_count.saturating_add(stats.tombstone_count);
                 total.total_records = total.total_records.saturating_add(stats.total_records);
                 total.live_records = total.live_records.saturating_add(stats.live_records);
-                total.reclaimable_bytes =
-                    total.reclaimable_bytes.saturating_add(stats.reclaimable_bytes);
+                total.reclaimable_bytes = total
+                    .reclaimable_bytes
+                    .saturating_add(stats.reclaimable_bytes);
             }
             self.evict_clean(Some(gid));
         }
@@ -1673,7 +1665,9 @@ impl ShardedPropertyStore {
                 let group_removed = store.gc_property_versions(bound);
                 if group_removed > 0 {
                     removed += group_removed;
-                    state.bytes.store(store.used_memory_size(), Ordering::Relaxed);
+                    state
+                        .bytes
+                        .store(store.used_memory_size(), Ordering::Relaxed);
                 }
             }
         }
@@ -1996,8 +1990,12 @@ impl ShardedPropertyStore {
             let fresh = cloned.group_or_create(gid);
             if let Some(store) = snapshot {
                 *lock_w(&fresh.inner, "property group poisoned") = Some(store);
-                fresh.rows.store(state.rows.load(Ordering::Relaxed), Ordering::Relaxed);
-                fresh.bytes.store(state.bytes.load(Ordering::Relaxed), Ordering::Relaxed);
+                fresh
+                    .rows
+                    .store(state.rows.load(Ordering::Relaxed), Ordering::Relaxed);
+                fresh
+                    .bytes
+                    .store(state.bytes.load(Ordering::Relaxed), Ordering::Relaxed);
             }
             *lock_w(&fresh.shell_path, "property shell path poisoned") = shell_path;
             fresh
@@ -2053,4 +2051,3 @@ fn tmp_form(path: &Path) -> PathBuf {
     }
     out
 }
-

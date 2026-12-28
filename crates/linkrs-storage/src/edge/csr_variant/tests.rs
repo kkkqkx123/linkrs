@@ -1,6 +1,6 @@
 use super::super::{
-    BundledCsr, CsrBase, EdgeId, EdgeStrategy, ImmutableCsr, MutableCsr, MutableCsrTrait,
-    Nbr, PureTopologyCsr, VertexId,
+    BundledCsr, CsrBase, EdgeId, EdgeStrategy, ImmutableCsr, MutableCsr, MutableCsrTrait, Nbr,
+    PureTopologyCsr, VertexId,
 };
 use super::*;
 

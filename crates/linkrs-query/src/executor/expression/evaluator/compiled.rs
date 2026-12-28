@@ -459,9 +459,11 @@ impl CompiledExpr {
                 match env.and_then(|e| e.storage.as_ref()) {
                     Some(graph) => match func {
                         Some(f) => f.execute_with_storage(&arg_values, graph),
-                        None => global_registry()
-                            .read()
-                            .execute_with_storage(name, &arg_values, graph),
+                        None => {
+                            global_registry()
+                                .read()
+                                .execute_with_storage(name, &arg_values, graph)
+                        }
                     },
                     None => match func {
                         Some(f) => f.execute(&arg_values),

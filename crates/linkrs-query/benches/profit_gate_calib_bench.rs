@@ -66,15 +66,51 @@ struct EconConfig {
 fn configs() -> Vec<EconConfig> {
     if bench_group::quick_mode() {
         vec![
-            EconConfig { name: "C0_zero", fixed: 0, per_part: 0, per_mille: 0, scan_fixed: 0 },
-            EconConfig { name: "C1_2048_256_50", fixed: 2048, per_part: 256, per_mille: 50, scan_fixed: 2048 },
+            EconConfig {
+                name: "C0_zero",
+                fixed: 0,
+                per_part: 0,
+                per_mille: 0,
+                scan_fixed: 0,
+            },
+            EconConfig {
+                name: "C1_2048_256_50",
+                fixed: 2048,
+                per_part: 256,
+                per_mille: 50,
+                scan_fixed: 2048,
+            },
         ]
     } else {
         vec![
-            EconConfig { name: "C0_zero", fixed: 0, per_part: 0, per_mille: 0, scan_fixed: 0 },
-            EconConfig { name: "C1_2048_256_50", fixed: 2048, per_part: 256, per_mille: 50, scan_fixed: 2048 },
-            EconConfig { name: "C2_8192_1024_50", fixed: 8192, per_part: 1024, per_mille: 50, scan_fixed: 8192 },
-            EconConfig { name: "C3_scan16k", fixed: 2048, per_part: 256, per_mille: 50, scan_fixed: 16_000 },
+            EconConfig {
+                name: "C0_zero",
+                fixed: 0,
+                per_part: 0,
+                per_mille: 0,
+                scan_fixed: 0,
+            },
+            EconConfig {
+                name: "C1_2048_256_50",
+                fixed: 2048,
+                per_part: 256,
+                per_mille: 50,
+                scan_fixed: 2048,
+            },
+            EconConfig {
+                name: "C2_8192_1024_50",
+                fixed: 8192,
+                per_part: 1024,
+                per_mille: 50,
+                scan_fixed: 8192,
+            },
+            EconConfig {
+                name: "C3_scan16k",
+                fixed: 2048,
+                per_part: 256,
+                per_mille: 50,
+                scan_fixed: 16_000,
+            },
         ]
     }
 }
@@ -295,11 +331,7 @@ fn ledger_decision(ledger: &str) -> &'static str {
 
 fn main() {
     println!("== profit-gate calibration ==");
-    println!(
-        "vertices={}, iterations={}",
-        vertex_count(),
-        iterations()
-    );
+    println!("vertices={}, iterations={}", vertex_count(), iterations());
     let storage = setup_data();
     println!("data ready ({} vertices)", vertex_count());
     let space = space_info(&storage);
@@ -307,9 +339,14 @@ fn main() {
     let mut cells = 0u32;
     for (q_name, query) in shape_list() {
         for cfg in configs() {
-            println!("\n### {q_name} [{cfg_name}] fixed={} scan_fixed={} per_part={} per_mille={}",
-                cfg.fixed, cfg.scan_fixed, cfg.per_part, cfg.per_mille,
-                cfg_name = cfg.name);
+            println!(
+                "\n### {q_name} [{cfg_name}] fixed={} scan_fixed={} per_part={} per_mille={}",
+                cfg.fixed,
+                cfg.scan_fixed,
+                cfg.per_part,
+                cfg.per_mille,
+                cfg_name = cfg.name
+            );
             println!("workers | actual | T(1)/T(n) |  T(n) us | decision | ledger / fallback");
             let mut serial = 0u64;
             for workers in worker_list() {
@@ -336,7 +373,11 @@ fn main() {
                     misallows += 1;
                     flag = " CALIB-MISALLOW".to_string();
                 }
-                let detail = if fallback.is_empty() { ledger } else { fallback };
+                let detail = if fallback.is_empty() {
+                    ledger
+                } else {
+                    fallback
+                };
                 println!(
                     "{workers:>7} | {actual:>6} | {speedup:>9.2} | {timing:>8} | {decision:<8} | {detail}{flag}"
                 );

@@ -190,11 +190,7 @@ pub async fn execute_batch<
                         config_path.as_deref(),
                     ) {
                         Ok(resolved) => {
-                            let trace_id = resolved
-                                .metadata
-                                .trace_id
-                                .clone()
-                                .unwrap_or(trace_id);
+                            let trace_id = resolved.metadata.trace_id.clone().unwrap_or(trace_id);
                             query_result_to_response(resolved, row_limit, &trace_id, elapsed_us)
                         }
                         Err(e) => error_with_trace(
@@ -310,11 +306,7 @@ pub async fn explain<
             // EXPLAIN runs through the same execution path, so the engine has
             // already recorded a portrait for it; echo that id instead of the
             // transport one to keep the response resolvable.
-            let trace_id = exec_result
-                .metadata
-                .trace_id
-                .clone()
-                .unwrap_or(trace_id);
+            let trace_id = exec_result.metadata.trace_id.clone().unwrap_or(trace_id);
             Ok(JsonResponse(query_result_to_response(
                 exec_result,
                 row_limit,

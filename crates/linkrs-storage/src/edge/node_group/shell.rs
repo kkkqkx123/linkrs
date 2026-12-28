@@ -132,8 +132,7 @@ impl CsrShardSet {
             .into_iter()
             .map(|gid| GroupDirEntry {
                 gid: gid as u32,
-                frozen: self.group_is_shell(gid)
-                    && self.group_shell_frozen(gid)
+                frozen: self.group_is_shell(gid) && self.group_shell_frozen(gid)
                     || (!self.group_is_shell(gid)
                         && matches!(self.group_variant(gid), Some(CsrVariant::Frozen(_)))),
                 edge_count: self.group_edge_count(gid),
@@ -398,11 +397,7 @@ impl CsrShardSet {
     /// snapshot dump (identical layout to the authoritative base).
     /// Returns whether a shell was materialized.
     pub fn materialize_group(&mut self, gid: usize) -> StorageResult<bool> {
-        let Some(shell) = self
-            .shards
-            .get(&gid)
-            .and_then(|shard| shard.shell.clone())
-        else {
+        let Some(shell) = self.shards.get(&gid).and_then(|shard| shard.shell.clone()) else {
             return Ok(false);
         };
         if shell.frozen {
@@ -425,7 +420,11 @@ impl CsrShardSet {
         } else {
             MATERIALIZE_CALLS.fetch_add(1, Ordering::Relaxed);
             if crate::edge::edge_table::core::spill::is_spill_file_name(
-                shell.base_path.file_name().and_then(|n| n.to_str()).unwrap_or_default(),
+                shell
+                    .base_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or_default(),
             ) {
                 crate::edge::edge_table::core::spill::note_spill_rematerialization();
             }
@@ -449,9 +448,7 @@ impl CsrShardSet {
         let dead = shard
             .variant
             .iter_all()
-            .filter(|(_, nbr)| {
-                nbr.edge_id != INVALID_EDGE_ID && nbr.delete_ts != Timestamp::MAX
-            })
+            .filter(|(_, nbr)| nbr.edge_id != INVALID_EDGE_ID && nbr.delete_ts != Timestamp::MAX)
             .count();
         shard.dead_entries = dead;
         shard.reclaim_hint = dead > 0;
@@ -511,11 +508,7 @@ impl CsrShardSet {
 
     /// Install a mutable shell: the fresh heap variant stays as the
     /// placeholder and the locator carries the persisted form.
-    pub fn install_mutable_shell(
-        &mut self,
-        gid: usize,
-        shell: GroupShell,
-    ) -> StorageResult<()> {
+    pub fn install_mutable_shell(&mut self, gid: usize, shell: GroupShell) -> StorageResult<()> {
         let shard = self.shards.get_mut(&gid).ok_or_else(|| {
             StorageError::deserialize_error(format!("group {} missing on shell install", gid))
         })?;
