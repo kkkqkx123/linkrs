@@ -5,20 +5,22 @@ use linkrs_core::types::Timestamp;
 use linkrs_core::StorageResult;
 
 impl ShardedVertexTable {
-    /// GC split into (reclaimed vertices, reclaimed version-chain entries).
-    /// Stable row-id semantic: reclaimed vertices only lose their keys to
-    /// the free stack, live rows never move, so no cache invalidation is
-    /// required for this label. The cutoff must be the global watermark
-    /// safe timestamp.
-    pub fn gc_detailed(&self, min_ts: Timestamp) -> StorageResult<(usize, usize)> {
+    /// GC split into (reclaimed vertices, reclaimed version-chain entries,
+    /// max chain length). Stable row-id semantic: reclaimed vertices only
+    /// lose their keys to the free stack, live rows never move, so no cache
+    /// invalidation is required for this label. The cutoff must be the global
+    /// watermark safe timestamp.
+    pub fn gc_detailed(&self, min_ts: Timestamp) -> StorageResult<(usize, usize, usize)> {
         let mut reclaimed_vertices = 0;
         let mut version_entries = 0;
+        let mut max_chain_len = 0;
         for shard in &self.shards {
-            let (vertices, versions) = shard.write().gc_detailed(min_ts)?;
+            let (vertices, versions, chain_len) = shard.write().gc_detailed(min_ts)?;
             reclaimed_vertices += vertices;
             version_entries += versions;
+            max_chain_len = max_chain_len.max(chain_len);
         }
-        Ok((reclaimed_vertices, version_entries))
+        Ok((reclaimed_vertices, version_entries, max_chain_len))
     }
 
     /// Fold version-chain before-images eligible at `cutoff` across shards.

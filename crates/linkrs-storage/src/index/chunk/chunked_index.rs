@@ -195,6 +195,26 @@ impl ChunkedIndex {
         map
     }
 
+    /// Whether any cached or loadable chunk stores a tombstone, without
+    /// rebuilding the full sorted map.
+    pub(crate) fn has_tombstones(&self) -> bool {
+        for (chunk_id, _, _) in &self.chunks {
+            if let Some(cached) = self.pool.get_or_load(chunk_id) {
+                cached.pin();
+                let found = cached
+                    .item
+                    .entries
+                    .iter()
+                    .any(|(_, entry)| entry.deleted_ts.is_some());
+                cached.unpin();
+                if found {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// Range overlap from chunk descriptors only; never loads a chunk.
     pub(crate) fn may_have_range(&self, lower: &[u8], upper: &[u8]) -> bool {
         self.chunks.iter().any(|(_, min_key, max_key)| {

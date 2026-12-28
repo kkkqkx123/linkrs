@@ -1660,19 +1660,21 @@ impl ShardedPropertyStore {
 
     pub(crate) fn gc_property_versions(&self, bound: Timestamp) -> StorageResult<usize> {
         if self.inline {
-            return self.with_stub_write(|store| Ok(store.gc_property_versions(bound)));
+            return Ok(self.with_stub_read(|store| store.gc_property_versions(bound)));
         }
+        // Version before-images are memory-only history: a shelled group
+        // carries current values only, so materializing it just to find no
+        // versions would defeat residency shaping on the write path.
         let mut removed = 0usize;
-        for gid in self.group_ids() {
-            let group_removed = self
-                .with_group_write(gid, false, |store| {
-                    Ok(store.gc_property_versions(bound))
-                })?
-                .unwrap_or(0);
-            if group_removed > 0 {
-                removed += group_removed;
-                // Version before-images are memory-only history:
-                // reclaiming them never dirties the flushed shard.
+        let groups = lock(&self.groups, "property groups poisoned");
+        for state in groups.values() {
+            let inner = lock(&state.inner, "property group poisoned");
+            if let Some(store) = inner.as_ref() {
+                let group_removed = store.gc_property_versions(bound);
+                if group_removed > 0 {
+                    removed += group_removed;
+                    state.bytes.store(store.used_memory_size(), Ordering::Relaxed);
+                }
             }
         }
         Ok(removed)

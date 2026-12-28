@@ -490,7 +490,7 @@ impl GraphStorageContext {
                 let reason = if let Some(ref manager) = self.runtime.background_freeze_manager {
                     let input = crate::engine::config::FreezeDecisionInput {
                         delta_edge_count: delta_edges,
-                        delta_memory_bytes: table.used_memory_size() as u64,
+                        delta_memory_bytes: table.mutable_delta_memory_bytes(),
                         deletion_ratio: deletion_stats.deletion_ratio(),
                     };
                     if manager.should_freeze_with_stats(&input) {

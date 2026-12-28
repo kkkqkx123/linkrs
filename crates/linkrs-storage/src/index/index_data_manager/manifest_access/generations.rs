@@ -106,7 +106,7 @@ impl IndexDataManagerImpl {
                     );
                 }
                 self.sync_memory_usage();
-                self.resync_tombstone_count();
+                self.resync_counts();
             }
         }
         retired
@@ -199,18 +199,7 @@ impl IndexDataManagerImpl {
                 runtime
                     .generation(current.generation)
                     .and_then(|g| g.shard(s.shard_id))
-                    .is_some_and(|shard| {
-                        shard
-                            .read_forward()
-                            .snapshot()
-                            .into_values()
-                            .any(|e| e.deleted_ts.is_some())
-                            || shard
-                                .read_reverse()
-                                .snapshot()
-                                .into_values()
-                                .any(|e| e.deleted_ts.is_some())
-                    })
+                    .is_some_and(|shard| shard.has_tombstones())
             });
             if !has_tombstones {
                 return Ok(false);

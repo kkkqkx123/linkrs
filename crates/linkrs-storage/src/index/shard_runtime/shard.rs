@@ -422,6 +422,17 @@ impl ShardRuntime {
             .is_some()
     }
 
+    /// Whether this shard holds any tombstone in its base chunks or deltas.
+    pub(crate) fn has_tombstones(&self) -> bool {
+        self.delta_forward
+            .load()
+            .values()
+            .chain(self.delta_reverse.load().values())
+            .any(|entry| entry.deleted_ts.is_some())
+            || self.base_forward.load().has_tombstones()
+            || self.base_reverse.load().has_tombstones()
+    }
+
     pub(crate) fn snapshot(&self) -> IndexMaps {
         let fwd = self.snapshot_forward();
         let rev = self.snapshot_reverse();

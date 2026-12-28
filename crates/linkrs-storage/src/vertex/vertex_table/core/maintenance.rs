@@ -192,12 +192,12 @@ impl VertexTable {
     /// Reclaims deleted vertices (from the id indexer / timestamps) and drops
     /// property version-chain entries that no active snapshot can observe.
     ///
-    /// Returns `(reclaimed vertices, reclaimed version-chain entries)`.
+    /// Returns `(reclaimed vertices, reclaimed version-chain entries, max chain len)`.
     /// Stable row-id semantic: reclaimed vertices only lose their keys to
     /// the free stack, live rows never move, so caches keyed by internal ID
     /// stay valid across this call. ID re-densification lives exclusively
     /// in the barriered offline remap path, never in background GC.
-    pub fn gc_detailed(&self, min_ts: Timestamp) -> StorageResult<(usize, usize)> {
+    pub fn gc_detailed(&self, min_ts: Timestamp) -> StorageResult<(usize, usize, usize)> {
         // Property version-chain GC runs every pass regardless of deleted
         // vertices so before-images of overwritten properties are reclaimed.
         let version_removed = self.columns.gc_versions(min_ts);
@@ -230,7 +230,7 @@ impl VertexTable {
         let deleted_ids: Vec<u32> = self.timestamps.read().iter_deleted(min_ts).collect();
 
         if deleted_ids.is_empty() {
-            return Ok((0, version_removed));
+            return Ok((0, version_removed, version_stats.max_len));
         }
 
         let mut count = 0usize;
@@ -247,6 +247,6 @@ impl VertexTable {
             }
         }
 
-        Ok((count, version_removed))
+        Ok((count, version_removed, version_stats.max_len))
     }
 }

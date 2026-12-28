@@ -276,10 +276,12 @@ impl VertexGcManager {
         let gc_targets: Vec<Arc<crate::vertex::vertex_table::ShardedVertexTable>> = self
             .data_store
             .with_vertex_tables(|tables| tables.values().cloned().collect());
+        let mut max_chain_len = 0usize;
         for table in &gc_targets {
             match table.gc_detailed(cutoff) {
-                Ok((reclaimed_vertices, version_entries)) => {
+                Ok((reclaimed_vertices, version_entries, table_max_chain)) => {
                     total_removed += reclaimed_vertices + version_entries;
+                    max_chain_len = max_chain_len.max(table_max_chain);
                     if reclaimed_vertices > 0 {
                         // Stable row ids keep live rows in place; cached
                         // entries for reclaimed keys must still drop so
@@ -320,14 +322,7 @@ impl VertexGcManager {
         // Only chunks without overlay writes or live chains are released;
         // the pinned chains themselves are retained, so snapshot reads stay
         // correct. Bounded to one eviction segment per pass.
-        let pressured_max_chain = self.data_store.with_vertex_tables(|tables| {
-            tables
-                .values()
-                .map(|table| table.version_chain_pressure().1)
-                .max()
-                .unwrap_or(0)
-        });
-        if pressured_max_chain
+        if max_chain_len
             > crate::vertex::vertex_table::core::VertexTable::VERSION_CHAIN_PRESSURE_WARN_LEN
         {
             Self::evict_cold_chunks(
@@ -340,7 +335,7 @@ impl VertexGcManager {
                 .saturating_add(1);
             log::warn!(
                 "GC mitigating version-chain pressure: max_chain_len={} mitigations={}",
-                pressured_max_chain,
+                max_chain_len,
                 mitigations,
             );
         }

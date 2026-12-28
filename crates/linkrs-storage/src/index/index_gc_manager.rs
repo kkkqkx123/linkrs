@@ -212,7 +212,9 @@ impl IndexGcManager {
         }
 
         let compact = self.needs_compaction();
-        let outcome = self.index_manager.gc_index_generations(safe_ts, compact);
+        let outcome = self
+            .index_manager
+            .gc_index_generations(safe_ts, compact, self.config.batch_size.max(1));
         let stats = GcStats {
             vertex_entries_removed: outcome.tombstones_removed,
             edge_entries_removed: 0,
@@ -252,7 +254,9 @@ impl IndexGcManager {
 
         let mut total_removed = 0usize;
         loop {
-            let outcome = self.index_manager.gc_index_generations(safe_ts, true);
+            let outcome = self
+                .index_manager
+                .gc_index_generations(safe_ts, true, self.config.batch_size.max(1));
             total_removed += outcome.tombstones_removed;
             if outcome.compacted == 0 && outcome.retired == 0 {
                 break;
@@ -285,8 +289,8 @@ impl IndexGcManager {
         if tombstones == 0 {
             return false;
         }
-        let active = self.index_manager.active_entry_count().max(1);
-        let ratio = tombstones * 100 / active;
+        let active = self.index_manager.cached_active_entry_count() as usize;
+        let ratio = tombstones.saturating_mul(100) / active.max(1);
         ratio > self.config.compaction_threshold
     }
 
@@ -295,7 +299,7 @@ impl IndexGcManager {
     /// Returns the number of indexes compacted.
     pub fn run_compaction(&self, safe_ts: Timestamp) -> usize {
         self.index_manager
-            .gc_index_generations(safe_ts, true)
+            .gc_index_generations(safe_ts, true, usize::MAX)
             .compacted
     }
 

@@ -279,7 +279,7 @@ fn test_gc() {
     insert_with_name(&table, "gc_test", ts_insert);
     let gid = table.get_internal_id("gc_test", ts_delete).unwrap();
     table.delete_by_internal_id(gid, ts_delete).unwrap();
-    let (gc_vertices, gc_versions) = table.gc_detailed(250).unwrap();
+    let (gc_vertices, gc_versions, _) = table.gc_detailed(250).unwrap();
 
     let count = gc_vertices + gc_versions;
     assert!(count > 0);
@@ -613,7 +613,7 @@ fn test_gc_detailed_keeps_row_ids_stable() {
     table.delete_by_internal_id(gid, ts_delete).unwrap();
     let gid = table.get_internal_id("gc_3", ts_delete).unwrap();
     table.delete_by_internal_id(gid, ts_delete).unwrap();
-    let (reclaimed, _) = table.gc_detailed(ts_delete).unwrap();
+    let (reclaimed, _, _) = table.gc_detailed(ts_delete).unwrap();
     assert_eq!(reclaimed, 2);
     for i in [0, 2, 4] {
         let name = format!("gc_{}", i);

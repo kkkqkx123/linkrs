@@ -258,6 +258,11 @@ impl VertexTimestamp {
         self.start_ts
             .iter()
             .enumerate()
+            .take(if self.has_tombstones {
+                usize::MAX
+            } else {
+                0
+            })
             .filter(move |(i, &start)| {
                 start != INVALID_TIMESTAMP
                     && self.end_ts[*i] != MAX_TIMESTAMP

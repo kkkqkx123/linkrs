@@ -784,7 +784,7 @@ fn test_vertex_gc_placeholder() {
         .insert("v1", &[("name".into(), Value::string("Alice"))], 100)
         .unwrap();
 
-    let (gc_vertices, gc_versions) = table.gc_detailed(200).unwrap();
+    let (gc_vertices, gc_versions, _) = table.gc_detailed(200).unwrap();
 
     let cleaned = gc_vertices + gc_versions;
     assert_eq!(cleaned, 0);
@@ -801,7 +801,7 @@ fn test_vertex_mvcc_table_ops() {
         .insert("v1", &[("name".into(), Value::string("Alice"))], 100)
         .unwrap();
 
-    let (gc_vertices, gc_versions) = table.gc_detailed(200).unwrap();
+    let (gc_vertices, gc_versions, _) = table.gc_detailed(200).unwrap();
 
     let gc_count = gc_vertices + gc_versions;
     assert_eq!(gc_count, 0);
@@ -871,7 +871,7 @@ fn test_property_version_gc_does_not_break_visible_snapshots() {
         .unwrap();
 
     // Active table-level pin keeps versions [.., 300) alive.
-    let (gc_vertices, gc_versions) = table.gc_detailed(150).unwrap();
+    let (gc_vertices, gc_versions, _) = table.gc_detailed(150).unwrap();
 
     let removed = gc_vertices + gc_versions;
     // Version chain entries with end_ts <= 150 are reclaimed; the entries
@@ -889,7 +889,7 @@ fn test_property_version_gc_does_not_break_visible_snapshots() {
     assert_eq!(props_at_200.get("age"), Some(&Value::Int(31)));
 
     // With no active snapshots, gc at 250 reclaims everything older.
-    let (gc_vertices, gc_versions) = table.gc_detailed(250).unwrap();
+    let (gc_vertices, gc_versions, _) = table.gc_detailed(250).unwrap();
 
     let removed = gc_vertices + gc_versions;
     assert!(

@@ -44,9 +44,9 @@ impl CsrWithProperties {
 
     /// Garbage-collect property version-chain entries that no active snapshot
     /// can observe. Returns the total number of before-images removed.
-    pub fn gc_property_versions(&mut self, min_active_snapshot_ts: Timestamp) -> usize {
+    pub fn gc_property_versions(&self, min_active_snapshot_ts: Timestamp) -> usize {
         self.property_columns
-            .iter_mut()
+            .iter()
             .map(|col| col.gc_versions(min_active_snapshot_ts))
             .sum()
     }

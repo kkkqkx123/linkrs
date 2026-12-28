@@ -15,44 +15,60 @@ impl IndexDataManagerImpl {
         self.cached_tombstone_count.load(Ordering::Relaxed)
     }
 
-    /// Resync the cached tombstone count from a full scan. Called by the rare
-    /// GC/retirement/compaction paths where generations are physically removed.
-    pub(crate) fn resync_tombstone_count(&self) {
-        let count = self.full_tombstone_count();
-        self.cached_tombstone_count
-            .store(count as u64, Ordering::Relaxed);
+    /// Cheap O(1) read of the cached active entry count.
+    pub fn cached_active_entry_count(&self) -> u64 {
+        self.cached_active_entry_count.load(Ordering::Relaxed)
     }
 
-    /// Count tombstoned entries across all runtimes, generations and shards.
-    pub(crate) fn full_tombstone_count(&self) -> usize {
-        let mut count = 0;
+    /// Resync both cached counts from one full scan. Called by the rare
+    /// GC/retirement/compaction paths where generations are physically removed.
+    pub(crate) fn resync_counts(&self) {
+        let (tombstones, active) = self.full_counts();
+        self.cached_tombstone_count
+            .store(tombstones as u64, Ordering::Relaxed);
+        self.cached_active_entry_count
+            .store(active as u64, Ordering::Relaxed);
+    }
+
+    /// Count `(tombstoned, active)` entries across all runtimes, generations,
+    /// shards and pending deltas in a single walk.
+    pub(crate) fn full_counts(&self) -> (usize, usize) {
+        let mut tombstones = 0;
+        let mut active = 0;
+        let mut count_record = |record: &crate::index::types::IndexRecord| {
+            if record.deleted_ts.is_some() {
+                tombstones += 1;
+            } else {
+                active += 1;
+            }
+        };
         for runtime in self.runtimes.read().values() {
             for generation in runtime.generations() {
                 for shard in generation.shards() {
-                    for (_, entry) in shard.read_forward().snapshot() {
-                        if entry.deleted_ts.is_some() {
-                            count += 1;
-                        }
+                    for entry in shard.read_forward().snapshot().values() {
+                        count_record(entry);
                     }
-                    for (_, entry) in shard.read_reverse().snapshot() {
-                        if entry.deleted_ts.is_some() {
-                            count += 1;
-                        }
+                    for entry in shard.read_reverse().snapshot().values() {
+                        count_record(entry);
+                    }
+                    for entry in shard.delta_forward.load().values() {
+                        count_record(entry);
+                    }
+                    for entry in shard.delta_reverse.load().values() {
+                        count_record(entry);
                     }
                 }
             }
         }
-        // include deltas still awaiting generation publication.
+        // Include deltas still awaiting generation publication.
         for entry in self.pending_deltas.lock().values() {
             for (forward, reverse) in entry.per_shard.values() {
-                count += forward
-                    .values()
-                    .chain(reverse.values())
-                    .filter(|record| record.deleted_ts.is_some())
-                    .count();
+                for record in forward.values().chain(reverse.values()) {
+                    count_record(record);
+                }
             }
         }
-        count
+        (tombstones, active)
     }
 
     /// Set memory limit in bytes for all indexes. 0 means unlimited.
@@ -212,29 +228,6 @@ impl IndexDataManagerImpl {
     pub(crate) fn sync_memory_usage(&self) {
         let usage = self.memory_usage_bytes();
         self.total_memory_usage.store(usage, Ordering::Relaxed);
-    }
-
-    pub fn active_entry_count(&self) -> usize {
-        let mut count = 0;
-        for runtime in self.runtimes.read().values() {
-            for generation in runtime.generations() {
-                for shard in generation.shards() {
-                    count += shard
-                        .read_forward()
-                        .snapshot()
-                        .into_values()
-                        .filter(|e| e.deleted_ts.is_none())
-                        .count();
-                    count += shard
-                        .read_reverse()
-                        .snapshot()
-                        .into_values()
-                        .filter(|e| e.deleted_ts.is_none())
-                        .count();
-                }
-            }
-        }
-        count
     }
 
     pub(crate) fn generation_checkpoint_path(

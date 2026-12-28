@@ -569,6 +569,20 @@ impl GraphStorageContext {
             return;
         }
         self.stop_idle_maintenance();
+        // Stop periodic loops first: each loop joins its inline pass, so no
+        // TTL sweep or GC pass can overlap the final checkpoint.
+        self.stop_ttl_purge();
+        self.runtime.stop_index_gc();
+        self.runtime.stop_vertex_gc();
+        // One-shot maintenance passes are spawned on the shared pool and are
+        // not owned by a periodic loop; wait for the in-flight pass as well.
+        let drain_timeout = self.persistent.config.resources.operation_timeout;
+        if !self.wait_for_background_maintenance(drain_timeout) {
+            log::warn!(
+                "Close proceeded while a background maintenance pass was still in flight after {:?}",
+                drain_timeout
+            );
+        }
         // Drain in-flight async checkpoints before the final synchronous
         // one so the two never race on the checkpoint directory.
         if let Some(scheduler) = self.checkpoint_scheduler.lock().as_mut() {
@@ -590,9 +604,6 @@ impl GraphStorageContext {
                 }
             }
         }
-        self.stop_ttl_purge();
-        self.runtime.stop_index_gc();
-        self.runtime.stop_vertex_gc();
     }
 
     /// Unified scheduling diagnostics for the CSR background maintenance

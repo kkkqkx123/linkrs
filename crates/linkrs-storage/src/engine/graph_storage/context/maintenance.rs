@@ -410,6 +410,17 @@ impl GraphStorageContext {
             wm.safe_gc_timestamp()
         );
 
+        // Structure compaction can be disabled by the caller; index tombstone
+        // reclamation is independent of physical layout and still runs.
+        if !config.enable_structure_compaction {
+            let stats = self.gc_index_tombstones(cleanup_ts)?;
+            log::info!(
+                "Compact maintenance (index only) removed {} index entries",
+                stats.total_removed()
+            );
+            return Ok(());
+        }
+
         // Idle maintenance must stay cheap on healthy tables: without any
         // vertex hole/version debt, edge tombstone or fragmented group, and
         // index tombstone there is nothing to reclaim, so skip every
@@ -465,22 +476,23 @@ impl GraphStorageContext {
                 .with_vertex_tables(|vertex_tables| vertex_tables.values().cloned().collect());
             for table in &vertex_fold_arcs {
                 total_versions_folded += table.fold_version_chains(cleanup_ts);
-                let (entries, max_len, memory_bytes) = table.version_chain_pressure();
-                if max_len > 0 {
-                    log::debug!(
+                if log::log_enabled!(log::Level::Debug) {
+                    let (entries, max_len, memory_bytes) = table.version_chain_pressure();
+                    if max_len > 0 {
+                        log::debug!(
                             "vertex table '{}' chain pressure after fold: entries={} max_len={} memory_bytes={}",
                             table.label_name(),
                             entries,
                             max_len,
                             memory_bytes,
                         );
-                }
-                // Primary-key reuse and memory land on the same patrol
-                let (reuses, free_depth) = table.pk_reuse_stats();
-                let (pk_bytes, hottest_shard_bytes) = table.pk_memory_stats();
-                let pk_breakdown = table.pk_memory_breakdown();
-                let index_hole_ratio = table.index_hole_ratio();
-                log::debug!(
+                    }
+                    // Primary-key reuse and memory land on the same patrol
+                    let (reuses, free_depth) = table.pk_reuse_stats();
+                    let (pk_bytes, hottest_shard_bytes) = table.pk_memory_stats();
+                    let pk_breakdown = table.pk_memory_breakdown();
+                    let index_hole_ratio = table.index_hole_ratio();
+                    log::debug!(
                         "vertex table '{}' pk stats: reuse={} free_depth={} index_hole_ratio={:.3} pk_bytes={} hottest_shard_bytes={} slots={} live={} breakdown_free_depth={} delta_entries={} keys_heap={} delta_heap={} map={} live_set={} free_stack={}",
                         table.label_name(),
                         reuses,
@@ -498,6 +510,7 @@ impl GraphStorageContext {
                         pk_breakdown.set_bytes,
                         pk_breakdown.free_bytes,
                     );
+                }
             }
         }
         // Per-partition edge compaction: clean partitions (no deletions,
@@ -525,12 +538,10 @@ impl GraphStorageContext {
         let edge_keys: Vec<EdgeTableKey> =
             edge_keys_and_removed.into_iter().map(|(k, _)| k).collect();
 
-        if config.enable_structure_compaction {
-            log::info!(
-                "Compacted CSR structures: {} edges removed",
-                total_edges_removed
-            );
-        }
+        log::info!(
+            "Compacted CSR structures: {} edges removed",
+            total_edges_removed
+        );
 
         for &key in &edge_keys {
             self.mark_edge_modified(key.edge_label);

@@ -348,6 +348,18 @@ impl EdgeStore {
         Ok(stats)
     }
 
+    /// Heap bytes held by unfrozen mutable CSR legs and dirty property
+    /// groups. Used by the freeze decision so memory pressure reflects the
+    /// delta that compaction can actually release, not the whole table.
+    pub fn mutable_delta_memory_bytes(&self) -> u64 {
+        let csr = self
+            .out_csr
+            .used_memory_size()
+            .saturating_add(self.in_csr.used_memory_size());
+        let (_, dirty_properties, _) = self.properties.clean_dirty_inline_bytes();
+        csr.saturating_add(dirty_properties) as u64
+    }
+
     pub fn memory_size(&self) -> usize {
         self.used_memory_size()
     }

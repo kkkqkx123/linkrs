@@ -27,18 +27,27 @@ impl IndexDataManagerImpl {
 
     /// Reclaim index tombstones by compacting active generations and retiring
     /// old ones under the rebuild write gate, which serializes this pass with
-    /// foreground delta publication and index splits.
-    pub(crate) fn gc_index_generations(&self, safe_ts: Timestamp, compact: bool) -> IndexGcOutcome {
+    /// foreground delta publication and index splits. `max_compactions` bounds
+    /// how many indexes one pass may compact.
+    pub(crate) fn gc_index_generations(
+        &self,
+        safe_ts: Timestamp,
+        compact: bool,
+        max_compactions: usize,
+    ) -> IndexGcOutcome {
         if safe_ts == 0 {
             return IndexGcOutcome::default();
         }
         let gate = self.rebuild_gate();
         let _guard = gate.write();
-        let before = self.full_tombstone_count();
+        let before = self.full_counts().0;
         let mut compacted = 0;
         if compact {
             let identities: Vec<IndexIdentity> = self.runtimes.read().keys().copied().collect();
             for identity in identities {
+                if compacted >= max_compactions {
+                    break;
+                }
                 match self.compact_native_index(identity, safe_ts) {
                     Ok(true) => compacted += 1,
                     Ok(false) => {}
@@ -53,13 +62,15 @@ impl IndexDataManagerImpl {
             }
         }
         let retired = self.retire_generations(safe_ts);
-        let after = self.full_tombstone_count();
+        let (after_tombstones, after_active) = self.full_counts();
         self.cached_tombstone_count
-            .store(after as u64, Ordering::Relaxed);
+            .store(after_tombstones as u64, Ordering::Relaxed);
+        self.cached_active_entry_count
+            .store(after_active as u64, Ordering::Relaxed);
         IndexGcOutcome {
             compacted,
             retired,
-            tombstones_removed: before.saturating_sub(after),
+            tombstones_removed: before.saturating_sub(after_tombstones),
         }
     }
 }
@@ -78,7 +89,6 @@ impl IndexGcOps for IndexDataManagerImpl {
     }
 
     fn tombstone_count(&self) -> usize {
-        self.resync_tombstone_count();
         self.cached_tombstone_count() as usize
     }
 }
@@ -158,7 +168,7 @@ mod tests {
         let before = manager.tombstone_count();
         assert!(before > 0);
 
-        let outcome = manager.gc_index_generations(25, true);
+        let outcome = manager.gc_index_generations(25, true, usize::MAX);
         assert!(outcome.compacted + outcome.retired > 0);
         assert_eq!(outcome.tombstones_removed, before);
         assert_eq!(manager.cached_tombstone_count(), 0);

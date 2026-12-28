@@ -410,7 +410,7 @@ Linkrs 使用 TOML 格式的配置文件，默认配置文件为 `config.toml`�
 | max_snapshot_age_secs | u64 | 300 | 快照最大存活时间（秒） |
 | max_tombstones | usize | 1000000 | 保留墓碑数量上限 |
 | max_tombstone_bytes | u64 | 268435456（256MB） | 墓碑估算内存上限（字节） |
-| index_gc_batch | usize | 10000 | 每次 GC 处理的索引条目数 |
+| index_gc_batch | usize | 10000 | 每次 GC 最多压缩的索引数量 |
 | operation_timeout_secs | u64 | 30 | 维护操作最大时长（秒） |
 | dirty_flush_operations | u64 | 50000 | 触发 flush 的脏操作数阈值 |
 | dirty_flush_bytes | u64 | 67108864（64MB） | 触发 flush 的脏数据量阈值（字节） |

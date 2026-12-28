@@ -43,7 +43,6 @@ pub struct CheckpointScheduler {
     execution_pool: Arc<StorageThreadPool>,
     execution_timeout: Duration,
     stats: Arc<Mutex<Option<Arc<StatsManager>>>>,
-    pending: Arc<AtomicBool>,
     pending_request: Arc<Mutex<Option<CheckpointRequest>>>,
     /// In-flight checkpoint tasks spawned onto the pool. `stop` drains this
     /// count so shutdown cannot leave a checkpoint writing to the storage
@@ -107,7 +106,6 @@ impl CheckpointScheduler {
             execution_pool,
             execution_timeout,
             stats: Arc::new(Mutex::new(stats)),
-            pending: Arc::new(AtomicBool::new(false)),
             pending_request: Arc::new(Mutex::new(None)),
             active: Arc::new((Mutex::new(0), Condvar::new())),
             handle: None,
@@ -137,17 +135,13 @@ impl CheckpointScheduler {
     }
 
     /// Request a checkpoint with the given reason.
-    /// Non-blocking and deduplicated via AtomicBool.
+    /// Non-blocking and deduplicated under the same lock that guards the pending slot.
     pub fn request_checkpoint(&self, reason: CheckpointTriggerReason) {
         if !self.enabled {
             return;
         }
-        if self
-            .pending
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
-            let mut guard = self.pending_request.lock();
+        let mut guard = self.pending_request.lock();
+        if guard.is_none() {
             *guard = Some(CheckpointRequest {
                 requested_at: Instant::now(),
                 reason,
@@ -164,7 +158,6 @@ impl CheckpointScheduler {
         }
         let coordinator = self.coordinator.clone();
         let stats = self.stats.clone();
-        let pending = self.pending.clone();
         let pending_request = self.pending_request.clone();
         let executor = self.executor.clone();
         let active = self.active.clone();
@@ -195,11 +188,8 @@ impl CheckpointScheduler {
                             .checkpoint_trigger_reason()
                             .unwrap_or(CheckpointTriggerReason::TimeSinceLastCheckpoint)
                     };
-                    if pending
-                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                        .is_ok()
-                    {
-                        let mut guard = pending_request.lock();
+                    let mut guard = pending_request.lock();
+                    if guard.is_none() {
                         *guard = Some(CheckpointRequest {
                             requested_at: Instant::now(),
                             reason,
@@ -215,7 +205,6 @@ impl CheckpointScheduler {
                     guard.take()
                 };
                 if let Some(req) = request_opt {
-                    pending.store(false, Ordering::Release);
                     let age = req.requested_at.elapsed();
                     if let Some(s) = stats.lock().as_ref().cloned() {
                         s.record_checkpoint_trigger(req.reason, age);
@@ -296,8 +285,12 @@ impl CheckpointScheduler {
                             }
                             // Keep the explicit request so the next poll
                             // retries after the in-flight checkpoint exits.
-                            *pending_request.lock() = Some(req);
-                            pending.store(true, Ordering::Release);
+                            // A newer request that arrived while entering
+                            // the checkpoint state takes precedence.
+                            let mut guard = pending_request.lock();
+                            if guard.is_none() {
+                                *guard = Some(req);
+                            }
                         }
                     }
                 }
@@ -318,7 +311,6 @@ impl CheckpointScheduler {
             handle.stop();
             handle.join();
         }
-        self.pending.store(false, Ordering::Release);
         *self.pending_request.lock() = None;
         // Drain in-flight checkpoint tasks so a dropped handle cannot leave a
         // checkpoint writing to the directory a subsequent open recovers.
@@ -337,7 +329,7 @@ impl CheckpointScheduler {
     }
 
     pub fn pending(&self) -> bool {
-        self.pending.load(Ordering::Acquire)
+        self.pending_request.lock().is_some()
     }
 
     /// Number of checkpoint executions currently in flight on the dedicated

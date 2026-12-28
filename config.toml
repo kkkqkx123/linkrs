@@ -78,7 +78,7 @@ max_snapshot_age_secs = 300
 max_tombstones = 1000000
 # Maximum estimated tombstone memory in bytes (default 268435456 = 256MB)
 max_tombstone_bytes = 268435456
-# Index entries processed per GC pass (default 10000)
+# Maximum number of indexes compacted per GC pass (default 10000)
 index_gc_batch = 10000
 # Background sweep that physically reclaims TTL-expired rows (default false).
 # Off keeps the explicit-only contract: expired rows are only removed by

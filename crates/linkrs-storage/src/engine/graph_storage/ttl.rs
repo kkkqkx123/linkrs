@@ -45,15 +45,15 @@ fn flush_vertex_batch(
     Ok(removed)
 }
 
-/// Delete one bounded batch of expired edges in order, draining the batch.
+/// Delete one bounded batch of expired edges in order.
 fn flush_edge_batch(
     ctx: &GraphStorageContext,
     space: &str,
     edge_type: &str,
-    batch: &mut Vec<(VertexId, VertexId, i64)>,
+    batch: &[(VertexId, VertexId, i64)],
 ) -> StorageResult<usize> {
     let mut removed = 0;
-    for (src, dst, rank) in batch.drain(..) {
+    for &(src, dst, rank) in batch {
         super::writer::delete_edge(ctx, space, &src, &dst, edge_type, rank)?;
         removed += 1;
     }
@@ -124,8 +124,11 @@ impl GraphStorage {
                 ..Default::default()
             },
         )?;
-        let mut removed = 0;
-        let mut batch: Vec<(VertexId, VertexId, i64)> = Vec::with_capacity(PURGE_DELETE_BATCH);
+        // The cursor resumes by physical entry position inside each group.
+        // Deleting during the walk can compact neighbor rows in place and
+        // shift positions, so collect the expired endpoints first and delete
+        // after the scan completes.
+        let mut expired: Vec<(VertexId, VertexId, i64)> = Vec::new();
         loop {
             let chunk = cursor.next_batch(PURGE_DELETE_BATCH)?;
             if chunk.is_empty() {
@@ -137,14 +140,14 @@ impl GraphStorage {
                     edge_info.ttl_col.as_deref(),
                     edge.properties(),
                 ) {
-                    batch.push((edge.src, edge.dst, edge.ranking));
-                    if batch.len() >= PURGE_DELETE_BATCH {
-                        removed += flush_edge_batch(ctx, space, edge_type, &mut batch)?;
-                    }
+                    expired.push((edge.src, edge.dst, edge.ranking));
                 }
             }
         }
-        removed += flush_edge_batch(ctx, space, edge_type, &mut batch)?;
+        let mut removed = 0;
+        for batch in expired.chunks(PURGE_DELETE_BATCH) {
+            removed += flush_edge_batch(ctx, space, edge_type, batch)?;
+        }
         Ok(removed)
     }
 
@@ -280,5 +283,83 @@ mod tests {
         assert!(storage
             .edge_types_ttl_active("mixed", &[])
             .expect("mixed all types"));
+    }
+
+    #[test]
+    fn purge_expired_edges_keeps_cursor_stable_across_delete_batches() {
+        use crate::{StorageReader, StorageSchemaOps, StorageWriter};
+        use linkrs_core::types::{EdgeTypeInfo, PropertyDef, SpaceInfo, TagInfo};
+        use linkrs_core::{DataType, Edge, Tag, Value};
+        use std::collections::HashMap;
+
+        let mut storage = GraphStorage::new().expect("create storage");
+        let mut space = SpaceInfo::new("ttl_edges".to_string()).with_vid_type(DataType::BigInt);
+        StorageSchemaOps::create_space(&mut storage, &mut space).expect("create space");
+        StorageSchemaOps::create_tag(
+            &mut storage,
+            "ttl_edges",
+            &TagInfo::new("V".to_string()).with_properties(vec![PropertyDef::new(
+                "sid".into(),
+                DataType::BigInt,
+            )]),
+        )
+        .expect("create tag");
+        StorageSchemaOps::create_edge_type(
+            &mut storage,
+            "ttl_edges",
+            &EdgeTypeInfo::new("E".to_string())
+                .with_properties(vec![PropertyDef::new("ts".into(), DataType::BigInt)])
+                .with_ttl(Some(100), Some("ts".to_string())),
+        )
+        .expect("create edge type");
+
+        let vid = |id: i64| VertexId::try_from_int64(id).expect("vertex id");
+        for id in 1..=2 {
+            let mut props: HashMap<std::sync::Arc<str>, Value> = HashMap::new();
+            props.insert(std::sync::Arc::<str>::from("sid"), Value::BigInt(id));
+            StorageWriter::insert_vertex(
+                &mut storage,
+                "ttl_edges",
+                linkrs_core::vertex_edge_path::Vertex::new(vid(id), Tag::new("V".to_string(), props)),
+            )
+            .expect("insert vertex");
+        }
+
+        let total = PURGE_DELETE_BATCH + 32;
+        for rank in 0..total as i64 {
+            let mut props: HashMap<std::sync::Arc<str>, Value> = HashMap::new();
+            props.insert(std::sync::Arc::<str>::from("ts"), Value::BigInt(rank));
+            storage
+                .insert_edge(
+                    "ttl_edges",
+                    Edge::new(vid(1), vid(2), "E".into(), rank, props),
+                )
+                .expect("insert expired edge");
+        }
+        let mut fresh_props: HashMap<std::sync::Arc<str>, Value> = HashMap::new();
+        fresh_props.insert(std::sync::Arc::<str>::from("ts"), Value::BigInt(i64::MAX));
+        let fresh_rank = total as i64;
+        storage
+            .insert_edge(
+                "ttl_edges",
+                Edge::new(vid(1), vid(2), "E".into(), fresh_rank, fresh_props),
+            )
+            .expect("insert fresh edge");
+
+        let entries = storage
+            .purge_expired("ttl_edges", Some(PurgeTarget::Edge("E")))
+            .expect("purge expired edges");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].removed, total, "every expired edge must be reclaimed");
+        for rank in 0..fresh_rank {
+            assert!(storage
+                .get_edge("ttl_edges", &vid(1), &vid(2), "E", rank)
+                .expect("read edge")
+                .is_none());
+        }
+        assert!(storage
+            .get_edge("ttl_edges", &vid(1), &vid(2), "E", fresh_rank)
+            .expect("read edge")
+            .is_some());
     }
 }

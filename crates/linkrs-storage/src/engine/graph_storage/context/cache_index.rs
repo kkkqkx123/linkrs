@@ -102,7 +102,7 @@ impl GraphStorageContext {
             .persistent
             .index_data_manager
             .read()
-            .gc_index_generations(ts, true);
+            .gc_index_generations(ts, true, usize::MAX);
         Ok(GcStats {
             vertex_entries_removed: outcome.tombstones_removed,
             edge_entries_removed: 0,

@@ -116,7 +116,8 @@ pub struct StorageConfig {
     #[serde(default = "default_max_tombstone_bytes")]
     pub max_tombstone_bytes: u64,
 
-    /// Number of index entries processed per GC pass.
+    /// Maximum number of indexes compacted per GC pass. Generational GC
+    /// compacts whole indexes, so this bounds the work done by one pass.
     #[serde(default = "default_index_gc_batch")]
     pub index_gc_batch: usize,
 

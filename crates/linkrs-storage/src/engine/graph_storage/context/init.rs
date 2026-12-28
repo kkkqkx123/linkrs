@@ -89,11 +89,14 @@ impl GraphStorageContext {
         })
     }
 
-    /// assemble the index GC manager by default so generation retirement
-    /// and reclamation stay bounded. Callers that manage GC themselves can
+    /// Assemble the index GC manager with the configured safety margin and
+    /// per-pass compaction budget. Callers that manage GC themselves can
     /// replace this via [`with_index_gc`](Self::with_index_gc).
     pub(super) fn with_default_index_gc(self) -> Self {
-        self.with_index_gc(IndexGcConfig::default())
+        let mut config = IndexGcConfig::default();
+        config.timestamp_margin = self.persistent.config.gc_safety_margin;
+        config.batch_size = self.persistent.config.resources.index_gc_batch;
+        self.with_index_gc(config)
     }
 
     /// Enable the background freeze decision manager by default so freeze
@@ -105,11 +108,13 @@ impl GraphStorageContext {
         self.with_background_freeze(manager)
     }
 
-    /// assemble the vertex GC manager by default so tombstone reclamation
-    /// and record-cache invalidation stay available. Callers that manage GC
-    /// themselves can replace this via [`with_vertex_gc`](Self::with_vertex_gc).
+    /// Assemble the vertex GC manager with the configured safety margin.
+    /// Callers that manage GC themselves can replace this via
+    /// [`with_vertex_gc`](Self::with_vertex_gc).
     pub(super) fn with_default_vertex_gc(self) -> Self {
-        self.with_vertex_gc(VertexGcConfig::default())
+        let mut config = VertexGcConfig::default();
+        config.timestamp_margin = self.persistent.config.gc_safety_margin;
+        self.with_vertex_gc(config)
     }
 
     pub fn with_index_gc(mut self, config: IndexGcConfig) -> Self {

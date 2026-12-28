@@ -33,7 +33,8 @@ use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use linkrs_core::{StorageError, StorageResult, Value};
 
@@ -60,11 +61,28 @@ pub(crate) fn next_tick() -> u64 {
 /// Sequence numbering spill files within the process.
 static SPILL_SEQ: AtomicU64 = AtomicU64::new(1);
 
+/// Minimum idle age before a foreign spill directory is considered orphaned.
+const SPILL_DIR_STALE_AGE: Duration = Duration::from_secs(3600);
+
+/// Unique directory name for this process. A per-process nonce keeps PID
+/// reuse from colliding with an orphaned directory from an earlier process.
+fn spill_dir_name() -> String {
+    static NONCE: OnceLock<u64> = OnceLock::new();
+    let nonce = *NONCE.get_or_init(|| {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos() as u64)
+            .unwrap_or(0);
+        nanos ^ (std::process::id() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+    });
+    format!("linkrs-vertex-spill-{}-{:016x}", std::process::id(), nonce)
+}
+
 /// Process spill directory holding eviction spill files. Scoped by process
-/// id so concurrent processes never share files; unique sequence numbers
+/// identity so concurrent processes never share files; unique sequence numbers
 /// keep files distinct within the process.
 fn vertex_spill_dir() -> StorageResult<PathBuf> {
-    let dir = std::env::temp_dir().join(format!("linkrs-vertex-spill-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(spill_dir_name());
     std::fs::create_dir_all(&dir).map_err(|e| {
         StorageError::io_error(format!(
             "vertex spill directory {} unavailable: {}",
@@ -76,25 +94,42 @@ fn vertex_spill_dir() -> StorageResult<PathBuf> {
 }
 
 /// Remove crash-orphaned spill directories from previous processes.
-/// Current process directory is kept. Tolerant by design: cleanup failures
-/// only warn and never fail startup.
+/// Current process directory is kept; foreign directories must be older than
+/// the stale age and, on Linux, must have no live process with that pid.
+/// Tolerant by design: cleanup failures only warn and never fail startup.
 pub fn cleanup_stale_spill_dirs() {
     let tmp = std::env::temp_dir();
-    let current = format!("linkrs-vertex-spill-{}", std::process::id());
+    let current = spill_dir_name();
     let Ok(entries) = std::fs::read_dir(&tmp) else {
         return;
     };
+    let now = SystemTime::now();
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
         if !name.starts_with("linkrs-vertex-spill-") || name == current {
             continue;
         }
         let path = entry.path();
-        let still_running = name
+        let Ok(metadata) = std::fs::metadata(&path) else {
+            continue;
+        };
+        let Some(idle) = metadata
+            .modified()
+            .ok()
+            .and_then(|modified| now.duration_since(modified).ok())
+        else {
+            continue;
+        };
+        if idle < SPILL_DIR_STALE_AGE {
+            continue;
+        }
+        let pid = name
             .strip_prefix("linkrs-vertex-spill-")
-            .and_then(|pid| pid.parse::<u32>().ok())
-            .is_some_and(|pid| std::path::Path::new(&format!("/proc/{pid}")).exists());
-        if still_running {
+            .and_then(|rest| rest.split('-').next())
+            .and_then(|pid| pid.parse::<u32>().ok());
+        if std::path::Path::new("/proc").is_dir()
+            && pid.is_some_and(|pid| std::path::Path::new(&format!("/proc/{pid}")).exists())
+        {
             continue;
         }
         if let Err(e) = std::fs::remove_dir_all(&path) {

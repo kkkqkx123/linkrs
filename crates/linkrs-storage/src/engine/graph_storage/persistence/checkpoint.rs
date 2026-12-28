@@ -312,9 +312,8 @@ pub(crate) fn compact_transactional(
     let before_stats = ctx.get_compact_stats();
     let result = {
         log::info!(
-            "Starting transactional compaction: enable_structure_compaction={}, config={{ segment_merge_enabled: {} }}, size={}/{}",
+            "Starting transactional compaction: enable_structure_compaction={}, size={}/{}",
             config.enable_structure_compaction,
-            config.segment_merge_enabled,
             before_stats.used_size,
             before_stats.total_size
         );
