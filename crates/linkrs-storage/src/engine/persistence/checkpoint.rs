@@ -575,6 +575,67 @@ impl crate::engine::persistence_coordinator::PersistenceCoordinator {
         Ok(stats)
     }
 
+    /// Whether every native index bundle under the checkpoint's
+    /// `data/indexes` tree is present and complete. Trees without a
+    /// native manifest directory carry no indexes and pass.
+    fn checkpoint_index_bundles_complete(checkpoint_dir: &Path) -> bool {
+        let indexes_root = checkpoint_dir.join("data/indexes");
+        let native_dir = indexes_root.join("native_index_manifests");
+        if !native_dir.is_dir() {
+            return true;
+        }
+        let Ok(entries) = std::fs::read_dir(&native_dir) else {
+            return false;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("bin") {
+                continue;
+            }
+            match crate::index::manifest::IndexManifest::load_with_root(&path, &indexes_root) {
+                Ok(manifest) => {
+                    if !crate::index::index_data_manager::manifest_access::registration::manifest_bundle_complete(
+                        &manifest,
+                    ) {
+                        return false;
+                    }
+                }
+                Err(_) => return false,
+            }
+        }
+        true
+    }
+
+    /// Newest published manifest whose storage snapshot validates and
+    /// whose index bundles are complete. Bundle-incomplete checkpoints
+    /// (for example pre-bundle-format trees whose live generation
+    /// directories were reclaimed) are skipped for the next older
+    /// recoverable point instead of opening with an empty index.
+    fn select_published_manifest(&self) -> StorageResult<Option<CheckpointManifest>> {
+        let ids = self
+            .manifest_manager
+            .list_manifests()
+            .map_err(StorageError::db_error)?;
+        for id in ids.into_iter().rev() {
+            match self.manifest_manager.load(id) {
+                Ok(Some(manifest)) => {
+                    if Self::checkpoint_index_bundles_complete(&manifest.storage_snapshot.path) {
+                        return Ok(Some(manifest));
+                    }
+                    log::warn!(
+                        "Skipping checkpoint manifest {} with incomplete index bundles",
+                        id
+                    );
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    log::warn!("Skipping invalid checkpoint manifest {}: {}", id, error);
+                }
+            }
+        }
+        Ok(None)
+    }
+
     pub fn load_latest_checkpoint(
         &self,
         load_data: impl FnOnce(&Path) -> StorageResult<()>,
@@ -603,10 +664,7 @@ impl crate::engine::persistence_coordinator::PersistenceCoordinator {
             }
         }
 
-        let published_manifest = self
-            .manifest_manager
-            .load_latest()
-            .map_err(StorageError::db_error)?;
+        let published_manifest = self.select_published_manifest()?;
         let Some(published_manifest) = published_manifest else {
             // No manifest validates. Before failing closed, fall back
             // to the newest checkpoint directory carrying readable,
@@ -633,9 +691,33 @@ impl crate::engine::persistence_coordinator::PersistenceCoordinator {
                     })
                     .collect();
                 candidates.sort_by_key(|(id, _)| std::cmp::Reverse(*id));
-                if let Some((_, checkpoint_path)) = candidates.first() {
-                    let (info, files) = self.load_checkpoint_metadata(checkpoint_path)?;
-                    Self::verify_checkpoint_files(checkpoint_path, &files)?;
+                for (_, checkpoint_path) in &candidates {
+                    let (info, files) = match self.load_checkpoint_metadata(checkpoint_path) {
+                        Ok(pair) => pair,
+                        Err(error) => {
+                            log::warn!(
+                                "Skipping checkpoint {} with unreadable metadata: {}",
+                                checkpoint_path.display(),
+                                error
+                            );
+                            continue;
+                        }
+                    };
+                    if let Err(error) = Self::verify_checkpoint_files(checkpoint_path, &files) {
+                        log::warn!(
+                            "Skipping checkpoint {} failing file verification: {}",
+                            checkpoint_path.display(),
+                            error
+                        );
+                        continue;
+                    }
+                    if !Self::checkpoint_index_bundles_complete(checkpoint_path) {
+                        log::warn!(
+                            "Skipping checkpoint {} with incomplete index bundles",
+                            checkpoint_path.display()
+                        );
+                        continue;
+                    }
                     load_data(checkpoint_path)?;
                     if let Some(ref wal) = self.wal_manager {
                         wal.read().set_checkpoint_seq(info.checkpoint_id)?;
@@ -791,7 +873,12 @@ impl crate::engine::persistence_coordinator::PersistenceCoordinator {
                 {
                     continue;
                 }
-                let manifest = crate::index::manifest::IndexManifest::load(&path)?;
+                let indexes_root = path
+                    .parent()
+                    .and_then(|native_dir| native_dir.parent())
+                    .unwrap_or(path.as_path());
+                let manifest =
+                    crate::index::manifest::IndexManifest::load_with_root(&path, indexes_root)?;
                 let bytes = std::fs::read(&path)?;
                 refs.push(IndexManifestRef {
                     space_id: manifest.space_id,

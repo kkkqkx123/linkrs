@@ -131,7 +131,7 @@ pub(crate) fn generation_output_paths(
     space_id: u64,
     index_id: u64,
     generation: IndexGeneration,
-) -> (PathBuf, Option<PathBuf>) {
+) -> (PathBuf, Option<PathBuf>, Option<PathBuf>) {
     if let Some(index_dir) = ctx.storage_paths().map(|paths| paths.indexes_dir()) {
         let index_root = index_dir
             .join(space_id.to_string())
@@ -139,6 +139,7 @@ pub(crate) fn generation_output_paths(
         (
             index_root.join(format!("generation-{}", generation.get())),
             Some(index_root.join("manifest.bin")),
+            Some(index_dir),
         )
     } else {
         (
@@ -146,6 +147,7 @@ pub(crate) fn generation_output_paths(
                 .join(space_id.to_string())
                 .join(index_id.to_string())
                 .join(format!("generation-{}", generation.get())),
+            None,
             None,
         )
     }

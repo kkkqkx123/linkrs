@@ -1,7 +1,12 @@
+use super::registration::{
+    cleanup_adoption_residue, generation_dir_of, manifest_bundle_complete,
+    relative_generation_path, relative_shard_path,
+};
+use crate::engine::persistence_coordinator::fs_util::clone_tree;
 use crate::index::helpers::{edge_entity_ref, vertex_entity_ref};
 use crate::index::key_codec::key_types::SecondaryIndexKey;
 use crate::index::key_codec::{KeyBuilder, KeyParser};
-use crate::index::manifest::{IndexManifest, ManifestCatalog};
+use crate::index::manifest::IndexManifest;
 use crate::index::shard_runtime::IndexMaps;
 use crate::index::types::{EdgeIdentity, IndexIdentity, IndexRecord};
 use linkrs_core::types::{IndexType, Timestamp};
@@ -9,17 +14,33 @@ use linkrs_core::value::ordered_codec::OrderedCodec;
 use linkrs_core::{StorageError, StorageResult, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::Arc;
 
 use super::super::IndexDataManagerImpl;
 
 impl IndexDataManagerImpl {
     pub fn flush<P: AsRef<Path>>(&self, path: P) -> StorageResult<()> {
+        self.flush_with_carryover(path, None)
+    }
+
+    /// Export a self-contained snapshot of every native index under
+    /// `path`: publish pending deltas, materialize sparse chains, seal
+    /// the active generation, clone its bundle into the destination
+    /// tree, and store a manifest whose shard paths are relative to
+    /// `path`. When `previous_indexes_root` points at the previous
+    /// published checkpoint's indexes tree and the active generation
+    /// there is unchanged, the bundle is carried over from that
+    /// immutable tree instead of the live root.
+    pub fn flush_with_carryover<P: AsRef<Path>>(
+        &self,
+        path: P,
+        previous_indexes_root: Option<&Path>,
+    ) -> StorageResult<()> {
         if self.index_root.is_none() && !self.manifest_catalogs.read().is_empty() {
             return Err(StorageError::invalid_operation(
                 "Flushing native indexes requires a persistent index root",
             ));
         }
+        self.refresh_legacy_checkpoint_pins();
         let path = path.as_ref();
         let manifest_dir = path.join("native_index_manifests");
         std::fs::create_dir_all(&manifest_dir)?;
@@ -30,62 +51,164 @@ impl IndexDataManagerImpl {
             // pending deltas, then merge the chain when the active
             // generation is a sparse delta overlay. Stored manifests only
             // reference the active generation, so ancestor-only and
-            // pending entries would otherwise vanish on reopen.
-            {
-                let gate = self.rebuild_gate();
-                let _guard = gate.write();
-                self.publish_pending_delta(identity)?;
-                let needs_materialize =
-                    match self.manifest_catalog(identity.space_id, identity.index_id) {
-                        Some(catalog) => {
-                            let active = catalog.acquire().manifest().generation;
-                            self.runtime(identity.space_id, identity.index_id)
-                                .ok()
-                                .and_then(|runtime| runtime.generation(active))
-                                .is_some_and(|gen| !gen.self_contained)
-                        }
-                        None => false,
-                    };
-                if needs_materialize {
-                    self.compact_native_index_impl(identity, Timestamp::MAX, true)?;
-                }
+            // pending entries would otherwise vanish on reopen. The
+            // rebuild gate stays held through seal, bundle export and
+            // manifest capture so no concurrent publish can swap the
+            // generation mid-export.
+            let gate = self.rebuild_gate();
+            let _guard = gate.write();
+            self.publish_pending_delta(identity)?;
+            let needs_materialize =
+                match self.manifest_catalog(identity.space_id, identity.index_id) {
+                    Some(catalog) => {
+                        let active = catalog.acquire().manifest().generation;
+                        self.runtime(identity.space_id, identity.index_id)
+                            .ok()
+                            .and_then(|runtime| runtime.generation(active))
+                            .is_some_and(|gen| !gen.self_contained)
+                    }
+                    None => false,
+                };
+            if needs_materialize {
+                self.compact_native_index_impl(identity, Timestamp::MAX, true)?;
             }
             let catalog = self
                 .manifest_catalog(identity.space_id, identity.index_id)
                 .ok_or_else(|| {
                     StorageError::not_found(format!("Index {} has no manifest", identity.index_id))
                 })?;
-            let manifest = catalog.acquire();
-            let runtime = self.runtime(identity.space_id, identity.index_id)?;
-            if self.index_types.read().get(&identity).is_some() {
-                runtime.flush_generation(manifest.manifest())?;
+            let manifest = catalog.acquire().manifest().clone();
+            let runtime_present = self.index_types.read().get(&identity).is_some();
+            if runtime_present {
+                let runtime = self.runtime(identity.space_id, identity.index_id)?;
+                runtime.seal_generation(&manifest)?;
             }
-            manifest.manifest().store(
+            let live_root = self.index_root.as_deref();
+            let relative_generation = relative_generation_path(&manifest, live_root, live_root);
+            let source_generation_dir = generation_dir_of(&manifest.shards[0].checkpoint_file);
+            self.export_generation_bundle(
+                &manifest,
+                &relative_generation,
+                &source_generation_dir,
+                path,
+                previous_indexes_root,
+                runtime_present,
+            )?;
+            // The stored manifest references the exported bundle under
+            // the destination root, relativized against it.
+            let mut local_manifest = manifest.clone();
+            for shard in &mut local_manifest.shards {
+                let relative = relative_shard_path(
+                    &shard.checkpoint_file.clone(),
+                    &source_generation_dir,
+                    &relative_generation,
+                );
+                shard.checkpoint_file = path.join(relative);
+                shard.checksum = None;
+            }
+            local_manifest.store_with_root(
                 &manifest_dir.join(format!("{}-{}.bin", identity.space_id, identity.index_id)),
+                path,
             )?;
         }
         self.resync_counts();
         Ok(())
     }
 
+    /// Clone the active generation bundle into the destination tree at
+    /// the same relative layout, preferring carryover from the previous
+    /// checkpoint tree for unchanged generations. Identity exports
+    /// (destination == live root) skip the clone; registered indexes
+    /// must export a complete bundle or the flush fails.
+    fn export_generation_bundle(
+        &self,
+        manifest: &IndexManifest,
+        relative_generation: &Path,
+        source_generation_dir: &Path,
+        dest_root: &Path,
+        previous_indexes_root: Option<&Path>,
+        runtime_present: bool,
+    ) -> StorageResult<()> {
+        let dest_generation_dir = dest_root.join(relative_generation);
+        if let Some(previous_root) = previous_indexes_root {
+            if let Some(carried) =
+                self.carryover_generation_dir(manifest, previous_root, relative_generation)
+            {
+                if carried != dest_generation_dir {
+                    clone_tree(&carried, &dest_generation_dir, true)?;
+                    log::info!(
+                        "Index checkpoint bundle carryover space={} index={} generation={}",
+                        manifest.space_id,
+                        manifest.index_id,
+                        manifest.generation.get()
+                    );
+                }
+                return Ok(());
+            }
+        }
+        if dest_generation_dir == source_generation_dir {
+            if runtime_present && !manifest_bundle_complete(manifest) {
+                return Err(StorageError::db_error(format!(
+                    "Index {} bundle is incomplete after seal (space {})",
+                    manifest.index_id, manifest.space_id
+                )));
+            }
+            return Ok(());
+        }
+        if runtime_present && !manifest_bundle_complete(manifest) {
+            return Err(StorageError::db_error(format!(
+                "Index {} bundle is incomplete after seal (space {}); refusing to export a partial checkpoint bundle",
+                manifest.index_id, manifest.space_id
+            )));
+        }
+        if !source_generation_dir.is_dir() {
+            if runtime_present {
+                return Err(StorageError::db_error(format!(
+                    "Index {} generation directory {} is missing",
+                    manifest.index_id,
+                    source_generation_dir.display()
+                )));
+            }
+            return Ok(());
+        }
+        clone_tree(source_generation_dir, &dest_generation_dir, false)
+    }
+
+    /// Previous checkpoint's generation directory for `manifest` when
+    /// that checkpoint already published the same generation with a
+    /// complete bundle.
+    fn carryover_generation_dir(
+        &self,
+        manifest: &IndexManifest,
+        previous_root: &Path,
+        relative_generation: &Path,
+    ) -> Option<std::path::PathBuf> {
+        let previous_manifest_path = previous_root
+            .join("native_index_manifests")
+            .join(format!("{}-{}.bin", manifest.space_id, manifest.index_id));
+        let previous =
+            IndexManifest::load_with_root(&previous_manifest_path, previous_root).ok()?;
+        if previous.generation != manifest.generation || !manifest_bundle_complete(&previous) {
+            return None;
+        }
+        Some(previous_root.join(relative_generation))
+    }
+
+    /// Load catalogs from the live index root: native manifests plus
+    /// per-index `manifest.bin` fallbacks, with split crash recovery.
+    /// Stored relative shard paths resolve against `path`.
     pub fn load<P: AsRef<Path>>(&mut self, path: P) -> StorageResult<()> {
         let path = path.as_ref();
+        cleanup_adoption_residue(path);
         let manifest_dir = path.join("native_index_manifests");
         if manifest_dir.is_dir() {
-            let mut catalogs = self.manifest_catalogs.write();
             for entry in std::fs::read_dir(manifest_dir)? {
                 let manifest_path = entry?.path();
                 if manifest_path.extension().and_then(|value| value.to_str()) != Some("bin") {
                     continue;
                 }
-                let manifest = IndexManifest::load(&manifest_path)?;
-                catalogs.insert(
-                    IndexIdentity {
-                        space_id: manifest.space_id,
-                        index_id: manifest.index_id,
-                    },
-                    Arc::new(ManifestCatalog::new(manifest)?),
-                );
+                let manifest = IndexManifest::load_with_root(&manifest_path, path)?;
+                self.insert_loaded_catalog(manifest, None)?;
             }
         }
         for space_entry in std::fs::read_dir(path)? {
@@ -100,17 +223,42 @@ impl IndexDataManagerImpl {
                 if !candidate.is_file() {
                     continue;
                 }
-                let manifest = IndexManifest::load(&candidate)?;
-                self.manifest_catalogs.write().insert(
-                    IndexIdentity {
-                        space_id: manifest.space_id,
-                        index_id: manifest.index_id,
-                    },
-                    Arc::new(ManifestCatalog::new(manifest)?),
-                );
+                let manifest = IndexManifest::load_with_root(&candidate, path)?;
+                self.insert_loaded_catalog(manifest, None)?;
             }
         }
         Ok(())
+    }
+
+    /// Load catalogs from a checkpoint tree's indexes root without
+    /// building runtimes: manifests resolve against the checkpoint
+    /// tree, every bundle must be complete, and the source root is
+    /// remembered for later adoption into the live root. Returns the
+    /// number of catalogs loaded. A tree without a
+    /// `native_index_manifests` directory loads zero catalogs.
+    pub fn load_checkpoint<P: AsRef<Path>>(&mut self, path: P) -> StorageResult<usize> {
+        let path = path.as_ref();
+        let manifest_dir = path.join("native_index_manifests");
+        if !manifest_dir.is_dir() {
+            return Ok(0);
+        }
+        let mut loaded = 0;
+        for entry in std::fs::read_dir(manifest_dir)? {
+            let manifest_path = entry?.path();
+            if manifest_path.extension().and_then(|value| value.to_str()) != Some("bin") {
+                continue;
+            }
+            let manifest = IndexManifest::load_with_root(&manifest_path, path)?;
+            if !manifest_bundle_complete(&manifest) {
+                return Err(StorageError::db_error(format!(
+                    "Checkpoint index bundle for {} (space {}) is incomplete",
+                    manifest.index_id, manifest.space_id
+                )));
+            }
+            self.insert_loaded_catalog(manifest, Some(path.to_path_buf()))?;
+            loaded += 1;
+        }
+        Ok(loaded)
     }
 
     pub(crate) fn clear_vertex_entity(

@@ -349,6 +349,200 @@ fn checkpoint_reopen_preserves_index_entries_without_rebuild() {
     );
 }
 
+/// A published checkpoint must carry its own index generation bundle:
+/// deleting the entire live indexes root after checkpointing must not
+/// affect reopening from the checkpoint, and writing must continue
+/// normally on the adopted live bundle.
+#[test]
+fn checkpoint_bundle_survives_live_index_deletion_and_continues_writing() {
+    let temp_dir = common::create_test_workdir();
+    let dir = temp_dir.path();
+    {
+        let mut storage = common::create_persistent_storage(dir);
+        common::create_space(&mut storage, "test_space");
+        common::create_person_tag(&mut storage, "test_space");
+        common::create_person_name_index(&mut storage, "test_space");
+        storage
+            .insert_vertex("test_space", common::create_person_vertex(1, "Alice", 30))
+            .expect("insert Alice");
+        storage
+            .insert_vertex("test_space", common::create_person_vertex(2, "Bob", 31))
+            .expect("insert Bob");
+        storage.create_checkpoint().expect("checkpoint");
+    }
+    let live_indexes = dir.join("indexes");
+    assert!(
+        live_indexes.is_dir(),
+        "setup must have a live indexes root to delete"
+    );
+    std::fs::remove_dir_all(&live_indexes).expect("delete live indexes root");
+
+    {
+        let storage = common::open_persistent_storage(dir);
+        let alice = storage
+            .lookup_index("test_space", "person_name_idx", &Value::string("Alice"))
+            .expect("lookup Alice from checkpoint bundle");
+        assert_eq!(
+            alice,
+            vec![Value::from(VertexId::try_from_int64(1).expect("vertex id"))],
+            "checkpoint bundle must serve Alice without the live indexes root"
+        );
+        let bob = storage
+            .lookup_index("test_space", "person_name_idx", &Value::string("Bob"))
+            .expect("lookup Bob from checkpoint bundle");
+        assert_eq!(
+            bob,
+            vec![Value::from(VertexId::try_from_int64(2).expect("vertex id"))]
+        );
+        let mut storage = storage;
+        storage
+            .insert_vertex("test_space", common::create_person_vertex(3, "Carol", 32))
+            .expect("insert Carol after adoption");
+        storage.create_checkpoint().expect("second checkpoint");
+    }
+
+    let storage = common::open_persistent_storage(dir);
+    let carol = storage
+        .lookup_index("test_space", "person_name_idx", &Value::string("Carol"))
+        .expect("lookup Carol after second checkpoint");
+    assert_eq!(
+        carol,
+        vec![Value::from(VertexId::try_from_int64(3).expect("vertex id"))],
+        "writes after adoption must checkpoint and reopen normally"
+    );
+}
+
+/// If the newest checkpoint's index bundle is damaged, recovery must
+/// fall back to the older complete checkpoint as a whole point (both
+/// primary data and index), never mixing newest primary data with an
+/// older or empty index.
+#[test]
+fn corrupt_newest_checkpoint_bundle_falls_back_to_older_checkpoint() {
+    let temp_dir = common::create_test_workdir();
+    let dir = temp_dir.path();
+    {
+        let mut storage = common::create_persistent_storage(dir);
+        common::create_space(&mut storage, "test_space");
+        common::create_person_tag(&mut storage, "test_space");
+        common::create_person_name_index(&mut storage, "test_space");
+        storage
+            .insert_vertex("test_space", common::create_person_vertex(1, "Alice", 30))
+            .expect("insert Alice");
+        storage.create_checkpoint().expect("first checkpoint");
+        storage
+            .insert_vertex("test_space", common::create_person_vertex(2, "Bob", 31))
+            .expect("insert Bob");
+        storage.create_checkpoint().expect("second checkpoint");
+    }
+    // Damage one bundle file inside the newest checkpoint tree.
+    let checkpoints_dir = dir.join("checkpoint");
+    let mut trees: Vec<(u64, std::path::PathBuf)> = std::fs::read_dir(&checkpoints_dir)
+        .expect("checkpoint dir readable")
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let seq: u64 = name.strip_prefix("checkpoint_")?.parse().ok()?;
+            Some((seq, entry.path()))
+        })
+        .collect();
+    trees.sort();
+    assert!(trees.len() >= 2, "setup must publish two checkpoint trees");
+    let (_, newest_path) = trees.last().expect("newest tree").clone();
+    let bundle_file = find_first_named_file(&newest_path.join("data/indexes"), "chunk_index.bin")
+        .expect("newest checkpoint must carry an index bundle chunk index");
+    std::fs::remove_file(&bundle_file).expect("damage newest bundle");
+
+    let storage = common::open_persistent_storage(dir);
+    let alice = storage
+        .lookup_index("test_space", "person_name_idx", &Value::string("Alice"))
+        .expect("lookup Alice at fallback checkpoint");
+    assert_eq!(
+        alice,
+        vec![Value::from(VertexId::try_from_int64(1).expect("vertex id"))],
+        "fallback must serve the older checkpoint's index"
+    );
+    // Bob may legitimately reappear through WAL replay over the
+    // fallback checkpoint; the load-bearing assertions are that the
+    // open succeeds at all (a bundle-blind open of the damaged
+    // checkpoint would fail closed in load_checkpoint) and that the
+    // older complete bundle serves Alice.
+    let alice_vertex = storage
+        .get_vertex(
+            "test_space",
+            "Person",
+            &VertexId::try_from_int64(1).expect("vertex id"),
+        )
+        .expect("read Alice at fallback checkpoint");
+    assert!(
+        alice_vertex.is_some(),
+        "fallback checkpoint primary data must be present"
+    );
+}
+
+/// The whole workdir moved to a new root with its live indexes deleted
+/// must still recover indexes from the checkpoint bundle: stored
+/// paths are relative to their trees.
+#[test]
+fn moved_workdir_recovers_index_from_checkpoint_bundle() {
+    let temp_dir = common::create_test_workdir();
+    let dir = temp_dir.path();
+    {
+        let mut storage = common::create_persistent_storage(dir);
+        common::create_space(&mut storage, "test_space");
+        common::create_person_tag(&mut storage, "test_space");
+        common::create_person_name_index(&mut storage, "test_space");
+        storage
+            .insert_vertex("test_space", common::create_person_vertex(1, "Alice", 30))
+            .expect("insert Alice");
+        storage.create_checkpoint().expect("checkpoint");
+    }
+    let moved = tempfile::tempdir().expect("moved workdir tempdir");
+    let moved_dir = moved.path().join("db");
+    copy_tree(dir, &moved_dir);
+    std::fs::remove_dir_all(moved_dir.join("indexes")).expect("delete moved live indexes");
+
+    let storage = common::open_persistent_storage(&moved_dir);
+    let alice = storage
+        .lookup_index("test_space", "person_name_idx", &Value::string("Alice"))
+        .expect("lookup Alice after move");
+    assert_eq!(
+        alice,
+        vec![Value::from(VertexId::try_from_int64(1).expect("vertex id"))],
+        "moved workdir must recover the index from its checkpoint bundle"
+    );
+}
+
+fn find_first_named_file(root: &std::path::Path, wanted: &str) -> Option<std::path::PathBuf> {
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).ok()?.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.file_name().is_some_and(|name| name == wanted) {
+                return Some(path);
+            }
+        }
+    }
+    None
+}
+
+fn copy_tree(source: &std::path::Path, dest: &std::path::Path) {
+    std::fs::create_dir_all(dest).expect("create dest dir");
+    for entry in std::fs::read_dir(source)
+        .expect("read source dir")
+        .flatten()
+    {
+        let path = entry.path();
+        let target = dest.join(entry.file_name());
+        if path.is_dir() {
+            copy_tree(&path, &target);
+        } else {
+            std::fs::copy(&path, &target).expect("copy file");
+        }
+    }
+}
+
 fn common_setup_with_edges(storage: &mut linkrs_storage::GraphStorage) {
     common::setup_basic_schema(storage);
     common::insert_test_data(storage, "test_space");

@@ -419,6 +419,27 @@ pub(crate) fn make_chunk_writer(
     }
 }
 
+/// Create a chunk writer that refuses every write once the owning shard
+/// is sealed: a sealed generation bundle is immutable, so dirty chunk
+/// write-back through buffer-pool eviction must fail closed instead of
+/// rewriting files that a checkpoint snapshot may already reference.
+pub(crate) fn make_sealed_aware_chunk_writer(
+    dir: std::path::PathBuf,
+    sealed: Arc<std::sync::atomic::AtomicBool>,
+) -> impl Fn(ChunkId, &Chunk) -> Result<(), Box<dyn Error + Send + Sync>> + Send + Sync {
+    move |cid, chunk| {
+        if sealed.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(Box::new(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "chunk write-back rejected for sealed index shard",
+            )));
+        }
+        let chunk_path = dir.join(format!("chunk_{}.bin", cid));
+        write_chunk_file(&chunk_path, chunk)?;
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

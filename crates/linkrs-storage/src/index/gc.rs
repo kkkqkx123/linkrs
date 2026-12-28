@@ -39,6 +39,7 @@ impl IndexDataManagerImpl {
         if safe_ts == 0 {
             return IndexGcOutcome::default();
         }
+        self.refresh_legacy_checkpoint_pins();
         let before = self.cached_tombstone_count() as usize;
         let mut compacted = 0;
         if compact {
@@ -102,6 +103,7 @@ impl IndexGcOps for IndexDataManagerImpl {
 #[cfg(test)]
 mod tests {
     use crate::index::traits::{IndexGcOps, VertexIndexOps};
+    use crate::index::types::IndexIdentity;
     use crate::index::IndexDataManagerImpl;
     use linkrs_core::types::{Index, IndexConfig, IndexField, IndexType};
     use linkrs_core::Value;
@@ -247,6 +249,72 @@ mod tests {
             .lookup_tag_index_mvcc(1, &index, &Value::string("Bobby"), 30)
             .expect("lookup Bobby after retire");
         assert_eq!(bobby, vec![Value::Int(2)]);
+    }
+
+    #[test]
+    fn forced_compaction_stamps_logical_max_ts_not_merge_bound() {
+        let manager = IndexDataManagerImpl::new();
+        manager.set_delta_publish_threshold(1);
+        let index = Index::new(IndexConfig {
+            id: 1,
+            name: "idx".to_string(),
+            space_id: 1,
+            schema_name: "person".to_string(),
+            fields: vec![IndexField::new(
+                "name".to_string(),
+                Value::string(""),
+                false,
+            )],
+            properties: vec![],
+            index_type: IndexType::TagIndex,
+            is_unique: false,
+            covering: false,
+            partial_condition: None,
+        });
+        manager.register_native_index(1, &index).expect("register");
+        manager
+            .update_vertex_indexes_mvcc(
+                1,
+                &Value::Int(1),
+                "idx",
+                &[("name".into(), Value::string("Alice"))],
+                10,
+            )
+            .expect("insert Alice");
+        manager
+            .update_vertex_indexes_mvcc(
+                1,
+                &Value::Int(2),
+                "idx",
+                &[("name".into(), Value::string("Bob"))],
+                11,
+            )
+            .expect("insert Bob");
+
+        // Checkpoint-style forced merge uses the maximum bound for
+        // tombstone judgement; the merged generation must still carry
+        // the newest actual record timestamp (11), not the bound.
+        let compacted = manager
+            .compact_native_index_impl(
+                IndexIdentity {
+                    space_id: 1,
+                    index_id: 1,
+                },
+                u64::MAX,
+                true,
+            )
+            .expect("forced compaction");
+        assert!(compacted);
+        let catalog = manager
+            .manifest_catalog(1, 1)
+            .expect("catalog after compaction");
+        let active = catalog.acquire().manifest().generation;
+        let runtime = manager.runtime(1, 1).expect("runtime");
+        let generation = runtime.generation(active).expect("active generation");
+        assert_eq!(
+            generation.max_ts, 11,
+            "merged generation must stamp its logical max timestamp"
+        );
     }
 
     #[test]

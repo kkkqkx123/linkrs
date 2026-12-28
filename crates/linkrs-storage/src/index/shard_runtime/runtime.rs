@@ -186,22 +186,16 @@ impl IndexRuntime {
         }
     }
 
-    pub(crate) fn flush_generation(&self, manifest: &IndexManifest) -> StorageResult<()> {
+    /// Seal the manifest's generation so its bundle can be exported
+    /// into a checkpoint tree without any later write aliasing it.
+    pub(crate) fn seal_generation(&self, manifest: &IndexManifest) -> StorageResult<()> {
         let generation = self.generation(manifest.generation).ok_or_else(|| {
             StorageError::not_found(format!(
                 "Missing runtime generation {}",
                 manifest.generation
             ))
         })?;
-        for shard in &manifest.shards {
-            generation
-                .shard(shard.shard_id)
-                .ok_or_else(|| {
-                    StorageError::not_found(format!("Missing runtime shard {}", shard.shard_id))
-                })?
-                .flush()?;
-        }
-        Ok(())
+        generation.seal()
     }
 }
 

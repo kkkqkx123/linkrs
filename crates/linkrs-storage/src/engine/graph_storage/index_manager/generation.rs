@@ -62,7 +62,8 @@ pub(crate) fn stable_hash(bytes: &[u8]) -> u64 {
     hash & (i64::MAX as u64)
 }
 
-/// Get a fresh generation number derived from the active manifest's generation + 1.
+/// Get a fresh generation number from the manager allocator, which
+/// never reuses a number whose directory still exists on disk.
 pub(crate) fn next_generation(
     ctx: &GraphStorageContext,
     space_id: u64,
@@ -81,11 +82,9 @@ pub(crate) fn next_generation(
         .index_data_manager()
         .read()
         .manifest_catalog(space_id, index_id);
-    let Some(catalog) = catalog else {
+    if catalog.is_none() {
         return Ok(IndexGeneration::new(1));
-    };
-    let stats = catalog.stats();
-    Ok(IndexGeneration::new(
-        stats.active_generation.get().saturating_add(1),
-    ))
+    }
+    let mgr = ctx.index_data_manager().read();
+    Ok(mgr.allocate_generation(crate::index::types::IndexIdentity { space_id, index_id }))
 }

@@ -192,6 +192,19 @@ impl GenerationRuntime {
         self.shards.values().map(|sr| sr.memory_usage_bytes()).sum()
     }
 
+    /// Seal every shard: after this call the generation bundle is
+    /// immutable and safe to export into a checkpoint tree.
+    pub(crate) fn seal(&self) -> StorageResult<()> {
+        for shard in self.shards.values() {
+            shard.seal()?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn is_sealed(&self) -> bool {
+        self.shards.values().all(|sr| sr.is_sealed())
+    }
+
     /// Aggregate bloom counters across all shards: `(queries, hits, hit_rate)`.
     pub(crate) fn bloom_stats(&self) -> (u64, u64, f64) {
         let mut queries = 0u64;

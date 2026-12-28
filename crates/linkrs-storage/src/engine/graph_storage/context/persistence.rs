@@ -98,9 +98,14 @@ impl GraphStorageContext {
         next.max(1)
     }
 
-    pub(crate) fn register_loaded_native_indexes(&self) -> StorageResult<()> {
+    /// Adopt checkpoint-loaded catalogs into the live index root, then
+    /// register every schema index. Returns how many catalogs were
+    /// adopted from a checkpoint tree in this call.
+    pub(crate) fn register_loaded_native_indexes(&self) -> StorageResult<usize> {
         let spaces = self.persistent.schema_manager.list_spaces()?;
         let index_manager = self.persistent.index_data_manager.write();
+        index_manager.resolve_live_split_crash_recovery()?;
+        let adopted = index_manager.adopt_checkpoint_generations()?;
         for space in spaces {
             for index in self
                 .persistent
@@ -117,7 +122,7 @@ impl GraphStorageContext {
                 index_manager.register_native_index(space.space_id, &index)?;
             }
         }
-        Ok(())
+        Ok(adopted)
     }
 
     /// Schema for rebuilding an edge partition found on disk: cloned from
@@ -806,10 +811,27 @@ impl GraphStorageContext {
         }
         let index_dir = data_dir.join("indexes");
         fs::create_dir_all(&index_dir)?;
+        // Unchanged index generations carry their bundle over from the
+        // previous published checkpoint tree (its base is the same one
+        // resolved for edge carryover above); changed generations export
+        // from the sealed live bundle.
+        let index_carryover_base: Option<std::path::PathBuf> =
+            self.persistent.persistence.as_ref().and_then(|p| {
+                let coord = p.read();
+                let manifest = coord.manifest_manager.load_latest().ok()??;
+                Some(
+                    coord
+                        .config
+                        .checkpoint_dir
+                        .join(format!("checkpoint_{}", manifest.checkpoint_id))
+                        .join("data")
+                        .join("indexes"),
+                )
+            });
         // Clone first so the flush (which takes the rebuild write gate per
         // index) never runs while the manager read lock is held.
         let index_manager = self.persistent.index_data_manager.read().clone();
-        index_manager.flush(&index_dir)?;
+        index_manager.flush_with_carryover(&index_dir, index_carryover_base.as_deref())?;
 
         if let Some(persistence) = self.persistent.persistence.as_ref() {
             persistence
@@ -838,6 +860,19 @@ impl GraphStorageContext {
     }
 
     pub(crate) fn restore_from_checkpoint(&self, checkpoint_dir: &Path) -> StorageResult<()> {
+        self.restore_from_checkpoint_inner(checkpoint_dir, true)
+    }
+
+    /// Restore one checkpoint tree. `register_indexes` is true only for
+    /// the top-level tree: an incremental baseline restores its tables
+    /// and index catalogs without registering, so the leaf tree's
+    /// catalogs (or the baseline's, when the leaf carries none) are the
+    /// ones adopted into the live root and registered exactly once.
+    fn restore_from_checkpoint_inner(
+        &self,
+        checkpoint_dir: &Path,
+        register_indexes: bool,
+    ) -> StorageResult<()> {
         use std::fs;
 
         // Incremental chain with a unified commit order: the leaf is only
@@ -855,7 +890,7 @@ impl GraphStorageContext {
                         base_path.display(),
                     )));
                 }
-                self.restore_from_checkpoint(&base_path)?;
+                self.restore_from_checkpoint_inner(&base_path, false)?;
                 // Base restored; overlay this epoch strictly. Commit-manifest
                 // covered files propagate corruption instead of warn-skip.
                 let checkpoint_paths = crate::engine::paths::StoragePaths::new(checkpoint_dir);
@@ -940,20 +975,16 @@ impl GraphStorageContext {
                 }
                 let index_dir = checkpoint_paths.data_dir().join("indexes");
                 if index_dir.exists() {
-                    if let Err(e) = self.persistent.index_data_manager.write().load(&index_dir) {
-                        log::warn!(
-                            "Failed to load indexes for incremental checkpoint {}: {}",
-                            checkpoint_dir.display(),
-                            e
-                        );
-                    }
+                    // Fail closed: a checkpoint whose index bundle is
+                    // missing or incomplete must not degrade to an empty
+                    // index overlay.
+                    self.persistent
+                        .index_data_manager
+                        .write()
+                        .load_checkpoint(&index_dir)?;
                 }
-                if let Err(e) = self.register_loaded_native_indexes() {
-                    log::warn!(
-                        "Failed to register indexes after incremental restore {}: {}",
-                        checkpoint_dir.display(),
-                        e
-                    );
+                if register_indexes {
+                    self.register_loaded_native_indexes()?;
                 }
                 self.rebuild_vertex_id_domains();
                 return Ok(());
@@ -1075,17 +1106,20 @@ impl GraphStorageContext {
             }
         }
 
-        // Checkpoints place native index files below data/ because they are
-        // flushed together with the table snapshot.
+        // Checkpoints place native index bundles below data/indexes
+        // because they are flushed together with the table snapshot;
+        // registration adopts them into the live root first.
         let index_dir = checkpoint_paths.data_dir().join("indexes");
         if index_dir.exists() {
             self.persistent
                 .index_data_manager
                 .write()
-                .load(&index_dir)?;
+                .load_checkpoint(&index_dir)?;
         }
 
-        self.register_loaded_native_indexes()?;
+        if register_indexes {
+            self.register_loaded_native_indexes()?;
+        }
 
         // Restored tables bypass the write-path domain accumulator; rebuild
         // the self-proven vertex-id evidence and bump the layout version so

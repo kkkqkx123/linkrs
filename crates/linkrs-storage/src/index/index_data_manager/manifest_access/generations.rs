@@ -5,7 +5,7 @@ use crate::index::shard_runtime::{
     generation_from_maps_with_pool_capacity, GenerationRuntime, IndexMaps,
 };
 use crate::index::types::{IndexIdentity, IndexRecord};
-use linkrs_core::types::{CommitLsn, IndexGeneration, Timestamp};
+use linkrs_core::types::{CommitLsn, Timestamp};
 use linkrs_core::{StorageError, StorageResult};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::Ordering;
@@ -168,6 +168,12 @@ impl IndexDataManagerImpl {
         });
         let mut reclaimed = 0;
         for manifest in candidates {
+            // Legacy checkpoint pins fence live files still referenced
+            // by pre-bundle checkpoints; new checkpoints carry their own
+            // bundles and never appear here.
+            if self.is_legacy_pinned(manifest.space_id, manifest.index_id, manifest.generation) {
+                continue;
+            }
             for shard in &manifest.shards {
                 if shard.checkpoint_file.is_dir() {
                     std::fs::remove_dir_all(&shard.checkpoint_file)?;
@@ -230,7 +236,13 @@ impl IndexDataManagerImpl {
             }
         }
 
-        // Step 1: Snapshot full generation chain, merging visible entries
+        // Step 1: Snapshot full generation chain, merging visible entries.
+        // The merged generation's own max_ts is the newest timestamp it
+        // actually carries (chain maxima and every considered record),
+        // never the merge bound: a checkpoint-forced merge passes the
+        // maximum bound for tombstone judgement, and stamping that as
+        // max_ts would fence the generation from retirement forever.
+        let mut logical_max_ts: Timestamp = 0;
         let maps = {
             let chain = runtime.generation_chain_until(current.generation)?;
             // Pin the generation chain so a concurrent reclamation cannot
@@ -250,15 +262,22 @@ impl IndexDataManagerImpl {
                 let mut seen_forward: HashSet<SecondaryIndexKey> = HashSet::new();
                 let mut seen_reverse: HashSet<SecondaryIndexKey> = HashSet::new();
                 for gen in &chain {
+                    logical_max_ts = logical_max_ts.max(gen.max_ts);
                     if let Some(shard) = gen.shard(shard_def.shard_id) {
                         let (f, r) = shard.snapshot();
                         for (key, entry) in f {
+                            logical_max_ts = logical_max_ts
+                                .max(entry.created_ts)
+                                .max(entry.deleted_ts.unwrap_or(0));
                             if seen_forward.insert(key.clone()) && !entry.is_reclaimable_at(safe_ts)
                             {
                                 forward.insert(key, entry);
                             }
                         }
                         for (key, entry) in r {
+                            logical_max_ts = logical_max_ts
+                                .max(entry.created_ts)
+                                .max(entry.deleted_ts.unwrap_or(0));
                             if seen_reverse.insert(key.clone()) && !entry.is_reclaimable_at(safe_ts)
                             {
                                 reverse.insert(key, entry);
@@ -271,8 +290,8 @@ impl IndexDataManagerImpl {
             maps
         };
 
-        // Step 2: Create new manifest with next generation
-        let next_gen = IndexGeneration::new(current.generation.get().saturating_add(1));
+        // Step 2: Create new manifest with the next allocatable generation
+        let next_gen = self.allocate_generation(identity);
         let new_shards: Vec<IndexShard> = current
             .shards
             .iter()
@@ -303,7 +322,7 @@ impl IndexDataManagerImpl {
             &next_manifest,
             maps,
             current_gen.as_ref(),
-            safe_ts,
+            logical_max_ts,
             fwd_prefix,
             rev_prefix,
             pool_cap,

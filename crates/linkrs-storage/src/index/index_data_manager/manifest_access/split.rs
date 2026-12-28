@@ -4,7 +4,7 @@ use crate::index::key_codec::{KeyBuilder, KeyParser};
 use crate::index::manifest::{GenerationBuildState, GenerationState, IndexManifest, IndexShard};
 use crate::index::shard_runtime::{generation_from_maps_with_pool_capacity, IndexMaps};
 use crate::index::types::IndexIdentity;
-use linkrs_core::types::{CommitLsn, IndexGeneration, IndexType, SnapshotTimestamp, Timestamp};
+use linkrs_core::types::{CommitLsn, IndexType, SnapshotTimestamp, Timestamp};
 use linkrs_core::wal::{EntityRef, OutboxIntent};
 use linkrs_core::{StorageError, StorageResult};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -36,9 +36,13 @@ impl IndexDataManagerImpl {
         }
         if matches!(build_state.state, GenerationState::Publishing) {
             let manifest_path = index_root.join("manifest.bin");
+            let live_root = index_root.parent().and_then(|parent| parent.parent());
             let published_generation = manifest_path
                 .is_file()
-                .then(|| IndexManifest::load(&manifest_path))
+                .then(|| match live_root {
+                    Some(root) => IndexManifest::load_with_root(&manifest_path, root),
+                    None => IndexManifest::load(&manifest_path),
+                })
                 .transpose()?
                 .map(|manifest| manifest.generation);
             if published_generation == Some(build_state.generation) {
@@ -111,7 +115,7 @@ impl IndexDataManagerImpl {
             ));
         }
 
-        let generation = IndexGeneration::new(current.generation.get().saturating_add(1));
+        let generation = self.allocate_generation(IndexIdentity { space_id, index_id });
         let next_shard_id = current
             .shards
             .iter()
@@ -355,7 +359,11 @@ impl IndexDataManagerImpl {
         );
         flush_split_generation(&next, &next_runtime)?;
 
-        next.store(&index_root.join("manifest.bin"))?;
+        let manifest_bin_path = index_root.join("manifest.bin");
+        match self.index_root.as_deref() {
+            Some(root) => next.store_with_root(&manifest_bin_path, root)?,
+            None => next.store(&manifest_bin_path)?,
+        }
         runtime.install_generation(next_runtime);
         catalog.publish(next)?;
         runtime.establish_barrier_lsn(barrier_lsn);

@@ -160,7 +160,10 @@ impl IndexShard {
     /// stores. Directory corruption is instead detected at read time by the
     /// per-chunk CRC32 embedded in every chunk file (see `serialize.rs`).
     pub fn compute_checksum(&self) -> StorageResult<Option<u32>> {
-        if self.checkpoint_file.as_os_str().is_empty() {
+        if self.checkpoint_file.as_os_str().is_empty() || self.checkpoint_file.is_relative() {
+            // A relative stored path has no meaning against the process
+            // working directory; directory bundles carry no single-file
+            // digest at all (per-chunk CRCs guard their contents).
             return Ok(None);
         }
         if self.checkpoint_file.is_dir() {
@@ -317,9 +320,51 @@ impl IndexManifest {
             .collect()
     }
 
+    /// Clone with every shard path that lives under `root` rewritten
+    /// relative to it, so the stored manifest stays valid when the whole
+    /// tree moves. Paths outside `root` are left unchanged.
+    pub fn relativize_to(&self, root: &Path) -> Self {
+        let mut clone = self.clone();
+        for shard in &mut clone.shards {
+            if let Ok(relative) = shard.checkpoint_file.strip_prefix(root) {
+                shard.checkpoint_file = relative.to_path_buf();
+                shard.checksum = None;
+            }
+        }
+        clone
+    }
+
+    /// Clone with relative shard paths resolved against `root`.
+    /// In-memory `memory-index/...` paths are left untouched.
+    pub fn with_root(&self, root: &Path) -> Self {
+        let mut clone = self.clone();
+        for shard in &mut clone.shards {
+            let path = &shard.checkpoint_file;
+            let is_memory_index = path
+                .components()
+                .next()
+                .is_some_and(|c| c.as_os_str() == "memory-index");
+            if path.is_relative() && !is_memory_index {
+                shard.checkpoint_file = root.join(path);
+            }
+        }
+        clone
+    }
+
     pub fn store(&self, path: &Path) -> StorageResult<()> {
-        self.validate()?;
-        let with_checksums = self.with_checksums()?;
+        Self::store_inner(path, self)
+    }
+
+    /// Store with shard paths relativized to `root` (the tree the
+    /// manifest file itself lives under).
+    pub fn store_with_root(&self, path: &Path, root: &Path) -> StorageResult<()> {
+        let relativized = self.relativize_to(root);
+        Self::store_inner(path, &relativized)
+    }
+
+    fn store_inner(path: &Path, manifest: &Self) -> StorageResult<()> {
+        manifest.validate()?;
+        let with_checksums = manifest.with_checksums()?;
         let bytes = postcard::to_allocvec(&with_checksums).map_err(|error| {
             StorageError::db_error(format!("Serialize index manifest: {error}"))
         })?;
@@ -329,6 +374,23 @@ impl IndexManifest {
     }
 
     pub fn load(path: &Path) -> StorageResult<Self> {
+        Self::load_inner(path, None)
+    }
+
+    /// Load a manifest stored under `root`, resolving relative shard
+    /// paths against it before validation.
+    pub fn load_with_root(path: &Path, root: &Path) -> StorageResult<Self> {
+        Self::load_inner(path, Some(root))
+    }
+
+    /// Load a manifest exactly as stored, without resolving relative
+    /// paths. Used to classify stored form (relative bundle vs legacy
+    /// absolute external reference).
+    pub fn load_unresolved(path: &Path) -> StorageResult<Self> {
+        Self::load_inner(path, None)
+    }
+
+    fn load_inner(path: &Path, root: Option<&Path>) -> StorageResult<Self> {
         let mut file = std::fs::File::open(path)?;
         let payload = crate::persistence::read_versioned_payload(
             &mut file,
@@ -336,8 +398,12 @@ impl IndexManifest {
                 .and_then(|n| n.to_str())
                 .unwrap_or("manifest.bin"),
         )?;
-        let manifest: Self = postcard::from_bytes(&payload)
+        let stored: Self = postcard::from_bytes(&payload)
             .map_err(|error| StorageError::db_error(format!("Read index manifest: {error}")))?;
+        let manifest = match root {
+            Some(root) => stored.with_root(root),
+            None => stored,
+        };
         manifest.validate()?;
         for shard in &manifest.shards {
             shard.verify_checksum()?;
@@ -398,6 +464,10 @@ pub struct ManifestCatalog {
     retired: Mutex<Vec<RetiredManifest>>,
     published: AtomicU64,
     reclaimed_files: AtomicU64,
+    /// True when this catalog was restored from a persisted manifest:
+    /// its shard bundles must exist and be complete, unlike a freshly
+    /// registered in-memory generation.
+    persisted: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -412,13 +482,26 @@ pub struct ManifestCatalogStats {
 
 impl ManifestCatalog {
     pub fn new(manifest: IndexManifest) -> StorageResult<Self> {
+        Self::with_persistence(manifest, false)
+    }
+
+    pub fn new_persisted(manifest: IndexManifest) -> StorageResult<Self> {
+        Self::with_persistence(manifest, true)
+    }
+
+    fn with_persistence(manifest: IndexManifest, persisted: bool) -> StorageResult<Self> {
         manifest.validate()?;
         Ok(Self {
             active: RwLock::new(Arc::new(manifest)),
             retired: Mutex::new(Vec::new()),
             published: AtomicU64::new(0),
             reclaimed_files: AtomicU64::new(0),
+            persisted,
         })
+    }
+
+    pub fn is_persisted(&self) -> bool {
+        self.persisted
     }
 
     /// Acquire a pin on the active manifest.
@@ -728,6 +811,53 @@ mod tests {
             ..manifest
         };
         assert!(unsupported.validate().is_err());
+    }
+
+    #[test]
+    fn relative_manifest_roundtrips_after_tree_move() {
+        let directory = tempfile::tempdir().expect("temporary directory should be created");
+        let root = directory.path().join("root_a");
+        let manifest_dir = root.join("native_index_manifests");
+        std::fs::create_dir_all(manifest_dir.join("../1/1/generation-3/shard-0"))
+            .expect("bundle dir");
+        let manifest = IndexManifest::new(
+            1,
+            1,
+            IndexGeneration::new(3),
+            vec![IndexShard {
+                shard_id: 0,
+                lower: None,
+                upper: None,
+                checkpoint_file: root.join("1/1/generation-3/shard-0"),
+                checksum: None,
+            }],
+        )
+        .expect("manifest should be valid");
+        let manifest_path = manifest_dir.join("1-1.bin");
+        manifest
+            .store_with_root(&manifest_path, &root)
+            .expect("store relative manifest");
+
+        let unresolved = IndexManifest::load_unresolved(&manifest_path).expect("load unresolved");
+        assert!(
+            unresolved.shards[0].checkpoint_file.is_relative(),
+            "stored shard path must be relative"
+        );
+
+        // Whole-tree move: resolution must follow the new root, not the
+        // process working directory or the original absolute location.
+        let moved_root = directory.path().join("root_b");
+        std::fs::rename(&root, &moved_root).expect("move tree");
+        let resolved = IndexManifest::load_with_root(
+            &moved_root.join("native_index_manifests/1-1.bin"),
+            &moved_root,
+        )
+        .expect("load with moved root");
+        assert_eq!(
+            resolved.shards[0].checkpoint_file,
+            moved_root.join("1/1/generation-3/shard-0")
+        );
+        assert!(resolved.shards[0].checkpoint_file.is_dir());
     }
 
     #[test]

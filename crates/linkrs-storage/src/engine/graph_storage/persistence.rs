@@ -76,14 +76,24 @@ fn latest_published_checkpoint_dir(work_dir: &Path) -> StorageResult<Option<std:
 fn restore_full_state_from_disk(ctx: &GraphStorageContext) -> StorageResult<()> {
     if let Some(path) = ctx.work_dir().as_ref() {
         let paths = StoragePaths::new(path.clone());
+        // An explicit save exports self-contained index bundles under
+        // data/indexes; restore_from_checkpoint already adopted and
+        // registered them, so the live root must not overwrite that
+        // same-save snapshot afterwards.
+        let exported_indexes = paths
+            .data_dir()
+            .join("indexes/native_index_manifests")
+            .is_dir();
         ctx.restore_from_checkpoint(path)?;
         ctx.user_storage().load_from_dir(paths.data_dir())?;
 
-        let index_path = paths.indexes_dir();
-        if index_path.exists() {
-            ctx.index_data_manager().write().load(&index_path)?;
+        if !exported_indexes {
+            let index_path = paths.indexes_dir();
+            if index_path.exists() {
+                ctx.index_data_manager().write().load(&index_path)?;
+            }
+            ctx.register_loaded_native_indexes()?;
         }
-        ctx.register_loaded_native_indexes()?;
 
         // The flush snapshot carries no checkpoint timestamp, so the fresh
         // version manager would restart at 1 and hide every row written

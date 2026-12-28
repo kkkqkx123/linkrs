@@ -4,7 +4,7 @@ use crate::index::manifest::{IndexManifest, IndexShard};
 use crate::index::shard_runtime::{GenerationRuntime, IndexMaps};
 use crate::index::types::IndexIdentity;
 use crate::index::types::IndexRecord;
-use linkrs_core::types::{IndexGeneration, IndexType, Timestamp};
+use linkrs_core::types::{IndexType, Timestamp};
 use linkrs_core::{StorageError, StorageResult};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::Ordering;
@@ -210,7 +210,7 @@ impl IndexDataManagerImpl {
             })?;
         let runtime = self.runtime(identity.space_id, identity.index_id)?;
         let current = catalog.acquire().manifest().clone();
-        let next_gen = IndexGeneration::new(current.generation.get().saturating_add(1));
+        let next_gen = self.allocate_generation(identity);
 
         let new_shards: Vec<IndexShard> = current
             .shards

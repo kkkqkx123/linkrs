@@ -57,6 +57,20 @@ pub struct IndexDataManagerImpl {
     /// generation. A value of 0 or 1 disables accumulation, restoring the
     /// per-statement publish behavior (rollback path).
     pub(crate) delta_publish_threshold: Arc<AtomicUsize>,
+    /// Per-index next allocatable generation number. Seeded by scanning
+    /// the live index directory so a rollback branch never reuses a
+    /// generation number whose directory still exists on disk.
+    pub(crate) generation_floors: Arc<Mutex<HashMap<IndexIdentity, u64>>>,
+    /// Catalogs loaded from a checkpoint tree awaiting adoption into the
+    /// live root (identity -> checkpoint indexes root they came from).
+    pub(crate) checkpoint_catalogs: Arc<RwLock<HashMap<IndexIdentity, PathBuf>>>,
+    /// Generations still referenced by pre-bundle-format checkpoints
+    /// (absolute external shard paths). Their live files stay pinned
+    /// against reclamation until those checkpoint trees are deleted.
+    pub(crate) legacy_checkpoint_pins: Arc<RwLock<HashSet<(u64, u64, IndexGeneration)>>>,
+    /// Roots scanned for legacy pins: checkpoint root, then snapshot
+    /// root. Empty disables pinning (in-memory managers, unit tests).
+    pub(crate) checkpoint_pin_roots: Arc<RwLock<Vec<PathBuf>>>,
 }
 
 /// Accumulated index deltas awaiting publication into a new generation.
@@ -168,6 +182,10 @@ impl IndexDataManagerImpl {
             last_bloom_hits: Arc::new(AtomicU64::new(0)),
             pending_deltas: Arc::new(Mutex::new(HashMap::new())),
             delta_publish_threshold: Arc::new(AtomicUsize::new(512)),
+            generation_floors: Arc::new(Mutex::new(HashMap::new())),
+            checkpoint_catalogs: Arc::new(RwLock::new(HashMap::new())),
+            legacy_checkpoint_pins: Arc::new(RwLock::new(HashSet::new())),
+            checkpoint_pin_roots: Arc::new(RwLock::new(Vec::new())),
         }
     }
 }

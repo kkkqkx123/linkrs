@@ -174,7 +174,8 @@ pub(crate) fn rebuild_edge_index(
         IndexStatus::Publishing,
     )?;
 
-    let (gen_dir, manifest_path) = generation_output_paths(ctx, space_id, index.id, generation);
+    let (gen_dir, manifest_path, indexes_root) =
+        generation_output_paths(ctx, space_id, index.id, generation);
     let persisted_forward = merged_forward
         .iter()
         .filter(|(key, _)| key.starts_with(&forward_prefix))
@@ -209,7 +210,10 @@ pub(crate) fn rebuild_edge_index(
 
     fail_if_generation_fault_is_injected(GenerationFaultPoint::ManifestRename)?;
     if let Some(manifest_path) = manifest_path {
-        manifest.store(&manifest_path)?;
+        match indexes_root.as_deref() {
+            Some(root) => manifest.store_with_root(&manifest_path, root)?,
+            None => manifest.store(&manifest_path)?,
+        }
     }
     // Publish under the write lock with a generation check: another rebuild
     // may have published while this one worked lock-free, in which case the

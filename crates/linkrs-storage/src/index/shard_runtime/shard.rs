@@ -1,6 +1,7 @@
+use crate::engine::persistence_coordinator::fs_util::sync_tree;
 use crate::index::chunk::chunked_index::ChunkedIndex;
 use crate::index::chunk::serialize::{
-    make_chunk_loader, make_chunk_writer, read_chunked_index_checkpoint_lazy,
+    make_chunk_loader, make_sealed_aware_chunk_writer, read_chunked_index_checkpoint_lazy,
     write_chunked_index_checkpoint,
 };
 use crate::index::key_codec::key_types::SecondaryIndexKey;
@@ -38,6 +39,10 @@ pub(crate) struct ShardRuntime {
     pub(crate) wal_size_bytes: AtomicU64,
     pub(crate) forward_bloom: Mutex<RangeBloom>,
     pub(crate) reverse_bloom: Mutex<RangeBloom>,
+    /// Set once the shard bundle has been fully checkpointed and the
+    /// generation exported or published immutably. Sealed shards reject
+    /// every write entry point; new data lands in newer generations.
+    pub(crate) sealed: Arc<AtomicBool>,
 }
 
 impl ShardRuntime {
@@ -60,26 +65,86 @@ impl ShardRuntime {
             wal_size_bytes: AtomicU64::new(0),
             forward_bloom: Mutex::new(RangeBloom::new()),
             reverse_bloom: Mutex::new(RangeBloom::new()),
+            sealed: Arc::new(AtomicBool::new(false)),
         }
     }
 
     /// Build a ChunkedIndex from a BTreeMap and install it as the forward base.
     /// Used during load/init to populate the chunked index.
     pub(crate) fn install_forward_from_btree(&self, map: BTreeMap<SecondaryIndexKey, IndexRecord>) {
+        if self.sealed_reject("install_forward_from_btree") {
+            return;
+        }
         let idx = ChunkedIndex::from_btree(vec![], &map, self.pool_capacity);
         let dir = self.checkpoint_file.join("forward_chunks");
         idx.set_loader(make_chunk_loader(dir.clone()));
-        idx.set_writer(make_chunk_writer(dir));
+        idx.set_writer(make_sealed_aware_chunk_writer(
+            dir,
+            Arc::clone(&self.sealed),
+        ));
         self.base_forward.store(Arc::new(idx));
     }
 
     /// Build a ChunkedIndex from a BTreeMap and install it as the reverse base.
     pub(crate) fn install_reverse_from_btree(&self, map: BTreeMap<SecondaryIndexKey, IndexRecord>) {
+        if self.sealed_reject("install_reverse_from_btree") {
+            return;
+        }
         let idx = ChunkedIndex::from_btree(vec![], &map, self.pool_capacity);
         let dir = self.checkpoint_file.join("reverse_chunks");
         idx.set_loader(make_chunk_loader(dir.clone()));
-        idx.set_writer(make_chunk_writer(dir));
+        idx.set_writer(make_sealed_aware_chunk_writer(
+            dir,
+            Arc::clone(&self.sealed),
+        ));
         self.base_reverse.store(Arc::new(idx));
+    }
+
+    fn sealed_reject(&self, operation: &str) -> bool {
+        if !self.sealed.load(Ordering::Acquire) {
+            return false;
+        }
+        log::error!(
+            "Rejected {operation} on sealed index shard at {}",
+            self.checkpoint_file.display()
+        );
+        true
+    }
+
+    pub(crate) fn is_sealed(&self) -> bool {
+        self.sealed.load(Ordering::Acquire)
+    }
+
+    /// Seal this shard: rewrite its bundle from the full-key snapshot
+    /// (the representation bundle loading expects; the in-memory base
+    /// may hold prefix-stripped keys), clear the WAL, sync the tree,
+    /// then reject all further writes. A clean shard whose bundle is
+    /// already complete only needs its tree synced. The in-memory
+    /// base/delta representation is left untouched so live reads keep
+    /// working exactly as before sealing.
+    pub(crate) fn seal(&self) -> StorageResult<()> {
+        if self.is_sealed() {
+            return Ok(());
+        }
+        let needs_write = self.dirty.load(Ordering::Acquire)
+            || !self.wal_entries.lock().is_empty()
+            || !shard_bundle_complete(&self.checkpoint_file);
+        if needs_write {
+            let (forward, reverse) = self.snapshot();
+            let fwd = ChunkedIndex::from_btree(vec![], &forward, self.pool_capacity);
+            let rev = ChunkedIndex::from_btree(vec![], &reverse, self.pool_capacity);
+            write_chunked_index_checkpoint(&self.checkpoint_file.join("forward_chunks"), &fwd)?;
+            write_chunked_index_checkpoint(&self.checkpoint_file.join("reverse_chunks"), &rev)?;
+            self.wal_entries.lock().clear();
+            self.wal_size_bytes.store(0, Ordering::Relaxed);
+            wal::truncate_wal(&self.wal_file)?;
+            self.dirty.store(false, Ordering::Release);
+        }
+        if self.checkpoint_file.is_dir() {
+            sync_tree(&self.checkpoint_file)?;
+        }
+        self.sealed.store(true, Ordering::Release);
+        Ok(())
     }
 
     pub(crate) fn load_with_pool_capacity(
@@ -93,9 +158,12 @@ impl ShardRuntime {
             .unwrap_or_else(|| ChunkedIndex::empty(vec![], pool_capacity));
         let rev = read_chunked_index_checkpoint_lazy(&rev_dir, pool_capacity)?
             .unwrap_or_else(|| ChunkedIndex::empty(vec![], pool_capacity));
-        // Install writer for dirty chunk write-back
-        fwd.set_writer(make_chunk_writer(fwd_dir));
-        rev.set_writer(make_chunk_writer(rev_dir));
+        // Install writer for dirty chunk write-back; the closure checks
+        // the shard's sealed flag so eviction can never rewrite a sealed
+        // bundle after seal().
+        let sealed = Arc::new(AtomicBool::new(false));
+        fwd.set_writer(make_sealed_aware_chunk_writer(fwd_dir, Arc::clone(&sealed)));
+        rev.set_writer(make_sealed_aware_chunk_writer(rev_dir, Arc::clone(&sealed)));
 
         let mut sr = Self {
             checkpoint_file,
@@ -114,6 +182,7 @@ impl ShardRuntime {
             wal_size_bytes: AtomicU64::new(0),
             forward_bloom: Mutex::new(RangeBloom::new()),
             reverse_bloom: Mutex::new(RangeBloom::new()),
+            sealed,
         };
         sr.wal_file = sr.checkpoint_file.join("index.wal");
         // Replay WAL entries if present
@@ -498,6 +567,9 @@ impl ShardRuntime {
         forward: BTreeMap<SecondaryIndexKey, IndexRecord>,
         reverse: BTreeMap<SecondaryIndexKey, IndexRecord>,
     ) {
+        if self.sealed_reject("replace") {
+            return;
+        }
         let mut wal_guard = self.wal_entries.lock();
         let mut wal_size_delta: u64 = 0;
 
@@ -541,6 +613,12 @@ impl ShardRuntime {
 
     /// Write buffered WAL entries to disk.
     pub(crate) fn flush_wal(&self) -> StorageResult<()> {
+        if self.is_sealed() && !self.wal_entries.lock().is_empty() {
+            return Err(linkrs_core::StorageError::invalid_operation(format!(
+                "WAL append rejected for sealed index shard at {}",
+                self.checkpoint_file.display()
+            )));
+        }
         let entries = {
             let mut wal_guard = self.wal_entries.lock();
             if wal_guard.is_empty() {
@@ -554,7 +632,12 @@ impl ShardRuntime {
     }
 
     /// Checkpoint: write full state to data files and clear WAL.
+    /// A sealed shard is already checkpointed; re-running would rewrite
+    /// files other snapshots may reference, so it is a no-op success.
     pub(crate) fn checkpoint(&self) -> StorageResult<()> {
+        if self.is_sealed() {
+            return Ok(());
+        }
         self.full_flush()?;
         self.wal_entries.lock().clear();
         self.wal_size_bytes.store(0, Ordering::Relaxed);
@@ -650,6 +733,15 @@ impl ShardRuntime {
     /// Flush to disk. If WAL size is below threshold, only appends WAL entries.
     /// Otherwise performs a full checkpoint.
     pub(crate) fn flush(&self) -> StorageResult<()> {
+        if self.is_sealed() {
+            if self.dirty.load(Ordering::Acquire) {
+                return Err(linkrs_core::StorageError::invalid_operation(format!(
+                    "Flush rejected for sealed dirty index shard at {}",
+                    self.checkpoint_file.display()
+                )));
+            }
+            return Ok(());
+        }
         if !self.dirty.load(Ordering::Acquire) {
             return Ok(());
         }
@@ -664,6 +756,9 @@ impl ShardRuntime {
     }
 
     fn full_flush(&self) -> StorageResult<()> {
+        if self.is_sealed() {
+            return Ok(());
+        }
         self.merge_delta_into_base();
 
         // Write forward chunks
@@ -722,4 +817,56 @@ fn wal_entry_for(is_forward: bool, key: SecondaryIndexKey, record: IndexRecord) 
 /// Estimate WAL entry size in bytes.
 fn wal_record_size(key: &[u8], _record: &IndexRecord) -> u64 {
     (key.len() + std::mem::size_of::<IndexRecord>()) as u64
+}
+
+/// Whether a shard checkpoint directory carries a complete sealed bundle:
+/// both directions have a chunk index and a prefix file. Chunk payload
+/// files themselves are verified lazily through their embedded CRCs.
+pub(crate) fn shard_bundle_complete(shard_dir: &std::path::Path) -> bool {
+    shard_dir.join("forward_chunks/chunk_index.bin").is_file()
+        && shard_dir.join("forward_chunks/prefix.bin").is_file()
+        && shard_dir.join("reverse_chunks/chunk_index.bin").is_file()
+        && shard_dir.join("reverse_chunks/prefix.bin").is_file()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn file_digest(path: &std::path::Path) -> u32 {
+        crc32fast::hash(&std::fs::read(path).expect("read bundle file"))
+    }
+
+    #[test]
+    fn seal_makes_bundle_immutable() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let shard_dir = dir.path().join("generation-1/shard-0");
+        let shard = ShardRuntime::empty_with_capacity(shard_dir.clone(), 1024 * 1024);
+        let mut forward = BTreeMap::new();
+        forward.insert(vec![1, 2, 3], IndexRecord::new(10));
+        shard.replace(forward, BTreeMap::new());
+        shard.seal().expect("seal");
+        assert!(shard.is_sealed());
+        assert!(shard_bundle_complete(&shard_dir));
+        assert!(!shard_dir.join("index.wal").exists());
+
+        let index_before = file_digest(&shard_dir.join("forward_chunks/chunk_index.bin"));
+        // Every write entry point must leave the sealed bundle untouched.
+        let mut mutated = BTreeMap::new();
+        mutated.insert(vec![9, 9, 9], IndexRecord::new(20));
+        shard.replace(mutated.clone(), BTreeMap::new());
+        shard.install_forward_from_btree(mutated);
+        shard.checkpoint().expect("sealed checkpoint is a no-op");
+        shard
+            .flush_wal()
+            .expect("sealed flush with no pending entries is a no-op");
+        assert_eq!(
+            file_digest(&shard_dir.join("forward_chunks/chunk_index.bin")),
+            index_before
+        );
+        // The rejected writes must not be visible either.
+        let (forward, _) = shard.snapshot();
+        assert!(!forward.contains_key(&vec![9, 9, 9]));
+        assert!(forward.contains_key(&vec![1, 2, 3]));
+    }
 }

@@ -331,7 +331,12 @@ impl GraphStoragePersistent {
             Some(StoragePaths::new(path.clone()).indexes_dir()),
         );
 
+        let checkpoint_pin_checkpoint_dir = config.checkpoint_dir.clone();
+        let checkpoint_pin_snapshot_dir = config.snapshot_dir.clone();
         let persistence = PersistenceCoordinator::new(config).map(|p| Arc::new(RwLock::new(p)))?;
+        index_data_manager
+            .read()
+            .set_checkpoint_pin_roots(checkpoint_pin_checkpoint_dir, checkpoint_pin_snapshot_dir);
         let barrier_registry = index_data_manager.read().barrier_registry();
         persistence
             .write()
