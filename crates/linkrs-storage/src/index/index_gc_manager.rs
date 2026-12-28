@@ -51,7 +51,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::index::traits::IndexGcOps;
-use crate::index::types::{GcStats, IndexIdentity};
+use crate::index::types::GcStats;
 use crate::index::IndexDataManagerImpl;
 
 /// GC manager configuration
@@ -205,51 +205,43 @@ impl IndexGcManager {
     pub fn run_gc_pass(&self) -> GcStats {
         let gc = crate::engine::gc_coordinator::GcCoordinator::new(self.version_manager.clone())
             .with_margin(self.config.timestamp_margin);
-        let diagnostics = gc.diagnostics();
-        let safe_ts = diagnostics.safe_gc_timestamp;
+        let safe_ts = gc.safe_gc_timestamp();
 
         if safe_ts == 0 {
             return GcStats::default();
         }
 
-        let stats = self
-            .index_manager
-            .gc_tombstones_incremental(safe_ts, self.config.batch_size)
-            .unwrap_or_default();
+        let compact = self.needs_compaction();
+        let outcome = self.index_manager.gc_index_generations(safe_ts, compact);
+        let stats = GcStats {
+            vertex_entries_removed: outcome.tombstones_removed,
+            edge_entries_removed: 0,
+        };
 
         self.last_gc_ts.store(safe_ts, Ordering::Release);
         self.total_removed
-            .fetch_add(stats.total_removed() as u64, Ordering::Release);
-
-        // After tombstone GC, check if generational compaction is needed
-        if self.needs_compaction() {
-            let compacted = self.run_compaction(safe_ts);
-            if compacted > 0 {
-                log::info!(
-                    "Generational compaction completed: indexes_compacted={}",
-                    compacted
-                );
-            }
-        }
-
-        // Retire generations whose max_ts is past the safe timestamp
-        let retired = self.index_manager.retire_generations(safe_ts);
-        if retired > 0 {
+            .fetch_add(outcome.tombstones_removed as u64, Ordering::Release);
+        if outcome.compacted > 0 {
             log::info!(
-                "Generation retirement completed: generations_retired={}",
-                retired
+                "Generational compaction completed: indexes_compacted={}",
+                outcome.compacted
             );
         }
-
-        self.emit_gc_event(stats.total_removed() as u64);
+        if outcome.retired > 0 {
+            log::info!(
+                "Generation retirement completed: generations_retired={}",
+                outcome.retired
+            );
+        }
+        self.emit_gc_event(outcome.tombstones_removed as u64);
         stats
     }
 
-    /// Run aggressive GC until no more tombstones can be removed
+    /// Run aggressive GC until generation compaction and retirement make no
+    /// further progress.
     ///
     /// Returns the total number of entries removed.
     pub fn run_aggressive_gc(&self) -> usize {
-        let mut total_removed = 0usize;
         let gc = crate::engine::gc_coordinator::GcCoordinator::new(self.version_manager.clone())
             .with_margin(self.config.timestamp_margin);
         let safe_ts = gc.safe_gc_timestamp();
@@ -258,19 +250,11 @@ impl IndexGcManager {
             return 0;
         }
 
+        let mut total_removed = 0usize;
         loop {
-            let stats = self
-                .index_manager
-                .gc_tombstones_incremental(safe_ts, self.config.batch_size)
-                .unwrap_or_default();
-
-            if stats.is_empty() {
-                break;
-            }
-
-            total_removed += stats.total_removed();
-
-            if stats.total_removed() < self.config.batch_size {
+            let outcome = self.index_manager.gc_index_generations(safe_ts, true);
+            total_removed += outcome.tombstones_removed;
+            if outcome.compacted == 0 && outcome.retired == 0 {
                 break;
             }
         }
@@ -310,22 +294,9 @@ impl IndexGcManager {
     ///
     /// Returns the number of indexes compacted.
     pub fn run_compaction(&self, safe_ts: Timestamp) -> usize {
-        if safe_ts == 0 {
-            return 0;
-        }
-        let identities: Vec<IndexIdentity> =
-            self.index_manager.runtimes.read().keys().copied().collect();
-        let mut compacted = 0;
-        for identity in identities {
-            match self.index_manager.compact_native_index(identity, safe_ts) {
-                Ok(true) => compacted += 1,
-                Ok(false) => {}
-                Err(e) => {
-                    log::warn!("Compaction failed for index {}: {}", identity.index_id, e);
-                }
-            }
-        }
-        compacted
+        self.index_manager
+            .gc_index_generations(safe_ts, true)
+            .compacted
     }
 
     /// Start the background GC task on the shared thread pool.
@@ -515,6 +486,65 @@ mod tests {
 
         let stats = gc_manager.run_gc_pass();
         assert!(stats.is_empty());
+    }
+
+    #[test]
+    fn aggressive_gc_reclaims_tombstones_past_threshold() {
+        use crate::index::traits::VertexIndexOps;
+        use linkrs_core::types::{Index, IndexConfig, IndexField, IndexType};
+        use linkrs_core::Value;
+
+        let version_manager = Arc::new(VersionManager::new());
+        let index_manager = IndexDataManagerImpl::new();
+        let index = Index::new(IndexConfig {
+            id: 1,
+            name: "idx".to_string(),
+            space_id: 1,
+            schema_name: "person".to_string(),
+            fields: vec![IndexField::new(
+                "name".to_string(),
+                Value::string(""),
+                false,
+            )],
+            properties: vec![],
+            index_type: IndexType::TagIndex,
+            is_unique: false,
+            covering: false,
+            partial_condition: None,
+        });
+        index_manager
+            .register_native_index(1, &index)
+            .expect("register");
+        index_manager
+            .update_vertex_indexes_mvcc(
+                1,
+                &Value::Int(1),
+                "idx",
+                &[("name".into(), Value::string("Alice"))],
+                10,
+            )
+            .expect("write");
+        index_manager
+            .delete_vertex_indexes_mvcc(1, &Value::Int(1), &["idx".to_string()], 20)
+            .expect("delete");
+        while version_manager.read_timestamp() <= 22 {
+            let ts = version_manager
+                .acquire_insert_timestamp()
+                .expect("advance frontier");
+            version_manager.commit_ordered(ts).expect("commit frontier");
+        }
+        let pool = Arc::new(StorageThreadPool::new().unwrap());
+        let config = IndexGcConfig {
+            tombstone_threshold: 1,
+            ..IndexGcConfig::default()
+        };
+        let gc_manager = IndexGcManager::new(index_manager, version_manager, config, pool);
+
+        assert!(gc_manager.needs_aggressive_gc());
+        let removed = gc_manager.run_aggressive_gc();
+        assert!(removed > 0, "aggressive GC must reclaim tombstones");
+        assert_eq!(gc_manager.tombstone_count(), 0);
+        assert_eq!(gc_manager.total_removed(), removed as u64);
     }
 
     #[test]

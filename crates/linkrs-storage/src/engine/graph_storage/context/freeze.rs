@@ -1,47 +1,49 @@
-use crate::engine::background_freeze::{FreezeGuard, FreezeStats};
+use crate::engine::background_freeze::{FreezeGuard, FreezeReason, FreezeStats};
 use crate::thread_pool::{BackgroundTaskHandle, StorageThreadPool};
 use linkrs_core::types::{AutoCompactConfig, CompactConfig};
 use linkrs_core::StorageResult;
-use parking_lot::Mutex;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::GraphStorageContext;
 
-/// Live batch-write loops deferring background maintenance. Batch
+/// Per-instance state for batch-write maintenance deferral. Batch
 /// bucket admission spills committed dirty groups to shells at
 /// bucket boundaries; a concurrent freeze/compaction pass would
 /// rematerialize every group inside that same window and defeat
-/// the spill. Deferring mirrors the bulk-load window: catch-up
-/// runs resume on the first post-batch write scheduling.
-static BATCH_WRITE_ACTIVE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// Millisecond stamp of the last outermost batch guard release.
-/// A batch loop shapes residency explicitly (bucket spills, deferred
-/// merges); resuming maintenance the instant it ends would let a
-/// freeze/property pass rematerialize every group the batch just
-/// parked, undoing the shaping inside the same accounting window.
-/// Scheduling stays suppressed for one cooldown window after the
-/// batch ends; the idle driver re-dispatches on its next period
-/// after the window, so work is delayed, never dropped.
-static BATCH_WRITE_END_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-const BATCH_WRITE_COOLDOWN_MS: u64 = 30_000;
-
-pub(crate) fn batch_write_active() -> bool {
-    BATCH_WRITE_ACTIVE.load(std::sync::atomic::Ordering::Relaxed) > 0
+/// the spill. A cooldown after the outermost guard release keeps
+/// catch-up from reshaping those groups in the same accounting
+/// window; the idle driver re-dispatches after the window.
+pub(crate) struct BatchWriteDeferState {
+    active: std::sync::atomic::AtomicU64,
+    end_ms: std::sync::atomic::AtomicU64,
 }
 
-fn batch_write_cooldown_active() -> bool {
-    let ended = BATCH_WRITE_END_MS.load(std::sync::atomic::Ordering::Relaxed);
-    if ended == 0 {
-        return false;
+impl BatchWriteDeferState {
+    pub(crate) fn new() -> Self {
+        Self {
+            active: std::sync::atomic::AtomicU64::new(0),
+            end_ms: std::sync::atomic::AtomicU64::new(0),
+        }
     }
-    let now_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0);
-    now_ms.saturating_sub(ended) < BATCH_WRITE_COOLDOWN_MS
+
+    pub(crate) fn deferral_active(&self) -> bool {
+        if self.active.load(std::sync::atomic::Ordering::Relaxed) > 0 {
+            return true;
+        }
+        let ended = self.end_ms.load(std::sync::atomic::Ordering::Relaxed);
+        if ended == 0 {
+            return false;
+        }
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        now_ms.saturating_sub(ended) < BATCH_WRITE_COOLDOWN_MS
+    }
 }
+
+const BATCH_WRITE_COOLDOWN_MS: u64 = 30_000;
 
 /// Soft memory limit derived from this context's configuration; the
 /// maintenance convergence gate bounds retained dirty residency by it.
@@ -51,24 +53,35 @@ fn maintenance_convergence_threshold(config: &crate::engine::config::PropertyGra
 }
 
 /// RAII counter for batch-write maintenance deferral. Nesting-safe:
-/// only the outermost batch guard's release re-enables scheduling.
-pub(crate) struct BatchWriteDeferGuard;
+/// only the outermost batch guard's release starts the cooldown.
+pub(crate) struct BatchWriteDeferGuard {
+    state: Arc<BatchWriteDeferState>,
+}
 
 impl BatchWriteDeferGuard {
-    pub(crate) fn new() -> Self {
-        BATCH_WRITE_ACTIVE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Self
+    pub(crate) fn new(state: Arc<BatchWriteDeferState>) -> Self {
+        state
+            .active
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Self { state }
     }
 }
 
 impl Drop for BatchWriteDeferGuard {
     fn drop(&mut self) {
-        if BATCH_WRITE_ACTIVE.fetch_sub(1, std::sync::atomic::Ordering::Relaxed) == 1 {
+        if self
+            .state
+            .active
+            .fetch_sub(1, std::sync::atomic::Ordering::Relaxed)
+            == 1
+        {
             let now_ms = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_millis() as u64)
                 .unwrap_or(0);
-            BATCH_WRITE_END_MS.store(now_ms, std::sync::atomic::Ordering::Relaxed);
+            self.state
+                .end_ms
+                .store(now_ms, std::sync::atomic::Ordering::Relaxed);
         }
     }
 }
@@ -262,7 +275,7 @@ impl GraphStorageContext {
         // pass from rematerializing the groups the batch parked
         // inside the same accounting window; the idle driver
         // re-dispatches after the window.
-        if batch_write_active() || batch_write_cooldown_active() {
+        if self.runtime.batch_write_defer.deferral_active() {
             return;
         }
         // Throttle re-scheduling from the write path. Once the mutable-CSR
@@ -458,86 +471,82 @@ impl GraphStorageContext {
             .as_ref()
             .map(|m| FreezeGuard::new(m.clone()));
 
-        let totals = Arc::new(Mutex::new((0u64, false, std::collections::HashSet::new())));
-
-        self.persistent
+        // Read-only pre-scan under per-table shared locks: healthy tables
+        // keep serving foreground writes while we decide which partitions
+        // actually need a CSR rebuild.
+        let total_delta_edges = std::sync::atomic::AtomicU64::new(0);
+        let targets: Vec<(crate::engine::data_store::EdgeTableKey, FreezeReason)> = self
+            .persistent
             .data_store
-            .for_all_edge_partitions_mut(|_key, table| {
+            .for_all_edge_partitions(|key, table| {
                 let delta_edges = table.delta_edge_count();
-                let mut frozen_here = 0u64;
-                let mut any_here = false;
-
-                // Skip healthy tables: a full CSR rebuild frees nothing
-                // when there are no tombstones and no group is fragmented.
-                // Checked before the memory walk so insert-only tables pay
-                // no full-table sizing pass on every idle wakeup.
+                total_delta_edges.fetch_add(delta_edges, std::sync::atomic::Ordering::Relaxed);
                 let deletion_stats = table.deletion_stats();
                 let needs_reclaim = deletion_stats.total_deleted_edges > 0
                     || table.has_fragmented_group(crate::edge::GROUP_FRAGMENTATION_THRESHOLD);
-
-                if let Some(ref manager) = self.runtime.background_freeze_manager {
-                    manager.record_delta_size(delta_edges);
-                    if needs_reclaim {
-                        let delta_memory = table.used_memory_size() as u64;
-                        let deletion_ratio = deletion_stats.deletion_ratio();
-
-                        let input = crate::engine::config::FreezeDecisionInput {
-                            delta_edge_count: delta_edges,
-                            delta_memory_bytes: delta_memory,
-                            deletion_ratio,
-                        };
-
-                        if manager.should_freeze_with_stats(&input) {
-                            let decision = manager.get_freeze_decision_with_stats(&input);
-                            let mut t = totals.lock();
-                            t.2.insert(decision.freeze_reason);
-                            log::debug!("Freeze triggered: {}", decision.summary());
-
-                            let reserve_ratio =
-                                config.compute_reserve_ratio(table.edge_count() as usize, 0);
-                            frozen_here =
-                                table.compact_csr_only_with_watermarks(wm, margin, reserve_ratio)?
-                                    as u64;
-                            table.compact_properties_with_watermarks(wm, margin);
-                            any_here = true;
-                        } else if log::log_enabled!(log::Level::Debug) {
+                if !needs_reclaim {
+                    return Ok(None);
+                }
+                let reason = if let Some(ref manager) = self.runtime.background_freeze_manager {
+                    let input = crate::engine::config::FreezeDecisionInput {
+                        delta_edge_count: delta_edges,
+                        delta_memory_bytes: table.used_memory_size() as u64,
+                        deletion_ratio: deletion_stats.deletion_ratio(),
+                    };
+                    if manager.should_freeze_with_stats(&input) {
+                        let decision = manager.get_freeze_decision_with_stats(&input);
+                        log::debug!("Freeze triggered: {}", decision.summary());
+                        Some(decision.freeze_reason)
+                    } else {
+                        if log::log_enabled!(log::Level::Debug) {
                             log::debug!("Skip freeze: {}", manager.get_reason(&input));
                         }
+                        None
                     }
+                } else if delta_edges >= self.persistent.config.freeze.delta_edge_threshold {
+                    Some(FreezeReason::EdgeCountExceeded)
                 } else {
-                    if needs_reclaim
-                        && delta_edges >= self.persistent.config.freeze.delta_edge_threshold
-                    {
-                        let reserve_ratio =
-                            config.compute_reserve_ratio(table.edge_count() as usize, 0);
-                        frozen_here =
-                            table.compact_csr_only_with_watermarks(wm, margin, reserve_ratio)?
-                                as u64;
-                        table.compact_properties_with_watermarks(wm, margin);
-                        any_here = true;
-                    }
-                }
-                // The compaction materialized shelled groups to reclaim
-                // them; spill the retained set back under the shared
-                // budget share instead of leaving it resident for the
-                // rest of an idle session.
-                if let Err(error) = table.converge_maintenance_residency(converge_threshold) {
-                    log::warn!(
-                        "post-freeze residency convergence failed on {}: {}",
-                        table.label(),
-                        error
-                    );
-                }
-                let mut t = totals.lock();
-                t.0 += frozen_here;
-                t.1 |= any_here;
-                Ok(())
-            })?;
+                    None
+                };
+                Ok(reason.map(|reason| (key, reason)))
+            })?
+            .into_iter()
+            .flatten()
+            .collect();
 
-        let (total_frozen, any_frozen, freeze_reasons) = {
-            let t = totals.lock();
-            (t.0, t.1, t.2.clone())
-        };
+        if let Some(ref manager) = self.runtime.background_freeze_manager {
+            manager.record_delta_size(total_delta_edges.load(std::sync::atomic::Ordering::Relaxed));
+        }
+
+        let keys: Vec<crate::engine::data_store::EdgeTableKey> =
+            targets.iter().map(|(key, _)| *key).collect();
+        let frozen_by_table =
+            self.persistent
+                .data_store
+                .for_edge_partitions_mut_by_keys(&keys, |_key, table| {
+                    let reserve_ratio =
+                        config.compute_reserve_ratio(table.edge_count() as usize, 0);
+                    let frozen_here =
+                        table.compact_csr_only_with_watermarks(wm, margin, reserve_ratio)? as u64;
+                    table.compact_properties_with_watermarks(wm, margin);
+                    // The compaction materialized shelled groups to reclaim
+                    // them; spill the retained set back under the shared
+                    // budget share instead of leaving it resident for the
+                    // rest of an idle session.
+                    if let Err(error) = table.converge_maintenance_residency(converge_threshold) {
+                        log::warn!(
+                            "post-freeze residency convergence failed on {}: {}",
+                            table.label(),
+                            error
+                        );
+                    }
+                    Ok(frozen_here)
+                })?;
+
+        let total_frozen: u64 = frozen_by_table.into_iter().sum();
+        let any_frozen = !targets.is_empty();
+        let freeze_reasons: std::collections::HashSet<FreezeReason> =
+            targets.into_iter().map(|(_, reason)| reason).collect();
 
         if any_frozen {
             // Record freeze via guard (automatically logged on drop)
@@ -692,6 +701,22 @@ mod tests {
         manager.record_delta_size(750);
         let stats = manager.get_stats();
         assert_eq!(stats.current_delta_edges, 750);
+    }
+
+    #[test]
+    fn batch_write_deferral_is_instance_local() {
+        let first = GraphStorageContext::new_with_config(PropertyGraphConfig::test())
+            .expect("first context");
+        let second = GraphStorageContext::new_with_config(PropertyGraphConfig::test())
+            .expect("second context");
+        let guard = BatchWriteDeferGuard::new(first.runtime.batch_write_defer.clone());
+        assert!(first.runtime.batch_write_defer.deferral_active());
+        assert!(!second.runtime.batch_write_defer.deferral_active());
+        drop(guard);
+        // Outermost release starts a per-instance cooldown; the other
+        // instance is unaffected throughout.
+        assert!(first.runtime.batch_write_defer.deferral_active());
+        assert!(!second.runtime.batch_write_defer.deferral_active());
     }
 
     #[test]

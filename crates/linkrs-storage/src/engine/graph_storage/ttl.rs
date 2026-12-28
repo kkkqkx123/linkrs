@@ -73,21 +73,26 @@ impl GraphStorage {
             return Ok(0);
         }
         let ts = ctx.get_read_timestamp();
-        let Some(records) = ctx.scan_vertices(tag_info.tag_id, ts) else {
-            return Ok(0);
-        };
         let ttl_duration = tag_info.ttl_duration;
         let ttl_col = tag_info.ttl_col.as_deref();
         let mut removed = 0;
-        let mut batch: Vec<VertexId> = Vec::with_capacity(PURGE_DELETE_BATCH.min(records.len()));
-        for record in &records {
-            if record_expired_from_slice(ttl_duration, ttl_col, &record.properties) {
-                batch.push(record.vid);
-                if batch.len() >= PURGE_DELETE_BATCH {
-                    removed += flush_vertex_batch(ctx, space, tag, &mut batch)?;
+        let mut batch: Vec<VertexId> = Vec::with_capacity(PURGE_DELETE_BATCH);
+        ctx.for_each_vertex_record_batch(
+            tag_info.tag_id,
+            ts,
+            PURGE_DELETE_BATCH as u32,
+            |records| {
+                for record in records {
+                    if record_expired_from_slice(ttl_duration, ttl_col, &record.properties) {
+                        batch.push(record.vid);
+                        if batch.len() >= PURGE_DELETE_BATCH {
+                            removed += flush_vertex_batch(ctx, space, tag, &mut batch)?;
+                        }
+                    }
                 }
-            }
-        }
+                Ok(())
+            },
+        )?;
         removed += flush_vertex_batch(ctx, space, tag, &mut batch)?;
         Ok(removed)
     }

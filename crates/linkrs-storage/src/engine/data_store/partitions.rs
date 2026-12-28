@@ -95,6 +95,36 @@ impl GraphDataStore {
             .collect()
     }
 
+    /// Mutate only the given edge partitions, taking one write lock each in
+    /// parallel. Healthy partitions stay untouched so foreground writes on
+    /// them never wait behind a maintenance pass.
+    pub(crate) fn for_edge_partitions_mut_by_keys<R: Send>(
+        &self,
+        keys: &[super::EdgeTableKey],
+        operation: impl Fn(super::EdgeTableKey, &mut EdgeStore) -> StorageResult<R> + Sync,
+    ) -> StorageResult<Vec<R>> {
+        use rayon::prelude::*;
+
+        let arcs: Vec<(super::EdgeTableKey, Arc<RwLock<EdgeStore>>)> = keys
+            .iter()
+            .filter_map(|key| {
+                let arc = {
+                    let guard = self.edge_tables.read();
+                    guard.get(key).cloned()
+                };
+                arc.map(|arc| (*key, arc))
+            })
+            .collect();
+        arcs.par_iter()
+            .map(|(key, arc)| {
+                let started = Instant::now();
+                let mut table = arc.write();
+                self.table_lock_metrics.record(true, started);
+                operation(*key, &mut table)
+            })
+            .collect()
+    }
+
     /// Read-only sweep over all edge partitions, one shared lock per
     /// partition. Commit-point durability fences (table-log fsync) use
     /// this: they never mutate table state, so a write lock would needlessly

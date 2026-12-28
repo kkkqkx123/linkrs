@@ -41,9 +41,7 @@ impl GraphStorageContext {
     /// pre-tool snapshots. Background maintenance never takes this; it
     /// schedules per-partition work that locks only touched partitions.
     #[allow(dead_code)]
-    pub(crate) fn offline_maintenance_barrier(
-        &self,
-    ) -> std::sync::Arc<super::AutoCommitAllLease> {
+    pub(crate) fn offline_maintenance_barrier(&self) -> std::sync::Arc<super::AutoCommitAllLease> {
         self.persistent.auto_commit_write_gate.acquire_all()
     }
 
@@ -416,20 +414,17 @@ impl GraphStorageContext {
         // vertex hole/version debt, edge tombstone or fragmented group, and
         // index tombstone there is nothing to reclaim, so skip every
         // full-table scan, freeze-input walk and cache flush below.
-        let vertex_debt = self
-            .persistent
-            .data_store
-            .with_vertex_tables(|tables| {
-                tables.values().any(|table| {
-                    let (live, allocated) = table.approximate_id_hole_stats(cleanup_ts);
-                    let (version_entries, _, _) = table.version_chain_pressure();
-                    version_entries > 0 || allocated > live
-                })
-            });
+        let vertex_debt = self.persistent.data_store.with_vertex_tables(|tables| {
+            tables.values().any(|table| {
+                let (live, allocated) = table.approximate_id_hole_stats(cleanup_ts);
+                let (version_entries, _, _) = table.version_chain_pressure();
+                version_entries > 0 || allocated > live
+            })
+        });
         let edge_debt = self
             .persistent
             .data_store
-            .for_all_edge_partitions_mut(|_key, table| {
+            .for_all_edge_partitions(|_key, table| {
                 Ok(table.deletion_stats().total_deleted_edges > 0
                     || table.has_fragmented_group(crate::edge::GROUP_FRAGMENTATION_THRESHOLD))
             })?
@@ -446,39 +441,46 @@ impl GraphStorageContext {
             return Ok(());
         }
 
-        let total_vertices_removed = if STABLE_ROW_IDS_ENABLED {
-            self.compact_vertex_remap_stable(cleanup_ts)?
+        let total_vertices_removed = if vertex_debt {
+            if STABLE_ROW_IDS_ENABLED {
+                self.compact_vertex_remap_stable(cleanup_ts)?
+            } else {
+                self.compact_vertex_remap(cleanup_ts)?
+            }
         } else {
-            self.compact_vertex_remap(cleanup_ts)?
+            0
         };
 
         // Fold vertex version-chain before-images under the same shared
         // cutoff. Handles are collected under the catalog read lock, then
         // each table folds under its own partition locks: no catalog write
         // is held during the fold.
-        let vertex_fold_arcs: Vec<std::sync::Arc<crate::vertex::vertex_table::ShardedVertexTable>> =
-            self.persistent
+        let mut total_versions_folded = 0usize;
+        if vertex_debt {
+            let vertex_fold_arcs: Vec<
+                std::sync::Arc<crate::vertex::vertex_table::ShardedVertexTable>,
+            > = self
+                .persistent
                 .data_store
                 .with_vertex_tables(|vertex_tables| vertex_tables.values().cloned().collect());
-        let mut total_versions_folded = 0usize;
-        for table in &vertex_fold_arcs {
-            total_versions_folded += table.fold_version_chains(cleanup_ts);
-            let (entries, max_len, memory_bytes) = table.version_chain_pressure();
-            if max_len > 0 {
-                log::debug!(
+            for table in &vertex_fold_arcs {
+                total_versions_folded += table.fold_version_chains(cleanup_ts);
+                let (entries, max_len, memory_bytes) = table.version_chain_pressure();
+                if max_len > 0 {
+                    log::debug!(
                             "vertex table '{}' chain pressure after fold: entries={} max_len={} memory_bytes={}",
                             table.label_name(),
                             entries,
                             max_len,
                             memory_bytes,
                         );
-            }
-            // Primary-key reuse and memory land on the same patrol
-            let (reuses, free_depth) = table.pk_reuse_stats();
-            let (pk_bytes, hottest_shard_bytes) = table.pk_memory_stats();
-            let pk_breakdown = table.pk_memory_breakdown();
-            let index_hole_ratio = table.index_hole_ratio();
-            log::debug!(
+                }
+                // Primary-key reuse and memory land on the same patrol
+                let (reuses, free_depth) = table.pk_reuse_stats();
+                let (pk_bytes, hottest_shard_bytes) = table.pk_memory_stats();
+                let pk_breakdown = table.pk_memory_breakdown();
+                let index_hole_ratio = table.index_hole_ratio();
+                log::debug!(
                         "vertex table '{}' pk stats: reuse={} free_depth={} index_hole_ratio={:.3} pk_bytes={} hottest_shard_bytes={} slots={} live={} breakdown_free_depth={} delta_entries={} keys_heap={} delta_heap={} map={} live_set={} free_stack={}",
                         table.label_name(),
                         reuses,
@@ -496,6 +498,7 @@ impl GraphStorageContext {
                         pk_breakdown.set_bytes,
                         pk_breakdown.free_bytes,
                     );
+            }
         }
         // Per-partition edge compaction: clean partitions (no deletions,
         // no fragmented groups, carryover-eligible) skip the rebuild and
@@ -549,7 +552,10 @@ impl GraphStorageContext {
             }
         }
 
-        self.persistent.cache_manager.clear_cache();
+        let layout_changed = vertex_debt || edge_debt;
+        if layout_changed {
+            self.persistent.cache_manager.clear_cache();
+        }
 
         match self.trigger_background_freeze() {
             Ok(()) => {
@@ -568,7 +574,7 @@ impl GraphStorageContext {
 
         self.persistent
             .data_store
-            .for_all_edge_partitions_mut(|_key, table| {
+            .for_all_edge_partitions(|_key, table| {
                 let del_stats = table.deletion_stats();
                 if del_stats.is_significant() {
                     log::debug!(
@@ -604,7 +610,9 @@ impl GraphStorageContext {
         // Vertex/edge compaction changed the physical layout: bump the
         // monotonic layout version so cached plans that assumed the
         // previous layout are invalidated.
-        self.bump_layout_version();
+        if layout_changed {
+            self.bump_layout_version();
+        }
         crate::engine::allocator::release_free_pages();
 
         Ok(())

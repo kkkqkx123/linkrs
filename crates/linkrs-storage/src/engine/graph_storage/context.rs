@@ -137,6 +137,8 @@ struct GraphStorageRuntime {
     /// Manual stops suppress future auto-starts, respecting operator intent.
     index_gc_user_stopped: Arc<std::sync::atomic::AtomicBool>,
     vertex_gc_user_stopped: Arc<std::sync::atomic::AtomicBool>,
+    /// Per-instance batch-write maintenance deferral state.
+    batch_write_defer: Arc<freeze::BatchWriteDeferState>,
 }
 
 struct WriteTimestampLease {
@@ -207,6 +209,7 @@ impl GraphStorageRuntime {
             vertex_gc_auto_started: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             index_gc_user_stopped: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             vertex_gc_user_stopped: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            batch_write_defer: Arc::new(freeze::BatchWriteDeferState::new()),
         }
     }
 
@@ -227,6 +230,7 @@ impl GraphStorageRuntime {
         Self {
             index_gc_manager: Some(Arc::new(gc_manager)),
             vertex_gc_manager: self.vertex_gc_manager.clone(),
+            batch_write_defer: self.batch_write_defer.clone(),
             background_freeze_manager: self.background_freeze_manager.clone(),
             deferred_wal_ops: self.deferred_wal_ops.clone(),
             thread_pool: self.thread_pool.clone(),
@@ -259,6 +263,7 @@ impl GraphStorageRuntime {
             index_gc_manager: self.index_gc_manager.clone(),
             vertex_gc_manager: Some(Arc::new(gc_manager)),
             background_freeze_manager: self.background_freeze_manager.clone(),
+            batch_write_defer: self.batch_write_defer.clone(),
             deferred_wal_ops: self.deferred_wal_ops.clone(),
             thread_pool: self.thread_pool.clone(),
             checkpoint_flush_pool: self.checkpoint_flush_pool.clone(),
@@ -279,6 +284,7 @@ impl GraphStorageRuntime {
             vertex_gc_manager: self.vertex_gc_manager.clone(),
             background_freeze_manager: Some(manager),
             deferred_wal_ops: self.deferred_wal_ops.clone(),
+            batch_write_defer: self.batch_write_defer.clone(),
             thread_pool: self.thread_pool.clone(),
             checkpoint_flush_pool: self.checkpoint_flush_pool.clone(),
             background_maintenance_task: self.background_maintenance_task.clone(),

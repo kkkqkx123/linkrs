@@ -584,14 +584,7 @@ impl GraphStorageContext {
                             )?;
                         }
                         let epoch = self.checkpoint_epoch_hint();
-                        let base = self.persistent.persistence.as_ref().and_then(|p| {
-                            p.read()
-                                .manifest_manager
-                                .load_latest()
-                                .ok()
-                                .flatten()
-                                .map(|m| m.checkpoint_id)
-                        });
+                        let base = (epoch > 1).then_some(epoch - 1);
                         table.flush_incremental_with_epoch(&table_dir, compression, epoch, base)
                     } else {
                         let epoch = self.checkpoint_epoch_hint();

@@ -39,6 +39,63 @@ impl GraphStorageContext {
             })
     }
 
+    /// Stream committed vertex records for one label in bounded batches,
+    /// including staged rows and excluding staged deletions. Each batch's
+    /// shared table lock is released before the callback runs, so maintenance
+    /// callers may delete rows through the normal write path inside `visit`.
+    pub(crate) fn for_each_vertex_record_batch<F>(
+        &self,
+        label: LabelId,
+        ts: Timestamp,
+        batch_size: u32,
+        mut visit: F,
+    ) -> StorageResult<()>
+    where
+        F: FnMut(&[crate::vertex::VertexRecord]) -> StorageResult<()>,
+    {
+        if !self
+            .persistent
+            .is_open
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Ok(());
+        }
+        let Some(table) = self
+            .persistent
+            .data_store
+            .catalog_read_snapshot()
+            .with_vertex_tables(|tables| tables.get(&label).cloned())
+        else {
+            return Ok(());
+        };
+        let guard = self.visibility_guard(ts);
+        let mut merge = self.staged_scan_merge(label, &table, &guard);
+        let chunk = batch_size.max(1) as usize;
+        for staged in merge.rows.chunks_mut(chunk) {
+            let records: Vec<crate::vertex::VertexRecord> = staged
+                .iter_mut()
+                .map(|row| crate::vertex::VertexRecord {
+                    internal_id: row.id,
+                    vid: row.vid,
+                    properties: std::mem::take(&mut row.properties),
+                })
+                .collect();
+            visit(&records)?;
+        }
+        table.for_each_live_id_batch(&guard, batch_size, &mut |ids| {
+            let records = table.resolve_projected_batch(ids, &guard, None)?;
+            let live: Vec<crate::vertex::VertexRecord> = records
+                .into_iter()
+                .flatten()
+                .filter(|record| !merge.dropped_ids.contains(&record.internal_id))
+                .collect();
+            if !live.is_empty() {
+                visit(&live)?;
+            }
+            Ok(())
+        })
+    }
+
     /// Allocated vertex slots across all tables, including deleted but not
     /// yet reclaimed entries. Storage scale for stats and checkpoints, not
     /// a live count; exact live counts come from

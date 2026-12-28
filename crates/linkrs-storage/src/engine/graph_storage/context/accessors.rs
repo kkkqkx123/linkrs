@@ -760,6 +760,12 @@ impl GraphStorageContext {
         &self.persistent.is_open
     }
 
+    pub(crate) fn batch_write_defer_state(
+        &self,
+    ) -> std::sync::Arc<super::freeze::BatchWriteDeferState> {
+        std::sync::Arc::clone(&self.runtime.batch_write_defer)
+    }
+
     pub(crate) fn index_data_manager(
         &self,
     ) -> &parking_lot::RwLock<crate::index::IndexDataManagerImpl> {

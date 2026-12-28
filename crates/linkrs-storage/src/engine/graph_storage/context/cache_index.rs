@@ -98,6 +98,14 @@ impl GraphStorageContext {
     }
 
     pub(crate) fn gc_index_tombstones(&self, ts: Timestamp) -> StorageResult<GcStats> {
-        self.persistent.index_data_manager.read().gc_tombstones(ts)
+        let outcome = self
+            .persistent
+            .index_data_manager
+            .read()
+            .gc_index_generations(ts, true);
+        Ok(GcStats {
+            vertex_entries_removed: outcome.tombstones_removed,
+            edge_entries_removed: 0,
+        })
     }
 }

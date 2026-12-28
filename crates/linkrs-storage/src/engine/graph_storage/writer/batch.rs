@@ -155,7 +155,9 @@ pub(crate) fn batch_insert_edges(
     // concurrent maintenance pass rematerializes every group inside
     // that window.
     let _defer_maintenance =
-        crate::engine::graph_storage::context::freeze::BatchWriteDeferGuard::new();
+        crate::engine::graph_storage::context::freeze::BatchWriteDeferGuard::new(
+            ctx.batch_write_defer_state(),
+        );
     if edges.len() > RECOMMENDED_BATCH_CHUNK_EDGES {
         log::debug!(
             "batch_insert_edges holds one atomic commit for {} edges (recommended chunk <= {}); very large fanouts should chunk explicitly via GraphStorage::chunk_edges_for_commit with one chunk per atomic commit",
@@ -539,7 +541,9 @@ pub(crate) fn batch_delete_edges(
     deletes: &[EdgeDeleteKey],
 ) -> StorageResult<usize> {
     let _defer_maintenance =
-        crate::engine::graph_storage::context::freeze::BatchWriteDeferGuard::new();
+        crate::engine::graph_storage::context::freeze::BatchWriteDeferGuard::new(
+            ctx.batch_write_defer_state(),
+        );
     if deletes.is_empty() {
         return Ok(0);
     }

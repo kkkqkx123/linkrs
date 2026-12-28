@@ -1,4 +1,6 @@
+use parking_lot::RwLock;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use linkrs_core::types::CommitLsn;
@@ -38,13 +40,17 @@ impl GcDiagnostics {
 pub struct GcCoordinator {
     version_manager: Arc<VersionManager>,
     config_margin: Timestamp,
-    checkpoint_snapshot: Option<Timestamp>,
-    wal_reclaim_lsn: Option<CommitLsn>,
+    checkpoint_snapshot: RwLock<Option<Timestamp>>,
+    wal_reclaim_lsn: RwLock<Option<CommitLsn>>,
     /// Manifest directory for self-healing lazy loads. When the explicit
     /// checkpoint fields above are empty (e.g. first pass after a restart),
     /// the watermark is read once from the latest published manifest instead
     /// of adding a cross-module call chain into the checkpoint publisher.
     manifest_dir: Option<PathBuf>,
+    /// Avoid re-reading the manifest on every capture after a restart when
+    /// no checkpoint has been published yet. A successful checkpoint
+    /// watermark refresh clears the flag so later captures see the new point.
+    load_attempted: AtomicBool,
 }
 
 impl GcCoordinator {
@@ -52,9 +58,10 @@ impl GcCoordinator {
         Self {
             version_manager,
             config_margin: 1,
-            checkpoint_snapshot: None,
-            wal_reclaim_lsn: None,
+            checkpoint_snapshot: RwLock::new(None),
+            wal_reclaim_lsn: RwLock::new(None),
             manifest_dir: None,
+            load_attempted: AtomicBool::new(false),
         }
     }
 
@@ -75,19 +82,30 @@ impl GcCoordinator {
     /// construction sites feed fresh values here; when never refreshed, the
     /// capture below falls back to one lazy manifest load.
     pub fn refresh_checkpoint_watermark(&mut self, snapshot: Timestamp, reclaim_lsn: CommitLsn) {
-        self.checkpoint_snapshot = Some(snapshot);
-        self.wal_reclaim_lsn = Some(reclaim_lsn);
+        *self.checkpoint_snapshot.write() = Some(snapshot);
+        *self.wal_reclaim_lsn.write() = Some(reclaim_lsn);
+        self.load_attempted.store(false, Ordering::Release);
     }
 
     pub fn capture_watermarks(&self) -> MvccWatermarks {
-        if self.checkpoint_snapshot.is_some() {
+        let cached_snapshot = *self.checkpoint_snapshot.read();
+        if cached_snapshot.is_some() {
             return MvccWatermarks::capture(
                 &self.version_manager,
-                self.checkpoint_snapshot,
-                self.wal_reclaim_lsn,
+                cached_snapshot,
+                *self.wal_reclaim_lsn.read(),
             );
         }
+        if self.load_attempted.load(Ordering::Acquire) {
+            return MvccWatermarks::capture(&self.version_manager, None, None);
+        }
+        self.load_attempted.store(true, Ordering::Release);
         let (snapshot, reclaim) = self.load_checkpoint_watermark().unwrap_or((None, None));
+        if let Some(snapshot) = snapshot {
+            *self.checkpoint_snapshot.write() = Some(snapshot);
+            *self.wal_reclaim_lsn.write() = reclaim;
+            self.load_attempted.store(false, Ordering::Release);
+        }
         MvccWatermarks::capture(&self.version_manager, snapshot, reclaim)
     }
 
@@ -197,9 +215,22 @@ mod tests {
         // A fresh coordinator (restart: watermark cell empty) heals from the
         // manifest alone.
         let vm = Arc::new(VersionManager::new());
-        let coordinator = GcCoordinator::new(vm).with_manifest_dir(manifest_dir);
+        let coordinator = GcCoordinator::new(vm).with_manifest_dir(manifest_dir.clone());
         let wm = coordinator.capture_watermarks();
         assert_eq!(wm.checkpoint_snapshot, Some(40));
         assert!(wm.can_reclaim_wal());
+        // Subsequent captures reuse the healed point without re-reading disk;
+        // a fresh checkpoint refresh lifts the single-load cache.
+        std::fs::remove_dir_all(&manifest_dir).expect("remove manifests");
+        assert_eq!(
+            coordinator.capture_watermarks().checkpoint_snapshot,
+            Some(40)
+        );
+        let mut refreshed = GcCoordinator::new(Arc::new(VersionManager::new()))
+            .with_manifest_dir(manifest_dir.clone());
+        assert_eq!(refreshed.capture_watermarks().checkpoint_snapshot, None);
+        assert_eq!(refreshed.capture_watermarks().checkpoint_snapshot, None);
+        refreshed.refresh_checkpoint_watermark(50, CommitLsn::new(600));
+        assert_eq!(refreshed.capture_watermarks().checkpoint_snapshot, Some(50));
     }
 }

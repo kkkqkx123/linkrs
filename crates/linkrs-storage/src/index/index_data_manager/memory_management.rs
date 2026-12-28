@@ -1,5 +1,4 @@
 use crate::index::manifest::ManifestCatalog;
-use crate::index::shard_runtime::IndexRuntime;
 use crate::index::types::IndexIdentity;
 use linkrs_core::types::IndexGeneration;
 use linkrs_core::StorageResult;
@@ -87,9 +86,10 @@ impl IndexDataManagerImpl {
         self.eviction_low_ratio.load(Ordering::Relaxed) as f64 / 10000.0
     }
 
-    /// Get current memory usage and check against limit. If exceeded, trigger
-    /// eviction of cold chunks first, then compaction on the index with the
-    /// most generations or retire old ones.
+    /// Evict cold chunks when cached usage exceeds the configured limit.
+    /// Generation compaction and retirement are watermark-sensitive and hold
+    /// the rebuild write gate, so they run on the background GC path instead
+    /// of inline inside a foreground delta publication.
     pub(crate) fn check_memory_limit(&self) -> StorageResult<()> {
         let limit = self.memory_limit_bytes.load(Ordering::Relaxed);
         if limit == 0 {
@@ -100,47 +100,13 @@ impl IndexDataManagerImpl {
             return Ok(());
         }
 
-        // Step 1: evict cold chunks under memory pressure
         if self.eviction_enabled() {
             let high = self.eviction_high_ratio();
             let low = self.eviction_low_ratio();
             self.evict_cold_chunks_for_pressure(limit, high, low)?;
         }
 
-        // Step 2: compaction if still over limit
-        if self.memory_usage_bytes() > limit {
-            let runtimes = self.runtimes.read();
-            let mut target: Option<(IndexIdentity, Arc<IndexRuntime>)> = None;
-            for (identity, runtime) in runtimes.iter() {
-                let gen_count = runtime.generations().len();
-                if gen_count > 1 {
-                    match &target {
-                        None => target = Some((*identity, Arc::clone(runtime))),
-                        Some((_, max_r)) if gen_count > max_r.generations().len() => {
-                            target = Some((*identity, Arc::clone(runtime)));
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            drop(runtimes);
-
-            if let Some((identity, runtime)) = target {
-                let safe_ts = runtime.barrier_lsn().get();
-                self.compact_native_index(identity, safe_ts)?;
-                // If still over limit, force compact to merge all generations
-                if self.memory_usage_bytes() > limit {
-                    self.compact_native_index_impl(identity, safe_ts, true)?;
-                }
-            } else {
-                // No index with multiple generations; try retiring oldest non-active
-                // generation across all indexes to reduce memory pressure
-                self.retire_generations(u64::MAX);
-            }
-        }
-
-        let new_usage = self.memory_usage_bytes();
-        self.total_memory_usage.store(new_usage, Ordering::Relaxed);
+        self.sync_memory_usage();
         Ok(())
     }
 
@@ -168,7 +134,8 @@ impl IndexDataManagerImpl {
         candidates.sort_by_key(|b| std::cmp::Reverse(b.1));
 
         for (identity, _mem) in candidates {
-            if self.memory_usage_bytes() <= low {
+            let current = self.memory_usage_bytes();
+            if current <= low {
                 break;
             }
             let runtimes = self.runtimes.read();
@@ -177,7 +144,7 @@ impl IndexDataManagerImpl {
                 None => continue,
             };
             drop(runtimes);
-            runtime.evict_cold_chunks(self.memory_usage_bytes(), high, low)?;
+            runtime.evict_cold_chunks(current, high, low)?;
         }
         Ok(())
     }

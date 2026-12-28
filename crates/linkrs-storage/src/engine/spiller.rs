@@ -61,15 +61,6 @@ impl Spiller {
             return None;
         }
 
-        if let Err(e) = std::fs::create_dir_all(&self.spill_dir) {
-            log::warn!(
-                "Failed to create spill directory {}: {}",
-                self.spill_dir.display(),
-                e
-            );
-            return None;
-        }
-
         let mut total_freed: u64 = 0;
 
         let snapshot = self.accounting.snapshot();

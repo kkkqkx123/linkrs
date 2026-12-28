@@ -549,15 +549,22 @@ impl EdgeStore {
             self.in_csr.clear_tombstone_reuse_cutoff();
         }
         let mut ran = self.run_auto_maintenance_pass(bound);
-        match self.reclaim_authority_with_watermarks(watermarks, margin) {
-            Ok(reclaimed) => {
-                if reclaimed > 0 {
-                    ran += 1;
+        // Authority reclaim shares the fail-closed cross-copy audit. Tables
+        // without tombstones cannot lose authority rows in this pass, so the
+        // background loop skips the full audit there; load, explicit
+        // compaction and `audit_and_report` still audit clean tables.
+        if self.mvcc.total_tombstone_count() > 0 {
+            match self.reclaim_authority_with_watermarks(watermarks, margin) {
+                Ok(reclaimed) => {
+                    if reclaimed > 0 {
+                        ran += 1;
+                    }
                 }
-            }
-            Err(e) => {
-                log::warn!("authority reclaim refused on audit drift: {}", e);
-                self.maintenance_reclaim_skips = self.maintenance_reclaim_skips.saturating_add(1);
+                Err(e) => {
+                    log::warn!("authority reclaim refused on audit drift: {}", e);
+                    self.maintenance_reclaim_skips =
+                        self.maintenance_reclaim_skips.saturating_add(1);
+                }
             }
         }
         // Opt-in record-form migration (background only, never the write

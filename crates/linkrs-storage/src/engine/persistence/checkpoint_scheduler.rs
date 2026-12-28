@@ -294,6 +294,10 @@ impl CheckpointScheduler {
                             if let Some(s) = stats.lock().as_ref().cloned() {
                                 s.record_checkpoint_blocked();
                             }
+                            // Keep the explicit request so the next poll
+                            // retries after the in-flight checkpoint exits.
+                            *pending_request.lock() = Some(req);
+                            pending.store(true, Ordering::Release);
                         }
                     }
                 }
@@ -349,12 +353,10 @@ impl CheckpointScheduler {
     pub fn epoch_hint(&self) -> u64 {
         self.coordinator
             .read()
-            .manifest_manager
-            .load_latest()
-            .ok()
-            .flatten()
-            .map(|m| m.checkpoint_id.saturating_add(1))
-            .unwrap_or(1)
+            .checkpoint_manager
+            .read()
+            .current_seq()
+            .saturating_add(1)
             .max(1)
     }
 }
@@ -466,10 +468,69 @@ mod tests {
         scheduler.start();
         std::thread::sleep(Duration::from_millis(100));
         scheduler.stop();
-        assert_eq!(
-            stats.get_value(linkrs_metrics::MetricType::CheckpointRequestsBlocked),
-            Some(1)
+        assert!(
+            stats
+                .get_value(linkrs_metrics::MetricType::CheckpointRequestsBlocked)
+                .unwrap_or(0)
+                >= 1
         );
+    }
+
+    #[test]
+    fn test_blocked_explicit_checkpoint_retries_after_release() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let config = crate::engine::PersistenceConfig::for_work_dir(temp_dir.path());
+        let coordinator = Arc::new(parking_lot::RwLock::new(
+            PersistenceCoordinator::new(config).unwrap(),
+        ));
+        let pool = Arc::new(StorageThreadPool::new().unwrap());
+        let stats = Arc::new(StatsManager::new());
+        let guard = coordinator.read().try_enter_checkpoint().unwrap();
+        let executed = Arc::new(AtomicUsize::new(0));
+        let exec_cnt = executed.clone();
+        let executor: Arc<
+            dyn Fn(PersistenceStateGuard, CheckpointTriggerReason) -> StorageResult<CheckpointStats>
+                + Send
+                + Sync,
+        > = Arc::new(move |_guard, reason| {
+            exec_cnt.fetch_add(1, Ordering::Relaxed);
+            Ok(CheckpointStats {
+                checkpoint_id: 1,
+                data_flushed: 0,
+                wal_truncated: 0,
+                duration: Duration::from_millis(1),
+                snapshot_created: false,
+                checkpoint_seq: 1,
+                data_files_created: 0,
+                bytes_flushed: 0,
+                wal_files_truncated: 0,
+                trigger_reason: reason,
+                snapshot_timestamp: 0,
+            })
+        });
+        let mut scheduler = CheckpointScheduler::new(
+            coordinator.clone(),
+            pool,
+            Some(stats.clone()),
+            Duration::from_millis(20),
+            true,
+            executor,
+        );
+        scheduler.request_checkpoint(CheckpointTriggerReason::Explicit);
+        scheduler.start();
+        std::thread::sleep(Duration::from_millis(60));
+        assert_eq!(executed.load(Ordering::Relaxed), 0);
+        assert!(scheduler.pending());
+        drop(guard);
+        for _ in 0..50 {
+            if executed.load(Ordering::Relaxed) > 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        scheduler.stop();
+        assert_eq!(executed.load(Ordering::Relaxed), 1);
+        assert!(!scheduler.pending());
     }
 
     #[test]

@@ -369,12 +369,14 @@ pub(crate) fn repair_dangling_edges(
         }
     }
 
-    // Only a fully successful pass re-establishes the proof: any failed
-    // deletion may leave a dangling edge behind.
-    if failures == 0 {
-        ctx.mark_space_dangling_free(space);
-    }
     crate::engine::allocator::release_free_pages();
+    if failures > 0 {
+        return Err(StorageError::data_corruption(format!(
+            "repaired {} dangling edges in space {} but {} deletion(s) failed",
+            repaired_count, space, failures
+        )));
+    }
+    ctx.mark_space_dangling_free(space);
     Ok(repaired_count)
 }
 

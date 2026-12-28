@@ -592,10 +592,6 @@ impl EdgeStore {
         // tombstone count. Only the reclaim scan below may short-circuit.
         let (orphan_mappings, orphan_csr_rows, live_orphans) = self.copy_audit();
         if orphan_mappings + orphan_csr_rows + live_orphans > 0 {
-            // The refusal is observable, not just logged: the same three
-            // counters the load path reports are emitted here so the
-            // watermark-driven background pass doubles as the periodic
-            // authority-versus-projection audit.
             if let Some(stats) = &self.stats_manager {
                 stats.add_value_with_amount(
                     linkrs_metrics::MetricType::EdgeOrphanMappings,
@@ -614,9 +610,6 @@ impl EdgeStore {
                 "reclaim_authority: audit nonzero (mappings={}, csr_rows={}, live_orphans={}), refusing reclaim",
                 orphan_mappings, orphan_csr_rows, live_orphans
             )));
-        }
-        if self.mvcc.total_tombstone_count() == 0 {
-            return Ok(0);
         }
         // One bit per allocated id instead of a hash set per live edge:
         // the same single CSR pass feeds the check at a fraction of the

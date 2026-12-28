@@ -716,6 +716,22 @@ impl Column {
     /// retained chain would otherwise start after the cutoff.
     /// Exclusive-only (GC path): it rewrites every segment's chains.
     pub fn gc_versions(&self, min_active_snapshot_ts: Timestamp) -> usize {
+        // Avoid loading and CRC-decoding chain segments for columns whose
+        // index metadata shows no version history at all.
+        let has_history = self.chunks.read().iter().any(|chunk| {
+            let state = chunk.read_state();
+            if let Some(chains) = state.version_chains.as_ref() {
+                chains.values().any(|chain| !chain.is_empty())
+            } else {
+                state
+                    .chain_segment
+                    .as_ref()
+                    .is_some_and(|seg| seg.entry_count() > 0)
+            }
+        });
+        if !has_history {
+            return 0;
+        }
         let chunk_total = self.chunks.read().len();
         let mut removed = 0;
         for chunk_idx in 0..chunk_total {

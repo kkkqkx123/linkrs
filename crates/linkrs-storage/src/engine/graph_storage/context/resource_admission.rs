@@ -763,7 +763,11 @@ impl GraphStorageContext {
     }
 
     fn relief_step_compaction(&self, before: ResourceSnapshot) -> ResourceSnapshot {
-        let safe_ts = self.persistent.version_manager.read_timestamp();
+        let safe_ts = self.gc_coordinator().safe_gc_timestamp();
+        let manager = self.persistent.index_data_manager.read();
+        let gate = manager.rebuild_gate();
+        drop(manager);
+        let _guard = gate.write();
         let retired = self
             .persistent
             .index_data_manager
