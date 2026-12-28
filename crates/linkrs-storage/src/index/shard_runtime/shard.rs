@@ -358,6 +358,32 @@ impl ShardRuntime {
         }
         merged.into_iter().collect()
     }
+
+    /// Return every record in the reverse range with suffix keys, without a
+    /// visibility filter. Update-path scans walk the generation chain
+    /// newest-first and let the first record per suffix shadow older ones,
+    /// so tombstones must be observable here rather than pre-filtered.
+    pub(crate) fn reverse_range_suffix_all(
+        &self,
+        lower: &[u8],
+        upper: &[u8],
+    ) -> Vec<(SecondaryIndexKey, IndexRecord)> {
+        let plen = self.prefix_reverse_len;
+        let (lower_suffix, upper_suffix) = self.strip_bounds(lower, upper, plen);
+        let chunked = self.base_reverse.load();
+        let delta = self.delta_reverse.load();
+        let mut merged: BTreeMap<SecondaryIndexKey, IndexRecord> = chunked
+            .range(lower_suffix, upper_suffix)
+            .into_iter()
+            .collect();
+        for (k, v) in delta.range((
+            Bound::Included(lower_suffix.to_vec()),
+            Bound::Excluded(upper_suffix.to_vec()),
+        )) {
+            merged.insert(k.clone(), v.clone());
+        }
+        merged.into_iter().collect()
+    }
     /// Snapshot of bloom counters for metric export: `(queries, hits, hit_rate)`.
     pub(crate) fn bloom_stats(&self) -> (u64, u64, f64) {
         let fq = self.forward_bloom.lock();

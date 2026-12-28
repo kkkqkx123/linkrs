@@ -49,7 +49,6 @@ impl VertexIndexOps for IndexDataManagerImpl {
             let covering = index_definition.as_ref().is_some_and(|idx| idx.covering);
             let new_values = effective_index_values(index_definition.as_ref(), props, Vec::new());
 
-            let latest_gen = runtime.generation(manifest.manifest().generation);
             let reverse_prefix =
                 KeyBuilder::build_vertex_reverse_key_v2(space_id, vertex_id, index_name)?;
             let reverse_end = KeyBuilder::build_range_end(&reverse_prefix);
@@ -57,18 +56,48 @@ impl VertexIndexOps for IndexDataManagerImpl {
             let mut existing_encoded: HashSet<Vec<u8>> = HashSet::new();
             let mut existing_columns = Vec::new();
             let mut covering_populated = false;
-            if let Some(latest_gen) = latest_gen {
-                for shard in latest_gen.shards() {
-                    if !shard.reverse_may_have_range(&reverse_prefix.0, &reverse_end.0) {
-                        continue;
-                    }
-                    for (_suffix, record) in shard.reverse_range_suffix_visible(
+            let mut seen_suffixes: HashSet<Vec<u8>> = HashSet::new();
+            // Pending entries are the newest layer: account for them first
+            // so their tombstones shadow published records below.
+            {
+                let pending_guard = self.pending_deltas.lock();
+                if let Some(pending) = pending_guard.get(&identity) {
+                    let mut scan = crate::index::index_data_manager::PendingExistingScan {
+                        existing_values: &mut existing_values,
+                        existing_encoded: &mut existing_encoded,
+                        existing_columns: &mut existing_columns,
+                        covering_populated: &mut covering_populated,
+                        seen_suffixes: &mut seen_suffixes,
+                    };
+                    crate::index::index_data_manager::merge_pending_existing_values(
+                        pending,
                         &reverse_prefix.0,
                         &reverse_end.0,
                         write_ts,
-                    ) {
-                        if let Ok(encoded) = KeyParser::extract_value_from_reverse_suffix(&_suffix)
-                        {
+                        false,
+                        &mut scan,
+                    );
+                }
+            }
+            // Published entries live across the whole generation chain, not
+            // only in the newest generation: walk newest-first and let the
+            // first record per reverse suffix decide existing values.
+            let chain = runtime.generation_chain_until(manifest.manifest().generation)?;
+            for generation in &chain {
+                for shard in generation.shards() {
+                    if !shard.reverse_may_have_range(&reverse_prefix.0, &reverse_end.0) {
+                        continue;
+                    }
+                    for (suffix, record) in
+                        shard.reverse_range_suffix_all(&reverse_prefix.0, &reverse_end.0)
+                    {
+                        if !seen_suffixes.insert(suffix.clone()) {
+                            continue;
+                        }
+                        if !record.is_visible_at(write_ts) {
+                            continue;
+                        }
+                        if let Ok(encoded) = KeyParser::extract_value_from_reverse_suffix(&suffix) {
                             if existing_encoded.insert(encoded.clone()) {
                                 if let Ok(value) = OrderedCodec::new().decode(&encoded) {
                                     existing_values.push(normalize_int_value(&value));
@@ -84,25 +113,6 @@ impl VertexIndexOps for IndexDataManagerImpl {
                     }
                 }
             }
-            // also account for entries still awaiting generation publication.
-            let pending_guard = self.pending_deltas.lock();
-            if let Some(pending) = pending_guard.get(&identity) {
-                let mut scan = crate::index::index_data_manager::PendingExistingScan {
-                    existing_values: &mut existing_values,
-                    existing_encoded: &mut existing_encoded,
-                    existing_columns: &mut existing_columns,
-                    covering_populated: &mut covering_populated,
-                };
-                crate::index::index_data_manager::merge_pending_existing_values(
-                    pending,
-                    &reverse_prefix.0,
-                    &reverse_end.0,
-                    write_ts,
-                    false,
-                    &mut scan,
-                );
-            }
-            drop(pending_guard);
 
             let values_to_remove: Vec<&Value> = existing_values
                 .iter()

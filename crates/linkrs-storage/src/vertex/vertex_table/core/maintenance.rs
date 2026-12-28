@@ -182,7 +182,7 @@ impl VertexTable {
     /// number of version entries folded. The cutoff must come from the
     /// shared watermark capture of the maintenance pass.
     pub fn fold_version_chains(&self, cutoff: Timestamp) -> usize {
-        let removed = self.columns.gc_versions(cutoff);
+        let (removed, _) = self.columns.gc_versions(cutoff);
         self.columns.maybe_rebuild_zones_exact();
         removed
     }
@@ -200,53 +200,62 @@ impl VertexTable {
     pub fn gc_detailed(&self, min_ts: Timestamp) -> StorageResult<(usize, usize, usize)> {
         // Property version-chain GC runs every pass regardless of deleted
         // vertices so before-images of overwritten properties are reclaimed.
-        let version_removed = self.columns.gc_versions(min_ts);
+        let (version_removed, max_chain_len) = self.columns.gc_versions(min_ts);
         self.columns.maybe_rebuild_zones_exact();
-        let version_stats = self.columns.version_chain_stats();
-        log::trace!(
-            "vertex gc version stats: total_rows={} total_entries={} max_len={} avg_len={:.2} memory_bytes={} removed={}",
-            version_stats.total_rows,
-            version_stats.total_entries,
-            version_stats.max_len,
-            version_stats.avg_len,
-            version_stats.memory_bytes,
-            version_removed
-        );
         // Version chains are watermark-collected only: a long-lived snapshot
         // pins every chain, so an abnormally long chain almost always means
         // a stuck snapshot rather than a hot row. Surface it loudly instead
-        // of growing silently.
-        if version_stats.max_len > Self::VERSION_CHAIN_PRESSURE_WARN_LEN {
+        // of growing silently. The fold itself reports the post-fold maximum,
+        // so no second full-chain statistics walk is needed here.
+        if max_chain_len > Self::VERSION_CHAIN_PRESSURE_WARN_LEN {
             log::warn!(
                 "vertex table '{}' has a version chain of length {} (min_active_snapshot_ts={}); \
                  a pinned snapshot may be blocking garbage collection",
                 self.label_name,
-                version_stats.max_len,
+                max_chain_len,
                 min_ts,
             );
         }
 
-        // Collect all vertices deleted before min_ts
-        let deleted_ids: Vec<u32> = self.timestamps.read().iter_deleted(min_ts).collect();
-
-        if deleted_ids.is_empty() {
-            return Ok((0, version_removed, version_stats.max_len));
-        }
-
+        // Absorb vertices deleted before min_ts in bounded index ranges so
+        // the working set stays proportional to the range, not the number
+        // of tombstones in the table.
+        const ABSORB_RANGE: usize = 8192;
+        let total_slots = self.timestamps.read().size();
         let mut count = 0usize;
-
-        // Stable absorption: drop keys to the free stack and invalidate
-        // their timestamp slots without moving any live row. Freed ids are
-        // recycled by later inserts; columns keep their holes until reuse.
-        let mut stamps = self.timestamps.write();
-        for id in &deleted_ids {
-            if let Some(key) = self.id_indexer.get_key(*id) {
-                self.id_indexer.remove(&key);
-                stamps.invalidate_slot(*id);
-                count += 1;
+        let mut range_start = 0usize;
+        while range_start < total_slots {
+            let range_end = (range_start + ABSORB_RANGE).min(total_slots);
+            let deleted_ids: Vec<u32> = {
+                let stamps = self.timestamps.read();
+                let mut ids = Vec::new();
+                for idx in range_start..range_end {
+                    let idx = idx as u32;
+                    if stamps.get_start_ts(idx).is_some()
+                        && stamps.get_end_ts(idx).is_some_and(|end| end <= min_ts)
+                    {
+                        ids.push(idx);
+                    }
+                }
+                ids
+            };
+            if !deleted_ids.is_empty() {
+                // Stable absorption: drop keys to the free stack and
+                // invalidate their timestamp slots without moving any live
+                // row. Freed ids are recycled by later inserts; columns
+                // keep their holes until reuse.
+                let mut stamps = self.timestamps.write();
+                for id in &deleted_ids {
+                    if let Some(key) = self.id_indexer.get_key(*id) {
+                        self.id_indexer.remove(&key);
+                        stamps.invalidate_slot(*id);
+                        count += 1;
+                    }
+                }
             }
+            range_start = range_end;
         }
 
-        Ok((count, version_removed, version_stats.max_len))
+        Ok((count, version_removed, max_chain_len))
     }
 }

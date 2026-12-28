@@ -352,16 +352,19 @@ impl GraphStorageContext {
             .data_store
             .for_all_edge_partitions_mut(|_key, table| {
                 let ran = table.maybe_run_auto_maintenance_with_watermarks(wm, margin);
-                // The pass materialized groups wholesale; converge this
-                // table back under the spill share so an idle session
-                // does not retain the whole touched set. Failure keeps
-                // the groups resident and logs, never aborts the pass.
-                if let Err(error) = table.converge_maintenance_residency(converge_threshold) {
-                    log::warn!(
-                        "post-maintenance residency convergence failed on {}: {}",
-                        table.label(),
-                        error
-                    );
+                // Only tables whose pass actually ran (and may have
+                // materialized groups wholesale) pay residency convergence;
+                // healthy tables keep serving without the spill estimate.
+                // Failure keeps the groups resident and logs, never aborts
+                // the pass.
+                if ran > 0 {
+                    if let Err(error) = table.converge_maintenance_residency(converge_threshold) {
+                        log::warn!(
+                            "post-maintenance residency convergence failed on {}: {}",
+                            table.label(),
+                            error
+                        );
+                    }
                 }
                 if ran > 0 {
                     progressed_clone.store(true, std::sync::atomic::Ordering::Release);
@@ -526,8 +529,25 @@ impl GraphStorageContext {
                 .for_edge_partitions_mut_by_keys(&keys, |_key, table| {
                     let reserve_ratio =
                         config.compute_reserve_ratio(table.edge_count() as usize, 0);
-                    let frozen_here =
-                        table.compact_csr_only_with_watermarks(wm, margin, reserve_ratio)? as u64;
+                    // Background freeze skips the full drift audit (load,
+                    // explicit compaction and authority reclaim keep it)
+                    // and a single failing table must not abort the pass.
+                    let frozen_here = match table.compact_csr_only_with_watermarks_audited(
+                        wm,
+                        margin,
+                        reserve_ratio,
+                        false,
+                    ) {
+                        Ok(removed) => removed as u64,
+                        Err(error) => {
+                            log::warn!(
+                                "background freeze skipped table {}: {}",
+                                table.label(),
+                                error
+                            );
+                            return Ok(0);
+                        }
+                    };
                     table.compact_properties_with_watermarks(wm, margin);
                     // The compaction materialized shelled groups to reclaim
                     // them; spill the retained set back under the shared

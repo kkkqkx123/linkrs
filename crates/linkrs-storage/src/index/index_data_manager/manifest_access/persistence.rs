@@ -23,16 +23,49 @@ impl IndexDataManagerImpl {
         let path = path.as_ref();
         let manifest_dir = path.join("native_index_manifests");
         std::fs::create_dir_all(&manifest_dir)?;
-        for (identity, catalog) in self.manifest_catalogs.read().iter() {
+        let identities: Vec<IndexIdentity> =
+            self.manifest_catalogs.read().keys().copied().collect();
+        for identity in identities {
+            // A checkpoint must land a self-contained generation: publish
+            // pending deltas, then merge the chain when the active
+            // generation is a sparse delta overlay. Stored manifests only
+            // reference the active generation, so ancestor-only and
+            // pending entries would otherwise vanish on reopen.
+            {
+                let gate = self.rebuild_gate();
+                let _guard = gate.write();
+                self.publish_pending_delta(identity)?;
+                let needs_materialize = match self
+                    .manifest_catalog(identity.space_id, identity.index_id)
+                {
+                    Some(catalog) => {
+                        let active = catalog.acquire().manifest().generation;
+                        self.runtime(identity.space_id, identity.index_id)
+                            .ok()
+                            .and_then(|runtime| runtime.generation(active))
+                            .is_some_and(|gen| !gen.self_contained)
+                    }
+                    None => false,
+                };
+                if needs_materialize {
+                    self.compact_native_index_impl(identity, Timestamp::MAX, true)?;
+                }
+            }
+            let catalog = self
+                .manifest_catalog(identity.space_id, identity.index_id)
+                .ok_or_else(|| {
+                    StorageError::not_found(format!("Index {} has no manifest", identity.index_id))
+                })?;
             let manifest = catalog.acquire();
             let runtime = self.runtime(identity.space_id, identity.index_id)?;
-            if self.index_types.read().get(identity).is_some() {
+            if self.index_types.read().get(&identity).is_some() {
                 runtime.flush_generation(manifest.manifest())?;
             }
             manifest.manifest().store(
                 &manifest_dir.join(format!("{}-{}.bin", identity.space_id, identity.index_id)),
             )?;
         }
+        self.resync_counts();
         Ok(())
     }
 

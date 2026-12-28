@@ -364,7 +364,13 @@ impl GraphStorageContext {
             .as_ref()
             .map(|gc| gc.blocked_passes())
             .unwrap_or(0);
-        let vertex_pressure = vertex_blocked > 0;
+        // Pressure means newly blocked passes since the last observation,
+        // not the cumulative historical total.
+        let vertex_blocked_prev = self
+            .runtime
+            .vertex_gc_blocked_seen
+            .swap(vertex_blocked, Ordering::Release);
+        let vertex_pressure = vertex_blocked > vertex_blocked_prev;
         let index_idle = !self.is_index_gc_running();
         let vertex_idle = !self.is_vertex_gc_running();
         let pressured = (index_pressure && index_idle) || (vertex_pressure && vertex_idle);
@@ -445,7 +451,13 @@ impl GraphStorageContext {
         if runs > 0 {
             return;
         }
-        if self.has_ttl_configured() {
+        // The schema walk is diagnostic only: run it on a throttled cadence
+        // and warn once, instead of walking every schema on every snapshot.
+        let checks = self.runtime.ttl_hint_checks.fetch_add(1, Ordering::Relaxed) + 1;
+        if checks % 1024 != 1 {
+            return;
+        }
+        if self.has_ttl_configured() && !self.runtime.ttl_hint_warned.swap(true, Ordering::AcqRel) {
             log::warn!(
                 "TTL-configured schemas exist but the background purge never ran; expired rows accumulate until PURGE EXPIRED or the opt-in sweep"
             );
@@ -582,6 +594,17 @@ impl GraphStorageContext {
                 "Close proceeded while a background maintenance pass was still in flight after {:?}",
                 drain_timeout
             );
+        }
+        // Opportunistic index GC passes run as spawned pool tasks rather
+        // than inline on the periodic loop thread, so joining the loop
+        // above does not drain one already in flight.
+        if let Some(gc) = self.runtime.index_gc_manager.as_ref() {
+            if !gc.maintenance_task().wait_until_idle(drain_timeout) {
+                log::warn!(
+                    "Close proceeded while an opportunistic index GC pass was still in flight after {:?}",
+                    drain_timeout
+                );
+            }
         }
         // Drain in-flight async checkpoints before the final synchronous
         // one so the two never race on the checkpoint directory.

@@ -83,6 +83,14 @@ impl IndexRecord {
     pub fn mark_deleted(&mut self, deleted_ts: Timestamp) {
         self.deleted_ts = Some(deleted_ts);
     }
+
+    /// Whether this record is a tombstone whose deletion is already at or
+    /// before `bound`, so generational merging may drop it entirely while
+    /// still treating it as shadowing every older record for its key.
+    pub fn is_reclaimable_at(&self, bound: Timestamp) -> bool {
+        self.deleted_ts
+            .is_some_and(|deleted_ts| deleted_ts <= bound)
+    }
 }
 
 impl Default for IndexRecord {

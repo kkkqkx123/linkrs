@@ -42,9 +42,8 @@ impl EdgeShardManifest {
                 path.display()
             )));
         }
-        let bytes = std::fs::read(&path).map_err(|e| {
-            StorageError::io_error(format!("edge shard manifest read failed: {e}"))
-        })?;
+        let bytes = std::fs::read(&path)
+            .map_err(|e| StorageError::io_error(format!("edge shard manifest read failed: {e}")))?;
         let manifest: Self = serde_json::from_slice(&bytes).map_err(|e| {
             StorageError::deserialize_error(format!(
                 "edge shard manifest format mismatch at {}: {e}",
@@ -349,10 +348,10 @@ impl GraphStorageContext {
 
         let index_dir = data_dir.join("indexes");
         fs::create_dir_all(&index_dir)?;
-        self.persistent
-            .index_data_manager
-            .read()
-            .flush(&index_dir)?;
+        // Clone first so the flush (which takes the rebuild write gate per
+        // index) never runs while the manager read lock is held.
+        let index_manager = self.persistent.index_data_manager.read().clone();
+        index_manager.flush(&index_dir)?;
 
         if let Some(persistence) = self.persistent.persistence.as_ref() {
             persistence
@@ -807,10 +806,10 @@ impl GraphStorageContext {
         }
         let index_dir = data_dir.join("indexes");
         fs::create_dir_all(&index_dir)?;
-        self.persistent
-            .index_data_manager
-            .read()
-            .flush(&index_dir)?;
+        // Clone first so the flush (which takes the rebuild write gate per
+        // index) never runs while the manager read lock is held.
+        let index_manager = self.persistent.index_data_manager.read().clone();
+        index_manager.flush(&index_dir)?;
 
         if let Some(persistence) = self.persistent.persistence.as_ref() {
             persistence

@@ -139,6 +139,14 @@ struct GraphStorageRuntime {
     vertex_gc_user_stopped: Arc<std::sync::atomic::AtomicBool>,
     /// Per-instance batch-write maintenance deferral state.
     batch_write_defer: Arc<freeze::BatchWriteDeferState>,
+    /// Throttle state for the TTL hint: schema walk cadence and one-shot
+    /// warning latch, shared across context clones.
+    ttl_hint_checks: Arc<std::sync::atomic::AtomicU64>,
+    ttl_hint_warned: Arc<std::sync::atomic::AtomicBool>,
+    /// Vertex GC blocked-pass count observed at the previous pressure
+    /// check, so sustained pressure reflects new blockages rather than
+    /// the cumulative historical total.
+    vertex_gc_blocked_seen: Arc<std::sync::atomic::AtomicU64>,
 }
 
 struct WriteTimestampLease {
@@ -210,6 +218,9 @@ impl GraphStorageRuntime {
             index_gc_user_stopped: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             vertex_gc_user_stopped: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             batch_write_defer: Arc::new(freeze::BatchWriteDeferState::new()),
+            ttl_hint_checks: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            ttl_hint_warned: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            vertex_gc_blocked_seen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
     }
 
@@ -231,6 +242,9 @@ impl GraphStorageRuntime {
             index_gc_manager: Some(Arc::new(gc_manager)),
             vertex_gc_manager: self.vertex_gc_manager.clone(),
             batch_write_defer: self.batch_write_defer.clone(),
+            ttl_hint_checks: self.ttl_hint_checks.clone(),
+            ttl_hint_warned: self.ttl_hint_warned.clone(),
+            vertex_gc_blocked_seen: self.vertex_gc_blocked_seen.clone(),
             background_freeze_manager: self.background_freeze_manager.clone(),
             deferred_wal_ops: self.deferred_wal_ops.clone(),
             thread_pool: self.thread_pool.clone(),
@@ -264,6 +278,9 @@ impl GraphStorageRuntime {
             vertex_gc_manager: Some(Arc::new(gc_manager)),
             background_freeze_manager: self.background_freeze_manager.clone(),
             batch_write_defer: self.batch_write_defer.clone(),
+            ttl_hint_checks: self.ttl_hint_checks.clone(),
+            ttl_hint_warned: self.ttl_hint_warned.clone(),
+            vertex_gc_blocked_seen: self.vertex_gc_blocked_seen.clone(),
             deferred_wal_ops: self.deferred_wal_ops.clone(),
             thread_pool: self.thread_pool.clone(),
             checkpoint_flush_pool: self.checkpoint_flush_pool.clone(),
@@ -285,6 +302,9 @@ impl GraphStorageRuntime {
             background_freeze_manager: Some(manager),
             deferred_wal_ops: self.deferred_wal_ops.clone(),
             batch_write_defer: self.batch_write_defer.clone(),
+            ttl_hint_checks: self.ttl_hint_checks.clone(),
+            ttl_hint_warned: self.ttl_hint_warned.clone(),
+            vertex_gc_blocked_seen: self.vertex_gc_blocked_seen.clone(),
             thread_pool: self.thread_pool.clone(),
             checkpoint_flush_pool: self.checkpoint_flush_pool.clone(),
             background_maintenance_task: self.background_maintenance_task.clone(),
@@ -520,9 +540,14 @@ impl GraphStorageContext {
 
     /// Build the per-pass GC coordinator with checkpoint bounds attached.
     ///
-    /// Fresh checkpoint values come from the persistence watermark cell;
-    /// after a restart the cell starts empty and the coordinator self-heals
-    /// with one lazy manifest load per capture (see `GcCoordinator`).
+    /// Fresh checkpoint values come from the persistence watermark cell.
+    /// After a restart the cell starts empty: the first builder claims the
+    /// shared single self-heal load slot, loads the latest published
+    /// manifest once, and writes the result back to the shared cell, so
+    /// later passes never re-read the manifest from disk. The coordinator
+    /// itself is rebuilt per pass, which is why the attempt marker lives
+    /// on the persistence coordinator rather than on the ephemeral
+    /// `GcCoordinator` instance.
     pub(crate) fn gc_coordinator(&self) -> crate::engine::gc_coordinator::GcCoordinator {
         let mut gc = crate::engine::gc_coordinator::GcCoordinator::new(
             self.persistent.version_manager.clone(),
@@ -530,7 +555,16 @@ impl GraphStorageContext {
         if let Some(persistence) = self.persistent.persistence.as_ref() {
             let guard = persistence.read();
             gc = gc.with_manifest_dir(guard.checkpoint_dir().join("manifests"));
-            let (snapshot, reclaim_lsn) = guard.checkpoint_watermark();
+            let (mut snapshot, mut reclaim_lsn) = guard.checkpoint_watermark();
+            if snapshot.is_none() && guard.try_claim_watermark_load() {
+                if let Ok(Some(manifest)) = guard.manifest_manager.load_latest() {
+                    if let Some(snapshot_ts) = manifest.snapshot_timestamp {
+                        guard.refresh_checkpoint_watermark(snapshot_ts, manifest.safe_lsn);
+                        snapshot = Some(snapshot_ts);
+                        reclaim_lsn = manifest.safe_lsn;
+                    }
+                }
+            }
             if let Some(snapshot) = snapshot {
                 gc.refresh_checkpoint_watermark(snapshot, reclaim_lsn);
             }

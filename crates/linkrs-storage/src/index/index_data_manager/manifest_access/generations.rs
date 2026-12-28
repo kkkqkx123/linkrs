@@ -7,7 +7,7 @@ use crate::index::shard_runtime::{
 use crate::index::types::{IndexIdentity, IndexRecord};
 use linkrs_core::types::{CommitLsn, IndexGeneration, Timestamp};
 use linkrs_core::{StorageError, StorageResult};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
@@ -65,10 +65,17 @@ impl IndexDataManagerImpl {
             self.record_manifest_state(&catalog);
         }
         self.sync_memory_usage();
+        self.resync_counts();
         Ok(())
     }
 
-    /// Remove generations whose max_ts < safe_ts from all runtimes.
+    /// Remove generations that a self-contained merged generation above
+    /// them fully supersedes. Delta generations are sparse overlays whose
+    /// entries also live in their ancestors, and readers reach ancestors by
+    /// walking weak parent links from the newest generation, so removing a
+    /// still-referenced ancestor would silently drop its live entries.
+    /// Retirement therefore only applies below the newest self-contained
+    /// generation, past the safe timestamp, and with no reader pins.
     /// Returns the number of generations retired.
     pub(crate) fn retire_generations(&self, safe_ts: Timestamp) -> usize {
         if safe_ts == 0 {
@@ -80,23 +87,35 @@ impl IndexDataManagerImpl {
             let Some(catalog) = self.manifest_catalog(identity.space_id, identity.index_id) else {
                 continue;
             };
-            let active_gen = catalog.acquire().manifest().generation;
             let Some(runtime) = self.runtime(identity.space_id, identity.index_id).ok() else {
                 continue;
             };
-            let mut to_remove = Vec::new();
-            // Check all non-active generations
-            for gen in runtime.generations() {
-                if gen.generation < active_gen && safe_ts > gen.max_ts {
-                    to_remove.push(gen.generation);
+            let generations = runtime.generations();
+            let Some(barrier) = generations
+                .iter()
+                .filter(|gen| gen.self_contained)
+                .map(|gen| gen.generation)
+                .max()
+            else {
+                continue;
+            };
+            let mut retired_this = 0;
+            for gen in &generations {
+                if gen.generation >= barrier || safe_ts <= gen.max_ts {
+                    continue;
+                }
+                // A retired manifest with no reader handles left is the
+                // only generation whose runtime entry may disappear; a
+                // pinned reader may still resolve this generation.
+                let unpinned = !catalog
+                    .retired_reclaimable(|manifest| manifest.generation == gen.generation)
+                    .is_empty();
+                if unpinned && runtime.remove_generation(gen.generation) {
+                    retired_this += 1;
                 }
             }
-            for gen in to_remove {
-                if runtime.remove_generation(gen) {
-                    retired += 1;
-                }
-            }
-            if retired > 0 {
+            if retired_this > 0 {
+                retired += retired_this;
                 self.record_manifest_state(&catalog);
                 if let Err(error) = self.reclaim_retired_generations(identity) {
                     log::warn!(
@@ -105,9 +124,10 @@ impl IndexDataManagerImpl {
                         identity.space_id
                     );
                 }
-                self.sync_memory_usage();
-                self.resync_counts();
             }
+        }
+        if retired > 0 {
+            self.sync_memory_usage();
         }
         retired
     }
@@ -193,13 +213,17 @@ impl IndexDataManagerImpl {
         let runtime = self.runtime(identity.space_id, identity.index_id)?;
         let current = catalog.acquire().manifest().clone();
 
-        // Quick pre-check: skip if no tombstones exist (unless forced)
+        // Quick pre-check: skip if no tombstone exists anywhere in the
+        // chain (unless forced). Tombstones normally sit in delta
+        // generations below the active one, so only the active generation
+        // would miss them.
         if !force {
-            let has_tombstones = current.shards.iter().any(|s| {
-                runtime
-                    .generation(current.generation)
-                    .and_then(|g| g.shard(s.shard_id))
-                    .is_some_and(|shard| shard.has_tombstones())
+            let chain = runtime.generation_chain_until(current.generation)?;
+            let has_tombstones = chain.iter().any(|gen| {
+                current.shards.iter().any(|s| {
+                    gen.shard(s.shard_id)
+                        .is_some_and(|shard| shard.has_tombstones())
+                })
             });
             if !has_tombstones {
                 return Ok(false);
@@ -216,17 +240,28 @@ impl IndexDataManagerImpl {
             for shard_def in &current.shards {
                 let mut forward = BTreeMap::new();
                 let mut reverse = BTreeMap::new();
+                // The newest record for a key shadows every older record
+                // for that key, whatever its visibility at the bound: a
+                // tombstone already reclaimable at the bound drops the key
+                // outright, every other newest record is carried over as
+                // is (still-live tombstones and not-yet-visible records
+                // included). Filtering by visibility alone would let the
+                // older live record resurrect a deleted key.
+                let mut seen_forward: HashSet<SecondaryIndexKey> = HashSet::new();
+                let mut seen_reverse: HashSet<SecondaryIndexKey> = HashSet::new();
                 for gen in &chain {
                     if let Some(shard) = gen.shard(shard_def.shard_id) {
                         let (f, r) = shard.snapshot();
                         for (key, entry) in f {
-                            if entry.is_visible_at(safe_ts) {
-                                forward.entry(key).or_insert(entry);
+                            if seen_forward.insert(key.clone()) && !entry.is_reclaimable_at(safe_ts)
+                            {
+                                forward.insert(key, entry);
                             }
                         }
                         for (key, entry) in r {
-                            if entry.is_visible_at(safe_ts) {
-                                reverse.entry(key).or_insert(entry);
+                            if seen_reverse.insert(key.clone()) && !entry.is_reclaimable_at(safe_ts)
+                            {
+                                reverse.insert(key, entry);
                             }
                         }
                     }
@@ -293,9 +328,14 @@ impl IndexDataManagerImpl {
         }
         self.record_barrier_lsn(identity, CommitLsn::ZERO);
 
-        // Step 5: Retire old generation if safe_ts has advanced past its max_ts
+        // Step 5: the merged generation is self-contained, so its parent
+        // generation may leave the runtime once no reader pins it and the
+        // safe timestamp has passed its newest write.
         if let Some(gen) = current_gen {
-            if safe_ts > gen.max_ts {
+            let unpinned = !catalog
+                .retired_reclaimable(|manifest| manifest.generation == current.generation)
+                .is_empty();
+            if safe_ts > gen.max_ts && unpinned {
                 runtime.remove_generation(current.generation);
             }
         }

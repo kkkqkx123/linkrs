@@ -76,6 +76,10 @@ pub(crate) struct PendingExistingScan<'a> {
     pub existing_encoded: &'a mut HashSet<Vec<u8>>,
     pub existing_columns: &'a mut Vec<(Arc<str>, Value)>,
     pub covering_populated: &'a mut bool,
+    /// Reverse-key suffixes already decided by a newer layer (pending
+    /// first, then the generation chain newest-first). A tombstone in the
+    /// newer layer must shadow the live record below it.
+    pub seen_suffixes: &'a mut HashSet<Vec<u8>>,
 }
 
 /// Merge pending-delta reverse entries for `[reverse_prefix, reverse_end)`
@@ -96,6 +100,10 @@ pub(crate) fn merge_pending_existing_values(
             Bound::Included(reverse_prefix.to_vec()),
             Bound::Excluded(reverse_end.to_vec()),
         )) {
+            let suffix = key.strip_prefix(reverse_prefix).unwrap_or(key.as_slice());
+            if !scan.seen_suffixes.insert(suffix.to_vec()) {
+                continue;
+            }
             if !record.is_visible_at(write_ts) {
                 continue;
             }

@@ -1,4 +1,5 @@
 use crate::index::helpers::{flush_split_generation, merge_split_wal_changes};
+use crate::index::key_codec::key_types::SecondaryIndexKey;
 use crate::index::key_codec::{KeyBuilder, KeyParser};
 use crate::index::manifest::{GenerationBuildState, GenerationState, IndexManifest, IndexShard};
 use crate::index::shard_runtime::{generation_from_maps_with_pool_capacity, IndexMaps};
@@ -6,7 +7,7 @@ use crate::index::types::IndexIdentity;
 use linkrs_core::types::{CommitLsn, IndexGeneration, IndexType, SnapshotTimestamp, Timestamp};
 use linkrs_core::wal::{EntityRef, OutboxIntent};
 use linkrs_core::{StorageError, StorageResult};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::Ordering;
 
@@ -186,17 +187,27 @@ impl IndexDataManagerImpl {
             for current_shard in &current.shards {
                 let mut forward = BTreeMap::new();
                 let mut reverse = BTreeMap::new();
+                // Newest record per key wins and shadows older generations:
+                // a tombstone already reclaimable at the snapshot drops the
+                // key, every other newest record carries over as is, so a
+                // deleted key cannot resurrect from an older generation.
+                let mut seen_forward: HashSet<SecondaryIndexKey> = HashSet::new();
+                let mut seen_reverse: HashSet<SecondaryIndexKey> = HashSet::new();
                 for gen in &chain {
                     if let Some(shard) = gen.shard(current_shard.shard_id) {
                         let (f, r) = shard.snapshot();
                         for (key, entry) in f {
-                            if entry.is_visible_at(snapshot_timestamp.get()) {
-                                forward.entry(key).or_insert(entry);
+                            if seen_forward.insert(key.clone())
+                                && !entry.is_reclaimable_at(snapshot_timestamp.get())
+                            {
+                                forward.insert(key, entry);
                             }
                         }
                         for (key, entry) in r {
-                            if entry.is_visible_at(snapshot_timestamp.get()) {
-                                reverse.entry(key).or_insert(entry);
+                            if seen_reverse.insert(key.clone())
+                                && !entry.is_reclaimable_at(snapshot_timestamp.get())
+                            {
+                                reverse.insert(key, entry);
                             }
                         }
                     }
@@ -358,6 +369,7 @@ impl IndexDataManagerImpl {
 
         build_state.transition_to_active()?;
         self.remove_build_state(index_root)?;
+        self.resync_counts();
         Ok(())
     }
 }

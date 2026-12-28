@@ -14,6 +14,10 @@ pub(crate) struct GenerationRuntime {
     parent: Option<Weak<GenerationRuntime>>,
     pub(crate) max_ts: Timestamp,
     pub(crate) last_access: AtomicU64,
+    /// True when this generation's maps alone express the full logical
+    /// index state (merged or rebuilt), so ancestors may be retired once
+    /// this generation sits above them in the chain.
+    pub(crate) self_contained: bool,
 }
 
 fn now_nanos() -> u64 {
@@ -43,6 +47,7 @@ impl GenerationRuntime {
             parent: None,
             max_ts: 0,
             last_access: AtomicU64::new(now_nanos()),
+            self_contained: false,
         }
     }
 
@@ -128,6 +133,7 @@ impl GenerationRuntime {
             parent: None,
             max_ts,
             last_access: AtomicU64::new(now_nanos()),
+            self_contained: false,
         };
         if let Some(p) = parent {
             gen.set_parent(p);
@@ -160,6 +166,7 @@ impl GenerationRuntime {
             parent: None,
             max_ts: 0,
             last_access: AtomicU64::new(now_nanos()),
+            self_contained: false,
         })
     }
 
@@ -239,7 +246,7 @@ pub(crate) fn generation_from_maps_with_pool_capacity(
     pool_capacity: u64,
 ) -> GenerationRuntime {
     if !forward_prefix.is_empty() || !reverse_prefix.is_empty() {
-        return GenerationRuntime::empty_with_maps_and_pool_capacity(
+        let mut generation = GenerationRuntime::empty_with_maps_and_pool_capacity(
             manifest,
             forward_prefix,
             reverse_prefix,
@@ -248,8 +255,11 @@ pub(crate) fn generation_from_maps_with_pool_capacity(
             max_ts,
             pool_capacity,
         );
+        generation.self_contained = true;
+        return generation;
     }
     let mut generation = GenerationRuntime::empty_with_pool_capacity(manifest, pool_capacity);
+    generation.self_contained = true;
     if let Some(p) = parent {
         generation.set_parent(p);
     }

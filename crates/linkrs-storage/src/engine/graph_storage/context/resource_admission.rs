@@ -122,8 +122,9 @@ impl GraphStorageContext {
         self.persistent.data_store.with_edge_tables(|tables| {
             for table in tables.values() {
                 let part = table.read().residency_breakdown();
-                breakdown.edge_out_bytes =
-                    breakdown.edge_out_bytes.saturating_add(part.out_bytes as u64);
+                breakdown.edge_out_bytes = breakdown
+                    .edge_out_bytes
+                    .saturating_add(part.out_bytes as u64);
                 breakdown.edge_in_bytes =
                     breakdown.edge_in_bytes.saturating_add(part.in_bytes as u64);
                 breakdown.edge_authority_overlay_bytes = breakdown
@@ -135,8 +136,9 @@ impl GraphStorageContext {
                 breakdown.edge_authority_dense_sampled_bytes = breakdown
                     .edge_authority_dense_sampled_bytes
                     .saturating_add(part.authority_dense_sampled_bytes);
-                breakdown.edge_owner_bytes =
-                    breakdown.edge_owner_bytes.saturating_add(part.owner_bytes as u64);
+                breakdown.edge_owner_bytes = breakdown
+                    .edge_owner_bytes
+                    .saturating_add(part.owner_bytes as u64);
                 breakdown.edge_property_clean_bytes = breakdown
                     .edge_property_clean_bytes
                     .saturating_add(part.property_clean_bytes as u64);
@@ -152,8 +154,9 @@ impl GraphStorageContext {
                 breakdown.edge_shell_cache_bytes = breakdown
                     .edge_shell_cache_bytes
                     .saturating_add(part.shell_cache_bytes as u64);
-                breakdown.edge_used_total_bytes =
-                    breakdown.edge_used_total_bytes.saturating_add(part.total_bytes as u64);
+                breakdown.edge_used_total_bytes = breakdown
+                    .edge_used_total_bytes
+                    .saturating_add(part.total_bytes as u64);
             }
         });
         self.persistent.data_store.with_vertex_tables(|tables| {
@@ -190,8 +193,9 @@ impl GraphStorageContext {
                 breakdown.vertex_evicted_chunks = breakdown
                     .vertex_evicted_chunks
                     .saturating_add(partition.evicted_chunks as u64);
-                breakdown.vertex_used_total_bytes =
-                    breakdown.vertex_used_total_bytes.saturating_add(total as u64);
+                breakdown.vertex_used_total_bytes = breakdown
+                    .vertex_used_total_bytes
+                    .saturating_add(total as u64);
             }
         });
         breakdown.vertex_other_bytes = breakdown.vertex_used_total_bytes.saturating_sub(
@@ -416,10 +420,9 @@ impl GraphStorageContext {
         // categories exclude mapping payloads, so cold pages (sampled
         // zero) never refuse a write and hot pages price honestly.
         let frames = crate::engine::page_frames::snapshot();
-        self.persistent.resource_accounting.report_usage(
-            MemoryCategory::PinnedMapped,
-            frames.sampled_resident_bytes,
-        );
+        self.persistent
+            .resource_accounting
+            .report_usage(MemoryCategory::PinnedMapped, frames.sampled_resident_bytes);
         let _ = self.persistent.cache_manager.refresh_memory_usage();
         // Periodic export point: push collected bloom pre-check counters to
         // the StatsManager alongside the other resource metrics.
@@ -745,13 +748,15 @@ impl GraphStorageContext {
             let relieved = self.relieve_memory_pressure(&snapshot);
             log::debug!(
                 "open-completion relief: {} -> {} bytes under hard pressure",
-                snapshot.total_current_bytes, relieved.total_current_bytes
+                snapshot.total_current_bytes,
+                relieved.total_current_bytes
             );
         } else if snapshot.soft_limit_exceeded() {
             let relieved = self.relieve_soft_pressure(&snapshot);
             log::debug!(
                 "open-completion relief: {} -> {} bytes under soft pressure",
-                snapshot.total_current_bytes, relieved.total_current_bytes
+                snapshot.total_current_bytes,
+                relieved.total_current_bytes
             );
         }
     }
@@ -774,10 +779,10 @@ impl GraphStorageContext {
             .read()
             .retire_generations(safe_ts);
         let _ = retired;
-        self.persistent
-            .index_data_manager
-            .read()
-            .sync_memory_usage();
+        let manager = self.persistent.index_data_manager.read();
+        manager.sync_memory_usage();
+        manager.resync_counts();
+        drop(manager);
         let after = self.refresh_snapshot_totals();
         let freed = before
             .total_current_bytes
@@ -815,9 +820,11 @@ impl GraphStorageContext {
         crate::engine::allocator::release_free_pages();
         let rss_after = crate::engine::allocator::process_rss_bytes();
         let after = self.refresh_snapshot_totals();
-        let freed = rss_before
-            .saturating_sub(rss_after)
-            .max(before.total_current_bytes.saturating_sub(after.total_current_bytes));
+        let freed = rss_before.saturating_sub(rss_after).max(
+            before
+                .total_current_bytes
+                .saturating_sub(after.total_current_bytes),
+        );
         self.persistent
             .resource_accounting
             .record_relief(ReliefStep::AllocatorTrim, freed);
@@ -854,10 +861,9 @@ impl GraphStorageContext {
             .resource_accounting
             .report_usage(MemoryCategory::Background, staging_bytes);
         let frames = crate::engine::page_frames::snapshot();
-        self.persistent.resource_accounting.report_usage(
-            MemoryCategory::PinnedMapped,
-            frames.sampled_resident_bytes,
-        );
+        self.persistent
+            .resource_accounting
+            .report_usage(MemoryCategory::PinnedMapped, frames.sampled_resident_bytes);
         let _ = self.persistent.cache_manager.refresh_memory_usage();
         let mut snapshot = self.persistent.resource_accounting.snapshot();
         snapshot.unaccounted_resident_bytes = crate::engine::allocator::process_rss_bytes()
@@ -889,8 +895,8 @@ impl GraphStorageContext {
         snapshot.clean_relief_triggers = live.clean_relief_triggers;
         snapshot.allocator_relief_bytes = live.allocator_relief_bytes;
         snapshot.allocator_relief_triggers = live.allocator_relief_triggers;
-        snapshot.mapped_sampled_bytes = live.mapped_sampled_bytes
-            .max(snapshot.mapped_sampled_bytes);
+        snapshot.mapped_sampled_bytes =
+            live.mapped_sampled_bytes.max(snapshot.mapped_sampled_bytes);
         let total = live.total_current_bytes;
         snapshot.pressure_level = if total >= snapshot.budget.hard_limit_bytes {
             MemoryPressureLevel::Critical
@@ -988,9 +994,7 @@ impl GraphStorageContext {
     /// Soft excess runs the read-only relief steps and hard excess
     /// refuses, exactly like statement-start admission; buckets
     /// already applied keep their committed semantics.
-    pub(crate) fn check_write_admission_between_buckets(
-        &self,
-    ) -> linkrs_core::StorageResult<()> {
+    pub(crate) fn check_write_admission_between_buckets(&self) -> linkrs_core::StorageResult<()> {
         if self.write_admission_read_only_violated() {
             return Err(linkrs_core::StorageError::invalid_operation(
                 "Read-only transaction cannot perform writes",

@@ -4,6 +4,7 @@
 mod common;
 
 use linkrs_core::types::VertexId;
+use linkrs_core::Value;
 use linkrs_storage::{StorageAdmin, StoragePersistenceOps, StorageReader, StorageWriter};
 
 #[test]
@@ -41,7 +42,10 @@ fn repeated_checkpoint_reopen_cycles_keep_latest_data() {
                 &VertexId::try_from_int64(marker).expect("vertex id"),
             )
             .expect("read cycle vertex");
-        assert!(found.is_some(), "cycle {cycle} marker vertex must survive reopen");
+        assert!(
+            found.is_some(),
+            "cycle {cycle} marker vertex must survive reopen"
+        );
     }
 
     // Two consecutive open-only sessions (no checkpoint in between):
@@ -84,7 +88,10 @@ fn open_only_sessions_after_first_checkpoint_keep_db_openable() {
     for round in 0..2 {
         let storage = common::open_persistent_storage(dir);
         let all = storage.scan_vertices("test_space").expect("scan vertices");
-        assert!(!all.is_empty(), "open-only round {round} must see checkpointed data");
+        assert!(
+            !all.is_empty(),
+            "open-only round {round} must see checkpointed data"
+        );
     }
 }
 
@@ -132,10 +139,15 @@ fn plant_derived_sidecars(root: &std::path::Path) {
             planted_tier = true;
         }
     }
-    assert!(planted_dense, "test setup must find a timestamp shard in the checkpoint tree");
-    assert!(planted_tier, "test setup must find the id indexer baseline in the checkpoint tree");
+    assert!(
+        planted_dense,
+        "test setup must find a timestamp shard in the checkpoint tree"
+    );
+    assert!(
+        planted_tier,
+        "test setup must find the id indexer baseline in the checkpoint tree"
+    );
 }
-
 
 /// With every published manifest corrupt, opening must fall back to
 /// the newest checkpoint directory (metadata-verified) plus WAL
@@ -160,9 +172,7 @@ fn corrupt_manifest_falls_back_to_checkpoint_dir() {
         };
         for entry in entries.flatten() {
             let path = entry.path();
-            let is_manifest = path
-                .extension()
-                .is_some_and(|ext| ext == "postcard");
+            let is_manifest = path.extension().is_some_and(|ext| ext == "postcard");
             if is_manifest {
                 std::fs::write(&path, b"corrupt").expect("corrupt manifest");
                 *corrupted += 1;
@@ -170,10 +180,16 @@ fn corrupt_manifest_falls_back_to_checkpoint_dir() {
         }
     }
     walk(&manifests, &mut corrupted);
-    assert!(corrupted > 0, "test setup must find a published manifest to corrupt");
+    assert!(
+        corrupted > 0,
+        "test setup must find a published manifest to corrupt"
+    );
     let storage = common::open_persistent_storage(dir);
     let all = storage.scan_vertices("test_space").expect("scan vertices");
-    assert!(!all.is_empty(), "fallback recovery must restore checkpointed vertices");
+    assert!(
+        !all.is_empty(),
+        "fallback recovery must restore checkpointed vertices"
+    );
 }
 
 /// Retention removes checkpoint trees after the successor manifest
@@ -191,10 +207,14 @@ fn dangling_newest_manifest_falls_back_to_surviving_checkpoint() {
         storage.save_to_disk().unwrap();
         storage.create_checkpoint().unwrap();
         let marker = common::create_person_vertex(2001, "Survivor", 40);
-        storage.insert_vertex("test_space", marker).expect("insert survivor marker");
+        storage
+            .insert_vertex("test_space", marker)
+            .expect("insert survivor marker");
         storage.create_checkpoint().unwrap();
         let marker = common::create_person_vertex(2002, "LostWithTree", 40);
-        storage.insert_vertex("test_space", marker).expect("insert newest marker");
+        storage
+            .insert_vertex("test_space", marker)
+            .expect("insert newest marker");
         storage.create_checkpoint().unwrap();
     }
     // Remove only the newest checkpoint tree: its manifest dangles.
@@ -209,18 +229,31 @@ fn dangling_newest_manifest_falls_back_to_surviving_checkpoint() {
         })
         .collect();
     trees.sort();
-    assert!(trees.len() >= 2, "setup must publish at least two checkpoint trees");
+    assert!(
+        trees.len() >= 2,
+        "setup must publish at least two checkpoint trees"
+    );
     let (newest_seq, newest_path) = trees.last().expect("newest tree").clone();
     std::fs::remove_dir_all(&newest_path).expect("newest tree removed");
 
     let storage = common::open_persistent_storage(dir);
     let survivor = storage
-        .get_vertex("test_space", "Person", &VertexId::try_from_int64(2001).expect("vertex id"))
+        .get_vertex(
+            "test_space",
+            "Person",
+            &VertexId::try_from_int64(2001).expect("vertex id"),
+        )
         .expect("read survivor marker");
-    assert!(survivor.is_some(), "fallback checkpoint data must survive reopen");
+    assert!(
+        survivor.is_some(),
+        "fallback checkpoint data must survive reopen"
+    );
     let manifests_dir = checkpoints_dir.join("manifests");
     let dangling = manifests_dir.join(format!("manifest_{newest_seq:020}.postcard"));
-    assert!(!dangling.exists(), "dangling manifest must be swept at load");
+    assert!(
+        !dangling.exists(),
+        "dangling manifest must be swept at load"
+    );
 }
 
 /// Replay-window shape: checkpoint, then a transaction-WAL tail
@@ -241,7 +274,9 @@ fn wal_tail_edge_replay_restores_exact_counts() {
         // Tail: one new reverse edge, one delete of the
         // checkpointed edge. No checkpoint after the tail.
         let tail = common::create_knows_edge(2, 1, 2021);
-        storage.insert_edge("test_space", tail).expect("insert tail edge");
+        storage
+            .insert_edge("test_space", tail)
+            .expect("insert tail edge");
         storage
             .delete_edge(
                 "test_space",
@@ -259,7 +294,10 @@ fn wal_tail_edge_replay_restores_exact_counts() {
         let tail_edge = storage
             .get_edge("test_space", &dst, &src, "KNOWS", 0)
             .expect("read tail edge");
-        assert!(tail_edge.is_some(), "round {round}: tail insert must replay");
+        assert!(
+            tail_edge.is_some(),
+            "round {round}: tail insert must replay"
+        );
         let checkpointed = storage
             .get_edge("test_space", &src, &dst, "KNOWS", 0)
             .expect("read checkpointed edge");
@@ -268,6 +306,47 @@ fn wal_tail_edge_replay_restores_exact_counts() {
             "round {round}: tail delete must replay over the checkpoint"
         );
     }
+}
+
+/// Secondary index entries written in separate statements (published delta
+/// generations plus a pending window) must survive checkpoint + reopen
+/// without an explicit index rebuild: checkpoint index flush publishes
+/// pending deltas and materializes a self-contained generation.
+#[test]
+fn checkpoint_reopen_preserves_index_entries_without_rebuild() {
+    let temp_dir = common::create_test_workdir();
+    let dir = temp_dir.path();
+    {
+        let mut storage = common::create_persistent_storage(dir);
+        common::create_space(&mut storage, "test_space");
+        common::create_person_tag(&mut storage, "test_space");
+        common::create_person_name_index(&mut storage, "test_space");
+        storage
+            .insert_vertex("test_space", common::create_person_vertex(1, "Alice", 30))
+            .expect("insert Alice");
+        storage
+            .insert_vertex("test_space", common::create_person_vertex(2, "Bob", 31))
+            .expect("insert Bob");
+        storage.create_checkpoint().expect("checkpoint");
+    }
+
+    let storage = common::open_persistent_storage(dir);
+    let alice = storage
+        .lookup_index("test_space", "person_name_idx", &Value::string("Alice"))
+        .expect("lookup Alice after reopen");
+    assert_eq!(
+        alice,
+        vec![Value::from(VertexId::try_from_int64(1).expect("vertex id"))],
+        "first-generation index entry must survive checkpoint reopen"
+    );
+    let bob = storage
+        .lookup_index("test_space", "person_name_idx", &Value::string("Bob"))
+        .expect("lookup Bob after reopen");
+    assert_eq!(
+        bob,
+        vec![Value::from(VertexId::try_from_int64(2).expect("vertex id"))],
+        "pending-window index entry must survive checkpoint reopen"
+    );
 }
 
 fn common_setup_with_edges(storage: &mut linkrs_storage::GraphStorage) {

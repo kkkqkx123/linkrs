@@ -51,6 +51,9 @@ impl IndexDataManagerImpl {
             .manifest_catalog(space_id, index_id)
             .ok_or_else(|| StorageError::not_found(format!("Index {index_id} has no manifest")))?;
         let manifest = catalog.acquire().manifest().clone();
+        let runtime_absent = !self.runtimes.read().contains_key(&identity);
+        let loaded_from_disk =
+            catalog_already_loaded && manifest.shards.iter().any(|s| s.checkpoint_file.is_dir());
         self.runtimes.write().entry(identity).or_insert_with(|| {
             // When the catalog was restored from disk, its manifest points to real
             // shard checkpoint files. Load the runtime from disk so that shard data
@@ -67,6 +70,11 @@ impl IndexDataManagerImpl {
                 Arc::new(IndexRuntime::new(&manifest))
             }
         });
+        if runtime_absent && loaded_from_disk {
+            if let Some(runtime) = self.runtimes.read().get(&identity).cloned() {
+                self.add_runtime_counts(&runtime);
+            }
+        }
         self.restore_active_generation(identity)?;
         self.sync_memory_usage();
         Ok(())

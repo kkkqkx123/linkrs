@@ -586,7 +586,7 @@ mod tests {
         assert_eq!(col.get_at_ts(0, 9), None);
 
         // GC removes versions older than the minimum active snapshot.
-        let removed = col.gc_versions(21);
+        let (removed, _) = col.gc_versions(21);
         assert!(removed >= 1, "old versions should be reclaimed");
         assert_eq!(
             col.get_at_ts(0, 29),
@@ -910,7 +910,7 @@ mod tests {
         col.set_versioned(0, Some(&Value::Int(2)), 20).unwrap();
         col.set_versioned(0, Some(&Value::Int(3)), 30).unwrap();
 
-        let removed = col.gc_versions(20);
+        let (removed, _) = col.gc_versions(20);
         assert_eq!(
             removed, 1,
             "entry [10,20) ends at the cutoff and is reclaimed"
@@ -933,7 +933,7 @@ mod tests {
         col.set_versioned(0, Some(&Value::Int(2)), 20).unwrap();
         col.set_versioned(0, Some(&Value::Int(3)), 30).unwrap();
 
-        let removed = col.gc_versions(Timestamp::MAX);
+        let (removed, _) = col.gc_versions(Timestamp::MAX);
         assert_eq!(removed, 1, "one baseline entry is retained");
         assert_eq!(col.version_chain_len(0), 1);
         assert_eq!(col.get(0), Some(Value::Int(3)));

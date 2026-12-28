@@ -696,13 +696,16 @@ impl ColumnStore {
 
     /// Garbage-collect version chains across all columns, returning the total
     /// number of before-images removed.
-    pub fn gc_versions(&self, min_active_snapshot_ts: Timestamp) -> usize {
+    pub fn gc_versions(&self, min_active_snapshot_ts: Timestamp) -> (usize, usize) {
         let columns = self.columns.read();
         let mut removed = 0;
+        let mut max_len = 0;
         for col in columns.iter() {
-            removed += col.gc_versions(min_active_snapshot_ts);
+            let (col_removed, col_max) = col.gc_versions(min_active_snapshot_ts);
+            removed += col_removed;
+            max_len = max_len.max(col_max);
         }
-        removed
+        (removed, max_len)
     }
 
     /// Exact zone rebuild for columns past the stale-write threshold.

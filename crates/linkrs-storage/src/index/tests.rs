@@ -925,10 +925,25 @@ fn retire_generations_reclaims_retired_checkpoint_dirs() {
     assert!(gen1.is_dir(), "generation 1 checkpoint should exist");
     assert!(gen2.is_dir(), "generation 2 checkpoint should exist");
 
-    // Advancing safe_ts past both retired generations' max_ts removes them
-    // from the runtime and reclaims their checkpoint files.
+    // Retirement alone must not remove sparse delta generations: their
+    // entries also live in ancestors, and no self-contained merged
+    // generation exists yet to supersede them.
     let retired_count = manager.retire_generations(300);
-    assert_eq!(retired_count, 2);
+    assert_eq!(retired_count, 0, "sparse generations are not retireable");
+    let alice = manager
+        .lookup_tag_index_mvcc(1, &index, &Value::string("Alice"), 300)
+        .expect("lookup Alice before compaction");
+    assert_eq!(alice, vec![Value::Int(1)]);
+
+    // Compaction merges the chain into a self-contained generation; only
+    // then may the ancestors leave the runtime and their files be reclaimed.
+    // This fixture has no tombstones, so force the merge that creates the
+    // self-contained barrier generation.
+    let compacted = manager
+        .compact_native_index_impl(IndexIdentity { space_id: 1, index_id: 1 }, 300, true)
+        .expect("force compaction");
+    assert!(compacted, "compaction must create the barrier");
+    manager.retire_generations(300);
 
     assert!(
         !gen1.exists(),
@@ -938,6 +953,14 @@ fn retire_generations_reclaims_retired_checkpoint_dirs() {
         !gen2.exists(),
         "generation 2 files should be reclaimed after retirement"
     );
+    let alice = manager
+        .lookup_tag_index_mvcc(1, &index, &Value::string("Alice"), 300)
+        .expect("lookup Alice after retirement");
+    assert_eq!(alice, vec![Value::Int(1)], "live entry survives retirement");
+    let bob = manager
+        .lookup_tag_index_mvcc(1, &index, &Value::string("Bob"), 300)
+        .expect("lookup Bob after retirement");
+    assert_eq!(bob, vec![Value::Int(2)], "live entry survives retirement");
 }
 
 // --- delta accumulation batches generation publication ---

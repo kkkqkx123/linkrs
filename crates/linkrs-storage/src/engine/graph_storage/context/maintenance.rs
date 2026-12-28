@@ -518,21 +518,28 @@ impl GraphStorageContext {
         // only pay a cheap eligibility check under their own partition
         // lock. Only touched partitions compact.;
 
-        let edge_keys_and_removed: Vec<(EdgeTableKey, usize)> = self
-            .persistent
-            .data_store
-            .for_all_edge_partitions_mut(|key, table| {
-                if table.checkpoint_carryover_eligible()
-                    && table.deletion_stats().total_deleted_edges == 0
-                    && !table.has_fragmented_group(crate::edge::GROUP_FRAGMENTATION_THRESHOLD)
-                {
-                    return Ok((key, 0));
-                }
-                let reserve_ratio = config.compute_reserve_ratio(table.edge_count() as usize, 0);
-                let removed = table.compact_csr_only_with_watermarks(&wm, margin, reserve_ratio)?;
-                table.compact_properties_with_watermarks(&wm, margin);
-                Ok((key, removed))
-            })?;
+        // Edge partitions are only locked when edge debt was actually
+        // probed; an index-only pass must not pay a full edge-table patrol.
+        let edge_keys_and_removed: Vec<(EdgeTableKey, usize)> = if edge_debt {
+            self.persistent
+                .data_store
+                .for_all_edge_partitions_mut(|key, table| {
+                    if table.checkpoint_carryover_eligible()
+                        && table.deletion_stats().total_deleted_edges == 0
+                        && !table.has_fragmented_group(crate::edge::GROUP_FRAGMENTATION_THRESHOLD)
+                    {
+                        return Ok((key, 0));
+                    }
+                    let reserve_ratio =
+                        config.compute_reserve_ratio(table.edge_count() as usize, 0);
+                    let removed =
+                        table.compact_csr_only_with_watermarks(&wm, margin, reserve_ratio)?;
+                    table.compact_properties_with_watermarks(&wm, margin);
+                    Ok((key, removed))
+                })?
+        } else {
+            Vec::new()
+        };
 
         let total_edges_removed: usize = edge_keys_and_removed.iter().map(|(_, r)| r).sum();
         let edge_keys: Vec<EdgeTableKey> =
@@ -563,41 +570,47 @@ impl GraphStorageContext {
             }
         }
 
-        let layout_changed = vertex_debt || edge_debt;
+        // Layout version and the record cache track physical changes that
+        // actually happened, not debt probes that may have removed zero rows.
+        let layout_changed = total_vertices_removed > 0 || total_edges_removed > 0;
         if layout_changed {
             self.persistent.cache_manager.clear_cache();
         }
 
-        match self.trigger_background_freeze() {
-            Ok(()) => {
-                if let Some(stats) = self.get_freeze_stats() {
-                    log::info!(
+        if vertex_debt || edge_debt {
+            match self.trigger_background_freeze() {
+                Ok(()) => {
+                    if let Some(stats) = self.get_freeze_stats() {
+                        log::info!(
                         "Background freeze during compaction: {} total freezes, {} edges frozen",
                         stats.freeze_count,
                         stats.total_frozen_edges
                     );
+                    }
                 }
-            }
-            Err(err) => {
-                log::warn!("Background freeze during compaction failed: {}", err);
+                Err(err) => {
+                    log::warn!("Background freeze during compaction failed: {}", err);
+                }
             }
         }
 
-        self.persistent
-            .data_store
-            .for_all_edge_partitions(|_key, table| {
-                let del_stats = table.deletion_stats();
-                if del_stats.is_significant() {
-                    log::debug!(
-                        "EdgeTable[{}] deletion stats: {:.1}% deleted ({} / {} live edges)",
-                        table.label(),
-                        del_stats.deletion_percentage(),
-                        del_stats.total_deleted_edges,
-                        del_stats.total_live_edges,
-                    );
-                }
-                Ok(())
-            })?;
+        if edge_debt {
+            self.persistent
+                .data_store
+                .for_all_edge_partitions(|_key, table| {
+                    let del_stats = table.deletion_stats();
+                    if del_stats.is_significant() {
+                        log::debug!(
+                            "EdgeTable[{}] deletion stats: {:.1}% deleted ({} / {} live edges)",
+                            table.label(),
+                            del_stats.deletion_percentage(),
+                            del_stats.total_deleted_edges,
+                            del_stats.total_live_edges,
+                        );
+                    }
+                    Ok(())
+                })?;
+        }
 
         // Log freeze configuration for monitoring
         if let Some(ref manager) = self.runtime.background_freeze_manager {

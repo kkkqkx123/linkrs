@@ -47,7 +47,7 @@ impl CsrWithProperties {
     pub fn gc_property_versions(&self, min_active_snapshot_ts: Timestamp) -> usize {
         self.property_columns
             .iter()
-            .map(|col| col.gc_versions(min_active_snapshot_ts))
+            .map(|col| col.gc_versions(min_active_snapshot_ts).0)
             .sum()
     }
 

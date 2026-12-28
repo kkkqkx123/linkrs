@@ -71,7 +71,6 @@ impl EdgeIndexOps for IndexDataManagerImpl {
                 if !has_included {
                     return Ok(());
                 }
-                let latest_gen = runtime.generation(manifest.manifest().generation);
                 let reverse_prefix = KeyBuilder::build_edge_reverse_key(
                     space_id, edge_src, edge_dst, edge_type, ranking, index_name,
                 )?;
@@ -80,18 +79,48 @@ impl EdgeIndexOps for IndexDataManagerImpl {
                 let mut existing_encoded: HashSet<Vec<u8>> = HashSet::new();
                 let mut existing_columns = Vec::new();
                 let mut covering_populated = false;
-                if let Some(latest_gen) = latest_gen {
-                    for shard in latest_gen.shards() {
-                        if !shard.reverse_may_have_range(&reverse_prefix.0, &reverse_end.0) {
-                            continue;
-                        }
-                        for (_suffix, record) in shard.reverse_range_suffix_visible(
+                let mut seen_suffixes: HashSet<Vec<u8>> = HashSet::new();
+                // Pending entries are the newest layer and shadow the chain.
+                {
+                    let pending_guard = self.pending_deltas.lock();
+                    if let Some(pending) = pending_guard.get(&identity) {
+                        let mut scan = crate::index::index_data_manager::PendingExistingScan {
+                            existing_values: &mut existing_values,
+                            existing_encoded: &mut existing_encoded,
+                            existing_columns: &mut existing_columns,
+                            covering_populated: &mut covering_populated,
+                            seen_suffixes: &mut seen_suffixes,
+                        };
+                        crate::index::index_data_manager::merge_pending_existing_values(
+                            pending,
                             &reverse_prefix.0,
                             &reverse_end.0,
                             write_ts,
-                        ) {
+                            true,
+                            &mut scan,
+                        );
+                    }
+                }
+                // Walk the whole chain newest-first so published entries in
+                // older delta generations are found; the first record per
+                // reverse suffix decides existing values.
+                let chain = runtime.generation_chain_until(manifest.manifest().generation)?;
+                for generation in &chain {
+                    for shard in generation.shards() {
+                        if !shard.reverse_may_have_range(&reverse_prefix.0, &reverse_end.0) {
+                            continue;
+                        }
+                        for (suffix, record) in
+                            shard.reverse_range_suffix_all(&reverse_prefix.0, &reverse_end.0)
+                        {
+                            if !seen_suffixes.insert(suffix.clone()) {
+                                continue;
+                            }
+                            if !record.is_visible_at(write_ts) {
+                                continue;
+                            }
                             if let Ok(encoded) =
-                                KeyParser::extract_value_from_edge_reverse_suffix(&_suffix)
+                                KeyParser::extract_value_from_edge_reverse_suffix(&suffix)
                             {
                                 if existing_encoded.insert(encoded.clone()) {
                                     if let Ok(value) = OrderedCodec::new().decode(&encoded) {
@@ -108,25 +137,6 @@ impl EdgeIndexOps for IndexDataManagerImpl {
                         }
                     }
                 }
-                // also account for entries still awaiting generation publication.
-                let pending_guard = self.pending_deltas.lock();
-                if let Some(pending) = pending_guard.get(&identity) {
-                    let mut scan = crate::index::index_data_manager::PendingExistingScan {
-                        existing_values: &mut existing_values,
-                        existing_encoded: &mut existing_encoded,
-                        existing_columns: &mut existing_columns,
-                        covering_populated: &mut covering_populated,
-                    };
-                    crate::index::index_data_manager::merge_pending_existing_values(
-                        pending,
-                        &reverse_prefix.0,
-                        &reverse_end.0,
-                        write_ts,
-                        true,
-                        &mut scan,
-                    );
-                }
-                drop(pending_guard);
                 if existing_values.is_empty() {
                     return Ok(());
                 }

@@ -1,8 +1,10 @@
 use crate::{PurgeTarget, TtlPurgeEntry};
 use linkrs_core::types::VertexId;
-use std::collections::HashMap;
+use std::io::{BufReader, BufWriter, Read, Write};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use linkrs_core::{StorageResult, Value};
+use linkrs_core::{StorageError, StorageResult, Value};
 
 use super::context::GraphStorageContext;
 use super::GraphStorage;
@@ -26,8 +28,95 @@ pub(crate) fn record_expired_from_slice(
     if duration <= 0 || col.is_empty() {
         return false;
     }
-    let map: HashMap<std::sync::Arc<str>, Value> = props.iter().cloned().collect();
-    linkrs_core::types::ttl::is_record_expired(Some(duration), Some(col), &map)
+    // Look the TTL column up directly (last occurrence wins, matching the
+    // map-collect semantics) instead of cloning the whole row per record.
+    let value = props.iter().rev().find(|(name, _)| name.as_ref() == col);
+    linkrs_core::types::ttl::is_expired(
+        duration,
+        value.map(|(_, value)| value),
+        linkrs_core::types::ttl::now_secs(),
+    )
+}
+
+/// On-disk staging for expired edge keys between the scan and delete
+/// phases of a purge. The file is removed on drop, including error paths.
+struct ExpiredEdgeSpill {
+    path: PathBuf,
+    writer: Option<BufWriter<std::fs::File>>,
+}
+
+impl ExpiredEdgeSpill {
+    fn create(dir: &std::path::Path) -> StorageResult<Self> {
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        std::fs::create_dir_all(dir)?;
+        let path = dir.join(format!(
+            "ttl-expired-{}-{}.bin",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let file = std::fs::File::create(&path)?;
+        Ok(Self {
+            path,
+            writer: Some(BufWriter::new(file)),
+        })
+    }
+
+    fn push(&mut self, src: &VertexId, dst: &VertexId, ranking: i64) -> StorageResult<()> {
+        let bytes = postcard::to_allocvec(&(src, dst, ranking))
+            .map_err(|error| StorageError::db_error(error.to_string()))?;
+        let writer = self.writer.as_mut().expect("spill writer present");
+        writer.write_all(&(bytes.len() as u32).to_le_bytes())?;
+        writer.write_all(&bytes)?;
+        Ok(())
+    }
+
+    fn finish(self) -> StorageResult<ExpiredEdgeReader> {
+        let mut spill = self;
+        if let Some(mut writer) = spill.writer.take() {
+            writer.flush()?;
+        }
+        let file = std::fs::File::open(&spill.path)?;
+        Ok(ExpiredEdgeReader {
+            path: spill.path.clone(),
+            reader: BufReader::new(file),
+        })
+    }
+}
+
+impl Drop for ExpiredEdgeSpill {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+struct ExpiredEdgeReader {
+    path: PathBuf,
+    reader: BufReader<std::fs::File>,
+}
+
+impl ExpiredEdgeReader {
+    fn next_entry(&mut self) -> StorageResult<Option<(VertexId, VertexId, i64)>> {
+        let mut len_bytes = [0u8; 4];
+        match self.reader.read_exact(&mut len_bytes) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
+                return Ok(None);
+            }
+            Err(error) => return Err(error.into()),
+        }
+        let len = u32::from_le_bytes(len_bytes) as usize;
+        let mut bytes = vec![0u8; len];
+        self.reader.read_exact(&mut bytes)?;
+        let entry: (VertexId, VertexId, i64) = postcard::from_bytes(&bytes)
+            .map_err(|error| StorageError::db_error(error.to_string()))?;
+        Ok(Some(entry))
+    }
+}
+
+impl Drop for ExpiredEdgeReader {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
 }
 
 /// Delete one bounded batch of expired vertices in order, draining the batch.
@@ -126,9 +215,10 @@ impl GraphStorage {
         )?;
         // The cursor resumes by physical entry position inside each group.
         // Deleting during the walk can compact neighbor rows in place and
-        // shift positions, so collect the expired endpoints first and delete
-        // after the scan completes.
-        let mut expired: Vec<(VertexId, VertexId, i64)> = Vec::new();
+        // shift positions, so stage the expired endpoints first and delete
+        // after the scan completes. Staging goes to a spill file so peak
+        // memory stays bounded by the delete batch, not the expired set.
+        let mut spill = ExpiredEdgeSpill::create(ctx.spiller().spill_dir())?;
         loop {
             let chunk = cursor.next_batch(PURGE_DELETE_BATCH)?;
             if chunk.is_empty() {
@@ -140,13 +230,22 @@ impl GraphStorage {
                     edge_info.ttl_col.as_deref(),
                     edge.properties(),
                 ) {
-                    expired.push((edge.src, edge.dst, edge.ranking));
+                    spill.push(&edge.src, &edge.dst, edge.ranking)?;
                 }
             }
         }
+        let mut staged = spill.finish()?;
         let mut removed = 0;
-        for batch in expired.chunks(PURGE_DELETE_BATCH) {
-            removed += flush_edge_batch(ctx, space, edge_type, batch)?;
+        let mut batch: Vec<(VertexId, VertexId, i64)> = Vec::with_capacity(PURGE_DELETE_BATCH);
+        while let Some(entry) = staged.next_entry()? {
+            batch.push(entry);
+            if batch.len() >= PURGE_DELETE_BATCH {
+                removed += flush_edge_batch(ctx, space, edge_type, &batch)?;
+                batch.clear();
+            }
+        }
+        if !batch.is_empty() {
+            removed += flush_edge_batch(ctx, space, edge_type, &batch)?;
         }
         Ok(removed)
     }
@@ -298,10 +397,8 @@ mod tests {
         StorageSchemaOps::create_tag(
             &mut storage,
             "ttl_edges",
-            &TagInfo::new("V".to_string()).with_properties(vec![PropertyDef::new(
-                "sid".into(),
-                DataType::BigInt,
-            )]),
+            &TagInfo::new("V".to_string())
+                .with_properties(vec![PropertyDef::new("sid".into(), DataType::BigInt)]),
         )
         .expect("create tag");
         StorageSchemaOps::create_edge_type(
@@ -320,7 +417,10 @@ mod tests {
             StorageWriter::insert_vertex(
                 &mut storage,
                 "ttl_edges",
-                linkrs_core::vertex_edge_path::Vertex::new(vid(id), Tag::new("V".to_string(), props)),
+                linkrs_core::vertex_edge_path::Vertex::new(
+                    vid(id),
+                    Tag::new("V".to_string(), props),
+                ),
             )
             .expect("insert vertex");
         }
@@ -350,7 +450,10 @@ mod tests {
             .purge_expired("ttl_edges", Some(PurgeTarget::Edge("E")))
             .expect("purge expired edges");
         assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].removed, total, "every expired edge must be reclaimed");
+        assert_eq!(
+            entries[0].removed, total,
+            "every expired edge must be reclaimed"
+        );
         for rank in 0..fresh_rank {
             assert!(storage
                 .get_edge("ttl_edges", &vid(1), &vid(2), "E", rank)

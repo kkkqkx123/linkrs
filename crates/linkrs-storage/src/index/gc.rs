@@ -3,7 +3,6 @@ use crate::index::types::{GcStats, IndexIdentity};
 use crate::index::IndexDataManagerImpl;
 use linkrs_core::types::Timestamp;
 use linkrs_core::{StorageError, StorageResult};
-use std::sync::atomic::Ordering;
 
 /// Outcome of one generation-based index GC pass.
 #[derive(Debug, Clone, Copy, Default)]
@@ -26,9 +25,11 @@ impl IndexDataManagerImpl {
     }
 
     /// Reclaim index tombstones by compacting active generations and retiring
-    /// old ones under the rebuild write gate, which serializes this pass with
-    /// foreground delta publication and index splits. `max_compactions` bounds
-    /// how many indexes one pass may compact.
+    /// superseded ones. Each index compacts under its own rebuild write-gate
+    /// segment so foreground delta publication for unrelated indexes is not
+    /// blocked for the whole pass; retirement runs as one further segment.
+    /// `max_compactions` bounds how many indexes one pass may compact, and
+    /// indexes past the bound are left untouched by this pass.
     pub(crate) fn gc_index_generations(
         &self,
         safe_ts: Timestamp,
@@ -38,9 +39,7 @@ impl IndexDataManagerImpl {
         if safe_ts == 0 {
             return IndexGcOutcome::default();
         }
-        let gate = self.rebuild_gate();
-        let _guard = gate.write();
-        let before = self.full_counts().0;
+        let before = self.cached_tombstone_count() as usize;
         let mut compacted = 0;
         if compact {
             let identities: Vec<IndexIdentity> = self.runtimes.read().keys().copied().collect();
@@ -48,6 +47,8 @@ impl IndexDataManagerImpl {
                 if compacted >= max_compactions {
                     break;
                 }
+                let gate = self.rebuild_gate();
+                let _guard = gate.write();
                 match self.compact_native_index(identity, safe_ts) {
                     Ok(true) => compacted += 1,
                     Ok(false) => {}
@@ -61,16 +62,21 @@ impl IndexDataManagerImpl {
                 }
             }
         }
-        let retired = self.retire_generations(safe_ts);
-        let (after_tombstones, after_active) = self.full_counts();
-        self.cached_tombstone_count
-            .store(after_tombstones as u64, Ordering::Relaxed);
-        self.cached_active_entry_count
-            .store(after_active as u64, Ordering::Relaxed);
+        let retired = {
+            let gate = self.rebuild_gate();
+            let _guard = gate.write();
+            self.retire_generations(safe_ts)
+        };
+        // Physical counts only change when generations were merged or
+        // removed; an idle pass keeps the incrementally maintained cache
+        // and pays no full scan.
+        if compacted > 0 || retired > 0 {
+            self.resync_counts();
+        }
         IndexGcOutcome {
             compacted,
             retired,
-            tombstones_removed: before.saturating_sub(after_tombstones),
+            tombstones_removed: before.saturating_sub(self.cached_tombstone_count() as usize),
         }
     }
 }
@@ -160,6 +166,87 @@ mod tests {
             manager.tombstone_count() > 0,
             "tombstones remain until compaction retires the delta generation"
         );
+    }
+
+    #[test]
+    fn generation_gc_neither_resurrects_changed_values_nor_loses_live_entries() {
+        let manager = IndexDataManagerImpl::new();
+        manager.set_delta_publish_threshold(1);
+        let index = Index::new(IndexConfig {
+            id: 1,
+            name: "idx".to_string(),
+            space_id: 1,
+            schema_name: "person".to_string(),
+            fields: vec![IndexField::new(
+                "name".to_string(),
+                Value::string(""),
+                false,
+            )],
+            properties: vec![],
+            index_type: IndexType::TagIndex,
+            is_unique: false,
+            covering: false,
+            partial_condition: None,
+        });
+        manager.register_native_index(1, &index).expect("register");
+        manager
+            .update_vertex_indexes_mvcc(
+                1,
+                &Value::Int(1),
+                "idx",
+                &[("name".into(), Value::string("Alice"))],
+                10,
+            )
+            .expect("insert Alice");
+        manager
+            .update_vertex_indexes_mvcc(
+                1,
+                &Value::Int(2),
+                "idx",
+                &[("name".into(), Value::string("Bob"))],
+                11,
+            )
+            .expect("insert Bob");
+        manager
+            .delete_vertex_indexes_mvcc(1, &Value::Int(1), &["idx".to_string()], 20)
+            .expect("delete Alice");
+        // Bob's live entry sits in an older generation than the newest;
+        // renaming him must still tombstone the old value.
+        manager
+            .update_vertex_indexes_mvcc(
+                1,
+                &Value::Int(2),
+                "idx",
+                &[("name".into(), Value::string("Bobby"))],
+                21,
+            )
+            .expect("rename Bob");
+
+        let outcome = manager.gc_index_generations(25, true, usize::MAX);
+        assert!(outcome.compacted > 0, "compaction must run over the chain");
+
+        let alice = manager
+            .lookup_tag_index_mvcc(1, &index, &Value::string("Alice"), 25)
+            .expect("lookup Alice");
+        assert!(
+            alice.is_empty(),
+            "deleted entry must not resurrect: {alice:?}"
+        );
+        let bob = manager
+            .lookup_tag_index_mvcc(1, &index, &Value::string("Bob"), 25)
+            .expect("lookup Bob");
+        assert!(bob.is_empty(), "replaced value must not survive: {bob:?}");
+        let bobby = manager
+            .lookup_tag_index_mvcc(1, &index, &Value::string("Bobby"), 25)
+            .expect("lookup Bobby");
+        assert_eq!(bobby, vec![Value::Int(2)], "live entry must survive GC");
+
+        // A later retire-only pass must not drop the merged live entry.
+        manager.retire_generations(30);
+        let bobby = manager
+            .lookup_tag_index_mvcc(1, &index, &Value::string("Bobby"), 30)
+            .expect("lookup Bobby after retire");
+        assert_eq!(bobby, vec![Value::Int(2)]);
     }
 
     #[test]

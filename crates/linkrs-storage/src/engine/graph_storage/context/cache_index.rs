@@ -98,11 +98,13 @@ impl GraphStorageContext {
     }
 
     pub(crate) fn gc_index_tombstones(&self, ts: Timestamp) -> StorageResult<GcStats> {
-        let outcome = self
-            .persistent
-            .index_data_manager
-            .read()
-            .gc_index_generations(ts, true, usize::MAX);
+        // Clone the manager (shared interior state) and release the
+        // manager lock before entering generation GC: the GC path takes
+        // the rebuild write gate, while foreground index writes take the
+        // gate read lock before the manager write lock. Holding the
+        // manager read lock across the call would invert that order.
+        let manager = self.persistent.index_data_manager.read().clone();
+        let outcome = manager.gc_index_generations(ts, true, usize::MAX);
         Ok(GcStats {
             vertex_entries_removed: outcome.tombstones_removed,
             edge_entries_removed: 0,

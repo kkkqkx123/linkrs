@@ -44,14 +44,28 @@ impl EdgeStore {
     /// Deletions are promoted into the tombstone layer. Explicit maintenance
     /// only; the write path uses the bounded reclaim pass below.
     ///
-    /// Fail-closed on authority drift like the load and freeze gates: a
-    /// nonzero audit refuses the pass instead of compacting a diverged table
-    /// into new files.
+    /// Fail-closed on authority drift like the load gate: a nonzero audit
+    /// refuses the pass instead of compacting a diverged table into new
+    /// files. Background freeze passes `audit = false` to skip the
+    /// full-table drift report; load, explicit compaction and authority
+    /// reclaim keep the audit.
     pub fn compact_csr_only_with_watermarks(
         &mut self,
         watermarks: &linkrs_transaction::MvccWatermarks,
         margin: Timestamp,
         reserve_ratio: f32,
+    ) -> StorageResult<usize> {
+        self.compact_csr_only_with_watermarks_audited(watermarks, margin, reserve_ratio, true)
+    }
+
+    /// Audit-parameterized form of
+    /// [`Self::compact_csr_only_with_watermarks`].
+    pub fn compact_csr_only_with_watermarks_audited(
+        &mut self,
+        watermarks: &linkrs_transaction::MvccWatermarks,
+        margin: Timestamp,
+        reserve_ratio: f32,
+        audit: bool,
     ) -> StorageResult<usize> {
         let cutoff = watermarks.safe_gc_timestamp_with_margin(margin);
         // The explicit pass refreshes the reuse hint from its own fresh
@@ -86,12 +100,14 @@ impl EdgeStore {
                 },
             );
         }
-        let drift = self.audit_copy_drift();
-        if !drift.is_empty() {
-            return Err(linkrs_core::StorageError::data_corruption(format!(
-                "compact_csr_only drift after rebuild: {}",
-                drift.join("; ")
-            )));
+        if audit {
+            let drift = self.audit_copy_drift();
+            if !drift.is_empty() {
+                return Err(linkrs_core::StorageError::data_corruption(format!(
+                    "compact_csr_only drift after rebuild: {}",
+                    drift.join("; ")
+                )));
+            }
         }
         log::debug!(
             "compact_csr_only reclaimed {} edges (removal bitmap {} bytes)",
@@ -635,7 +651,10 @@ impl EdgeStore {
         // follows one group rather than the whole property table.
         let mut reclaimed = 0usize;
         for gid in self.owner_group_ids() {
-            let mappings = self.properties.edge_mappings_in_group(gid).unwrap_or_default();
+            let mappings = self
+                .properties
+                .edge_mappings_in_group(gid)
+                .unwrap_or_default();
             let mut valid_edge_ids = crate::edge::csr_shared::EdgeIdBitSet::default();
             for (edge_id, _pos) in mappings {
                 // Authoritative visibility, not the tombstone table alone: a

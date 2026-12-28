@@ -417,7 +417,9 @@ impl crate::engine::persistence_coordinator::PersistenceCoordinator {
         // checkpoint start; carried hardlinks keep the previous
         // checkpoint's mtime and were synced then. Slack covers coarse
         // timestamp granularity (borderline files sync redundantly).
-        let sync_threshold = start_sys.checked_sub(Duration::from_secs(5)).unwrap_or(SystemTime::UNIX_EPOCH);
+        let sync_threshold = start_sys
+            .checked_sub(Duration::from_secs(5))
+            .unwrap_or(SystemTime::UNIX_EPOCH);
         sync_tree_modified_since(&temporary_dir, sync_threshold)?;
         let sync_ms = sync_start.elapsed().as_millis();
         if std::env::var("LINKRS_COPY_PHASES").is_ok() {
@@ -626,10 +628,7 @@ impl crate::engine::persistence_coordinator::PersistenceCoordinator {
                             return None;
                         }
                         let name = path.file_name()?.to_string_lossy();
-                        let id: u64 = name
-                            .strip_prefix("checkpoint_")?
-                            .parse()
-                            .ok()?;
+                        let id: u64 = name.strip_prefix("checkpoint_")?.parse().ok()?;
                         Some((id, path))
                     })
                     .collect();
@@ -779,12 +778,16 @@ impl crate::engine::persistence_coordinator::PersistenceCoordinator {
                     visit(&path, refs)?;
                     continue;
                 }
+                // Index manifests are stored in the versioned binary
+                // format; accept that extension (and the legacy text one
+                // defensively) instead of silently collecting none.
+                let extension = path.extension().and_then(|ext| ext.to_str());
                 if path
                     .parent()
                     .and_then(Path::file_name)
                     .and_then(|name| name.to_str())
                     != Some("native_index_manifests")
-                    || path.extension().and_then(|extension| extension.to_str()) != Some("json")
+                    || !matches!(extension, Some("bin") | Some("json"))
                 {
                     continue;
                 }

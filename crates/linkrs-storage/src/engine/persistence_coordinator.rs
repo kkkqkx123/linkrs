@@ -134,6 +134,13 @@ pub struct PersistenceCoordinator {
     /// passes; a restart starts empty and self-heals via lazy manifest load
     /// in `GcCoordinator`.
     checkpoint_watermark: RwLock<(Option<Timestamp>, CommitLsn)>,
+    /// Whether the restart self-heal manifest load has already been
+    /// attempted for the currently empty watermark cell. The GC
+    /// coordinator is rebuilt per pass, so this shared flag is what
+    /// bounds disk manifest reads to one attempt per empty period;
+    /// publishing a checkpoint clears it via
+    /// [`Self::refresh_checkpoint_watermark`].
+    watermark_load_attempted: AtomicBool,
     /// Bulk-load suspension reference count: while at least one bulk-load
     /// session is active, threshold/time-based checkpoint and flush triggers
     /// are suppressed so a large ingest does not pay a full-dataset flush per
@@ -310,6 +317,7 @@ impl PersistenceCoordinator {
             outbox_frontier_provider: RwLock::new(None),
             storage_callbacks: Arc::new(EventSubscriptions::new()),
             checkpoint_watermark: RwLock::new((None, CommitLsn::ZERO)),
+            watermark_load_attempted: AtomicBool::new(false),
             bulk_load_sessions: AtomicUsize::new(0),
             bulk_session_seq: AtomicU64::new(0),
             last_bulk_exit: RwLock::new(None),
@@ -412,6 +420,14 @@ impl PersistenceCoordinator {
     /// and `GcCoordinator` self-heals with one lazy manifest load.
     pub(crate) fn refresh_checkpoint_watermark(&self, snapshot: Timestamp, reclaim_lsn: CommitLsn) {
         *self.checkpoint_watermark.write() = (Some(snapshot), reclaim_lsn);
+        self.watermark_load_attempted
+            .store(false, Ordering::Release);
+    }
+
+    /// Claim the single restart self-heal load slot for the empty
+    /// watermark cell. Returns true exactly once per empty period.
+    pub(crate) fn try_claim_watermark_load(&self) -> bool {
+        !self.watermark_load_attempted.swap(true, Ordering::AcqRel)
     }
 
     /// Latest published checkpoint watermark, if any checkpoint completed in
@@ -1009,7 +1025,9 @@ mod tests {
         let checkpoint_dir = temp_dir.path().join("checkpoint");
         std::fs::create_dir_all(checkpoint_dir.join("manifests")).unwrap();
         std::fs::write(
-            checkpoint_dir.join("manifests").join("manifest_00000000000000000003.postcard"),
+            checkpoint_dir
+                .join("manifests")
+                .join("manifest_00000000000000000003.postcard"),
             b"not a valid manifest",
         )
         .unwrap();

@@ -1,4 +1,5 @@
 use crate::index::manifest::ManifestCatalog;
+use crate::index::shard_runtime::IndexRuntime;
 use crate::index::types::IndexIdentity;
 use linkrs_core::types::IndexGeneration;
 use linkrs_core::StorageResult;
@@ -28,6 +29,45 @@ impl IndexDataManagerImpl {
             .store(tombstones as u64, Ordering::Relaxed);
         self.cached_active_entry_count
             .store(active as u64, Ordering::Relaxed);
+    }
+
+    /// Fold one loaded runtime's physical entry counts into the cached
+    /// totals. Used once when a runtime is restored from disk so the
+    /// incremental counters start from the persisted state.
+    pub(crate) fn add_runtime_counts(&self, runtime: &IndexRuntime) {
+        let mut tombstones = 0u64;
+        let mut active = 0u64;
+        let mut count_record = |record: &crate::index::types::IndexRecord| {
+            if record.deleted_ts.is_some() {
+                tombstones += 1;
+            } else {
+                active += 1;
+            }
+        };
+        for generation in runtime.generations() {
+            for shard in generation.shards() {
+                for entry in shard.read_forward().snapshot().values() {
+                    count_record(entry);
+                }
+                for entry in shard.read_reverse().snapshot().values() {
+                    count_record(entry);
+                }
+                for entry in shard.delta_forward.load().values() {
+                    count_record(entry);
+                }
+                for entry in shard.delta_reverse.load().values() {
+                    count_record(entry);
+                }
+            }
+        }
+        if tombstones > 0 {
+            self.cached_tombstone_count
+                .fetch_add(tombstones, Ordering::Relaxed);
+        }
+        if active > 0 {
+            self.cached_active_entry_count
+                .fetch_add(active, Ordering::Relaxed);
+        }
     }
 
     /// Count `(tombstoned, active)` entries across all runtimes, generations,

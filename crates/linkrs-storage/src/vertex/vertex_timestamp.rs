@@ -48,11 +48,10 @@ pub struct VertexTimestamp {
     start_ts: Vec<Timestamp>,
     end_ts: Vec<Timestamp>,
     pending: std::collections::HashSet<u32>,
-    /// Monotonic tombstone marker: set on the first delete, never cleared
-    /// except by `clear`/`load`. A false value proves no tombstone exists
-    /// so deletion scans can be skipped; a true value only forces the
-    /// exact scan, never a wrong count.
-    has_tombstones: bool,
+    /// Live tombstone count over valid slots. Zero proves deletion scans
+    /// are empty; every mutator keeps it exact so the fast path stays
+    /// available after reclamation instead of only before the first delete.
+    tombstone_count: usize,
 }
 
 impl VertexTimestamp {
@@ -62,7 +61,7 @@ impl VertexTimestamp {
 
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
-            has_tombstones: false,
+            tombstone_count: 0,
             start_ts: Vec::with_capacity(capacity),
             end_ts: Vec::with_capacity(capacity),
             pending: std::collections::HashSet::new(),
@@ -81,6 +80,12 @@ impl VertexTimestamp {
         if idx >= self.start_ts.len() {
             self.start_ts.resize(idx + 1, INVALID_TIMESTAMP);
             self.end_ts.resize(idx + 1, INVALID_TIMESTAMP);
+        }
+        if idx < self.start_ts.len()
+            && self.start_ts[idx] != INVALID_TIMESTAMP
+            && self.end_ts[idx] != MAX_TIMESTAMP
+        {
+            self.tombstone_count = self.tombstone_count.saturating_sub(1);
         }
         self.start_ts[idx] = ts;
         self.end_ts[idx] = MAX_TIMESTAMP;
@@ -102,6 +107,9 @@ impl VertexTimestamp {
     pub fn revert_delete(&mut self, index: u32) {
         let idx = index as usize;
         if idx < self.end_ts.len() && self.start_ts[idx] != INVALID_TIMESTAMP {
+            if self.end_ts[idx] != MAX_TIMESTAMP {
+                self.tombstone_count = self.tombstone_count.saturating_sub(1);
+            }
             self.end_ts[idx] = MAX_TIMESTAMP;
         }
     }
@@ -109,8 +117,12 @@ impl VertexTimestamp {
     pub fn remove(&mut self, index: u32, ts: Timestamp) {
         let idx = index as usize;
         if idx < self.end_ts.len() {
+            let counted =
+                self.start_ts[idx] != INVALID_TIMESTAMP && self.end_ts[idx] != MAX_TIMESTAMP;
             self.end_ts[idx] = ts;
-            self.has_tombstones = true;
+            if !counted && self.start_ts[idx] != INVALID_TIMESTAMP {
+                self.tombstone_count += 1;
+            }
         }
     }
 
@@ -120,6 +132,9 @@ impl VertexTimestamp {
     pub fn invalidate_slot(&mut self, index: u32) {
         let idx = index as usize;
         if idx < self.start_ts.len() {
+            if self.start_ts[idx] != INVALID_TIMESTAMP && self.end_ts[idx] != MAX_TIMESTAMP {
+                self.tombstone_count = self.tombstone_count.saturating_sub(1);
+            }
             self.start_ts[idx] = INVALID_TIMESTAMP;
             self.end_ts[idx] = MAX_TIMESTAMP;
         }
@@ -214,13 +229,13 @@ impl VertexTimestamp {
         self.start_ts.clear();
         self.end_ts.clear();
         self.pending.clear();
-        self.has_tombstones = false;
+        self.tombstone_count = 0;
     }
 
-    /// Whether any tombstone was ever recorded. False proves deletion
-    /// scans are empty; true only forces the exact scan.
+    /// Whether any tombstone currently exists. False proves deletion
+    /// scans are empty and lets callers skip them entirely.
     pub fn has_tombstones(&self) -> bool {
-        self.has_tombstones
+        self.tombstone_count > 0
     }
 
     pub fn dump(&self) -> Vec<Timestamp> {
@@ -242,9 +257,14 @@ impl VertexTimestamp {
             self.start_ts.push(data[i * 2]);
             self.end_ts.push(data[i * 2 + 1]);
         }
-        // One-time load scan restores the monotonic marker so recovered
-        // tables with tombstones keep exact deletion scans.
-        self.has_tombstones = self.end_ts.iter().any(|&end| end != MAX_TIMESTAMP);
+        // One-time load scan restores the exact count so recovered tables
+        // with tombstones keep exact deletion scans.
+        self.tombstone_count = self
+            .start_ts
+            .iter()
+            .zip(self.end_ts.iter())
+            .filter(|(&start, &end)| start != INVALID_TIMESTAMP && end != MAX_TIMESTAMP)
+            .count();
     }
 
     pub fn memory_size(&self) -> usize {
@@ -258,7 +278,7 @@ impl VertexTimestamp {
         self.start_ts
             .iter()
             .enumerate()
-            .take(if self.has_tombstones {
+            .take(if self.tombstone_count > 0 {
                 usize::MAX
             } else {
                 0

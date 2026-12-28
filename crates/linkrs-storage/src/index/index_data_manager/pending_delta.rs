@@ -50,14 +50,25 @@ impl IndexDataManagerImpl {
     ) -> StorageResult<()> {
         let threshold = self.delta_publish_threshold.load(Ordering::Relaxed).max(1);
         if threshold <= 1 {
-            let tombstones = delta
+            let mut tombstones = 0u64;
+            let mut live = 0u64;
+            for record in delta
                 .values()
                 .flat_map(|(forward, reverse)| forward.values().chain(reverse.values()))
-                .filter(|record| record.deleted_ts.is_some())
-                .count() as u64;
+            {
+                if record.deleted_ts.is_some() {
+                    tombstones += 1;
+                } else {
+                    live += 1;
+                }
+            }
             if tombstones > 0 {
                 self.cached_tombstone_count
                     .fetch_add(tombstones, Ordering::Relaxed);
+            }
+            if live > 0 {
+                self.cached_active_entry_count
+                    .fetch_add(live, Ordering::Relaxed);
             }
             return self.publish_delta_generation(identity, delta, write_ts);
         }
@@ -65,30 +76,39 @@ impl IndexDataManagerImpl {
         let mut pending = self.pending_deltas.lock();
         let entry = pending.entry(identity).or_default();
         let mut added = 0usize;
-        // Merge a (key, record) pair into a pending map, keeping the tombstone
-        // counter accurate: a NEW tombstone increments it, and overwriting a
-        // pending tombstone with a live entry decrements it (the tombstoned record
-        // never reaches a generation, so it must not stay counted).
+        // Merge a (key, record) pair into a pending map, keeping both
+        // counters accurate against the pending contents: inserting or
+        // overwriting adjusts the live/tombstone counts by the transition,
+        // so a record overwritten before publication is never counted.
+        // Publication itself does not recount.
         let merge_record = |map: &mut BTreeMap<Vec<u8>, IndexRecord>,
                             key: Vec<u8>,
                             record: IndexRecord,
-                            counter: &std::sync::atomic::AtomicU64| {
+                            tombstones: &std::sync::atomic::AtomicU64,
+                            live: &std::sync::atomic::AtomicU64| {
             let record_is_tombstone = record.deleted_ts.is_some();
+            let decrement = |counter: &std::sync::atomic::AtomicU64| {
+                let _ = counter.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+                    Some(count.saturating_sub(1))
+                });
+            };
             match map.insert(key, record) {
                 Some(old) => match (old.deleted_ts.is_some(), record_is_tombstone) {
                     (false, true) => {
-                        counter.fetch_add(1, Ordering::Relaxed);
+                        tombstones.fetch_add(1, Ordering::Relaxed);
+                        decrement(live);
                     }
                     (true, false) => {
-                        let _ = counter.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
-                            Some(count.saturating_sub(1))
-                        });
+                        decrement(tombstones);
+                        live.fetch_add(1, Ordering::Relaxed);
                     }
                     _ => {}
                 },
                 None => {
                     if record_is_tombstone {
-                        counter.fetch_add(1, Ordering::Relaxed);
+                        tombstones.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        live.fetch_add(1, Ordering::Relaxed);
                     }
                 }
             }
@@ -97,10 +117,22 @@ impl IndexDataManagerImpl {
             let (pending_fwd, pending_rev) = entry.per_shard.entry(shard_id).or_default();
             added += forward.len() + reverse.len();
             for (key, record) in forward {
-                merge_record(pending_fwd, key, record, &self.cached_tombstone_count);
+                merge_record(
+                    pending_fwd,
+                    key,
+                    record,
+                    &self.cached_tombstone_count,
+                    &self.cached_active_entry_count,
+                );
             }
             for (key, record) in reverse {
-                merge_record(pending_rev, key, record, &self.cached_tombstone_count);
+                merge_record(
+                    pending_rev,
+                    key,
+                    record,
+                    &self.cached_tombstone_count,
+                    &self.cached_active_entry_count,
+                );
             }
         }
         entry.entries += added;

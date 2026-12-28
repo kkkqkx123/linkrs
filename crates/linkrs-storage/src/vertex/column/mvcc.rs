@@ -715,7 +715,9 @@ impl Column {
     /// `Visibility::is_gc_eligible`, keeping one baseline entry when the
     /// retained chain would otherwise start after the cutoff.
     /// Exclusive-only (GC path): it rewrites every segment's chains.
-    pub fn gc_versions(&self, min_active_snapshot_ts: Timestamp) -> usize {
+    /// Returns `(entries removed, max chain length after the fold)` so
+    /// callers do not need a second full-chain statistics walk.
+    pub fn gc_versions(&self, min_active_snapshot_ts: Timestamp) -> (usize, usize) {
         // Avoid loading and CRC-decoding chain segments for columns whose
         // index metadata shows no version history at all.
         let has_history = self.chunks.read().iter().any(|chunk| {
@@ -730,10 +732,11 @@ impl Column {
             }
         });
         if !has_history {
-            return 0;
+            return (0, 0);
         }
         let chunk_total = self.chunks.read().len();
         let mut removed = 0;
+        let mut max_len = 0usize;
         for chunk_idx in 0..chunk_total {
             if let Err(e) = self.ensure_chain_segment_loaded(chunk_idx) {
                 log::warn!(
@@ -755,21 +758,35 @@ impl Column {
                     if chain.is_empty() {
                         continue;
                     }
-                    // Fast path: a chain with no GC-eligible entry is left
-                    // untouched. Repeated watermark folds therefore cost one
-                    // scan of chain metadata instead of a drain-and-rebuild
-                    // allocation per chain, which dominated checkpoint
-                    // vertex-fold time on tables whose history was already
-                    // folded at an equal or higher cutoff.
-                    if !chain.iter().any(|entry| {
-                        crate::mvcc_visibility::Visibility::is_gc_eligible(
-                            entry.end_ts,
-                            min_active_snapshot_ts,
-                        )
-                    }) {
+                    let safe = min_active_snapshot_ts;
+                    // Decide from references whether folding would remove
+                    // anything: a chain whose only eligible entry is the
+                    // retained baseline (or with no eligible entry) is left
+                    // untouched, avoiding a drain-and-rebuild per chain on
+                    // every repeated pass at an equal or higher cutoff.
+                    let mut eligible_count = 0usize;
+                    let mut baseline_end = None;
+                    let mut retained_min_start = u64::MAX;
+                    let mut retained_count = 0usize;
+                    for entry in chain.iter() {
+                        if crate::mvcc_visibility::Visibility::is_gc_eligible(entry.end_ts, safe) {
+                            eligible_count += 1;
+                            if baseline_end.is_none_or(|end| entry.end_ts > end) {
+                                baseline_end = Some(entry.end_ts);
+                            }
+                        } else {
+                            retained_count += 1;
+                            retained_min_start = retained_min_start.min(entry.start_ts);
+                        }
+                    }
+                    let baseline_kept = baseline_end.is_some()
+                        && (retained_count == 0 || retained_min_start > safe);
+                    let would_remove =
+                        eligible_count.saturating_sub(if baseline_kept { 1 } else { 0 });
+                    if would_remove == 0 {
+                        max_len = max_len.max(before);
                         continue;
                     }
-                    let safe = min_active_snapshot_ts;
                     let mut after: Vec<VersionEntry> = Vec::new();
                     let mut last_before: Option<VersionEntry> = None;
                     for entry in chain.drain(..) {
@@ -806,11 +823,12 @@ impl Column {
                         }
                     }
                     removed += before - new_chain.len();
+                    max_len = max_len.max(new_chain.len());
                     *chain = new_chain;
                 }
             }
         }
-        removed
+        (removed, max_len)
     }
 
     /// Copy the MVCC row state (creation timestamp + before-image chain)
