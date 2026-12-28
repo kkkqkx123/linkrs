@@ -236,6 +236,39 @@ impl GraphPanel {
         }
     }
 
+    /// Render the current canvas to a PNG next to the scene path and toast
+    /// the result.
+    fn export_png(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let locale = crate::i18n::locale(cx);
+        let raw = self.scene_path.read(cx).value().trim().to_string();
+        let path = if raw.is_empty() {
+            "linkrs-graph.png".to_string()
+        } else if let Some(stem) = raw.strip_suffix(".json") {
+            format!("{stem}.png")
+        } else if raw.ends_with(".png") {
+            raw
+        } else {
+            format!("{raw}.png")
+        };
+        let Some(bytes) = self.model.export_png_bytes(cx) else {
+            self.message = Some(t("common.noGraphData", locale).into());
+            cx.notify();
+            return;
+        };
+        match std::fs::write(&path, bytes) {
+            Ok(()) => window.push_notification(
+                Notification::success(crate::i18n::tf("graph.exported", locale, &path)),
+                cx,
+            ),
+            Err(error) => crate::error_report::report_plain_error(
+                &error.to_string(),
+                t("graph.exportPng", locale),
+                window,
+                cx,
+            ),
+        }
+    }
+
     /// Load a previously exported scene file into the canvas.
     fn load_scene(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let locale = crate::i18n::locale(cx);
@@ -590,6 +623,16 @@ impl GraphPanel {
                     .accessibility_label(t("graph.exportJson", crate::i18n::locale(cx)))
                     .tooltip(t("graph.exportJson", crate::i18n::locale(cx)))
                     .on_click(cx.listener(|this, _, window, cx| this.export_json(window, cx))),
+            )
+            .child(
+                Button::new("graph-export-png")
+                    .icon(IconName::Image)
+                    .xsmall()
+                    .ghost()
+                    .disabled(self.model.is_empty())
+                    .accessibility_label(t("graph.exportPng", crate::i18n::locale(cx)))
+                    .tooltip(t("graph.exportPng", crate::i18n::locale(cx)))
+                    .on_click(cx.listener(|this, _, window, cx| this.export_png(window, cx))),
             )
             .child(
                 Button::new("graph-load")

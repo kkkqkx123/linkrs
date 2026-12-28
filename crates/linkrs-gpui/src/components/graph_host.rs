@@ -10,11 +10,13 @@ use compograph_interact::{
     wheel_zoom_factor, DragState, InteractLocks, SelectMode, SelectionState,
 };
 use compograph_layout::LayoutRegistry;
+use compograph_render::export::encode_png;
 use compograph_render::{
-    build_minimap, graph_bounds, paint_arrows_for_level, paint_edge_labels_for, paint_edges_for,
-    paint_labels_for, paint_nodes, Camera, DetailLevel, EdgeDash, EdgePaintOptions, EdgeStyle,
-    GraphTokens, ImageCache, MinimapView, NodeContent, NodeFill, NodeShape, NodeStyle,
-    PaintedArrow, PaintedEdge, PaintedEdgeLabel, PaintedLabel, PaintedNode, SpatialIndex,
+    build_minimap, export_pixels, graph_bounds, paint_arrows_for_level, paint_edge_labels_for,
+    paint_edges_for, paint_labels_for, paint_nodes, Camera, DetailLevel, EdgeDash,
+    EdgePaintOptions, EdgeStyle, ExportRequest, ExportScope, ExportSnapshot, GraphTokens,
+    ImageCache, MinimapView, NodeContent, NodeFill, NodeShape, NodeStyle, PaintedArrow,
+    PaintedEdge, PaintedEdgeLabel, PaintedLabel, PaintedNode, SpatialIndex, WaypointStore,
 };
 use compograph_types::{Point2, Rect, Vec2};
 use gpui_kit::{App, AppContext as _, Context, Entity, IntoElement, Subscription};
@@ -605,6 +607,85 @@ impl GraphModel {
             minimap: Some(minimap),
             subtitles,
         }
+    }
+
+    /// Render the whole graph to PNG bytes at 2x resolution using the same
+    /// palette, selection highlight and label texts as the live canvas.
+    pub fn export_png_bytes(&self, cx: &App) -> Option<Vec<u8>> {
+        let store = self.store.read(cx);
+        let view: &dyn GraphView = store;
+        let mut ids = view.node_ids();
+        if ids.is_empty() {
+            return None;
+        }
+        ids.sort_unstable_by_key(|node| node.index());
+        let mut pairs = view.edges();
+        pairs.sort_unstable_by_key(|(source, target)| (source.index(), target.index()));
+        let positions = self.layout.read(cx).positions().clone();
+        let selected: BTreeSet<usize> = self.selection.iter().map(|node| node.index()).collect();
+        let labels = &self.labels;
+        let node_styles = ids
+            .iter()
+            .map(|node| {
+                let mut style = NodeStyle::default();
+                style.fill = NodeFill::solid(node_color(labels, node.index()));
+                if selected.contains(&node.index()) {
+                    style.fill = NodeFill::solid(selected_color());
+                    style.stroke = selected_color();
+                    style.stroke_width = 2.5;
+                }
+                (*node, style)
+            })
+            .collect();
+        let edge_styles = pairs
+            .iter()
+            .map(|(source, target)| {
+                let label = self.edge_labels.get(&(source.index(), target.index()));
+                let tint = label
+                    .and_then(|label| self.edge_type_index(label))
+                    .map(|ix| edge_color_for(Some(ix)))
+                    .unwrap_or_else(|| edge_color_for(None));
+                (
+                    (*source, *target),
+                    EdgeStyle {
+                        tint,
+                        dash: edge_dash_for(label),
+                        ..EdgeStyle::default()
+                    },
+                )
+            })
+            .collect();
+        let edge_texts = self
+            .edge_labels
+            .iter()
+            .map(|(&(source, target), text)| {
+                (
+                    (NodeIndex::new(source), NodeIndex::new(target)),
+                    text.clone(),
+                )
+            })
+            .collect();
+        let snapshot = ExportSnapshot {
+            node_ids: ids,
+            pairs,
+            positions,
+            node_styles,
+            edge_styles,
+            node_texts: self.labels.clone(),
+            edge_texts,
+            camera: self.camera,
+            viewport: self.viewport,
+            aggregate: false,
+            waypoints: WaypointStore::new(),
+            images: self.images.clone(),
+        };
+        let request = ExportRequest {
+            scope: ExportScope::FullGraph,
+            scale: 2.0,
+            viewport: self.viewport,
+        };
+        let (pixels, width, height) = export_pixels(ExportScope::FullGraph, request, &snapshot)?;
+        Some(encode_png(width, height, &pixels))
     }
 
     fn vid_of(&self, node: NodeIndex) -> Option<String> {

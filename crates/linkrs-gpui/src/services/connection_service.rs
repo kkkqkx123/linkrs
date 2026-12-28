@@ -117,6 +117,16 @@ pub fn health(cx: &App) -> Task<bool> {
     })
 }
 
+/// Full health payload for the header health popover: status, version and
+/// readiness checks from `GET /v1/health`.
+pub fn health_detail(cx: &App) -> Task<Result<serde_json::Value, ClientError>> {
+    let manager = SessionStore::manager(cx);
+    runtime::spawn(cx, async move {
+        let guard = manager.lock().await;
+        guard.client().health_detail().await
+    })
+}
+
 /// Whether an error means the session id is no longer valid and the UI should
 /// drop back to the login view. Mirrors the backend auth contract: any HTTP
 /// 401, auth errors, and HTTP 403 carrying the `account_locked` code. A

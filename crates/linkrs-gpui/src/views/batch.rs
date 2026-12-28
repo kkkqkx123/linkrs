@@ -11,14 +11,18 @@ use gpui_kit::{
     Entity, EventEmitter, Focusable, InteractiveElement as _, IntoElement, ParentElement as _,
     Render, SharedString, StatefulInteractiveElement as _, Styled as _, Window,
 };
-use linkrs_wire::batch::{BatchItem, BatchStatus, BatchStatusResponse, BatchType};
+use linkrs_wire::batch::{BatchItem, BatchResultData, BatchStatus, BatchStatusResponse, BatchType};
 
 use crate::components::{
     form_row, kv_list, page_body, page_column, panel_header, render_json_block, selectable_text,
-    selectable_text_with_id,
+    selectable_text_with_id, Cell, Column, SimpleTable,
 };
 use crate::metrics::PAGE_PAD_X;
 use crate::services::batch_service;
+
+/// Error rows rendered in the result table before collapsing the remainder
+/// into a count footnote.
+const ERROR_ROWS_LIMIT: usize = 50;
 
 /// Batch job panel: create a bulk-load task, append JSON items, execute it
 /// and poll its status with a progress bar. Known task ids are kept in the
@@ -33,6 +37,9 @@ pub struct BatchPanel {
     batches: Vec<String>,
     selected_batches: std::collections::BTreeSet<String>,
     status: Option<BatchStatusResponse>,
+    /// Execution result from the last execute call, including per-item
+    /// errors rendered as a table.
+    result: Option<BatchResultData>,
     auto_poll: bool,
     busy: bool,
     message: Option<SharedString>,
@@ -71,6 +78,7 @@ impl BatchPanel {
             batches: Vec::new(),
             selected_batches: std::collections::BTreeSet::new(),
             status: None,
+            result: None,
             auto_poll: true,
             busy: false,
             message: None,
@@ -131,6 +139,7 @@ impl BatchPanel {
                             this.batches.push(batch_id.clone());
                         }
                         this.status = None;
+                        this.result = None;
                         this.message = Some(
                             crate::i18n::tf("batch.created", crate::i18n::locale(cx), &batch_id)
                                 .into(),
@@ -260,7 +269,8 @@ impl BatchPanel {
             this.update_in(window, |this, window, cx| {
                 this.busy = false;
                 match outcome {
-                    Ok(_) => {
+                    Ok(response) => {
+                        this.result = Some(response.result);
                         this.message = Some(
                             crate::i18n::t("batch.executionStarted", crate::i18n::locale(cx))
                                 .into(),
@@ -393,6 +403,7 @@ impl BatchPanel {
                         );
                         this.batch_id = None;
                         this.status = None;
+                        this.result = None;
                     }
                     Err(error) => {
                         crate::error_report::set_inline_error(&mut this.error, &error, cx);
@@ -671,6 +682,97 @@ impl BatchPanel {
                                         .child(SharedString::from(id.clone())),
                                 )
                         })),
+                )
+            })
+            .when_some(self.result.clone(), |panel, result| {
+                let locale = crate::i18n::locale(cx);
+                let counts = vec![
+                    (
+                        crate::i18n::t("batch.verticesInserted", locale).into(),
+                        SharedString::from(result.vertices_inserted.to_string()),
+                    ),
+                    (
+                        crate::i18n::t("batch.edgesInserted", locale).into(),
+                        SharedString::from(result.edges_inserted.to_string()),
+                    ),
+                    (
+                        crate::i18n::t("batch.verticesUpdated", locale).into(),
+                        SharedString::from(result.vertices_updated.to_string()),
+                    ),
+                    (
+                        crate::i18n::t("batch.edgesUpdated", locale).into(),
+                        SharedString::from(result.edges_updated.to_string()),
+                    ),
+                    (
+                        crate::i18n::t("batch.verticesDeleted", locale).into(),
+                        SharedString::from(result.vertices_deleted.to_string()),
+                    ),
+                    (
+                        crate::i18n::t("batch.edgesDeleted", locale).into(),
+                        SharedString::from(result.edges_deleted.to_string()),
+                    ),
+                ];
+                let total_errors = result.errors.len();
+                let error_table: gpui_kit::AnyElement = if result.errors.is_empty() {
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(crate::i18n::t("batch.noErrors", locale))
+                        .into_any_element()
+                } else {
+                    let rows = result
+                        .errors
+                        .iter()
+                        .take(ERROR_ROWS_LIMIT)
+                        .map(|error| {
+                            vec![
+                                Cell::muted(error.index.to_string()),
+                                Cell::muted(error.item_type.to_string()),
+                                Cell::new(error.error.clone()),
+                            ]
+                        })
+                        .collect();
+                    SimpleTable::new(
+                        "batch-errors",
+                        vec![
+                            Column::new(crate::i18n::t("batch.errorIndex", locale)),
+                            Column::new(crate::i18n::t("batch.errorType", locale)),
+                            Column::new(crate::i18n::t("batch.errorMessage", locale)),
+                        ],
+                        rows,
+                    )
+                    .render(cx)
+                };
+                panel.child(
+                    v_flex()
+                        .gap_2()
+                        .pt_2()
+                        .border_t_1()
+                        .border_color(theme.border)
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(theme.foreground)
+                                .child(crate::i18n::t("batch.resultTitle", locale)),
+                        )
+                        .child(kv_list(counts, cx))
+                        .child(div().text_xs().text_color(theme.muted_foreground).child(
+                            SharedString::from(crate::i18n::tf(
+                                "batch.errorsTitle",
+                                locale,
+                                total_errors,
+                            )),
+                        ))
+                        .child(error_table)
+                        .when(total_errors > ERROR_ROWS_LIMIT, |column| {
+                            column.child(div().text_xs().text_color(theme.muted_foreground).child(
+                                SharedString::from(crate::i18n::tf_args(
+                                    "batch.errorsShown",
+                                    locale,
+                                    &[&ERROR_ROWS_LIMIT, &total_errors],
+                                )),
+                            ))
+                        }),
                 )
             })
             .when_some(self.status.clone(), |panel, status| {

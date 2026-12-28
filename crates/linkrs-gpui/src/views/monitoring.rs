@@ -408,14 +408,12 @@ impl MonitoringPanel {
                 match outcome {
                     Ok(value) => {
                         this.freeze = value;
-                        settings::append_audit(
-                            cx,
-                            "freeze",
-                            crate::i18n::t(
-                                "monitoring.auditFreezeTriggered",
-                                crate::i18n::locale(cx),
-                            ),
-                        );
+                        let audit = crate::i18n::t(
+                            "monitoring.auditFreezeTriggered",
+                            crate::i18n::locale(cx),
+                        )
+                        .to_string();
+                        settings::append_audit(cx, "freeze", audit);
                         this.message = Some(
                             crate::i18n::t("monitoring.freezeTriggered", crate::i18n::locale(cx))
                                 .into(),

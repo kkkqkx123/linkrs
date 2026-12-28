@@ -190,6 +190,7 @@ mod tests {
                     "login",
                     "nav",
                     "header",
+                    "health",
                     "status",
                     "shortcuts",
                     "console",

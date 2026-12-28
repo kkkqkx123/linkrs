@@ -2065,12 +2065,44 @@ impl SchemaPanel {
             )
             .child(body)
             .when_some(self.selected_detail(cx), |panel, (title, payload)| {
+                let locale = crate::i18n::locale(cx);
                 panel.child(
-                    card(cx).flex_shrink_0().max_h(px(180.)).child(
-                        div()
-                            .id("schema-er-detail")
-                            .overflow_y_scroll()
-                            .child(render_properties(title.as_str(), None, &payload, cx)),
+                    card(cx).flex_shrink_0().max_h(px(210.)).child(
+                        v_flex()
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .px_3()
+                                    .py_2()
+                                    .border_b_1()
+                                    .border_color(theme.border)
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .text_sm()
+                                            .text_color(theme.foreground)
+                                            .child(SharedString::from(title.clone())),
+                                    )
+                                    .child(
+                                        Button::new("schema-er-edit")
+                                            .label(crate::i18n::t("schema.editInTree", locale))
+                                            .icon(IconName::PencilLine)
+                                            .xsmall()
+                                            .ghost()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.er_open = false;
+                                                cx.notify();
+                                            })),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("schema-er-detail")
+                                    .overflow_y_scroll()
+                                    .child(render_properties(title.as_str(), None, &payload, cx)),
+                            ),
                     ),
                 )
             })

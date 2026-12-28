@@ -3,6 +3,7 @@ use std::time::{Duration, Instant};
 use anyhow::Context as _;
 use gpui_kit::assets::IconName;
 use gpui_kit::base::dock::{register_panel, Panel as BasePanel, PanelId};
+use gpui_kit::base::{Disableable as _, FocusTrapElement as _};
 use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     command::{Command, CommandGroup, CommandItem, CommandState},
@@ -28,10 +29,12 @@ use crate::app::{
     CloseOverlay, Quit, ThemeDark, ThemeLight, ThemeSystem, ToggleCloseToTray, ToggleDensity,
     TogglePalette, ToggleShortcutHelp, ToggleTray,
 };
+use crate::components::kv_list;
 use crate::design_tokens;
+use crate::format;
 use crate::i18n::{self, t};
 use crate::metrics::{PAGE_PAD_X, SIDEBAR_MAX, SIDEBAR_MIN, SIDEBAR_W, WIDE_LAYOUT_MIN_W};
-use crate::services::connection_service;
+use crate::services::{connection_service, monitoring_service};
 use crate::settings::{self, Density, ThemeModeSetting};
 use crate::state::{self, AppState, Capability, ConnectionStatus};
 use crate::theme;
@@ -106,6 +109,13 @@ pub struct MainWindow {
     /// Last measured health round trip, shown in the workspace header.
     latency_ms: Option<u64>,
     probing: bool,
+    /// Header health detail popover state.
+    health_open: bool,
+    health_loading: bool,
+    health_detail: Option<serde_json::Value>,
+    health_system: Option<serde_json::Value>,
+    health_error: Option<SharedString>,
+    health_checked_at: Option<Instant>,
     last_saved_layout: Option<DockAreaState>,
     /// Debounce for persisting a dragged sidebar width.
     _sidebar_save_task: Option<Task<()>>,
@@ -114,6 +124,9 @@ pub struct MainWindow {
     palette_open: bool,
     palette_state: Entity<CommandState>,
     shortcut_help_open: bool,
+    /// Focus trap container and restore target for the shortcut help overlay.
+    shortcut_help_focus: gpui_kit::FocusHandle,
+    shortcut_help_return_focus: Option<gpui_kit::FocusHandle>,
 }
 
 impl MainWindow {
@@ -303,6 +316,12 @@ impl MainWindow {
             sidebar_collapsed,
             latency_ms: None,
             probing: false,
+            health_open: false,
+            health_loading: false,
+            health_detail: None,
+            health_system: None,
+            health_error: None,
+            health_checked_at: None,
             last_saved_layout: None,
             _sidebar_save_task: None,
             window_handle,
@@ -310,6 +329,8 @@ impl MainWindow {
             palette_open: false,
             palette_state,
             shortcut_help_open: false,
+            shortcut_help_focus: cx.focus_handle(),
+            shortcut_help_return_focus: None,
         };
         window_state.probe_health(window, cx);
         window_state
@@ -428,6 +449,8 @@ impl MainWindow {
 
     fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.shortcut_help_open = false;
+        self.shortcut_help_return_focus = None;
+        self.health_open = false;
         self.palette_open = true;
         let state = self.palette_state.clone();
         window.defer(cx, move |window, cx| {
@@ -457,26 +480,38 @@ impl MainWindow {
     fn on_toggle_shortcut_help(
         &mut self,
         _: &ToggleShortcutHelp,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.shortcut_help_open = !self.shortcut_help_open;
         if self.shortcut_help_open {
-            self.palette_open = false;
+            self.close_shortcut_help(window, cx);
+            return;
+        }
+        self.shortcut_help_open = true;
+        self.palette_open = false;
+        self.health_open = false;
+        self.shortcut_help_return_focus = window.focused(cx);
+        let focus = self.shortcut_help_focus.clone();
+        window.defer(cx, move |window, cx| focus.focus(window, cx));
+        cx.notify();
+    }
+
+    fn close_shortcut_help(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.shortcut_help_open = false;
+        if let Some(focus) = self.shortcut_help_return_focus.take() {
+            focus.focus(window, cx);
         }
         cx.notify();
     }
 
-    fn close_shortcut_help(&mut self, cx: &mut Context<Self>) {
-        self.shortcut_help_open = false;
-        cx.notify();
-    }
-
-    fn on_close_overlay(&mut self, _: &CloseOverlay, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_close_overlay(&mut self, _: &CloseOverlay, window: &mut Window, cx: &mut Context<Self>) {
         if self.shortcut_help_open {
-            self.close_shortcut_help(cx);
+            self.close_shortcut_help(window, cx);
         } else if self.palette_open {
             self.close_palette(cx);
+        } else if self.health_open {
+            self.health_open = false;
+            cx.notify();
         }
     }
 
@@ -634,14 +669,14 @@ impl MainWindow {
         };
 
         div()
-            .id("shortcut-help-overlay")
             .absolute()
             .inset_0()
             .flex()
             .items_start()
             .justify_center()
             .bg(theme.overlay)
-            .on_click(cx.listener(|this, _, _, cx| this.close_shortcut_help(cx)))
+            .focus_trap("shortcut-help-overlay", &self.shortcut_help_focus)
+            .on_click(cx.listener(|this, _, window, cx| this.close_shortcut_help(window, cx)))
             .child(
                 div()
                     .w(px(540.))
@@ -670,9 +705,9 @@ impl MainWindow {
                                     .ghost()
                                     .tooltip(t("common.close", locale))
                                     .accessibility_label(t("common.close", locale))
-                                    .on_click(
-                                        cx.listener(|this, _, _, cx| this.close_shortcut_help(cx)),
-                                    ),
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.close_shortcut_help(window, cx)
+                                    })),
                             ),
                     )
                     .child(
@@ -933,6 +968,240 @@ impl MainWindow {
             });
         })
         .detach();
+    }
+
+    /// Open or close the header health popover, fetching detail lazily when
+    /// it opens.
+    fn toggle_health_popover(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.health_open = !self.health_open;
+        if self.health_open {
+            self.fetch_health_detail(window, cx);
+            return;
+        }
+        cx.notify();
+    }
+
+    /// Fetch the full health payload and ifconfig-style system snapshot for
+    /// the header popover.
+    fn fetch_health_detail(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.health_loading {
+            return;
+        }
+        self.health_loading = true;
+        self.health_error = None;
+        cx.notify();
+        let started = Instant::now();
+        let detail_task = connection_service::health_detail(cx);
+        let system_task = monitoring_service::system(cx);
+        cx.spawn_in(window, async move |this, window| {
+            let detail = detail_task.await;
+            let system = system_task.await;
+            let elapsed = started.elapsed().as_millis().min(u128::from(u32::MAX)) as u64;
+            _ = this.update_in(window, |this, _, cx| {
+                this.health_loading = false;
+                this.health_checked_at = Some(Instant::now());
+                match detail {
+                    Ok(detail) => {
+                        this.health_detail = Some(detail);
+                        this.latency_ms = Some(elapsed);
+                        this.health_error = None;
+                    }
+                    Err(error) => {
+                        this.health_detail = None;
+                        this.latency_ms = None;
+                        crate::error_report::set_inline_error(&mut this.health_error, &error, cx);
+                    }
+                }
+                if let Ok(system) = system {
+                    this.health_system = Some(system);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Floating health detail card anchored beneath the workspace header.
+    fn render_health_popover(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let locale = i18n::locale(cx);
+        let empty = t("common.emptyValue", locale);
+        let (status, endpoint) = {
+            let status = AppState::global(cx).read(cx).status;
+            let endpoint = settings::global(cx)
+                .last_connection
+                .as_ref()
+                .map(|connection| format!("{}:{}", connection.host, connection.port))
+                .unwrap_or_else(|| empty.to_string());
+            (status, endpoint)
+        };
+        let (dot, status_text) = match status {
+            ConnectionStatus::Disconnected => {
+                (theme.muted_foreground, t("status.disconnected", locale))
+            }
+            ConnectionStatus::Connecting => (theme.warning, t("status.connecting", locale)),
+            ConnectionStatus::Connected => (theme.success, t("status.connected", locale)),
+            ConnectionStatus::Unhealthy => (theme.danger, t("status.unhealthy", locale)),
+        };
+        let mut rows: Vec<(SharedString, SharedString)> = vec![
+            (
+                t("health.status", locale).into(),
+                SharedString::from(status_text),
+            ),
+            (
+                t("health.endpoint", locale).into(),
+                SharedString::from(endpoint),
+            ),
+        ];
+        if let Some(detail) = &self.health_detail {
+            let service = detail
+                .get("service")
+                .and_then(|value| value.as_str())
+                .unwrap_or(empty)
+                .to_string();
+            let version = detail
+                .get("version")
+                .and_then(|value| value.as_str())
+                .unwrap_or(empty)
+                .to_string();
+            let health_text = match detail.get("status").and_then(|value| value.as_str()) {
+                Some(value) if value.eq_ignore_ascii_case("healthy") => t("health.healthy", locale),
+                Some(_) => t("health.unhealthy", locale),
+                None => empty,
+            };
+            rows.push((
+                t("health.service", locale).into(),
+                SharedString::from(service),
+            ));
+            rows.push((
+                t("health.version", locale).into(),
+                SharedString::from(version),
+            ));
+            rows.push((
+                t("health.healthStatus", locale).into(),
+                SharedString::from(health_text),
+            ));
+        }
+        let latency = self
+            .latency_ms
+            .map(|ms| format!("{ms} ms"))
+            .unwrap_or_else(|| empty.to_string());
+        rows.push((
+            t("health.latency", locale).into(),
+            SharedString::from(latency),
+        ));
+        if let Some(system) = &self.health_system {
+            let memory = monitoring_service::number_at(system, "process_memory_bytes");
+            rows.push((
+                t("health.processMemory", locale).into(),
+                SharedString::from(format::bytes(memory, empty)),
+            ));
+            let disk = monitoring_service::number_at(system, "data_dir_size_bytes");
+            rows.push((
+                t("health.diskUsage", locale).into(),
+                SharedString::from(format::bytes(disk, empty)),
+            ));
+            let connections = monitoring_service::number_at(system, "connections.active");
+            rows.push((
+                t("health.activeConnections", locale).into(),
+                SharedString::from(format::count(connections, empty)),
+            ));
+        }
+        let last_check = self
+            .health_checked_at
+            .map(|at| format::uptime(Some(at.elapsed().as_secs_f64()), locale, empty))
+            .unwrap_or_else(|| empty.to_string());
+        rows.push((
+            t("health.lastCheck", locale).into(),
+            SharedString::from(last_check),
+        ));
+
+        div()
+            .absolute()
+            .inset_0()
+            .child(
+                div()
+                    .id("health-backdrop")
+                    .absolute()
+                    .inset_0()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.health_open = false;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                div()
+                    .id("health-popover")
+                    .occlude()
+                    .absolute()
+                    .top(px(crate::metrics::HEADER_H + 4.))
+                    .right(px(PAGE_PAD_X))
+                    .w(px(340.))
+                    .p_3()
+                    .rounded(theme.radius_lg)
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.popover)
+                    .shadow(design_tokens::card_shadow(theme.mode.is_dark()))
+                    .on_click(cx.listener(|_, _, _, cx| cx.stop_propagation()))
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(div().size(px(8.)).rounded_full().bg(dot))
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .text_color(theme.foreground)
+                                            .child(t("health.title", locale)),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(
+                                        Button::new("health-refresh")
+                                            .icon(IconName::RefreshCw)
+                                            .xsmall()
+                                            .ghost()
+                                            .disabled(self.health_loading)
+                                            .tooltip(t("common.refresh", locale))
+                                            .accessibility_label(t("common.refresh", locale))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.fetch_health_detail(window, cx)
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("health-close")
+                                            .icon(IconName::X)
+                                            .xsmall()
+                                            .ghost()
+                                            .tooltip(t("common.close", locale))
+                                            .accessibility_label(t("common.close", locale))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.health_open = false;
+                                                cx.notify();
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .child(div().mt(px(8.)).child(kv_list(rows, cx)))
+                    .when_some(self.health_error.clone(), |panel, message| {
+                        panel.child(
+                            div().mt(px(8.)).child(
+                                gpui_kit::component::alert::Alert::error("health-error", message)
+                                    .small(),
+                            ),
+                        )
+                    }),
+            )
     }
 
     fn on_quit(&mut self, _: &Quit, _: &mut Window, cx: &mut Context<Self>) {
@@ -1429,7 +1698,9 @@ impl MainWindow {
             .child(
                 h_flex()
                     .id("header-health")
-                    .on_click(cx.listener(|this, _, window, cx| this.probe_health(window, cx)))
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.toggle_health_popover(window, cx)),
+                    )
                     .items_center()
                     .gap_2()
                     .px(px(10.))
@@ -1437,7 +1708,11 @@ impl MainWindow {
                     .rounded_full()
                     .border_1()
                     .border_color(theme.border)
-                    .bg(theme.secondary)
+                    .bg(if self.health_open {
+                        theme.muted
+                    } else {
+                        theme.secondary
+                    })
                     .hover(|this| this.bg(theme.muted))
                     .child(div().size(px(7.)).rounded_full().bg(dot))
                     .child(
@@ -1653,6 +1928,9 @@ impl Render for MainWindow {
             })
             .when(self.shortcut_help_open, |root| {
                 root.child(self.render_shortcut_help(cx))
+            })
+            .when(self.health_open, |root| {
+                root.child(self.render_health_popover(cx))
             })
     }
 }
