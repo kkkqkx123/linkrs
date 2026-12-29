@@ -409,8 +409,10 @@ pub struct MemoryAccounting {
     budget: MemoryBudget,
     current: [AtomicU64; MemoryCategory::COUNT],
     peaks: [AtomicU64; MemoryCategory::COUNT],
-    total_current: AtomicU64,
     total_peak: AtomicU64,
+    /// Serializes reservation admission so the total derived from category
+    /// counters cannot race with a concurrent reservation.
+    reserve_lock: parking_lot::Mutex<()>,
     soft_limit_events: AtomicU64,
     hard_limit_rejections: AtomicU64,
     spill_relief_bytes: AtomicU64,
@@ -443,8 +445,8 @@ impl MemoryAccounting {
             budget,
             current: std::array::from_fn(|_| AtomicU64::new(0)),
             peaks: std::array::from_fn(|_| AtomicU64::new(0)),
-            total_current: AtomicU64::new(0),
             total_peak: AtomicU64::new(0),
+            reserve_lock: parking_lot::Mutex::new(()),
             soft_limit_events: AtomicU64::new(0),
             hard_limit_rejections: AtomicU64::new(0),
             spill_relief_bytes: AtomicU64::new(0),
@@ -468,22 +470,27 @@ impl MemoryAccounting {
         self.budget
     }
 
+    /// Publish the current storage total into the shared process budget.
+    fn publish_storage_usage(&self) {
+        crate::memory_watermark::set_storage_usage(self.total_current());
+    }
+
+    /// Sum of all category readings; the single source of truth for total usage.
+    pub(crate) fn total_current(&self) -> u64 {
+        self.current.iter().fold(0u64, |sum, slot| {
+            sum.saturating_add(slot.load(Ordering::Relaxed))
+        })
+    }
+
     /// Replace an observed usage value for a category.
     pub fn report_usage(&self, category: MemoryCategory, bytes: u64) {
-        let slot = &self.current[category as usize];
-        let previous = slot.swap(bytes, Ordering::Relaxed);
-        let total = if bytes >= previous {
-            self.total_current
-                .fetch_add(bytes - previous, Ordering::Relaxed)
-                .saturating_add(bytes - previous)
-        } else {
-            self.total_current
-                .fetch_sub(previous - bytes, Ordering::Relaxed)
-                .saturating_sub(previous - bytes)
-        };
+        let before = self.total_current();
+        self.current[category as usize].store(bytes, Ordering::Relaxed);
+        let total = self.total_current();
         self.update_peak(&self.peaks[category as usize], bytes);
         self.update_peak(&self.total_peak, total);
-        self.record_soft_crossing(total.saturating_sub(bytes), total);
+        self.record_soft_crossing(before, total);
+        self.publish_storage_usage();
     }
 
     /// Reserve temporary memory for a background operation.
@@ -492,6 +499,7 @@ impl MemoryAccounting {
         category: MemoryCategory,
         bytes: u64,
     ) -> StorageResult<MemoryReservation> {
+        let _guard = self.reserve_lock.lock();
         let category_current = self.current[category as usize].load(Ordering::Relaxed);
         if category_current.saturating_add(bytes) > self.budget.category_limit(category) {
             self.hard_limit_rejections.fetch_add(1, Ordering::Relaxed);
@@ -505,42 +513,31 @@ impl MemoryAccounting {
             ));
         }
 
-        let mut current = self.total_current.load(Ordering::Relaxed);
-        loop {
-            let next = current.saturating_add(bytes);
-            if next > self.budget.hard_limit_bytes {
-                self.hard_limit_rejections.fetch_add(1, Ordering::Relaxed);
-                return Err(StorageError::new(
-                    StorageErrorKind::CapacityExceeded,
-                    format!(
-                        "total memory hard limit exceeded: current {} bytes + requested {} bytes > hard limit {} bytes (soft {} bytes)",
-                        current,
-                        bytes,
-                        self.budget.hard_limit_bytes,
-                        self.budget.soft_limit_bytes,
-                    ),
-                ));
-            }
-            match self.total_current.compare_exchange_weak(
-                current,
-                next,
-                Ordering::AcqRel,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => {
-                    self.current[category as usize].fetch_add(bytes, Ordering::Relaxed);
-                    self.update_peak(&self.peaks[category as usize], category_current + bytes);
-                    self.update_peak(&self.total_peak, next);
-                    self.record_soft_crossing(current, next);
-                    return Ok(MemoryReservation {
-                        accounting: Arc::clone(self),
-                        category,
-                        bytes,
-                    });
-                }
-                Err(observed) => current = observed,
-            }
+        let current = self.total_current();
+        let next = current.saturating_add(bytes);
+        if next > self.budget.hard_limit_bytes {
+            self.hard_limit_rejections.fetch_add(1, Ordering::Relaxed);
+            return Err(StorageError::new(
+                StorageErrorKind::CapacityExceeded,
+                format!(
+                    "total memory hard limit exceeded: current {} bytes + requested {} bytes > hard limit {} bytes (soft {} bytes)",
+                    current,
+                    bytes,
+                    self.budget.hard_limit_bytes,
+                    self.budget.soft_limit_bytes,
+                ),
+            ));
         }
+        self.current[category as usize].fetch_add(bytes, Ordering::Relaxed);
+        self.update_peak(&self.peaks[category as usize], category_current + bytes);
+        self.update_peak(&self.total_peak, next);
+        self.record_soft_crossing(current, next);
+        self.publish_storage_usage();
+        Ok(MemoryReservation {
+            accounting: Arc::clone(self),
+            category,
+            bytes,
+        })
     }
 
     /// Reserve memory with automatic spilling on hard-limit failure.
@@ -572,14 +569,28 @@ impl MemoryAccounting {
 
     /// Release memory from a category. Called by MemoryReservation::Drop
     /// and by eviction listeners. Saturating so a stale double report can
-    /// never wrap the counters; totals track the minimum of both sides.
+    /// never wrap the category counter; the total derives from the sum of
+    /// categories and therefore stays consistent by construction.
     pub(crate) fn release(&self, category: MemoryCategory, bytes: u64) {
-        let cat_current = self.current[category as usize].load(Ordering::Relaxed);
-        let total_current = self.total_current.load(Ordering::Relaxed);
-        let decrement = bytes.min(cat_current).min(total_current);
-        if decrement > 0 {
-            self.current[category as usize].fetch_sub(decrement, Ordering::Relaxed);
-            self.total_current.fetch_sub(decrement, Ordering::Relaxed);
+        let slot = &self.current[category as usize];
+        let mut prev = slot.load(Ordering::Relaxed);
+        loop {
+            let decrement = bytes.min(prev);
+            if decrement == 0 {
+                return;
+            }
+            match slot.compare_exchange_weak(
+                prev,
+                prev - decrement,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    self.publish_storage_usage();
+                    return;
+                }
+                Err(observed) => prev = observed,
+            }
         }
     }
 
@@ -660,7 +671,7 @@ impl MemoryAccounting {
     }
 
     pub fn snapshot(&self) -> ResourceSnapshot {
-        let total_current_bytes = self.total_current.load(Ordering::Relaxed);
+        let total_current_bytes = self.total_current();
         let pressure_level = if total_current_bytes >= self.budget.hard_limit_bytes {
             MemoryPressureLevel::Critical
         } else if total_current_bytes >= self.budget.soft_limit_bytes {
@@ -864,5 +875,72 @@ mod tests {
             0
         );
         assert_eq!(snapshot.total_current_bytes, 0);
+    }
+
+    #[test]
+    fn storage_accounting_participates_in_process_budget() {
+        let _guard = crate::memory_watermark::test_guard();
+        crate::memory_watermark::set_process_budget(1000);
+        crate::memory_watermark::release(crate::memory_watermark::reserved());
+        crate::memory_watermark::set_storage_usage(0);
+        let budget = MemoryBudget::new(1000, 200, 0.8, 0.95).expect("valid budget");
+        let accounting = MemoryAccounting::new(budget);
+
+        accounting.report_usage(MemoryCategory::Data, 800);
+        assert_eq!(crate::memory_watermark::storage_usage(), 800);
+        assert_eq!(
+            crate::memory_watermark::pressure(),
+            crate::memory_watermark::Pressure::High
+        );
+        assert!(!crate::memory_watermark::try_reserve(300));
+        assert!(crate::memory_watermark::try_reserve(150));
+        assert_eq!(crate::memory_watermark::total_reserved(), 950);
+
+        accounting.report_usage(MemoryCategory::Data, 0);
+        crate::memory_watermark::release(150);
+        crate::memory_watermark::set_process_budget(
+            crate::memory_watermark::DEFAULT_PROCESS_BUDGET_BYTES,
+        );
+    }
+
+    #[test]
+    fn concurrent_reports_and_reservations_keep_totals_conserved() {
+        let _guard = crate::memory_watermark::test_guard();
+        crate::memory_watermark::set_process_budget(1_000_000);
+        crate::memory_watermark::release(crate::memory_watermark::reserved());
+        crate::memory_watermark::set_storage_usage(0);
+        let budget = MemoryBudget::new(1_000_000, 200_000, 0.8, 0.95).expect("valid budget");
+        let accounting = Arc::new(MemoryAccounting::new(budget));
+        let mut handles = Vec::new();
+        for worker in 0..4u64 {
+            let acc = Arc::clone(&accounting);
+            handles.push(std::thread::spawn(move || {
+                for step in 1..=100u64 {
+                    let category = MemoryCategory::all()[(worker as usize + step as usize) % 6];
+                    acc.report_usage(category, step * 17);
+                    if let Ok(reservation) = acc.try_reserve(MemoryCategory::Background, 8) {
+                        drop(reservation);
+                    }
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().expect("worker thread completes");
+        }
+        accounting.publish_storage_usage();
+        let snapshot = accounting.snapshot();
+        let category_sum: u64 = MemoryCategory::all()
+            .iter()
+            .map(|category| snapshot.usage(*category).current_bytes)
+            .sum();
+        assert_eq!(snapshot.total_current_bytes, category_sum);
+        assert_eq!(crate::memory_watermark::storage_usage(), category_sum);
+
+        for category in MemoryCategory::all() {
+            accounting.report_usage(category, 0);
+        }
+        crate::memory_watermark::set_process_budget(
+            crate::memory_watermark::DEFAULT_PROCESS_BUDGET_BYTES,
+        );
     }
 }

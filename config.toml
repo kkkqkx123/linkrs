@@ -133,7 +133,8 @@ spill_dir = ""
 spill_max_files = 256
 # Maximum spill bytes for one query; 0 means unlimited (default 2147483648 = 2 GiB)
 spill_disk_bytes = 2147483648
-# Terminal collector spill threshold in rows; 0 disables collector spill (default 200000)
+# Terminal collector spill threshold in rows; 0 disables collector spill
+# (0 when omitted from config; this example enables it with 200000)
 spill_collector_rows = 200000
 # Maximum concurrent queries (default 100)
 max_concurrent_queries = 100

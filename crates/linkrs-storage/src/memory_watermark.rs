@@ -12,10 +12,12 @@
 //! give up non-essential speedups (columnar chunk caches, batch fast paths)
 //! and stay on the plain row path. Hot data is never evicted here.
 //!
-//! Scope: this is a query-side admission signal for building new
-//! acceleration structures. Storage-side eviction must use the instance
+//! Scope: this is a process-wide admission signal shared by query-side
+//! acceleration structures and the storage accounting ledger. Storage-side
+//! eviction still uses the instance
 //! [`crate::engine::resource_budget::MemoryPressureLevel`] derived from the
-//! aggregate snapshot, never this process watermark.
+//! aggregate snapshot, while both tracks price their allocations against
+//! the same process budget.
 //!
 //! Pressure alignment: the process watermarks sit slightly *below* the
 //! instance soft/hard ratios on purpose — query accelerations degrade
@@ -69,16 +71,26 @@ impl Pressure {
 struct Watermark {
     budget_bytes: AtomicU64,
     reserved_bytes: AtomicU64,
+    storage_bytes: AtomicU64,
     high_pct: AtomicU64,
     critical_pct: AtomicU64,
 }
 
 static WATERMARK: OnceLock<Watermark> = OnceLock::new();
 
+#[cfg(test)]
+static TEST_GUARD: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
+#[cfg(test)]
+pub(crate) fn test_guard() -> parking_lot::MutexGuard<'static, ()> {
+    TEST_GUARD.lock()
+}
+
 fn watermark() -> &'static Watermark {
     WATERMARK.get_or_init(|| Watermark {
         budget_bytes: AtomicU64::new(DEFAULT_PROCESS_BUDGET_BYTES),
         reserved_bytes: AtomicU64::new(0),
+        storage_bytes: AtomicU64::new(0),
         high_pct: AtomicU64::new(DEFAULT_HIGH_PCT),
         critical_pct: AtomicU64::new(DEFAULT_CRITICAL_PCT),
     })
@@ -135,13 +147,33 @@ pub fn reset_pressure_watermarks() {
         .store(DEFAULT_CRITICAL_PCT, Ordering::Relaxed);
 }
 
-/// Bytes currently reserved through this coordinator.
+/// Bytes currently reserved by query-side consumers.
 pub fn reserved() -> u64 {
     watermark().reserved_bytes.load(Ordering::Relaxed)
 }
 
-/// Try to reserve `bytes`; returns `false` when the process budget would be
-/// exceeded. Reservations are advisory accounting, not allocation.
+/// Bytes currently accounted by the storage engine in the shared budget.
+pub fn storage_usage() -> u64 {
+    watermark().storage_bytes.load(Ordering::Relaxed)
+}
+
+/// Publish the storage engine's current accounted usage into the shared
+/// process budget. Absolute readings are idempotent; a transient reordering
+/// between concurrent refreshes converges on the next accounting pass.
+pub fn set_storage_usage(bytes: u64) {
+    watermark().storage_bytes.store(bytes, Ordering::Relaxed);
+}
+
+/// Bytes priced against the shared process budget (storage plus query).
+pub fn total_reserved() -> u64 {
+    let w = watermark();
+    w.reserved_bytes
+        .load(Ordering::Relaxed)
+        .saturating_add(w.storage_bytes.load(Ordering::Relaxed))
+}
+
+/// Try to reserve `bytes`; returns `false` when the shared process budget
+/// would be exceeded. Reservations are advisory accounting, not allocation.
 pub fn try_reserve(bytes: u64) -> bool {
     let w = watermark();
     let mut prev = w.reserved_bytes.load(Ordering::Relaxed);
@@ -150,7 +182,9 @@ pub fn try_reserve(bytes: u64) -> bool {
             Some(t) => t,
             None => return false,
         };
-        if total > w.budget_bytes.load(Ordering::Relaxed) {
+        let budget = w.budget_bytes.load(Ordering::Relaxed);
+        let storage = w.storage_bytes.load(Ordering::Relaxed);
+        if total.saturating_add(storage) > budget {
             return false;
         }
         match w.reserved_bytes.compare_exchange_weak(
@@ -165,18 +199,18 @@ pub fn try_reserve(bytes: u64) -> bool {
     }
 }
 
-/// Release a previous reservation.
+/// Release a previous query-side reservation.
 pub fn release(bytes: u64) {
     let w = watermark();
     let prev = w.reserved_bytes.fetch_sub(bytes, Ordering::AcqRel);
     debug_assert!(prev >= bytes, "watermark release underflow");
 }
 
-/// Current pressure level.
+/// Current pressure level derived from the shared budget consumption.
 pub fn pressure() -> Pressure {
     let w = watermark();
     let budget = w.budget_bytes.load(Ordering::Relaxed).max(1);
-    let used = w.reserved_bytes.load(Ordering::Relaxed);
+    let used = total_reserved();
     let high_pct = w.high_pct.load(Ordering::Relaxed);
     let critical_pct = w.critical_pct.load(Ordering::Relaxed);
     // Percentages computed without floats to stay exact near boundaries.
@@ -195,7 +229,9 @@ mod tests {
 
     #[test]
     fn reservation_accounts_and_releases() {
+        let _guard = test_guard();
         set_process_budget(1024);
+        set_storage_usage(0);
         assert!(try_reserve(512));
         assert_eq!(reserved(), 512);
         assert!(pressure() == Pressure::Low || pressure() == Pressure::High);
@@ -211,8 +247,10 @@ mod tests {
 
     #[test]
     fn pressure_levels_follow_watermarks() {
+        let _guard = test_guard();
         set_process_budget(1000);
         release(reserved()); // reset any residue from other tests
+        set_storage_usage(0);
 
         try_reserve(500); // 50%
         assert_eq!(pressure(), Pressure::Low);
@@ -228,8 +266,10 @@ mod tests {
 
     #[test]
     fn columnar_allowed_only_under_low_pressure() {
+        let _guard = test_guard();
         set_process_budget(1000);
         release(reserved());
+        set_storage_usage(0);
 
         try_reserve(990);
         assert_eq!(pressure(), Pressure::Critical);
@@ -241,8 +281,10 @@ mod tests {
 
     #[test]
     fn pressure_watermarks_are_configurable() {
+        let _guard = test_guard();
         set_process_budget(1000);
         release(reserved());
+        set_storage_usage(0);
         set_pressure_watermarks(40, 60).expect("valid watermark pair");
 
         try_reserve(300); // 30%
@@ -259,6 +301,7 @@ mod tests {
 
     #[test]
     fn pressure_watermarks_reject_invalid_pairs() {
+        let _guard = test_guard();
         assert!(set_pressure_watermarks(0, 90).is_err());
         assert!(set_pressure_watermarks(90, 90).is_err());
         assert!(set_pressure_watermarks(95, 90).is_err());
@@ -269,9 +312,11 @@ mod tests {
 
     #[test]
     fn instance_ratios_reproduce_default_watermarks() {
+        let _guard = test_guard();
         configure_from_instance_ratios(0.80, 0.95).expect("instance defaults derive");
         set_process_budget(1000);
         release(reserved());
+        set_storage_usage(0);
 
         try_reserve(690); // 69% < 70%
         assert_eq!(pressure(), Pressure::Low);
@@ -281,6 +326,32 @@ mod tests {
         assert_eq!(pressure(), Pressure::Critical);
 
         release(reserved());
+        reset_pressure_watermarks();
+        set_process_budget(DEFAULT_PROCESS_BUDGET_BYTES);
+    }
+
+    #[test]
+    fn storage_usage_shares_the_process_budget() {
+        let _guard = test_guard();
+        set_process_budget(1000);
+        release(reserved());
+        set_storage_usage(0);
+        set_pressure_watermarks(70, 90).expect("valid watermark pair");
+
+        set_storage_usage(700);
+        assert_eq!(storage_usage(), 700);
+        assert_eq!(total_reserved(), 700);
+        assert_eq!(pressure(), Pressure::High);
+        assert!(
+            !try_reserve(400),
+            "query reservation must share the budget with storage"
+        );
+        assert!(try_reserve(200));
+        assert_eq!(total_reserved(), 900);
+        assert_eq!(pressure(), Pressure::Critical);
+
+        release(200);
+        set_storage_usage(0);
         reset_pressure_watermarks();
         set_process_budget(DEFAULT_PROCESS_BUDGET_BYTES);
     }

@@ -122,9 +122,10 @@ pub struct PageFrameSnapshot {
     pub evictions: u64,
     pub writebacks: u64,
     pub pin_failures: u64,
-    /// Sampled resident bytes of registered mappings (Linux `mincore`;
-    /// zero on other platforms and for address-less frames). Cold mapped
-    /// pages cost nothing here; only pages actually faulted in count.
+    /// Sampled resident bytes of registered mappings (Linux `/proc/self/pagemap`
+    /// present bits, falling back to `mincore`; zero on other platforms and
+    /// for address-less frames). Cold mapped pages cost nothing here; only
+    /// pages actually faulted in count.
     pub sampled_resident_bytes: u64,
     /// Sampled resident bytes per frame kind, same reading.
     pub sampled_by_kind: [u64; 4],
@@ -236,9 +237,9 @@ pub fn set_pinned(handle: u64, pinned: bool) {
 }
 
 /// Cached sampled-resident reading and its refresh instant. Sampling
-/// walks every registered mapping with `mincore`; the cache follows the
-/// memory-window cadence so admission never pays a syscall walk per
-/// statement.
+/// walks every registered mapping with `/proc/self/pagemap` (falling back
+/// to `mincore`); the cache follows the memory-window cadence so admission
+/// never pays a syscall walk per statement.
 static SAMPLE_CACHE: std::sync::Mutex<(Option<std::time::Instant>, [u64; 4])> =
     std::sync::Mutex::new((None, [0; 4]));
 
@@ -373,9 +374,10 @@ fn sample_range(addr: usize, len: u64, scratch: &mut SampleScratch) -> u64 {
 #[cfg(target_os = "linux")]
 fn sample_range_pagemap(addr: usize, len: u64, scratch: &mut SampleScratch) -> Option<u64> {
     use std::os::unix::fs::FileExt;
-    static PAGEMAP: std::sync::OnceLock<std::fs::File> = std::sync::OnceLock::new();
+    static PAGEMAP: std::sync::OnceLock<Option<std::fs::File>> = std::sync::OnceLock::new();
     let file = PAGEMAP
-        .get_or_init(|| std::fs::File::open("/proc/self/pagemap").expect("pagemap opens on Linux"));
+        .get_or_init(|| std::fs::File::open("/proc/self/pagemap").ok())
+        .as_ref()?;
     let ps = page_size() as u64;
     let base = (addr as u64) & !(ps - 1);
     let span = (addr as u64 - base).saturating_add(len);

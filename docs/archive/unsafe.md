@@ -227,3 +227,17 @@ unsafe fn edges_of_avx2(&self, src: VertexId, ts: Timestamp) -> Vec<Nbr> {
 3. **标准实践**：这是高性能 Rust 代码的标准模式
 4. **硬件支持**：现代 CPU 普遍支持 AVX2 指令集
 
+## 内存预算控制中的底层系统调用
+
+### 位置
+- `crates/linkrs-storage/src/engine/allocator.rs`
+- `crates/linkrs-storage/src/engine/page_frames.rs`
+
+### 原因与安全性分析
+- `libc::mallopt` 与 `libc::malloc_trim`：仅在 Linux glibc 目标下编译，传入固定的整型选项和零 trim 参数，不传递任何指针；调用由标准 C 库保证不会破坏 Rust 内存安全，失败时的返回值被忽略（属于尽力优化）。
+- `libc::mincore`：传入由登记页帧拥有的映射基址、按页对齐的长度以及容量足够的暂存缓冲区；返回非零时直接读取零，不解引用结果位图。
+- `libc::madvise(..., MADV_DONTNEED)`：仅作用于登记为只读文件映射的地址范围，丢弃干净页后下次访问会从文件重新缺页载入，不涉及悬垂指针或已释放内存。
+
+### 替代方案
+Rust 标准库没有暴露这些 glibc/内核调优接口；若移除，进程将失去释放 arena 空闲页与主动归还只读映射驻留页的能力，内存预算的可预测性会明显下降。
+

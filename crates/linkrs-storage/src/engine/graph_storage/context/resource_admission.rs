@@ -701,11 +701,24 @@ impl GraphStorageContext {
         self.merge_relief_counters(after)
     }
 
+    /// Bytes the spiller should try to free under the active pressure band:
+    /// the excess above the hard limit on the hard chain, or above the soft
+    /// limit on the soft chain, plus a small floor for a marginal crossing.
+    pub(crate) fn cache_shrink_overage(total: u64, hard_limit: u64, soft_limit: u64) -> u64 {
+        let target = if total >= hard_limit {
+            hard_limit
+        } else {
+            soft_limit
+        };
+        total.saturating_sub(target).saturating_add(1024 * 1024)
+    }
+
     fn relief_step_cache_shrink(&self, before: ResourceSnapshot) -> ResourceSnapshot {
-        let overage = before
-            .total_current_bytes
-            .saturating_sub(before.budget.max_memory_bytes)
-            .saturating_add(1024 * 1024);
+        let overage = Self::cache_shrink_overage(
+            before.total_current_bytes,
+            before.budget.hard_limit_bytes,
+            before.budget.soft_limit_bytes,
+        );
         // The spiller records under the spill identity; no extra cache record
         // here so the same freed bytes are never counted twice.
         let _ = self.spiller().spill_cold_data(overage);
@@ -1050,6 +1063,7 @@ impl GraphStorageContext {
         // The table-bytes walk scales with database size; bulk admission
         // ignores that category, so bulk batches use the walk-free variant.
         let snapshot = self.resource_snapshot_for_admission(bulk_window);
+        let mut verdict_snapshot = snapshot;
         if snapshot.hard_limit_exceeded() {
             // Fixed priority chain: expired trim, index eviction, cache
             // shrink, compaction/retirement, then write rejection. Stops at
@@ -1089,10 +1103,11 @@ impl GraphStorageContext {
                     ));
                 }
             }
+            verdict_snapshot = relieved;
         }
         let resources = &self.persistent.config.resources;
-        if snapshot.tombstone_count >= resources.max_tombstones
-            || snapshot.tombstone_memory_bytes >= resources.max_tombstone_bytes
+        if verdict_snapshot.tombstone_count >= resources.max_tombstones
+            || verdict_snapshot.tombstone_memory_bytes >= resources.max_tombstone_bytes
         {
             self.persistent
                 .resource_accounting
@@ -1101,14 +1116,14 @@ impl GraphStorageContext {
                 linkrs_core::error::storage::StorageErrorKind::CapacityExceeded,
                 format!(
                     "write admission refused: {} tombstones ({} bytes) over limits {} / {} bytes",
-                    snapshot.tombstone_count,
-                    snapshot.tombstone_memory_bytes,
+                    verdict_snapshot.tombstone_count,
+                    verdict_snapshot.tombstone_memory_bytes,
                     resources.max_tombstones,
                     resources.max_tombstone_bytes,
                 ),
             ));
         }
-        if snapshot.soft_limit_exceeded() {
+        if verdict_snapshot.soft_limit_exceeded() {
             if bulk_window {
                 // Soft relief walks tables and caches; in a bulk window
                 // that reintroduces the per-piece full scan admission
@@ -1117,15 +1132,15 @@ impl GraphStorageContext {
                 // limit path above still gates bulk writes.
                 log::debug!(
                     "Storage memory is above the soft limit during bulk load: {} / {} bytes (soft relief skipped in bulk window)",
-                    snapshot.total_current_bytes,
-                    snapshot.budget.max_memory_bytes,
+                    verdict_snapshot.total_current_bytes,
+                    verdict_snapshot.budget.max_memory_bytes,
                 );
             } else {
-                let relieved = self.relieve_soft_pressure_throttled(&snapshot);
+                let relieved = self.relieve_soft_pressure_throttled(&verdict_snapshot);
                 log::debug!(
                     "Storage memory is above the soft limit: {} / {} bytes (relieved to {} bytes)",
-                    snapshot.total_current_bytes,
-                    snapshot.budget.max_memory_bytes,
+                    verdict_snapshot.total_current_bytes,
+                    verdict_snapshot.budget.max_memory_bytes,
                     relieved.total_current_bytes,
                 );
             }
@@ -1508,6 +1523,28 @@ mod tests {
         assert_eq!(
             category_total, snapshot.total_current_bytes,
             "category ledger and total must reconcile exactly (no double count)"
+        );
+    }
+
+    #[test]
+    fn cache_shrink_overage_targets_active_watermark() {
+        let mib = 1024 * 1024;
+        let soft = 800 * mib;
+        let hard = 950 * mib;
+        assert_eq!(
+            GraphStorageContext::cache_shrink_overage(hard + 20 * mib, hard, soft),
+            21 * mib,
+            "hard chain must target the hard limit"
+        );
+        assert_eq!(
+            GraphStorageContext::cache_shrink_overage(soft + 50 * mib, hard, soft),
+            51 * mib,
+            "soft chain must target the soft limit"
+        );
+        assert_eq!(
+            GraphStorageContext::cache_shrink_overage(soft, hard, soft),
+            mib,
+            "a marginal crossing still frees the floor"
         );
     }
 }

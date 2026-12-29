@@ -17,6 +17,8 @@ pub(crate) fn tune_allocator() {
     {
         static TUNE: Once = Once::new();
         TUNE.call_once(|| unsafe {
+            // glibc C ABI calls with fixed integer options and no pointers;
+            // see docs/archive/unsafe.md for the safety analysis.
             libc::mallopt(libc::M_TRIM_THRESHOLD, 64 * 1024);
             libc::mallopt(libc::M_MMAP_THRESHOLD, 256 * 1024);
         });
@@ -28,6 +30,8 @@ pub(crate) fn tune_allocator() {
 pub(crate) fn release_free_pages() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     unsafe {
+        // glibc C ABI call with a zero trim argument and no pointers;
+        // see docs/archive/unsafe.md for the safety analysis.
         libc::malloc_trim(0);
     }
 }
