@@ -96,11 +96,11 @@ impl<S: StorageClient + linkrs_transaction::UndoTarget + 'static>
             .map_err(|error| error.to_string())
     }
 
-    fn auto_checkpoint_if_needed(&self) -> Result<(), String> {
+    fn auto_checkpoint_if_needed(&self) -> Result<bool, String> {
         use crate::StoragePersistenceOps;
-        let _ = <Self as StoragePersistenceOps>::auto_checkpoint_if_needed(self)
+        let stats = <Self as StoragePersistenceOps>::auto_checkpoint_if_needed(self)
             .map_err(|error| error.to_string())?;
-        Ok(())
+        Ok(stats.is_some())
     }
 
     fn recover_unfinalized_commits(&self) -> Result<usize, String> {

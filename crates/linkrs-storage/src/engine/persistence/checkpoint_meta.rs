@@ -109,7 +109,7 @@ impl PersistenceCoordinator {
     }
 
     pub(crate) fn collect_checkpoint_files(root: &Path) -> StorageResult<Vec<CheckpointFileEntry>> {
-        Self::collect_checkpoint_files_reusing(root, &std::collections::HashMap::new())
+        Ok(Self::collect_checkpoint_files_reusing(root, &std::collections::HashMap::new())?.0)
     }
 
     /// Collect file entries for a freshly flushed checkpoint tree,
@@ -122,7 +122,7 @@ impl PersistenceCoordinator {
     pub(super) fn collect_checkpoint_files_for_new_checkpoint(
         &self,
         root: &Path,
-    ) -> StorageResult<Vec<CheckpointFileEntry>> {
+    ) -> StorageResult<(Vec<CheckpointFileEntry>, u64)> {
         let reuse = self.previous_carried_file_entries(root);
         Self::collect_checkpoint_files_reusing(root, &reuse)
     }
@@ -171,22 +171,58 @@ impl PersistenceCoordinator {
         reuse
     }
 
+    /// One-pass collection for a freshly flushed tree: inventory,
+    /// checksum and fsync happen together, and the data-directory byte
+    /// total is reported from the same walk so callers need no second
+    /// traversal. Carried files with a matching size reuse the previous
+    /// checksum and skip both the read and the sync (they were synced by
+    /// the checkpoint that produced them); derived sidecars are counted
+    /// in the byte total but neither inventoried nor synced, since they
+    /// are discardable caches. Checksums and syncs run in parallel;
+    /// directories sync after their files, children first.
     fn collect_checkpoint_files_reusing(
         root: &Path,
         reuse: &std::collections::HashMap<PathBuf, CheckpointFileEntry>,
-    ) -> StorageResult<Vec<CheckpointFileEntry>> {
+    ) -> StorageResult<(Vec<CheckpointFileEntry>, u64)> {
+        use rayon::prelude::*;
+        struct Task {
+            path: PathBuf,
+            relative: PathBuf,
+            previous: Option<CheckpointFileEntry>,
+            derived: bool,
+        }
         fn visit(
             root: &Path,
             directory: &Path,
             reuse: &std::collections::HashMap<PathBuf, CheckpointFileEntry>,
-            entries: &mut Vec<CheckpointFileEntry>,
+            tasks: &mut Vec<Task>,
+            directories: &mut Vec<PathBuf>,
+            data_bytes: &mut u64,
         ) -> StorageResult<()> {
+            directories.push(directory.to_path_buf());
             for item in std::fs::read_dir(directory)? {
                 let item = item?;
                 let path = item.path();
                 if path.is_dir() {
-                    visit(root, &path, reuse, entries)?;
+                    visit(root, &path, reuse, tasks, directories, data_bytes)?;
                 } else if path.is_file() {
+                    let relative: PathBuf = path
+                        .strip_prefix(root)
+                        .map_err(|error| {
+                            StorageError::invalid_operation(format!(
+                                "checkpoint file is outside its root: {}",
+                                error
+                            ))
+                        })?
+                        .to_path_buf();
+                    let in_data = relative
+                        .components()
+                        .next()
+                        .is_some_and(|c| c.as_os_str() == "data");
+                    if in_data {
+                        *data_bytes = data_bytes
+                            .saturating_add(std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0));
+                    }
                     // Derived sidecars (eviction snapshots, dense
                     // timestamp and id-tier caches, spill images,
                     // table redo logs) are rewritten or pruned
@@ -194,36 +230,62 @@ impl PersistenceCoordinator {
                     // would let a routine prune brick the next open
                     // when verification reads a now-missing file.
                     // Authoritative files stay fully inventoried.
-                    if linkrs_sync::checkpoint_manifest::is_derived_sidecar(&path) {
-                        continue;
-                    }
-                    let relative = path.strip_prefix(root).map_err(|error| {
-                        StorageError::invalid_operation(format!(
-                            "checkpoint file is outside its root: {}",
-                            error
-                        ))
-                    })?;
-                    if let Some(previous) = reuse.get(relative) {
-                        if matches!(std::fs::metadata(&path), Ok(m) if m.len() == previous.size) {
-                            entries.push(previous.clone());
-                            continue;
-                        }
-                    }
-                    let bytes = std::fs::read(&path)?;
-                    entries.push(CheckpointFileEntry {
-                        path: relative.to_path_buf(),
-                        size: bytes.len() as u64,
-                        checksum: crc32fast::hash(&bytes),
+                    let derived = linkrs_sync::checkpoint_manifest::is_derived_sidecar(&path);
+                    let previous = if derived {
+                        None
+                    } else {
+                        reuse.get(&relative).cloned()
+                    };
+                    tasks.push(Task {
+                        path,
+                        relative,
+                        previous,
+                        derived,
                     });
                 }
             }
             Ok(())
         }
 
-        let mut entries = Vec::new();
-        visit(root, root, reuse, &mut entries)?;
+        let mut tasks = Vec::new();
+        let mut directories = Vec::new();
+        let mut data_bytes = 0u64;
+        visit(
+            root,
+            root,
+            reuse,
+            &mut tasks,
+            &mut directories,
+            &mut data_bytes,
+        )?;
+        let mut entries: Vec<CheckpointFileEntry> = tasks
+            .into_par_iter()
+            .map(|task| -> StorageResult<Option<CheckpointFileEntry>> {
+                if task.derived {
+                    return Ok(None);
+                }
+                if let Some(previous) = &task.previous {
+                    if matches!(std::fs::metadata(&task.path), Ok(m) if m.len() == previous.size) {
+                        return Ok(Some(previous.clone()));
+                    }
+                }
+                let bytes = std::fs::read(&task.path)?;
+                linkrs_core::fs::sync_file(&task.path)?;
+                Ok(Some(CheckpointFileEntry {
+                    path: task.relative,
+                    size: bytes.len() as u64,
+                    checksum: crc32fast::hash(&bytes),
+                }))
+            })
+            .collect::<StorageResult<Vec<_>>>()?
+            .into_iter()
+            .flatten()
+            .collect();
+        for directory in directories.iter().rev() {
+            super::fs_util::sync_directory(directory)?;
+        }
         entries.sort_by(|left, right| left.path.cmp(&right.path));
-        Ok(entries)
+        Ok((entries, data_bytes))
     }
 
     pub(super) fn verify_checkpoint_files(

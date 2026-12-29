@@ -1,13 +1,114 @@
 //! Checkpoint creation, snapshot diagnostics and auto-flush thresholds.
 
 use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use parking_lot::RwLock;
 
 use crate::engine::paths::StoragePaths;
-use crate::engine::persistence_coordinator::{CheckpointData, CheckpointInfo, CheckpointStats};
-use linkrs_core::types::{CompactConfig, CompactTarget};
+use crate::engine::persistence_coordinator::{
+    CheckpointData, CheckpointInfo, CheckpointStats, PersistenceCoordinator, PersistenceState,
+};
+use linkrs_core::types::{CompactConfig, CompactTarget, Timestamp};
 use linkrs_core::{StorageError, StorageResult};
+use linkrs_transaction::wal::Lsn;
 
 use super::GraphStorageContext;
+
+/// Allocate the checkpoint's own write timestamp. On an unbound context
+/// this goes straight to the version manager: another checkpoint's
+/// pause must queue this request (handled by the idle wait and quiesce
+/// below), not reject it at allocation time.
+fn checkpoint_write_timestamp(ctx: &GraphStorageContext) -> StorageResult<Timestamp> {
+    if ctx.operation_context().is_some() {
+        ctx.get_write_timestamp()
+    } else {
+        ctx.version_manager()
+            .try_next_write_timestamp()
+            .map_err(|error| StorageError::db_error(error.to_string()))
+    }
+}
+
+/// Wait until no persistence operation is active before quiescing.
+/// The synchronous path takes its pause before entering the coordinator
+/// state machine, while the scheduler path enters the state first; this
+/// pre-wait keeps that acquisition order from failing both sides.
+fn wait_for_persistence_idle(ctx: &GraphStorageContext) -> StorageResult<()> {
+    let Some(persistence) = ctx.persistence().as_ref() else {
+        return Ok(());
+    };
+    let timeout = persistence
+        .read()
+        .config
+        .property_graph_config
+        .resources
+        .operation_timeout
+        .max(Duration::from_secs(1));
+    let deadline = Instant::now() + timeout;
+    loop {
+        let state = *persistence.read().state.read();
+        if state == PersistenceState::Idle {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(StorageError::invalid_operation(format!(
+                "persistence operation is already active: {state:?}"
+            )));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Background maintenance and version folding that used to run inside
+/// the flush — and therefore inside the write stall. Runs before
+/// quiesce; failures follow the previous in-flush semantics (warn only
+/// for maintenance), never fail the checkpoint.
+fn pre_checkpoint_maintenance(ctx: &GraphStorageContext) {
+    match ctx.trigger_background_maintenance() {
+        Ok(_) => {
+            if let Some(stats) = ctx.get_freeze_stats() {
+                if stats.freeze_count > 0 {
+                    log::info!(
+                        "Pre-flush freeze: {} edges frozen in {} operations",
+                        stats.total_frozen_edges,
+                        stats.freeze_count
+                    );
+                }
+            }
+        }
+        Err(error) => log::warn!("Pre-flush freeze failed: {error}"),
+    }
+    if let Err(error) = ctx.fold_vertex_version_chains_for_checkpoint() {
+        log::warn!("Pre-flush vertex fold failed: {error}");
+    }
+}
+
+/// Snapshot copy and retention for a published checkpoint, executed by
+/// the graph layer after the write quiesce is released so neither cost
+/// extends the stall.
+fn finish_checkpoint_post_publish(
+    persistence: &Arc<RwLock<PersistenceCoordinator>>,
+    stats: &mut CheckpointStats,
+) {
+    let checkpoint_dir = persistence
+        .read()
+        .config
+        .checkpoint_dir
+        .join(format!("checkpoint_{}", stats.checkpoint_seq));
+    let snapshot_created = persistence.read().create_snapshot_for_checkpoint(
+        stats.checkpoint_seq,
+        &checkpoint_dir,
+        stats.vertex_count,
+        stats.edge_count,
+        Lsn::new(stats.wal_truncated),
+    );
+    if snapshot_created {
+        stats.snapshot_created = true;
+        *persistence.read().last_checkpoint_stats.write() = Some(stats.clone());
+    }
+    persistence.read().finish_checkpoint_retention();
+}
 
 pub(crate) fn create_checkpoint(
     ctx: &GraphStorageContext,
@@ -24,7 +125,7 @@ pub(crate) fn create_checkpoint_with_reason(
         None => return Ok(None),
     };
 
-    let ts = ctx.get_write_timestamp()?;
+    let ts = checkpoint_write_timestamp(ctx)?;
     let graph = ctx.clone();
     if let Some(mgr) = ctx.stats_manager().cloned() {
         let age = persistence.read().last_checkpoint_time.read().elapsed();
@@ -34,6 +135,14 @@ pub(crate) fn create_checkpoint_with_reason(
     // Dirt generations captured before the flush: the success path
     // forgets only dirt at or before these generations.
     let tracking_snapshot = ctx.checkpoint_tracking_snapshot();
+    if let Err(error) = wait_for_persistence_idle(ctx) {
+        ctx.abort_write_timestamp(ts);
+        if let Some(mgr) = ctx.stats_manager().cloned() {
+            mgr.record_checkpoint_failure();
+        }
+        return Err(error);
+    }
+    pre_checkpoint_maintenance(ctx);
     // Quiesce write admission for the flush: the pause plus shard leases
     // stop new auto-commit statements, and the drain settles every
     // in-flight write older than this checkpoint's timestamp, so the
@@ -56,7 +165,7 @@ pub(crate) fn create_checkpoint_with_reason(
     );
 
     let stats = match result {
-        Ok(stats) => {
+        Ok(mut stats) => {
             // The checkpoint is already published; a failure to publish
             // its own timestamp must not turn the durable checkpoint
             // into a reported failure. Abort the slot and warn instead.
@@ -71,6 +180,8 @@ pub(crate) fn create_checkpoint_with_reason(
             // The published snapshot now anchors every table: later
             // checkpoints may carry over tables untouched since here.
             ctx.clear_checkpoint_tracking(&tracking_snapshot);
+            ctx.clear_live_flush_pending_marks();
+            finish_checkpoint_post_publish(persistence, &mut stats);
             if let Some(mgr) = ctx.stats_manager().cloned() {
                 mgr.record_checkpoint_success(
                     stats.duration,
@@ -101,9 +212,10 @@ pub(crate) fn create_checkpoint_with_guard(
         Some(p) => p.clone(),
         None => return Ok(None),
     };
-    let ts = ctx.get_write_timestamp()?;
+    let ts = checkpoint_write_timestamp(ctx)?;
     let graph = ctx.clone();
     let tracking_snapshot = ctx.checkpoint_tracking_snapshot();
+    pre_checkpoint_maintenance(ctx);
     let quiesce = match ctx.quiesce_for_checkpoint(ts) {
         Ok(guard) => guard,
         Err(error) => {
@@ -118,7 +230,7 @@ pub(crate) fn create_checkpoint_with_guard(
         reason,
     );
     match result {
-        Ok(stats) => {
+        Ok(mut stats) => {
             if let Err(error) = ctx.commit_write_timestamp_ordered(ts) {
                 log::warn!(
                     "checkpoint {} published but its timestamp {ts} failed to publish: {error}",
@@ -128,6 +240,8 @@ pub(crate) fn create_checkpoint_with_guard(
             }
             drop(quiesce);
             ctx.clear_checkpoint_tracking(&tracking_snapshot);
+            ctx.clear_live_flush_pending_marks();
+            finish_checkpoint_post_publish(&persistence, &mut stats);
             crate::engine::allocator::release_free_pages();
             Ok(Some(stats))
         }
@@ -175,32 +289,13 @@ fn write_checkpoint_payload(
     let vertex_count = graph.total_vertex_count() as u64;
     let edge_count = graph.total_edge_count() as u64;
 
-    let data_size = tree_size_bytes(&data_dir)?;
-
+    // The coordinator overwrites this with the byte total from its
+    // collection pass, which walks the finished tree once.
     Ok(CheckpointData {
         vertex_count,
         edge_count,
-        data_size,
+        data_size: 0,
     })
-}
-
-/// Total size of every regular file under `root`, the honest byte count
-/// for checkpoint stats and metadata (a directory's own metadata length
-/// is not the payload size).
-fn tree_size_bytes(root: &Path) -> StorageResult<u64> {
-    let mut total: u64 = 0;
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        for entry in std::fs::read_dir(&dir)? {
-            let path = entry?.path();
-            if path.is_dir() {
-                stack.push(path);
-            } else if path.is_file() {
-                total = total.saturating_add(std::fs::metadata(&path)?.len());
-            }
-        }
-    }
-    Ok(total)
 }
 
 pub(crate) fn verify_snapshot(ctx: &GraphStorageContext, snapshot_id: u64) -> StorageResult<bool> {

@@ -498,6 +498,8 @@ mod tests {
                 wal_files_truncated: 0,
                 trigger_reason: reason,
                 snapshot_timestamp: 0,
+                vertex_count: 0,
+                edge_count: 0,
             })
         });
         let mut scheduler = CheckpointScheduler::new(
@@ -575,6 +577,8 @@ mod tests {
                 wal_files_truncated: 1,
                 trigger_reason: reason,
                 snapshot_timestamp: 0,
+                vertex_count: 0,
+                edge_count: 0,
             })
         });
         let mut scheduler = CheckpointScheduler::new(
@@ -644,6 +648,8 @@ mod tests {
                     wal_files_truncated: 1,
                     trigger_reason: CheckpointTriggerReason::Explicit,
                     snapshot_timestamp: 0,
+                    vertex_count: 0,
+                    edge_count: 0,
                 })
             }
         });
@@ -741,6 +747,8 @@ mod tests {
                 wal_files_truncated: 0,
                 trigger_reason: reason,
                 snapshot_timestamp: 0,
+                vertex_count: 0,
+                edge_count: 0,
             })
         });
         let mut scheduler = CheckpointScheduler::new_with_execution(

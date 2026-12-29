@@ -74,7 +74,51 @@ impl EdgeShardManifest {
     }
 }
 
+/// Maximum published incremental chain length before a checkpoint
+/// forces a full vertex baseline, breaking the chain. Recovery replays
+/// one overlay level per chain node and retention pins every ancestor,
+/// so an unbounded chain in a continuously written database would grow
+/// both recovery work and locked disk without limit.
+pub(crate) const MAX_INCREMENTAL_CHAIN_LENGTH: usize = 8;
+
 impl GraphStorageContext {
+    /// Length of the published incremental ancestry (capped at
+    /// [`MAX_INCREMENTAL_CHAIN_LENGTH`]), counted by walking
+    /// `base_checkpoint_id` links from the latest published manifest.
+    fn published_incremental_chain_length(&self) -> usize {
+        let Some(persistence) = self.persistent.persistence.as_ref() else {
+            return 0;
+        };
+        let coordinator = persistence.read();
+        let Ok(Some(latest)) = coordinator.manifest_manager.load_latest() else {
+            return 0;
+        };
+        let mut length = 0usize;
+        let mut cursor = latest.checkpoint_id;
+        while length < MAX_INCREMENTAL_CHAIN_LENGTH {
+            let meta = coordinator
+                .config
+                .checkpoint_dir
+                .join(format!("checkpoint_{cursor}"))
+                .join("checkpoint.meta");
+            let Ok(text) = std::fs::read_to_string(&meta) else {
+                break;
+            };
+            let base = text.lines().find_map(|line| {
+                line.strip_prefix("base_checkpoint_id=")
+                    .and_then(|value| value.trim().parse::<u64>().ok())
+            });
+            match base {
+                Some(sequence) if sequence != cursor => {
+                    length += 1;
+                    cursor = sequence;
+                }
+                _ => break,
+            }
+        }
+        length
+    }
+
     /// Monotonic checkpoint epoch for table commit manifests. Sourced from
     /// the published checkpoint sequence (the scheduler's single-flight
     /// order), so table commits share one global order without a new clock.
@@ -211,6 +255,16 @@ impl GraphStorageContext {
             .insert_edge_partition_if_missing(key, table)
     }
 
+    /// Clear every edge table's live-flush mark. Called by the graph
+    /// layer after a checkpoint publishing current state succeeds.
+    pub(crate) fn clear_live_flush_pending_marks(&self) {
+        self.persistent.data_store.with_edge_tables(|tables| {
+            for table in tables.values() {
+                table.write().clear_live_flush_pending();
+            }
+        });
+    }
+
     pub(crate) fn flush_tables_to_dir(&self, data_dir: &Path) -> StorageResult<()> {
         use std::fs;
 
@@ -315,6 +369,11 @@ impl GraphStorageContext {
                                 crate::edge::GROUP_FRAGMENTATION_THRESHOLD,
                             );
                             let kind = table.flush(&table_dir, compression)?;
+                            // The live flush consumed local dirt marks
+                            // without moving the checkpoint base; the
+                            // next checkpoint must not carry groups over
+                            // from the older checkpoint tree.
+                            table.note_live_dir_flush();
                             log::info!(
                                 "Edge flush {}_{}_{} kind={:?}",
                                 key.src_label,
@@ -346,9 +405,7 @@ impl GraphStorageContext {
                 touched,
                 carried: Vec::new(),
             };
-            if let Err(e) = manifest.write_to(&edge_dir) {
-                log::warn!("edge shard manifest write failed: {e}");
-            }
+            manifest.write_to(&edge_dir)?;
         }
 
         let index_dir = data_dir.join("indexes");
@@ -368,33 +425,10 @@ impl GraphStorageContext {
         Ok(())
     }
 
-    pub(crate) fn flush_tables_to_checkpoint(&self, data_dir: &Path) -> StorageResult<()> {
-        use std::fs;
-
-        match self.trigger_background_maintenance() {
-            Ok(_) => {
-                if let Some(stats) = self.get_freeze_stats() {
-                    if stats.freeze_count > 0 {
-                        log::info!(
-                            "Pre-flush freeze: {} edges frozen in {} operations",
-                            stats.total_frozen_edges,
-                            stats.freeze_count
-                        );
-                    }
-                }
-            }
-            Err(err) => {
-                log::warn!("Pre-flush freeze failed: {}", err);
-            }
-        }
-
-        let compression = self.persistent.config.flush_config.compression;
-        let vertex_dir = data_dir.join("vertices");
-        fs::create_dir_all(&vertex_dir)?;
-
-        let ckpt_vertex_start = std::time::Instant::now();
-        // Shared watermark for the vertex fold below and the edge flush that
-        // follows; checkpoints persist current values only.
+    /// Fold vertex version chains that no active snapshot can observe.
+    /// The checkpoint path runs this before quiesce so the scan does not
+    /// extend the write stall; checkpoints persist current values only.
+    pub(crate) fn fold_vertex_version_chains_for_checkpoint(&self) -> StorageResult<usize> {
         let gc = self.gc_coordinator();
         let wm = gc.capture_watermarks();
         let margin = self.persistent.config.gc_safety_margin;
@@ -412,13 +446,24 @@ impl GraphStorageContext {
                 cleanup_ts
             );
         }
+        Ok(folded)
+    }
 
-        if std::env::var("LINKRS_COPY_PHASES").is_ok() {
-            eprintln!(
-                "CKPT-FLUSH-DIAG vertex_fold_done={}ms",
-                ckpt_vertex_start.elapsed().as_millis(),
-            );
-        }
+    pub(crate) fn flush_tables_to_checkpoint(&self, data_dir: &Path) -> StorageResult<()> {
+        use std::fs;
+
+        let compression = self.persistent.config.flush_config.compression;
+        let vertex_dir = data_dir.join("vertices");
+        fs::create_dir_all(&vertex_dir)?;
+
+        let ckpt_vertex_start = std::time::Instant::now();
+        // Watermark shared with the edge flush below so every table in
+        // this checkpoint observes the same compaction cutoff. Version
+        // folding already ran before quiesce (see
+        // `fold_vertex_version_chains_for_checkpoint`).
+        let gc = self.gc_coordinator();
+        let wm = gc.capture_watermarks();
+        let margin = self.persistent.config.gc_safety_margin;
         // Compute global dirty ratio to decide incremental vs full flush.
         let (global_dirty_ratio, global_total_dirty, global_total_pages) = {
             let vertex_tables = self.persistent.data_store.with_vertex_tables(|tables| {
@@ -507,7 +552,21 @@ impl GraphStorageContext {
                 .flatten()
                 .is_some()
         });
+        // A published incremental chain at the length cap forces this
+        // checkpoint to anchor a full vertex baseline (no base link),
+        // bounding recovery overlay levels and retention-pinned trees.
+        // The bulk deferral yields to it: correctness of the cap beats
+        // one import script's deferral, and a full baseline at import
+        // scale is the same cost the close checkpoint would pay anyway.
+        let chain_length = self.published_incremental_chain_length();
+        let force_full_baseline = chain_length >= MAX_INCREMENTAL_CHAIN_LENGTH;
+        if force_full_baseline {
+            log::info!(
+                "incremental chain length {chain_length} reached cap {MAX_INCREMENTAL_CHAIN_LENGTH}; forcing full baseline"
+            );
+        }
         let bulk_window = has_published_base
+            && !force_full_baseline
             && self
                 .persistent
                 .persistence
@@ -517,7 +576,8 @@ impl GraphStorageContext {
         // the merge-ratio guard holds); the per-table verdict then picks
         // the kind. Zero dirt with a published base is the cheapest
         // delta of all: clean shards write nothing.
-        let incremental_eligible = has_published_base && global_dirty_ratio < 0.5;
+        let incremental_eligible =
+            has_published_base && global_dirty_ratio < 0.5 && !force_full_baseline;
         let any_incremental = std::sync::Mutex::new(false);
 
         // Collect dirty pages for incremental meta
@@ -762,7 +822,23 @@ impl GraphStorageContext {
                                 margin,
                                 crate::edge::GROUP_FRAGMENTATION_THRESHOLD,
                             );
-                            let kind = table.flush(&table_dir, compression)?;
+                            let previous_table_dir = carryover_base
+                                .as_ref()
+                                .map(|base| base.join(&table_name));
+                            // A live-directory flush since the base
+                            // checkpoint consumed the dirt marks the
+                            // linker relies on; linking would resurrect
+                            // its pre-flush contents. Rewrite instead.
+                            let link_source = if table.live_flush_pending() {
+                                None
+                            } else {
+                                previous_table_dir
+                            };
+                            let kind = table.flush_with_carryover(
+                                &table_dir,
+                                compression,
+                                link_source.as_deref(),
+                            )?;
                             log::info!(
                                 "Edge checkpoint flush {}_{}_{} kind={:?}",
                                 key.src_label,
@@ -791,9 +867,10 @@ impl GraphStorageContext {
                 touched: touched.lock().map(|g| (*g).clone()).unwrap_or_default(),
                 carried: carried.lock().map(|g| (*g).clone()).unwrap_or_default(),
             };
-            if let Err(e) = manifest.write_to(&edge_dir) {
-                log::warn!("edge shard manifest write failed: {e}");
-            }
+            // Recovery fails closed on a missing shard manifest, so a
+            // write failure here must fail the checkpoint instead of
+            // publishing a tree recovery will reject.
+            manifest.write_to(&edge_dir)?;
         }
 
         if std::env::var("LINKRS_COPY_PHASES").is_ok() {

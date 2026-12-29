@@ -381,12 +381,16 @@ impl TransactionManager {
 
         if self.should_auto_checkpoint() && context.txn_type == TransactionType::Write {
             if let Some(ref commit_sink) = self.commit_sink {
-                if let Err(e) = commit_sink.auto_checkpoint_if_needed() {
-                    log::warn!(
-                        "Auto-checkpoint after commit {} failed (non-fatal): {}",
-                        txn_id,
-                        e
-                    );
+                match commit_sink.auto_checkpoint_if_needed() {
+                    Ok(true) => self.reset_checkpoint_commit_counter(),
+                    Ok(false) => {}
+                    Err(e) => {
+                        log::warn!(
+                            "Auto-checkpoint after commit {} failed (non-fatal): {}",
+                            txn_id,
+                            e
+                        );
+                    }
                 }
             }
         }

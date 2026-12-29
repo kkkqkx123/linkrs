@@ -12,7 +12,7 @@ use linkrs_transaction::wal::Lsn;
 use crate::engine::snapshot_manager::SnapshotOptions;
 use crate::persistence::dirty_page::IncrementalCheckpointMeta;
 
-use super::fs_util::{sync_directory, sync_tree_modified_since};
+use super::fs_util::sync_directory;
 
 // Keep the codec symbols re-exported under the established `checkpoint::` path.
 pub use super::checkpoint_meta::{
@@ -31,6 +31,11 @@ pub struct CheckpointStats {
     pub bytes_flushed: u64,
     pub wal_files_truncated: usize,
     pub trigger_reason: CheckpointTriggerReason,
+    /// Live vertex/edge counts captured by the flush, carried so the
+    /// caller can build snapshot parameters after releasing the write
+    /// quiesce.
+    pub vertex_count: u64,
+    pub edge_count: u64,
     /// MVCC snapshot timestamp the checkpoint flushed (the input timestamp).
     /// Feeds the checkpoint watermark (`GcCoordinator`) so WAL-reclaim and
     /// GC decisions can observe how fresh the last checkpoint is.
@@ -117,6 +122,37 @@ impl crate::engine::persistence_coordinator::PersistenceCoordinator {
         Ok(())
     }
 
+    /// Safe LSN of the newest published manifest older than `current_seq`.
+    /// WAL truncation stops at this frontier so falling back to that older
+    /// checkpoint can replay the complete interval up to the current one.
+    /// `None` means no older manifest exists (no constraint); an older
+    /// manifest that cannot be read constrains to zero, retaining the WAL
+    /// until a later checkpoint can truncate normally again.
+    fn previous_checkpoint_safe_lsn(
+        &self,
+        current_seq: u64,
+    ) -> StorageResult<Option<linkrs_core::types::CommitLsn>> {
+        let mut ids = self
+            .manifest_manager
+            .list_manifests()
+            .map_err(StorageError::db_error)?;
+        ids.retain(|id| *id < current_seq);
+        let Some(previous_id) = ids.into_iter().max() else {
+            return Ok(None);
+        };
+        match self.manifest_manager.load(previous_id) {
+            Ok(Some(manifest)) => Ok(Some(manifest.safe_lsn)),
+            Ok(None) => Ok(Some(linkrs_core::types::CommitLsn::ZERO)),
+            Err(error) => {
+                log::warn!(
+                    "previous checkpoint manifest {} unreadable ({error}); retaining WAL",
+                    previous_id
+                );
+                Ok(Some(linkrs_core::types::CommitLsn::ZERO))
+            }
+        }
+    }
+
     pub(crate) fn current_lsn(&self) -> Lsn {
         match &self.wal_manager {
             Some(wal) => wal.read().current_lsn(),
@@ -191,6 +227,84 @@ impl crate::engine::persistence_coordinator::PersistenceCoordinator {
         }
 
         true
+    }
+
+    /// Copy a published checkpoint tree into a snapshot when the
+    /// snapshot cadence is due. Runs best-effort at the caller's pace:
+    /// the graph layer calls it after releasing the checkpoint write
+    /// quiesce, so the copy cost never extends the write stall. Any
+    /// failure is recorded and reported as `false`; an already durable
+    /// checkpoint is never failed by its optional snapshot.
+    pub(crate) fn create_snapshot_for_checkpoint(
+        &self,
+        checkpoint_seq: u64,
+        checkpoint_dir: &Path,
+        vertex_count: u64,
+        edge_count: u64,
+        wal_lsn: Lsn,
+    ) -> bool {
+        if !self.should_snapshot() {
+            return false;
+        }
+        let Some(snapshot_manager) = self.snapshot_manager.as_ref() else {
+            return false;
+        };
+        let guard = match self
+            .enter_state(crate::engine::persistence_coordinator::PersistenceState::Snapshotting)
+        {
+            Ok(guard) => guard,
+            Err(error) => {
+                log::warn!("checkpoint snapshot skipped: {error}");
+                return false;
+            }
+        };
+        let created = match snapshot_manager.create_snapshot(
+            crate::engine::snapshot_manager::CreateSnapshotParams {
+                source_dir: checkpoint_dir.to_path_buf(),
+                snapshot_id: checkpoint_seq,
+                vertex_count,
+                edge_count,
+                checkpoint_seq,
+                wal_lsn: wal_lsn.into(),
+                options: SnapshotOptions::default(),
+            },
+        ) {
+            Ok(_) => {
+                *self.last_snapshot_time.write() = Some(SystemTime::now());
+                *self.last_snapshot_error.write() = None;
+                true
+            }
+            Err(error) => {
+                log::error!("Failed to create snapshot: {error}");
+                *self.last_snapshot_error.write() = Some(error.to_string());
+                false
+            }
+        };
+        drop(guard);
+        if created {
+            self.emit_storage_event(
+                crate::engine::storage_events::StorageEvent::SnapshotCreated {
+                    sequence: checkpoint_seq,
+                },
+            );
+        }
+        created
+    }
+
+    /// Retention and stale-temp sweep for a finished checkpoint. Runs
+    /// after the new checkpoint and its manifest are durable; failures
+    /// are logged and counted, never propagated, so reclamation trouble
+    /// cannot fail an otherwise complete checkpoint.
+    pub(crate) fn finish_checkpoint_retention(&self) {
+        if let Err(error) = self.cleanup_old_checkpoints(self.config.checkpoint_retention_count) {
+            self.record_reclaim_failure();
+            log::warn!("Checkpoint retention failed: {error}");
+        }
+        // Checkpoint creation is serialized by the checkpoint-dir lock,
+        // so any .tmp tree present now belongs to a dead attempt.
+        if let Err(error) = Self::cleanup_temporary_checkpoints(&self.config.checkpoint_dir) {
+            log::warn!("Stale checkpoint temp cleanup failed: {error}");
+        }
     }
 
     #[cfg(test)]
@@ -328,7 +442,6 @@ impl crate::engine::persistence_coordinator::PersistenceCoordinator {
         trigger_reason: CheckpointTriggerReason,
     ) -> StorageResult<CheckpointStats> {
         let start = Instant::now();
-        let start_sys = SystemTime::now();
 
         let wal_lsn = {
             match &self.wal_manager {
@@ -405,13 +518,18 @@ impl crate::engine::persistence_coordinator::PersistenceCoordinator {
             crate::engine::persistence_coordinator::PersistenceFaultPoint::CheckpointRedoBefore,
         )?;
         let flush_start = Instant::now();
-        let data = flush_data(&temporary_dir, timestamp)?;
+        let mut data = flush_data(&temporary_dir, timestamp)?;
         let flush_ms = flush_start.elapsed().as_millis();
         self.fail_if_injected(
             crate::engine::persistence_coordinator::PersistenceFaultPoint::CheckpointIntentMid,
         )?;
         let collect_start = Instant::now();
-        let files = self.collect_checkpoint_files_for_new_checkpoint(&temporary_dir)?;
+        // Collection inventories, checksums, syncs and measures the tree
+        // in one parallel pass; the collected byte total is authoritative
+        // for metadata and stats.
+        let (files, collected_data_bytes) =
+            self.collect_checkpoint_files_for_new_checkpoint(&temporary_dir)?;
+        data.data_size = collected_data_bytes;
         let collect_ms = collect_start.elapsed().as_millis();
         // Check if incremental checkpoint meta was produced by flush (Shadow Page CoW)
         let incremental_meta_path = temporary_dir.join("incremental.meta");
@@ -438,23 +556,12 @@ impl crate::engine::persistence_coordinator::PersistenceCoordinator {
         self.fail_if_injected(
             crate::engine::persistence_coordinator::PersistenceFaultPoint::CheckpointCommitMid,
         )?;
-        let sync_start = Instant::now();
-        // Files written by this flush carry mtimes at or after the
-        // checkpoint start; carried hardlinks keep the previous
-        // checkpoint's mtime and were synced then. Slack covers coarse
-        // timestamp granularity (borderline files sync redundantly).
-        let sync_threshold = start_sys
-            .checked_sub(Duration::from_secs(5))
-            .unwrap_or(SystemTime::UNIX_EPOCH);
-        sync_tree_modified_since(&temporary_dir, sync_threshold)?;
-        let sync_ms = sync_start.elapsed().as_millis();
         if std::env::var("LINKRS_COPY_PHASES").is_ok() {
             eprintln!(
-                "CKPT-PHASE seq={} flush={}ms collect={}ms sync={}ms files={} total={}ms",
+                "CKPT-PHASE seq={} flush={}ms collect+sync={}ms files={} total={}ms",
                 checkpoint.seq,
                 flush_ms,
                 collect_ms,
-                sync_ms,
                 files.len(),
                 start.elapsed().as_millis(),
             );
@@ -517,9 +624,16 @@ impl crate::engine::persistence_coordinator::PersistenceCoordinator {
                 .transpose()?
                 .flatten()
                 .map(|lsn| lsn.get());
-            let safe_lsn = outbox_safe_lsn.map_or(manifest_safe_lsn.get(), |outbox| {
-                manifest_safe_lsn.get().min(outbox)
-            });
+            let mut safe_lsn = manifest_safe_lsn.get();
+            if let Some(outbox) = outbox_safe_lsn {
+                safe_lsn = safe_lsn.min(outbox);
+            }
+            // Keep one generation of WAL so a fallback to the previous
+            // published checkpoint can replay the whole interval instead
+            // of splicing the older tree onto a newer tail.
+            if let Some(floor) = self.previous_checkpoint_safe_lsn(checkpoint.seq)? {
+                safe_lsn = safe_lsn.min(floor.get());
+            }
             let safe_wal_lsn = Lsn::new(safe_lsn);
             wal.read().truncate(safe_wal_lsn)?;
             if safe_wal_lsn != Lsn::ZERO {
@@ -530,84 +644,26 @@ impl crate::engine::persistence_coordinator::PersistenceCoordinator {
             wal_lsn
         };
 
-        // Snapshots copy the now-published, immutable checkpoint tree.
-        // Running after manifest publication keeps snapshot cost off the
-        // checkpoint's visibility path; a snapshot failure never fails
-        // the already-durable checkpoint.
-        let snapshot_created = if self.should_snapshot() {
-            *self.state.write() =
-                crate::engine::persistence_coordinator::PersistenceState::Snapshotting;
-            if let Some(ref snapshot_manager) = self.snapshot_manager {
-                let snapshot_options = SnapshotOptions::default();
-                match snapshot_manager.create_snapshot(
-                    crate::engine::snapshot_manager::CreateSnapshotParams {
-                        source_dir: checkpoint_dir.clone(),
-                        snapshot_id: checkpoint.seq,
-                        vertex_count: data.vertex_count,
-                        edge_count: data.edge_count,
-                        checkpoint_seq: checkpoint.seq,
-                        wal_lsn: wal_lsn.into(),
-                        options: snapshot_options,
-                    },
-                ) {
-                    Ok(_) => {
-                        *self.last_snapshot_time.write() = Some(SystemTime::now());
-                        *self.last_snapshot_error.write() = None;
-                        true
-                    }
-                    Err(e) => {
-                        log::error!("Failed to create snapshot: {}", e);
-                        *self.last_snapshot_error.write() = Some(e.to_string());
-                        false
-                    }
-                }
-            } else {
-                false
-            }
-        } else {
-            false
-        };
-
-        if snapshot_created {
-            self.emit_storage_event(
-                crate::engine::storage_events::StorageEvent::SnapshotCreated {
-                    sequence: checkpoint.seq,
-                },
-            );
-        }
-
+        // Snapshot copying and retention run after the caller releases
+        // its write quiesce (see `create_snapshot_for_checkpoint` and
+        // `finish_checkpoint_retention`), so their duration is not part
+        // of the checkpoint write stall or its reported duration.
         let stats = CheckpointStats {
             checkpoint_id: checkpoint.seq,
             data_flushed: data.data_size,
             wal_truncated: safe_wal_lsn.into(),
             duration: start.elapsed(),
-            snapshot_created,
+            snapshot_created: false,
             checkpoint_seq: checkpoint.seq,
             data_files_created: files.len(),
             bytes_flushed: data.data_size,
             wal_files_truncated: if safe_wal_lsn != Lsn::ZERO { 1 } else { 0 },
             trigger_reason,
             snapshot_timestamp: timestamp,
+            vertex_count: data.vertex_count,
+            edge_count: data.edge_count,
         };
         *self.last_checkpoint_stats.write() = Some(stats.clone());
-
-        // Retention runs only after the new checkpoint and its manifest are
-        // durable. Failure to reclaim space is logged instead of failing an
-        // otherwise complete checkpoint.
-        if let Err(error) = self.cleanup_old_checkpoints(self.config.checkpoint_retention_count) {
-            self.record_reclaim_failure();
-            log::warn!("Checkpoint retention failed: {error}");
-        }
-
-        // Sweep stale temporary trees from failed or interrupted
-        // attempts. Checkpoint creation is serialized by the
-        // checkpoint-dir lock, so any .tmp tree present after a
-        // successful publish belongs to a dead attempt, never to a
-        // live one; without this sweep failed attempts accumulate
-        // one directory per sequence forever.
-        if let Err(error) = Self::cleanup_temporary_checkpoints(&self.config.checkpoint_dir) {
-            log::warn!("Stale checkpoint temp cleanup failed: {error}");
-        }
 
         log::info!(
             "Checkpoint {} completed in {:?}",

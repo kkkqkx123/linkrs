@@ -65,10 +65,13 @@ impl EdgeStore {
         for entry in entries {
             let name = entry.file_name();
             let name_str = name.to_string_lossy();
+            // Derived caches are rebuilt by the load side; linking them
+            // would alias inodes the live process rewrites in place.
             if name_str == "edge_wal.bin"
                 || name_str.ends_with(".tmp")
                 || name_str.contains(".tmp.")
                 || name_str.starts_with('.')
+                || linkrs_sync::checkpoint_manifest::is_derived_sidecar(&entry.path())
             {
                 continue;
             }
@@ -95,15 +98,42 @@ impl EdgeStore {
         Ok(true)
     }
 
+    /// Record that a live-directory flush persisted this table outside
+    /// a checkpoint tree, consuming local dirt marks.
+    pub(crate) fn note_live_dir_flush(&mut self) {
+        self.live_flush_pending = true;
+    }
+
+    pub(crate) fn live_flush_pending(&self) -> bool {
+        self.live_flush_pending
+    }
+
+    /// Clear the live-flush mark after a checkpoint publishing this
+    /// table's current state has succeeded.
+    pub(crate) fn clear_live_flush_pending(&mut self) {
+        self.live_flush_pending = false;
+    }
+
     pub fn flush<P: AsRef<std::path::Path>>(
         &mut self,
         path: P,
         compression: crate::compression::CompressionType,
     ) -> StorageResult<crate::edge::EdgeCheckpointKind> {
+        self.flush_with_carryover(path, compression, None)
+    }
+
+    /// Flush to a checkpoint directory, carrying clean per-group files
+    /// over from the previous published checkpoint when supplied.
+    pub fn flush_with_carryover<P: AsRef<std::path::Path>>(
+        &mut self,
+        path: P,
+        compression: crate::compression::CompressionType,
+        carryover_dir: Option<&Path>,
+    ) -> StorageResult<crate::edge::EdgeCheckpointKind> {
         let path = path.as_ref();
         let crate::compression::CompressionType::Zstd { level } = compression;
         let page_size = crate::compression::DEFAULT_PAGE_SIZE;
-        self.flush_incremental(path, page_size, level)
+        self.flush_incremental_with_carryover(path, page_size, level, carryover_dir)
     }
 
     pub fn load<P: AsRef<std::path::Path>>(&mut self, path: P) -> StorageResult<()> {

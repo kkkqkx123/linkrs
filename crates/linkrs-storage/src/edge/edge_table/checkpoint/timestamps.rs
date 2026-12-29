@@ -10,7 +10,7 @@ impl EdgeStore {
     /// Owner groups holding uncheckpointed timestamp writes: the owner
     /// direction's topology dirt. Timestamps change only on insert and
     /// delete, both of which dirty the owner topology group.
-    fn timestamp_dirty_owners(&self) -> Vec<u32> {
+    pub(crate) fn timestamp_dirty_owners(&self) -> Vec<u32> {
         if self.schema.oe_strategy != crate::edge::EdgeStrategy::None {
             self.out_csr
                 .dirty_group_ids()

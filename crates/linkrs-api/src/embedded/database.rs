@@ -380,6 +380,11 @@ impl GraphDatabase<GraphStorage> {
         txn_manager =
             txn_manager.with_commit_sink(Arc::new(SyncWrapper::new(storage.read().clone())));
         let txn_manager = Arc::new(txn_manager);
+        // Storage checkpoint quiesce pauses this gate so explicit
+        // transactions cannot begin or slip writes past a flush.
+        storage
+            .read()
+            .set_txn_checkpoint_gate(txn_manager.checkpoint_gate().clone());
 
         let mut optimizer_engine = OptimizerEngine::default();
         optimizer_engine.set_partitioning_config(partitioning_config_from(&config.parallel));

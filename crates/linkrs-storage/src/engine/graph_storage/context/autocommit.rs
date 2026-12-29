@@ -371,11 +371,18 @@ impl Drop for AutoCommitAllLease {
 pub(crate) struct CheckpointQuiesceGuard {
     gate: Arc<AutoCommitWriteGate>,
     _lease: Arc<AutoCommitAllLease>,
+    /// Transaction-manager gate hold taken before the storage pause;
+    /// released last so no explicit transaction can begin while the
+    /// storage pause is coming down.
+    txn_gate: Option<Arc<linkrs_transaction::CheckpointGate>>,
 }
 
 impl Drop for CheckpointQuiesceGuard {
     fn drop(&mut self) {
         self.gate.end_checkpoint_pause();
+        if let Some(gate) = &self.txn_gate {
+            gate.resume_writes();
+        }
     }
 }
 
@@ -824,8 +831,45 @@ impl GraphStorageContext {
             .resources
             .operation_timeout
             .max(std::time::Duration::from_secs(1));
+        let deadline = std::time::Instant::now() + timeout;
+        let remaining = |deadline: std::time::Instant| {
+            deadline.saturating_duration_since(std::time::Instant::now())
+        };
+        // Phase one: pause explicit-transaction admission and drain
+        // in-flight explicit write transactions while the storage pause
+        // is not yet active, so their commit applies proceed normally.
+        // Waiting for the gate to be unheld first keeps a concurrent
+        // migration drain fence from being released early by this hold.
+        let txn_gate = self.txn_checkpoint_gate();
+        let mut txn_gate_held = false;
+        if let Some(gate) = txn_gate.as_ref() {
+            while gate.is_checkpoint_active() {
+                if std::time::Instant::now() >= deadline {
+                    return Err(StorageError::invalid_operation(
+                        "checkpoint quiesce timed out waiting for the transaction checkpoint gate to become idle",
+                    ));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            gate.pause_writes_and_drain(remaining(deadline))
+                .map_err(|error| {
+                    StorageError::invalid_operation(format!(
+                        "checkpoint quiesce timed out draining explicit write transactions: {error}"
+                    ))
+                })?;
+            txn_gate_held = true;
+        }
+        let release_txn_gate =
+            |held: bool, gate: &Option<Arc<linkrs_transaction::CheckpointGate>>| {
+                if held {
+                    if let Some(gate) = gate {
+                        gate.resume_writes();
+                    }
+                }
+            };
         let gate = self.persistent.auto_commit_write_gate.clone();
-        if !gate.begin_checkpoint_pause(ts, timeout) {
+        if !gate.begin_checkpoint_pause(ts, remaining(deadline)) {
+            release_txn_gate(txn_gate_held, &txn_gate);
             return Err(StorageError::invalid_operation(
                 "checkpoint quiesce timed out waiting for a previous checkpoint pause",
             ));
@@ -833,8 +877,8 @@ impl GraphStorageContext {
         let guard = CheckpointQuiesceGuard {
             _lease: gate.acquire_all(),
             gate: gate.clone(),
+            txn_gate: txn_gate_held.then_some(txn_gate.clone()).flatten(),
         };
-        let deadline = std::time::Instant::now() + timeout;
         loop {
             let older_pending = self
                 .persistent
@@ -846,6 +890,8 @@ impl GraphStorageContext {
                 return Ok(guard);
             }
             if std::time::Instant::now() >= deadline {
+                // The guard drops at return, ending the pause and
+                // releasing the transaction gate hold exactly once.
                 return Err(StorageError::invalid_operation(format!(
                     "checkpoint quiesce timed out after {timeout:?} waiting for in-flight writes older than snapshot timestamp {ts} to settle"
                 )));

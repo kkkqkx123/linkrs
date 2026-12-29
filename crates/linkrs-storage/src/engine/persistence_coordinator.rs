@@ -822,6 +822,51 @@ mod tests {
     }
 
     #[test]
+    fn wal_truncation_retains_previous_checkpoint_interval() {
+        let temp_dir = TempDir::new().expect("Failed to create temp dir");
+        let config = PersistenceConfig {
+            enable_snapshots: false,
+            enable_wal: true,
+            sync_policy: Some(SyncPolicy::EveryWrite),
+            ..PersistenceConfig::for_work_dir(temp_dir.path())
+        };
+        let coordinator = PersistenceCoordinator::new(config).expect("coordinator");
+        let wal = coordinator.wal_manager().expect("WAL should be enabled");
+        let flush_checkpoint = |coordinator: &PersistenceCoordinator| {
+            coordinator
+                .create_checkpoint(
+                    |temporary_dir, _| {
+                        std::fs::write(temporary_dir.join("table.data"), b"data")?;
+                        Ok(CheckpointData {
+                            vertex_count: 1,
+                            edge_count: 0,
+                            data_size: 4,
+                        })
+                    },
+                    1,
+                )
+                .expect("checkpoint should succeed")
+        };
+        wal.read()
+            .append_redo(linkrs_core::wal::types::WalOpType::Compact, 1, &())
+            .expect("append");
+        wal.read().sync().expect("sync");
+        let first_lsn = wal.read().durable_lsn();
+        let first = flush_checkpoint(&coordinator);
+        assert_eq!(first.wal_truncated, first_lsn.as_u64());
+        wal.read()
+            .append_redo(linkrs_core::wal::types::WalOpType::Compact, 2, &())
+            .expect("append");
+        wal.read().sync().expect("sync");
+        let second = flush_checkpoint(&coordinator);
+        assert_eq!(
+            second.wal_truncated,
+            first_lsn.as_u64(),
+            "second checkpoint must retain WAL back to the first checkpoint for fallback replay"
+        );
+    }
+
+    #[test]
     fn snapshot_uses_the_completed_checkpoint_as_its_only_source() {
         let temp_dir = TempDir::new().expect("Failed to create temp dir");
         let config = PersistenceConfig {
@@ -863,7 +908,19 @@ mod tests {
             )
             .expect("Failed to create checkpoint");
 
-        assert!(stats.snapshot_created);
+        // Snapshot copying is a separate post-quiesce step; the durable
+        // checkpoint itself reports no snapshot.
+        assert!(!stats.snapshot_created);
+        let checkpoint_path = coordinator
+            .checkpoint_dir()
+            .join(format!("checkpoint_{}", stats.checkpoint_id));
+        assert!(coordinator.create_snapshot_for_checkpoint(
+            stats.checkpoint_id,
+            &checkpoint_path,
+            1,
+            1,
+            linkrs_transaction::wal::Lsn::ZERO,
+        ));
         let snapshot_dir = snapshots_dir.join(format!("snapshot_{:010}", stats.checkpoint_id));
         assert_eq!(
             std::fs::read(snapshot_dir.join("data/fresh.txt"))
@@ -1064,6 +1121,9 @@ mod tests {
                 .expect("checkpoint should publish");
         }
 
+        // Retention is a post-publish step the graph layer drives after
+        // releasing its write quiesce.
+        coordinator.finish_checkpoint_retention();
         assert!(!config.checkpoint_dir.join("checkpoint_1").exists());
         assert!(!config.checkpoint_dir.join("checkpoint_2").exists());
         assert!(config.checkpoint_dir.join("checkpoint_3").exists());

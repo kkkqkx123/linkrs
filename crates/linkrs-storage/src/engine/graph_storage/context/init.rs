@@ -25,6 +25,7 @@ impl GraphStorageContext {
             auto_commit_write_set: None,
             auto_commit_window: None,
             checkpoint_scheduler: Arc::new(Mutex::new(None)),
+            txn_checkpoint_gate: Arc::new(Mutex::new(None)),
             ttl_purge_scheduler: Arc::new(Mutex::new(None)),
             idle_maintenance: Arc::new(Mutex::new(super::freeze::IdleMaintenanceDriver::new())),
             admission_check_no: Arc::new(AtomicU64::new(0)),
@@ -68,6 +69,7 @@ impl GraphStorageContext {
                 auto_commit_write_set: None,
                 auto_commit_window: None,
                 checkpoint_scheduler: Arc::new(Mutex::new(None)),
+                txn_checkpoint_gate: Arc::new(Mutex::new(None)),
                 ttl_purge_scheduler: Arc::new(Mutex::new(None)),
                 idle_maintenance: Arc::new(Mutex::new(super::freeze::IdleMaintenanceDriver::new())),
                 admission_check_no: Arc::new(AtomicU64::new(0)),
@@ -187,6 +189,7 @@ impl GraphStorageContext {
             auto_commit_write_set: self.auto_commit_write_set.clone(),
             auto_commit_window: self.auto_commit_window.clone(),
             checkpoint_scheduler: self.checkpoint_scheduler.clone(),
+            txn_checkpoint_gate: self.txn_checkpoint_gate.clone(),
             ttl_purge_scheduler: self.ttl_purge_scheduler.clone(),
             idle_maintenance: self.idle_maintenance.clone(),
             admission_check_no: self.admission_check_no.clone(),
@@ -206,6 +209,17 @@ impl GraphStorageContext {
     /// This should be called once after creating the GraphStorageContext,
     /// typically at startup time. The stats manager will be injected into all
     /// EdgeTable instances for automatic metrics recording.
+    /// Wire the transaction manager's checkpoint gate so storage
+    /// checkpoint quiesce can pause explicit-transaction admission.
+    /// Interior-shared: every context clone observes the wiring.
+    pub fn set_txn_checkpoint_gate(&self, gate: Arc<linkrs_transaction::CheckpointGate>) {
+        *self.txn_checkpoint_gate.lock() = Some(gate);
+    }
+
+    pub(crate) fn txn_checkpoint_gate(&self) -> Option<Arc<linkrs_transaction::CheckpointGate>> {
+        self.txn_checkpoint_gate.lock().clone()
+    }
+
     pub fn set_stats_manager(&mut self, stats: Arc<StatsManager>) {
         self.persistent.stats_manager = Some(stats.clone());
         self.persistent

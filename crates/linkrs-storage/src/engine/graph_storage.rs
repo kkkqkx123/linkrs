@@ -332,6 +332,12 @@ impl GraphStorage {
     /// This injects the stats manager into the GraphStorageContext,
     /// which will then automatically pass it to all EdgeTable instances
     /// for automatic metrics recording.
+    /// Wire the transaction manager's checkpoint gate for checkpoint
+    /// quiesce coordination.
+    pub fn set_txn_checkpoint_gate(&self, gate: Arc<linkrs_transaction::CheckpointGate>) {
+        self.ctx.set_txn_checkpoint_gate(gate);
+    }
+
     pub fn set_stats_manager(mut self, stats: Arc<StatsManager>) -> Self {
         let mut ctx = (*self.ctx).clone();
         ctx.set_stats_manager(stats);

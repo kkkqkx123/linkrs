@@ -464,6 +464,10 @@ pub async fn start_service_with_config_path(
     }
     transaction_manager = transaction_manager.with_commit_sink(storage.clone());
     let transaction_manager = Arc::new(transaction_manager);
+    // Storage checkpoint quiesce pauses this gate so explicit
+    // transactions cannot begin or slip writes past a flush. The clone
+    // shares the storage context, so the wiring reaches the live handle.
+    close_storage.set_txn_checkpoint_gate(transaction_manager.checkpoint_gate().clone());
     let _cleanup_task = transaction_manager.start_auto_cleanup_task();
     info!("Transaction manager initialized with StatsManager");
 

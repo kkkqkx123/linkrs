@@ -1,7 +1,9 @@
 //! Incremental flush orchestration and checkpoint metrics.
 
 use super::super::core::EdgeStore;
-use super::layout::{file_bytes, manifest_path};
+use super::layout::{
+    file_bytes, in_group_path, manifest_path, out_group_path, props_group_path, ts_group_path,
+};
 use super::topology::GroupFlush;
 use crate::edge::node_group::{EdgeCheckpointKind, TableShardManifest};
 use crate::edge::CsrBase;
@@ -44,9 +46,93 @@ impl EdgeStore {
         page_size: usize,
         level: i32,
     ) -> StorageResult<EdgeCheckpointKind> {
+        self.flush_incremental_with_carryover(dir, page_size, level, None)
+    }
+
+    /// Flush like [`Self::flush_incremental`], additionally carrying
+    /// clean per-group files over from the previous published checkpoint
+    /// directory when one is supplied.
+    pub(crate) fn flush_incremental_with_carryover(
+        &mut self,
+        dir: &Path,
+        page_size: usize,
+        level: i32,
+        carryover_dir: Option<&Path>,
+    ) -> StorageResult<EdgeCheckpointKind> {
         crate::compression::with_table_flush_lock(dir, || {
-            self.flush_incremental_unsynchronized(dir, page_size, level)
+            self.flush_incremental_unsynchronized(dir, page_size, level, carryover_dir)
         })
+    }
+
+    /// Link clean authoritative files from the previous checkpoint tree
+    /// into the fresh one. Only files this flush will not rewrite are
+    /// linked: clean topology groups (no dirt, no append log), timestamp
+    /// shards of clean owners, and property shards of clean owners other
+    /// than the fallback owner. Dirty or append-carrying groups are
+    /// rewritten below exactly as without carryover, so a later in-place
+    /// rewrite can never alias the previous tree. Derived cache files
+    /// are never linked; the load side rebuilds them. Every failure
+    /// degrades to the ordinary missing-file rewrite path.
+    fn link_carryover_files(&mut self, previous: &Path, dir: &Path) {
+        fn carry(source: &Path, target: &Path) {
+            if !source.is_file() || target.exists() {
+                return;
+            }
+            if let Err(error) = std::fs::hard_link(source, target) {
+                if let Err(copy_error) = std::fs::copy(source, target) {
+                    log::warn!(
+                        "edge carryover of {} failed ({error}); copy also failed ({copy_error}); file will be rewritten",
+                        target.display()
+                    );
+                }
+            }
+        }
+        let carry_groups = |csr: &crate::edge::CsrShardSet, outgoing: bool| {
+            for gid in csr.existing_group_ids() {
+                if csr.needs_checkpoint(gid) || csr.group_has_append_log(gid) {
+                    continue;
+                }
+                let (source, target) = if outgoing {
+                    (out_group_path(previous, gid), out_group_path(dir, gid))
+                } else {
+                    (in_group_path(previous, gid), in_group_path(dir, gid))
+                };
+                carry(&source, &target);
+            }
+        };
+        carry_groups(&self.out_csr, true);
+        carry_groups(&self.in_csr, false);
+        let ts_dirty: std::collections::HashSet<u32> =
+            self.timestamp_dirty_owners().into_iter().collect();
+        for gid in self.owner_group_ids() {
+            if !ts_dirty.contains(&gid) {
+                carry(&ts_group_path(previous, gid), &ts_group_path(dir, gid));
+            }
+        }
+        let mut props_dirty: std::collections::HashSet<u32> = if self.properties_dirty {
+            self.property_dirty_owners().into_iter().collect()
+        } else {
+            std::collections::HashSet::new()
+        };
+        for gid in self.properties.group_ids() {
+            if self.properties.is_group_dirty(gid) {
+                props_dirty.insert(gid);
+            }
+        }
+        let owners = self.owner_group_ids();
+        // The fallback owner absorbs orphan groups at flush time, which
+        // can turn its shard dirty after this check; never link it.
+        if let Some(fallback) = owners.first() {
+            props_dirty.insert(*fallback);
+        }
+        for gid in owners {
+            if !props_dirty.contains(&gid) {
+                carry(
+                    &props_group_path(previous, gid),
+                    &props_group_path(dir, gid),
+                );
+            }
+        }
     }
 
     fn flush_incremental_unsynchronized(
@@ -54,6 +140,7 @@ impl EdgeStore {
         dir: &Path,
         page_size: usize,
         level: i32,
+        carryover_dir: Option<&Path>,
     ) -> StorageResult<EdgeCheckpointKind> {
         let started = std::time::Instant::now();
         std::fs::create_dir_all(dir)?;
@@ -61,7 +148,12 @@ impl EdgeStore {
         // Deferred deletes (recovery window) stamp into the groups
         // about to flush; merging here keeps shard writes on the
         // ordinary materialize path with no flush-side special case.
+        // Carryover linking runs after the merge so its dirt predicates
+        // see the same state the shard writers below will act on.
         self.merge_pending_delete_deltas()?;
+        if let Some(previous) = carryover_dir {
+            self.link_carryover_files(previous, dir);
+        }
 
         let manifest = TableShardManifest {
             group_bits: self.config.node_group_bits,

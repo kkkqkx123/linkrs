@@ -199,6 +199,12 @@ pub struct EdgeStore {
     /// WAL redo is fenced at switch time and must never replay onto the new
     /// form, so the next checkpoint is mandatory, not advisory. Memory-only.
     pub(crate) migration_pending_checkpoint: bool,
+    /// A live-directory flush (save_data/flush) persisted this table's
+    /// state outside any checkpoint tree, consuming its local dirt
+    /// marks. Until a checkpoint publishes, per-group carryover from
+    /// the previous checkpoint tree would resurrect pre-flush contents
+    /// for groups whose dirt the live flush cleared. Memory-only.
+    pub(crate) live_flush_pending: bool,
     /// Maintenance skip counters for observability. Reclaim skips count audit
     /// refusals; migrate skips count guard failures; index skips are logged
     /// with the reason. Retried on the next watermark-driven pass.

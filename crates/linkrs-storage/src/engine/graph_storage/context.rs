@@ -389,6 +389,11 @@ pub struct GraphStorageContext {
     auto_commit_window: Option<Arc<AutoCommitBatchWindow>>,
     checkpoint_scheduler:
         Arc<Mutex<Option<crate::engine::persistence_coordinator::CheckpointScheduler>>>,
+    /// Transaction-manager checkpoint gate wired after both sides exist
+    /// (embedded open, server startup). Storage checkpoint quiesce pauses
+    /// this gate alongside its own write gate so explicit transactions
+    /// cannot begin or slip past a checkpoint flush. Shared across clones.
+    txn_checkpoint_gate: Arc<Mutex<Option<Arc<linkrs_transaction::CheckpointGate>>>>,
     /// Opt-in background TTL purge sweep. Created on the first
     /// `start_ttl_purge` call and kept here so `stop_ttl_purge` can always
     /// join the loop; the sweep itself runs on a scheduler-free context
@@ -485,6 +490,7 @@ impl GraphStorageContext {
             auto_commit_write_set: None,
             auto_commit_window: None,
             checkpoint_scheduler: Arc::new(Mutex::new(None)),
+            txn_checkpoint_gate: Arc::new(Mutex::new(None)),
             ttl_purge_scheduler: Arc::new(Mutex::new(None)),
             idle_maintenance: Arc::new(Mutex::new(freeze::IdleMaintenanceDriver::new())),
             admission_check_no: Arc::new(AtomicU64::new(0)),

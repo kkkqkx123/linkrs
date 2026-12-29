@@ -385,6 +385,72 @@ fn test_zero_dirty_checkpoint_writes_incremental_delta() {
 }
 
 #[test]
+fn test_checkpoint_quiesce_pauses_wired_txn_gate() {
+    use std::time::Duration;
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let ctx = create_context(&temp_dir).expect("Failed to create storage context");
+    let gate = std::sync::Arc::new(linkrs_transaction::CheckpointGate::new());
+    ctx.set_txn_checkpoint_gate(gate.clone());
+    gate.acquire_write().expect("explicit write lease");
+    let releaser_gate = gate.clone();
+    let settler = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(120));
+        releaser_gate.release_write();
+    });
+    let checkpoint_ts = ctx
+        .version_manager()
+        .try_next_write_timestamp()
+        .expect("checkpoint timestamp");
+    let guard = ctx
+        .quiesce_for_checkpoint(checkpoint_ts)
+        .expect("quiesce must drain the wired transaction gate");
+    assert!(gate.is_paused(), "quiesce guard must hold the txn gate");
+    assert!(gate.acquire_write().is_err());
+    drop(guard);
+    assert!(!gate.is_paused());
+    assert!(gate.acquire_write().is_ok());
+    gate.release_write();
+    ctx.abort_write_timestamp(checkpoint_ts);
+    settler.join().expect("settler thread");
+}
+
+#[test]
+fn test_incremental_chain_cap_forces_full_baseline() {
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let ctx = create_context(&temp_dir).expect("Failed to create storage context");
+    ctx.create_vertex_type_with_id(
+        "space_1:tag:person",
+        "person",
+        1,
+        vec![
+            StoragePropertyDef::new("id".into(), DataType::BigInt),
+            StoragePropertyDef::new("name".into(), DataType::String),
+        ],
+        "id",
+    )
+    .expect("Failed to create vertex type");
+    for _ in 0..10 {
+        super::create_checkpoint(&ctx).expect("checkpoint");
+    }
+    let meta = fs::read_to_string(
+        temp_dir
+            .path()
+            .join("checkpoint")
+            .join("checkpoint_10")
+            .join("checkpoint.meta"),
+    )
+    .expect("tenth checkpoint meta");
+    assert!(
+        meta.contains("format_version=1"),
+        "chain-capped checkpoint must be a full baseline: {meta}"
+    );
+    assert!(
+        !meta.contains("base_checkpoint_id="),
+        "full baseline must not reference a base: {meta}"
+    );
+}
+
+#[test]
 fn test_persistence_config_checkpoint_on_close_defaults_on() {
     assert!(PersistenceConfig::default().checkpoint_on_close);
     assert!(PersistenceConfig::for_work_dir("/tmp/linkrs_probe").checkpoint_on_close);

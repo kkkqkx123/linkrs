@@ -174,8 +174,12 @@ pub trait TransactionCommitSink: Send + Sync {
     /// checkpoint, or other heuristics and initiate a non-blocking checkpoint
     /// if thresholds are exceeded.
     ///
-    /// Default: no-op (safe for sinks that handle checkpointing externally).
-    fn auto_checkpoint_if_needed(&self) -> Result<(), String> {
-        Ok(())
+    /// Returns whether a checkpoint actually ran, so the manager can
+    /// reset its since-checkpoint commit counter.
+    ///
+    /// Default: no-op reporting false (safe for sinks that handle
+    /// checkpointing externally).
+    fn auto_checkpoint_if_needed(&self) -> Result<bool, String> {
+        Ok(false)
     }
 }

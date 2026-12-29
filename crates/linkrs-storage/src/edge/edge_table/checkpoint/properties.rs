@@ -135,7 +135,7 @@ impl EdgeStore {
     /// property dirt but no group trace exists, every owner rewrites as a
     /// correctness insurance that the regular path never needs. Each
     /// insurance rewrite increments the fallback counter for observability.
-    fn property_dirty_owners(&mut self) -> Vec<u32> {
+    pub(crate) fn property_dirty_owners(&mut self) -> Vec<u32> {
         let (dirty, column_traced, existing) =
             if self.schema.oe_strategy != crate::edge::EdgeStrategy::None {
                 (

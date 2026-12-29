@@ -136,6 +136,12 @@ impl GraphStorageContext {
         if !self.persistent.is_open.load(Ordering::Acquire) {
             return Err(StorageError::storage_not_open());
         }
+        // A checkpoint stamped before this write is flushing live tables;
+        // applying now would leak the row into that checkpoint even
+        // though its timestamp is outside the checkpoint snapshot.
+        self.persistent
+            .auto_commit_write_gate
+            .wait_checkpoint_pause_after(params.ts);
 
         let (src_internal, dst_internal, actual_src_label, actual_dst_label) =
             self.persistent.data_store.with_vertex_tables(
@@ -237,6 +243,9 @@ impl GraphStorageContext {
         if !self.persistent.is_open.load(Ordering::Acquire) {
             return Err(StorageError::storage_not_open());
         }
+        self.persistent
+            .auto_commit_write_gate
+            .wait_checkpoint_pause_after(params.ts);
         if params.edges.is_empty() {
             return Ok(());
         }
@@ -405,6 +414,9 @@ impl GraphStorageContext {
         if !self.persistent.is_open.load(Ordering::Acquire) {
             return Err(StorageError::storage_not_open());
         }
+        self.persistent
+            .auto_commit_write_gate
+            .wait_checkpoint_pause_after(params.ts);
         if params.edges.is_empty() {
             return Ok(0);
         }
@@ -903,6 +915,9 @@ impl GraphStorageContext {
         if !self.persistent.is_open.load(Ordering::Acquire) {
             return Err(StorageError::storage_not_open());
         }
+        self.persistent
+            .auto_commit_write_gate
+            .wait_checkpoint_pause_after(ts);
 
         let Some((src_internal, dst_internal, key)) = self.resolve_edge_endpoints(params, ts, true)
         else {

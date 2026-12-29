@@ -34,6 +34,12 @@ pub struct CheckpointGate {
     checkpoint_active: AtomicBool,
     /// Whether checkpoint is in storage phase (writes already released).
     in_storage_phase: AtomicBool,
+    /// Number of pause holders currently keeping writes paused. Each
+    /// successful pause increments it and each release decrements it;
+    /// writes stay paused until the count returns to zero, so concurrent
+    /// holders (a checkpoint and a migration drain fence) cannot release
+    /// each other's pause early.
+    pause_depth: AtomicU64,
     /// Number of active write transactions currently in-flight.
     /// Used to determine when the gate has fully drained.
     ///
@@ -55,6 +61,7 @@ impl CheckpointGate {
             writing_paused: AtomicBool::new(false),
             checkpoint_active: AtomicBool::new(false),
             in_storage_phase: AtomicBool::new(false),
+            pause_depth: AtomicU64::new(0),
             active_writes: AtomicU64::new(0),
             condvar: Condvar::new(),
             mutex: Mutex::new(()),
@@ -88,7 +95,33 @@ impl CheckpointGate {
     /// Returns Err if the timeout elapses before all writes drain.
     ///
     /// On timeout, writes are automatically resumed to prevent deadlock.
+    /// Release one pause hold. Flags clear only when the last holder
+    /// releases, so overlapping holders do not unpause each other.
+    fn release_pause_hold(&self) {
+        let mut depth = self.pause_depth.load(Ordering::SeqCst);
+        loop {
+            let next = depth.saturating_sub(1);
+            match self.pause_depth.compare_exchange_weak(
+                depth,
+                next,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => {
+                    if next == 0 {
+                        self.writing_paused.store(false, Ordering::SeqCst);
+                        self.checkpoint_active.store(false, Ordering::SeqCst);
+                        self.in_storage_phase.store(false, Ordering::SeqCst);
+                    }
+                    return;
+                }
+                Err(observed) => depth = observed,
+            }
+        }
+    }
+
     pub fn pause_writes_and_drain(&self, timeout: Duration) -> Result<(), TransactionError> {
+        self.pause_depth.fetch_add(1, Ordering::SeqCst);
         self.writing_paused.store(true, Ordering::SeqCst);
         self.checkpoint_active.store(true, Ordering::SeqCst);
         self.in_storage_phase.store(false, Ordering::SeqCst);
@@ -102,15 +135,13 @@ impl CheckpointGate {
             }
             let elapsed = start.elapsed();
             if elapsed >= timeout {
-                self.writing_paused.store(false, Ordering::SeqCst);
-                self.checkpoint_active.store(false, Ordering::SeqCst);
+                self.release_pause_hold();
                 return Err(TransactionError::checkpoint_timeout(active));
             }
             let remaining = timeout - elapsed;
             let result = self.condvar.wait_for(&mut guard, remaining);
             if result.timed_out() {
-                self.writing_paused.store(false, Ordering::SeqCst);
-                self.checkpoint_active.store(false, Ordering::SeqCst);
+                self.release_pause_hold();
                 return Err(TransactionError::checkpoint_timeout(
                     self.active_writes.load(Ordering::SeqCst),
                 ));
@@ -119,10 +150,9 @@ impl CheckpointGate {
     }
 
     /// Resume accepting new write transactions after checkpoint completes.
+    /// Releases one pause hold; writes resume only when no holder remains.
     pub fn resume_writes(&self) {
-        self.writing_paused.store(false, Ordering::SeqCst);
-        self.checkpoint_active.store(false, Ordering::SeqCst);
-        self.in_storage_phase.store(false, Ordering::SeqCst);
+        self.release_pause_hold();
     }
 
     /// Early release of the write gate after WAL rotation.
@@ -137,11 +167,9 @@ impl CheckpointGate {
         self.in_storage_phase.store(true, Ordering::SeqCst);
     }
 
-    /// Complete the checkpoint's storage phase and clear active markers.
+    /// Complete the checkpoint's storage phase, releasing its pause hold.
     pub fn complete_checkpoint(&self) {
-        self.writing_paused.store(false, Ordering::SeqCst);
-        self.checkpoint_active.store(false, Ordering::SeqCst);
-        self.in_storage_phase.store(false, Ordering::SeqCst);
+        self.release_pause_hold();
     }
 
     /// Whether writes are currently paused.
@@ -379,6 +407,26 @@ mod tests {
         gate.release_write();
         assert!(gate.acquire_write().is_ok());
         assert_eq!(gate.active_write_count(), 1);
+    }
+
+    #[test]
+    fn overlapping_pause_holders_do_not_release_each_other() {
+        let gate = CheckpointGate::new();
+        gate.pause_writes_and_drain(Duration::from_secs(5))
+            .expect("first pause");
+        gate.pause_writes_and_drain(Duration::from_secs(5))
+            .expect("second pause");
+        assert!(gate.is_paused());
+        gate.resume_writes();
+        assert!(
+            gate.is_paused(),
+            "releasing one holder must keep the gate paused for the other"
+        );
+        assert!(gate.acquire_write().is_err());
+        gate.resume_writes();
+        assert!(!gate.is_paused());
+        assert!(gate.acquire_write().is_ok());
+        gate.release_write();
     }
 
     #[test]

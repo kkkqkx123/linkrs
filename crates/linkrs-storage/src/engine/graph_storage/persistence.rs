@@ -227,13 +227,42 @@ pub(crate) fn save_data_to_dir(ctx: &GraphStorageContext, dir: &Path) -> Storage
     let data_dir = paths.data_dir();
     fs::create_dir_all(&data_dir)?;
 
-    ctx.flush_tables_to_dir(&data_dir)?;
-    ctx.user_storage().save_to_dir(&data_dir)?;
+    // The live-directory flush consumes the same dirty tracking the
+    // checkpoint delta basis relies on, so it takes the same quiesce
+    // as a checkpoint flush: concurrent writers wait instead of
+    // tearing the exported snapshot.
+    let ts = ctx.get_write_timestamp()?;
+    let quiesce = match ctx.quiesce_for_checkpoint(ts) {
+        Ok(guard) => guard,
+        Err(error) => {
+            ctx.abort_write_timestamp(ts);
+            return Err(error);
+        }
+    };
+    let flush_result = (|| -> StorageResult<()> {
+        ctx.flush_tables_to_dir(&data_dir)?;
+        ctx.user_storage().save_to_dir(&data_dir)?;
 
-    // Anchor the timestamp frontier for a future checkpoint-less restore:
-    // without it the reloaded version manager restarts at 1 and every
-    // pre-save row becomes invisible to new reads and deletes.
-    write_version_high_water(&data_dir, ctx.version_manager().write_timestamp())?;
+        // Anchor the timestamp frontier for a future checkpoint-less restore:
+        // without it the reloaded version manager restarts at 1 and every
+        // pre-save row becomes invisible to new reads and deletes.
+        write_version_high_water(&data_dir, ctx.version_manager().write_timestamp())?;
+        Ok(())
+    })();
+    match flush_result {
+        Ok(()) => {
+            if let Err(error) = ctx.commit_write_timestamp_ordered(ts) {
+                log::warn!("save flush timestamp {ts} failed to publish: {error}");
+                ctx.abort_write_timestamp(ts);
+            }
+            drop(quiesce);
+        }
+        Err(error) => {
+            ctx.abort_write_timestamp(ts);
+            drop(quiesce);
+            return Err(error);
+        }
+    }
 
     if let Some(persistence) = ctx.persistence().as_ref() {
         let wal_lsn = {
