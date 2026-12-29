@@ -324,6 +324,16 @@ impl GraphStorageContext {
     /// covers every sub-pass so useful edge maintenance never counts as
     /// no-progress backoff input.
     pub(crate) fn trigger_background_maintenance(&self) -> StorageResult<bool> {
+        // A checkpoint storage phase is serializing fenced tables;
+        // maintenance mutations must not interleave with its flush.
+        // The idle driver re-dispatches next round.
+        if self
+            .persistent
+            .auto_commit_write_gate
+            .is_checkpoint_storage_active()
+        {
+            return Ok(false);
+        }
         let gc = self.gc_coordinator();
         let wm = gc.capture_watermarks();
         let vertex_progress = self

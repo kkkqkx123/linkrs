@@ -123,10 +123,14 @@ pub(crate) struct AutoCommitWriteGate {
 }
 
 /// Checkpoint pause state: the snapshot timestamp whose flush must not
-/// observe newer writes.
+/// observe newer writes. Two phases: `active` is the hard write pause
+/// (freeze); `storage_active` spans from pause activation until the
+/// flush completes (early release ends `active` but storage stays
+/// exclusive — a second checkpoint or save must wait for it).
 #[derive(Debug, Default)]
 struct CheckpointPauseState {
     active: bool,
+    storage_active: bool,
     checkpoint_ts: Timestamp,
 }
 
@@ -259,7 +263,7 @@ impl AutoCommitWriteGate {
     ) -> bool {
         let deadline = std::time::Instant::now() + timeout;
         let mut state = self.checkpoint_pause.lock();
-        while state.active {
+        while state.active || state.storage_active {
             let now = std::time::Instant::now();
             if now >= deadline {
                 return false;
@@ -268,6 +272,7 @@ impl AutoCommitWriteGate {
                 .wait_for(&mut state, deadline - now);
         }
         state.active = true;
+        state.storage_active = true;
         state.checkpoint_ts = checkpoint_ts;
         true
     }
@@ -276,9 +281,48 @@ impl AutoCommitWriteGate {
     pub(crate) fn end_checkpoint_pause(&self) {
         let mut state = self.checkpoint_pause.lock();
         state.active = false;
+        state.storage_active = false;
         state.checkpoint_ts = 0;
         drop(state);
         self.checkpoint_pause_cv.notify_all();
+    }
+
+    /// Early release: end the hard pause while the storage phase stays
+    /// exclusive. Writers resume subject to the per-table fences the
+    /// checkpoint installed; a second checkpoint or save still waits
+    /// for [`Self::complete_checkpoint_storage`].
+    pub(crate) fn end_checkpoint_pause_early(&self) {
+        let mut state = self.checkpoint_pause.lock();
+        state.active = false;
+        drop(state);
+        self.checkpoint_pause_cv.notify_all();
+    }
+
+    /// Finish the storage phase and wake every waiter.
+    pub(crate) fn complete_checkpoint_storage(&self) {
+        let mut state = self.checkpoint_pause.lock();
+        state.active = false;
+        state.storage_active = false;
+        state.checkpoint_ts = 0;
+        drop(state);
+        self.checkpoint_pause_cv.notify_all();
+    }
+
+    /// Whether a checkpoint storage phase is in progress (including
+    /// the hard-pause freeze part).
+    pub(crate) fn is_checkpoint_storage_active(&self) -> bool {
+        self.checkpoint_pause.lock().storage_active
+    }
+
+    /// Block index maintenance for a write stamped after the in-progress
+    /// checkpoint's snapshot until the storage phase completes: its
+    /// index deltas must not enter this checkpoint's sealed index
+    /// bundles. Stamps at or before the snapshot proceed (the drain.
+    pub(crate) fn wait_storage_phase_after(&self, entry_ts: Timestamp) {
+        let mut state = self.checkpoint_pause.lock();
+        while state.storage_active && entry_ts > state.checkpoint_ts {
+            self.checkpoint_pause_cv.wait(&mut state);
+        }
     }
 
     /// Whether a checkpoint currently pauses writes.
@@ -368,21 +412,68 @@ impl Drop for AutoCommitAllLease {
 /// auto-commit gate shard for the flush duration. Dropping it ends the
 /// pause first (waking explicit-transaction commit applies) and then
 /// releases the shards (waking auto-commit admissions).
+///
+/// Two-phase teardown: [`Self::release_early`] ends the hard pause and
+/// releases the shards (writers resume under the checkpoint's per-table
+/// fences) while the storage phase stays exclusive;
+/// [`Self::complete`] (also run on drop) finishes the storage phase and
+/// releases the transaction-gate hold exactly once.
 pub(crate) struct CheckpointQuiesceGuard {
     gate: Arc<AutoCommitWriteGate>,
-    _lease: Arc<AutoCommitAllLease>,
+    lease: Option<Arc<AutoCommitAllLease>>,
     /// Transaction-manager gate hold taken before the storage pause;
     /// released last so no explicit transaction can begin while the
     /// storage pause is coming down.
     txn_gate: Option<Arc<linkrs_transaction::CheckpointGate>>,
+    pause_ended_early: bool,
+    completed: bool,
+}
+
+impl CheckpointQuiesceGuard {
+    /// End the hard write pause and release every auto-commit shard so
+    /// writers resume (subject to per-table fences). The storage phase
+    /// remains exclusive until [`Self::complete`]. One-way and
+    /// idempotent.
+    pub(crate) fn release_early(&mut self) {
+        if self.pause_ended_early || self.completed {
+            return;
+        }
+        self.pause_ended_early = true;
+        self.gate.end_checkpoint_pause_early();
+        if let Some(gate) = &self.txn_gate {
+            gate.release_write_gate_early();
+        }
+        // Shard leases drop last so auto-commit admissions wake only
+        // after the pause state they check has come down.
+        let _ = self.lease.take();
+    }
+
+    /// Finish the storage phase: release the transaction-gate hold and
+    /// mark storage complete, waking any queued checkpoint or save.
+    /// Idempotent; also run on drop.
+    pub(crate) fn complete(&mut self) {
+        if self.completed {
+            return;
+        }
+        self.completed = true;
+        if self.pause_ended_early {
+            if let Some(gate) = &self.txn_gate {
+                gate.complete_checkpoint();
+            }
+            self.gate.complete_checkpoint_storage();
+        } else {
+            self.gate.end_checkpoint_pause();
+            if let Some(gate) = &self.txn_gate {
+                gate.resume_writes();
+            }
+            let _ = self.lease.take();
+        }
+    }
 }
 
 impl Drop for CheckpointQuiesceGuard {
     fn drop(&mut self) {
-        self.gate.end_checkpoint_pause();
-        if let Some(gate) = &self.txn_gate {
-            gate.resume_writes();
-        }
+        self.complete();
     }
 }
 
@@ -814,6 +905,14 @@ impl GraphStorageContext {
             .fetch_max(max_transaction_id.saturating_add(1), Ordering::SeqCst);
     }
 
+    /// Park index maintenance stamped after an in-progress
+    /// checkpoint's snapshot until its storage phase completes.
+    pub(crate) fn wait_checkpoint_storage_phase_after(&self, ts: Timestamp) {
+        self.persistent
+            .auto_commit_write_gate
+            .wait_storage_phase_after(ts);
+    }
+
     /// Quiesce write admission for one checkpoint flush stamped `ts`:
     /// activate the pause, take every auto-commit shard, then wait until
     /// no pending write slot older than `ts` remains (the checkpoint's
@@ -825,6 +924,26 @@ impl GraphStorageContext {
         &self,
         ts: Timestamp,
     ) -> StorageResult<CheckpointQuiesceGuard> {
+        self.quiesce_for_checkpoint_inner(Some(ts))
+            .map(|(_, guard)| guard)
+    }
+
+    /// Allocating variant for unbound contexts: the checkpoint
+    /// timestamp is taken after the transaction gate has paused and
+    /// drained, immediately before the storage pause activates, so no
+    /// write can allocate a post-snapshot timestamp and still land in
+    /// the flushed tables. On failure the internally allocated slot is
+    /// aborted before returning.
+    pub(crate) fn quiesce_for_checkpoint_allocating(
+        &self,
+    ) -> StorageResult<(Timestamp, CheckpointQuiesceGuard)> {
+        self.quiesce_for_checkpoint_inner(None)
+    }
+
+    fn quiesce_for_checkpoint_inner(
+        &self,
+        allocated: Option<Timestamp>,
+    ) -> StorageResult<(Timestamp, CheckpointQuiesceGuard)> {
         let timeout = self
             .persistent
             .config
@@ -867,17 +986,36 @@ impl GraphStorageContext {
                     }
                 }
             };
+        // The allocating path takes its timestamp only now: explicit
+        // transactions are drained, and storage-pause activation below
+        // is the next step, so no post-snapshot write can interleave.
+        let internally_allocated = allocated.is_none();
+        let ts = match allocated {
+            Some(ts) => ts,
+            None => match self.persistent.version_manager.try_next_write_timestamp() {
+                Ok(ts) => ts,
+                Err(error) => {
+                    release_txn_gate(txn_gate_held, &txn_gate);
+                    return Err(StorageError::db_error(error.to_string()));
+                }
+            },
+        };
         let gate = self.persistent.auto_commit_write_gate.clone();
         if !gate.begin_checkpoint_pause(ts, remaining(deadline)) {
             release_txn_gate(txn_gate_held, &txn_gate);
+            if internally_allocated {
+                self.persistent.version_manager.abort_write_timestamp(ts);
+            }
             return Err(StorageError::invalid_operation(
                 "checkpoint quiesce timed out waiting for a previous checkpoint pause",
             ));
         }
         let guard = CheckpointQuiesceGuard {
-            _lease: gate.acquire_all(),
+            lease: Some(gate.acquire_all()),
             gate: gate.clone(),
             txn_gate: txn_gate_held.then_some(txn_gate.clone()).flatten(),
+            pause_ended_early: false,
+            completed: false,
         };
         loop {
             let older_pending = self
@@ -887,9 +1025,12 @@ impl GraphStorageContext {
                 .iter()
                 .any(|(slot_ts, _)| *slot_ts < ts);
             if !older_pending {
-                return Ok(guard);
+                return Ok((ts, guard));
             }
             if std::time::Instant::now() >= deadline {
+                if internally_allocated {
+                    self.persistent.version_manager.abort_write_timestamp(ts);
+                }
                 // The guard drops at return, ending the pause and
                 // releasing the transaction gate hold exactly once.
                 return Err(StorageError::invalid_operation(format!(

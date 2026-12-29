@@ -93,6 +93,11 @@ pub struct VertexTable {
     /// live chains. Recomputed on every load as the maximum creation
     /// stamp; zero on fresh tables, disabling the fence.
     pub(super) history_floor: Timestamp,
+    /// Checkpoint write fence: while set, applies must wait outside
+    /// the shard lock before mutating this shard. Installed by a
+    /// checkpoint under the global write pause and cleared by the
+    /// shard flush that serializes the frozen state.
+    pub(super) checkpoint_fenced: bool,
 }
 
 mod maintenance;
@@ -157,6 +162,7 @@ impl VertexTable {
             chunk_capacity: config.chunk_capacity,
             pending_schema_change: None,
             history_floor: 0,
+            checkpoint_fenced: false,
         }
     }
 

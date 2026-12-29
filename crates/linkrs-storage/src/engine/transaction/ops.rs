@@ -17,6 +17,18 @@ use crate::edge::EdgeStore;
 use crate::engine::data_store::EdgeTableKey;
 use crate::vertex::ShardedVertexTable;
 
+/// Wait until no checkpoint fence is installed on this edge table.
+/// Undo mutations must not land in a table a checkpoint is about to
+/// serialize from its frozen state.
+fn wait_edge_checkpoint_fence(table: &Arc<RwLock<EdgeStore>>) {
+    loop {
+        if !table.read().is_checkpoint_fenced() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
 /// Parameters for add_edge operation
 pub struct AddEdgeParams {
     pub src_label: LabelId,
@@ -132,6 +144,7 @@ impl TransactionOps {
         let arc = edge_tables
             .get_mut(&key)
             .ok_or(UndoLogError::LabelNotFound(params.edge_label))?;
+        wait_edge_checkpoint_fence(arc);
         let mut edge_table = arc.write();
 
         edge_table
@@ -251,6 +264,7 @@ impl TransactionOps {
         let arc = edge_tables
             .get_mut(&key)
             .ok_or(UndoLogError::LabelNotFound(params.edge_label))?;
+        wait_edge_checkpoint_fence(arc);
         let mut table = arc.write();
 
         table
@@ -421,6 +435,7 @@ impl TransactionOps {
         let arc = edge_tables
             .get_mut(&key)
             .ok_or(UndoLogError::LabelNotFound(0))?;
+        wait_edge_checkpoint_fence(arc);
         let mut table = arc.write();
 
         for prop_name in prop_names {

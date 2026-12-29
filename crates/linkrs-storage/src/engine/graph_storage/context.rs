@@ -22,8 +22,11 @@ pub mod evidence;
 pub mod persistent;
 pub(crate) mod txn_staging;
 
-pub(crate) use autocommit::{AutoCommitAllLease, AutoCommitMutationRecorder, AutoCommitWriteLease};
+pub(crate) use autocommit::{
+    AutoCommitAllLease, AutoCommitMutationRecorder, AutoCommitWriteLease, CheckpointQuiesceGuard,
+};
 pub use autocommit::{AutoCommitBatchWindow, WriteGateStats};
+pub(crate) use persistence::CheckpointTableLists;
 pub(crate) use persistent::GraphStoragePersistent;
 pub(crate) use txn_staging::TxnStaging;
 

@@ -204,6 +204,7 @@ impl EdgeStore {
             property_fallback_rewrites: 0,
             migration_pending_checkpoint: false,
             live_flush_pending: false,
+            checkpoint_fenced: false,
             maintenance_reclaim_skips: 0,
             maintenance_migrate_skips: 0,
             maintenance_index_skips: 0,

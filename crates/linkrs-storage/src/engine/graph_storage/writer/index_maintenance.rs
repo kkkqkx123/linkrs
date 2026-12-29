@@ -28,6 +28,9 @@ pub(crate) fn update_vertex_indexes(
     props: &[(Arc<str>, Value)],
     ts: Timestamp,
 ) -> StorageResult<()> {
+    // Index deltas stamped after an in-progress checkpoint's snapshot
+    // must not enter its sealed bundles; wait out the storage phase.
+    ctx.wait_checkpoint_storage_phase_after(ts);
     let indexes = index_metadata_manager.list_tag_indexes(space_id)?;
     update_vertex_indexes_with_list(ctx, &indexes, space_id, vertex_id, tag_name, props, ts)
 }
@@ -143,6 +146,7 @@ pub(crate) fn refresh_vertex_indexes(
     props: &[(Arc<str>, Value)],
     ts: Timestamp,
 ) -> StorageResult<()> {
+    ctx.wait_checkpoint_storage_phase_after(ts);
     let index_names = tag_index_names(index_metadata_manager, space_id, tag_name)?;
     if index_names.is_empty() {
         return Ok(());
@@ -168,6 +172,7 @@ pub(crate) fn delete_vertex_indexes(
     tag_name: &str,
     ts: Timestamp,
 ) -> StorageResult<()> {
+    ctx.wait_checkpoint_storage_phase_after(ts);
     let index_names = tag_index_names(index_metadata_manager, space_id, tag_name)?;
     if !index_names.is_empty() {
         ctx.delete_vertex_indexes_mvcc(space_id, vertex_id, &index_names, ts)?;

@@ -18,6 +18,7 @@ impl ShardedVertexTable {
     /// prepare/fill/publish machine (`add_property`, `remove_property`,
     /// `rename_property` and their staged fan-outs).
     pub(crate) fn apply_schema(&self, schema: crate::vertex::VertexSchema) -> StorageResult<()> {
+        self.wait_checkpoint_fence();
         for shard in &self.shards {
             shard.write().set_schema(schema.clone())?;
         }
@@ -75,6 +76,7 @@ impl ShardedVertexTable {
     }
 
     pub fn rebuild_schema_change_from_redo(&self, details: ChangeDetails) -> StorageResult<()> {
+        self.wait_checkpoint_fence();
         for shard in &self.shards {
             shard
                 .write()
@@ -102,6 +104,7 @@ impl ShardedVertexTable {
     /// failing midway aborts the staged change on all shards, leaving no
     /// residual column behind.
     pub fn prepare_add_property_staged(&self, prop: StoragePropertyDef) -> StorageResult<()> {
+        self.wait_checkpoint_fence();
         for shard in &self.shards {
             // Bind the result so the write guard drops before any abort
             // re-locks this shard.
@@ -116,6 +119,7 @@ impl ShardedVertexTable {
 
     /// Staged drop-column fan-out with the same abort compensation.
     pub fn prepare_remove_property_staged(&self, prop_name: &str) -> StorageResult<()> {
+        self.wait_checkpoint_fence();
         for shard in &self.shards {
             let result = shard.write().prepare_remove_property_staged(prop_name);
             if let Err(error) = result {
@@ -132,6 +136,7 @@ impl ShardedVertexTable {
         old_name: &str,
         new_name: &str,
     ) -> StorageResult<()> {
+        self.wait_checkpoint_fence();
         for shard in &self.shards {
             let result = shard
                 .write()
@@ -146,6 +151,7 @@ impl ShardedVertexTable {
 
     /// Fill the staged change on every shard, aborting everywhere on failure.
     pub fn fill_pending_schema_change(&self) -> StorageResult<()> {
+        self.wait_checkpoint_fence();
         for shard in &self.shards {
             let result = shard.write().fill_pending_schema_change();
             if let Err(error) = result {
@@ -164,6 +170,7 @@ impl ShardedVertexTable {
     /// shards diverged, while forward completion converges every shard on
     /// the published schema.
     pub fn publish_pending_schema_change(&self) -> StorageResult<()> {
+        self.wait_checkpoint_fence();
         let mut first_error: Option<StorageError> = None;
         for shard in &self.shards {
             if let Err(error) = shard.write().publish_pending_schema_change() {

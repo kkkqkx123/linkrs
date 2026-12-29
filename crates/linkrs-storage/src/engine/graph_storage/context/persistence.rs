@@ -10,6 +10,19 @@ use std::sync::Arc;
 
 use super::GraphStorageContext;
 
+/// Table inventory frozen for one checkpoint flush: every vertex and
+/// edge table existing at quiesce time, with the checkpoint write
+/// fences installed on each. Tables created afterwards are absent
+/// from the checkpoint tree by construction.
+#[derive(Clone)]
+pub(crate) struct CheckpointTableLists {
+    pub vertex: Vec<(
+        LabelId,
+        Arc<crate::vertex::vertex_table::ShardedVertexTable>,
+    )>,
+    pub edges: Vec<(EdgeTableKey, Arc<parking_lot::RwLock<EdgeStore>>)>,
+}
+
 /// Edge shard manifest for incremental checkpoints.
 ///
 /// Lists which edge tables were flushed (`touched`) and which reused the
@@ -449,7 +462,53 @@ impl GraphStorageContext {
         Ok(folded)
     }
 
-    pub(crate) fn flush_tables_to_checkpoint(&self, data_dir: &Path) -> StorageResult<()> {
+    /// Snapshot of the table inventory a checkpoint flush will
+    /// serialize. Collected under the write quiesce so tables created
+    /// during the storage phase stay out of this checkpoint entirely.
+    pub(crate) fn checkpoint_table_lists(&self) -> CheckpointTableLists {
+        CheckpointTableLists {
+            vertex: self.persistent.data_store.with_vertex_tables(|tables| {
+                tables
+                    .iter()
+                    .map(|(label_id, table)| (*label_id, table.clone()))
+                    .collect()
+            }),
+            edges: self.persistent.data_store.with_edge_tables(|tables| {
+                tables
+                    .iter()
+                    .map(|(key, arc)| (*key, arc.clone()))
+                    .collect()
+            }),
+        }
+    }
+
+    /// Install write fences on every listed table. Runs under the
+    /// checkpoint quiesce; each table's flush clears its own fence.
+    pub(crate) fn install_checkpoint_fences(&self, lists: &CheckpointTableLists) {
+        for (_, table) in &lists.vertex {
+            table.set_checkpoint_fence();
+        }
+        for (_, table) in &lists.edges {
+            table.write().set_checkpoint_fence();
+        }
+    }
+
+    /// Clear every listed table's checkpoint fence. Failure-path
+    /// cleanup; successful flushes clear their own fences already.
+    pub(crate) fn clear_checkpoint_fences(&self, lists: &CheckpointTableLists) {
+        for (_, table) in &lists.vertex {
+            table.clear_checkpoint_fence();
+        }
+        for (_, table) in &lists.edges {
+            table.write().clear_checkpoint_fence();
+        }
+    }
+
+    pub(crate) fn flush_tables_to_checkpoint(
+        &self,
+        data_dir: &Path,
+        lists: &CheckpointTableLists,
+    ) -> StorageResult<()> {
         use std::fs;
 
         let compression = self.persistent.config.flush_config.compression;
@@ -466,12 +525,7 @@ impl GraphStorageContext {
         let margin = self.persistent.config.gc_safety_margin;
         // Compute global dirty ratio to decide incremental vs full flush.
         let (global_dirty_ratio, global_total_dirty, global_total_pages) = {
-            let vertex_tables = self.persistent.data_store.with_vertex_tables(|tables| {
-                tables
-                    .iter()
-                    .map(|(label_id, table)| (*label_id, table.clone()))
-                    .collect::<Vec<_>>()
-            });
+            let vertex_tables = lists.vertex.clone();
             if vertex_tables.is_empty() {
                 (0.0, 0usize, 0usize)
             } else {
@@ -501,15 +555,7 @@ impl GraphStorageContext {
             global_dirty_ratio
         );
 
-        let vertex_tables: Vec<(
-            LabelId,
-            Arc<crate::vertex::vertex_table::ShardedVertexTable>,
-        )> = self.persistent.data_store.with_vertex_tables(|tables| {
-            tables
-                .iter()
-                .map(|(label_id, table)| (*label_id, table.clone()))
-                .collect()
-        });
+        let vertex_tables = lists.vertex.clone();
         // Per-table flush-kind policy: each table's verdict decides its
         // own flush kind for this checkpoint. A table overdue for a
         // baseline rewrites only itself; other tables keep their delta
@@ -744,15 +790,7 @@ impl GraphStorageContext {
         {
             // Reuses the shared watermark captured before the vertex fold so
             // every table in this checkpoint observes the same cutoff.
-            let edge_tables: Vec<(
-                EdgeTableKey,
-                Arc<parking_lot::RwLock<crate::edge::EdgeStore>>,
-            )> = self.persistent.data_store.with_edge_tables(|tables| {
-                tables
-                    .iter()
-                    .map(|(key, arc)| (*key, arc.clone()))
-                    .collect()
-            });
+            let edge_tables = lists.edges.clone();
             let touched: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
             let carried: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
             self.runtime

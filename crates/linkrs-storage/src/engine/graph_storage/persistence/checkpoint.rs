@@ -4,7 +4,9 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
+
+use crate::engine::graph_storage::context::{CheckpointQuiesceGuard, CheckpointTableLists};
 
 use crate::engine::paths::StoragePaths;
 use crate::engine::persistence_coordinator::{
@@ -16,17 +18,35 @@ use linkrs_transaction::wal::Lsn;
 
 use super::GraphStorageContext;
 
-/// Allocate the checkpoint's own write timestamp. On an unbound context
-/// this goes straight to the version manager: another checkpoint's
-/// pause must queue this request (handled by the idle wait and quiesce
-/// below), not reject it at allocation time.
-fn checkpoint_write_timestamp(ctx: &GraphStorageContext) -> StorageResult<Timestamp> {
+/// Quiesce for one checkpoint, allocating its timestamp inside the
+/// pause on unbound contexts. Bound contexts reuse their operation
+/// lease timestamp, which the shard leases and gate drain settle
+/// before the flush. On failure the caller aborts nothing: bound
+/// allocation is aborted here, unbound allocation was aborted inside
+/// the quiesce before returning.
+fn begin_checkpoint_quiesce(
+    ctx: &GraphStorageContext,
+) -> StorageResult<(Timestamp, CheckpointQuiesceGuard)> {
     if ctx.operation_context().is_some() {
-        ctx.get_write_timestamp()
+        let ts = ctx.get_write_timestamp()?;
+        match ctx.quiesce_for_checkpoint(ts) {
+            Ok(guard) => Ok((ts, guard)),
+            Err(error) => {
+                ctx.abort_write_timestamp(ts);
+                Err(error)
+            }
+        }
     } else {
-        ctx.version_manager()
-            .try_next_write_timestamp()
-            .map_err(|error| StorageError::db_error(error.to_string()))
+        ctx.quiesce_for_checkpoint_allocating()
+    }
+}
+
+/// Complete a checkpoint guard after the coordinator returned, waking
+/// any queued checkpoint or save.
+fn complete_checkpoint_guard(slot: &Arc<Mutex<Option<CheckpointQuiesceGuard>>>) {
+    let mut held = slot.lock();
+    if let Some(mut guard) = held.take() {
+        guard.complete();
     }
 }
 
@@ -125,7 +145,6 @@ pub(crate) fn create_checkpoint_with_reason(
         None => return Ok(None),
     };
 
-    let ts = checkpoint_write_timestamp(ctx)?;
     let graph = ctx.clone();
     if let Some(mgr) = ctx.stats_manager().cloned() {
         let age = persistence.read().last_checkpoint_time.read().elapsed();
@@ -136,33 +155,40 @@ pub(crate) fn create_checkpoint_with_reason(
     // forgets only dirt at or before these generations.
     let tracking_snapshot = ctx.checkpoint_tracking_snapshot();
     if let Err(error) = wait_for_persistence_idle(ctx) {
-        ctx.abort_write_timestamp(ts);
         if let Some(mgr) = ctx.stats_manager().cloned() {
             mgr.record_checkpoint_failure();
         }
         return Err(error);
     }
     pre_checkpoint_maintenance(ctx);
-    // Quiesce write admission for the flush: the pause plus shard leases
-    // stop new auto-commit statements, and the drain settles every
-    // in-flight write older than this checkpoint's timestamp, so the
-    // flushed tables are exactly the committed state at `ts`.
-    let quiesce = match ctx.quiesce_for_checkpoint(ts) {
-        Ok(guard) => guard,
+    // Freeze: pause plus drain settles every in-flight write older
+    // than the checkpoint timestamp (allocated inside the pause on
+    // unbound contexts), then the frozen table inventory gets its
+    // write fences. The payload releases the pause once its
+    // frozen-state files land; writers resume per table as fences
+    // clear during the flush.
+    let (ts, quiesce) = match begin_checkpoint_quiesce(ctx) {
+        Ok(pair) => pair,
         Err(error) => {
-            ctx.abort_write_timestamp(ts);
             if let Some(mgr) = ctx.stats_manager().cloned() {
                 mgr.record_checkpoint_failure();
             }
             return Err(error);
         }
     };
-
+    let lists = ctx.checkpoint_table_lists();
+    ctx.install_checkpoint_fences(&lists);
+    let slot = Arc::new(Mutex::new(Some(quiesce)));
+    let payload_slot = slot.clone();
     let result = persistence.read().create_checkpoint_with_reason(
-        |checkpoint_dir, _timestamp| write_checkpoint_payload(&graph, checkpoint_dir),
+        |checkpoint_dir, timestamp| {
+            write_checkpoint_payload(&graph, checkpoint_dir, timestamp, &lists, &payload_slot)
+        },
         ts,
         reason,
     );
+    ctx.clear_checkpoint_fences(&lists);
+    complete_checkpoint_guard(&slot);
 
     let stats = match result {
         Ok(mut stats) => {
@@ -176,7 +202,6 @@ pub(crate) fn create_checkpoint_with_reason(
                 );
                 ctx.abort_write_timestamp(ts);
             }
-            drop(quiesce);
             // The published snapshot now anchors every table: later
             // checkpoints may carry over tables untouched since here.
             ctx.clear_checkpoint_tracking(&tracking_snapshot);
@@ -212,23 +237,24 @@ pub(crate) fn create_checkpoint_with_guard(
         Some(p) => p.clone(),
         None => return Ok(None),
     };
-    let ts = checkpoint_write_timestamp(ctx)?;
     let graph = ctx.clone();
     let tracking_snapshot = ctx.checkpoint_tracking_snapshot();
     pre_checkpoint_maintenance(ctx);
-    let quiesce = match ctx.quiesce_for_checkpoint(ts) {
-        Ok(guard) => guard,
-        Err(error) => {
-            ctx.abort_write_timestamp(ts);
-            return Err(error);
-        }
-    };
+    let (ts, quiesce) = begin_checkpoint_quiesce(ctx)?;
+    let lists = ctx.checkpoint_table_lists();
+    ctx.install_checkpoint_fences(&lists);
+    let slot = Arc::new(Mutex::new(Some(quiesce)));
+    let payload_slot = slot.clone();
     let result = persistence.read().create_checkpoint_with_guard(
         guard,
-        |checkpoint_dir, _timestamp| write_checkpoint_payload(&graph, checkpoint_dir),
+        |checkpoint_dir, timestamp| {
+            write_checkpoint_payload(&graph, checkpoint_dir, timestamp, &lists, &payload_slot)
+        },
         ts,
         reason,
     );
+    ctx.clear_checkpoint_fences(&lists);
+    complete_checkpoint_guard(&slot);
     match result {
         Ok(mut stats) => {
             if let Err(error) = ctx.commit_write_timestamp_ordered(ts) {
@@ -238,7 +264,6 @@ pub(crate) fn create_checkpoint_with_guard(
                 );
                 ctx.abort_write_timestamp(ts);
             }
-            drop(quiesce);
             ctx.clear_checkpoint_tracking(&tracking_snapshot);
             ctx.clear_live_flush_pending_marks();
             finish_checkpoint_post_publish(&persistence, &mut stats);
@@ -254,9 +279,18 @@ pub(crate) fn create_checkpoint_with_guard(
 
 /// Shared payload collector for the checkpoint variants; persists schema,
 /// index metadata, migration history and table data into the checkpoint dir.
+///
+/// Runs in two phases: the frozen-state files (schema, index metadata,
+/// migration history, user storage, statistics) land under the write
+/// pause, then the checkpoint timestamp settles and the pause releases
+/// early — writers resume under the per-table fences while the table
+/// flush serializes the frozen state.
 fn write_checkpoint_payload(
     graph: &GraphStorageContext,
     checkpoint_dir: &Path,
+    timestamp: Timestamp,
+    lists: &CheckpointTableLists,
+    slot: &Arc<Mutex<Option<CheckpointQuiesceGuard>>>,
 ) -> StorageResult<CheckpointData> {
     let checkpoint_paths = StoragePaths::new(checkpoint_dir);
     std::fs::create_dir_all(checkpoint_paths.schema_dir())?;
@@ -283,11 +317,27 @@ fn write_checkpoint_payload(
     let data_dir = StoragePaths::new(checkpoint_dir).data_dir();
     std::fs::create_dir_all(&data_dir)?;
 
-    graph.flush_tables_to_checkpoint(&data_dir)?;
     graph.user_storage().save_to_dir(&data_dir)?;
 
+    // Statistics are part of the frozen snapshot: count before the
+    // early release lets post-snapshot writes inflate them.
     let vertex_count = graph.total_vertex_count() as u64;
     let edge_count = graph.total_edge_count() as u64;
+
+    // Settle the checkpoint timestamp while the pause still excludes
+    // newer writers, then release early: writers resume subject to
+    // the per-table fences installed at freeze time.
+    if let Err(error) = graph.commit_write_timestamp_ordered(timestamp) {
+        log::warn!("checkpoint timestamp {timestamp} failed to settle before release: {error}");
+    }
+    {
+        let mut held = slot.lock();
+        if let Some(mut guard) = held.take() {
+            guard.release_early();
+        }
+    }
+
+    graph.flush_tables_to_checkpoint(&data_dir, lists)?;
 
     // The coordinator overwrites this with the byte total from its
     // collection pass, which walks the finished tree once.

@@ -205,6 +205,11 @@ pub struct EdgeStore {
     /// the previous checkpoint tree would resurrect pre-flush contents
     /// for groups whose dirt the live flush cleared. Memory-only.
     pub(crate) live_flush_pending: bool,
+    /// Checkpoint write fence: while set, partition mutations wait
+    /// before taking this table's write lock. Installed under the
+    /// global write pause; cleared by the flush that serializes the
+    /// frozen state (incremental flush or whole-table carryover).
+    pub(crate) checkpoint_fenced: bool,
     /// Maintenance skip counters for observability. Reclaim skips count audit
     /// refusals; migrate skips count guard failures; index skips are logged
     /// with the reason. Retried on the next watermark-driven pass.

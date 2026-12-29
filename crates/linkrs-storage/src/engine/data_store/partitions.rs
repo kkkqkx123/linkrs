@@ -12,6 +12,18 @@ use linkrs_core::{StorageError, StorageResult};
 
 use super::GraphDataStore;
 
+/// Wait outside the partition lock until no checkpoint fence is
+/// installed on this table. Fences are installed under the global
+/// write pause and cleared by the flushing checkpoint itself.
+fn wait_edge_checkpoint_fence(table: &Arc<RwLock<EdgeStore>>) {
+    loop {
+        if !table.read().is_checkpoint_fenced() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
 impl GraphDataStore {
     pub(crate) fn edge_partition_keys(
         &self,
@@ -46,6 +58,7 @@ impl GraphDataStore {
         };
         arcs.par_iter()
             .map(|(key, arc)| {
+                wait_edge_checkpoint_fence(arc);
                 let started = Instant::now();
                 let mut table = arc.write();
                 self.table_lock_metrics.record(true, started);
@@ -250,6 +263,7 @@ impl GraphDataStore {
                 .ok_or_else(|| StorageError::label_not_found(format!("edge partition {:?}", key)))?
                 .clone()
         };
+        wait_edge_checkpoint_fence(&arc);
         let mut guard = self.write_edge_table(&arc);
         operation(&mut guard)
     }
@@ -293,6 +307,7 @@ impl GraphDataStore {
                     .clone()
             }
         };
+        wait_edge_checkpoint_fence(&table_arc);
         let mut guard = self.write_edge_table(&table_arc);
         operation(&mut guard)
     }

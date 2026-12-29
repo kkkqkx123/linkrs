@@ -348,6 +348,143 @@ fn test_checkpoint_quiesce_drains_older_pending_writes() {
 }
 
 #[test]
+fn test_checkpoint_early_release_resumes_txn_gate() {
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let ctx = create_context(&temp_dir).expect("Failed to create storage context");
+    let gate = std::sync::Arc::new(linkrs_transaction::CheckpointGate::new());
+    ctx.set_txn_checkpoint_gate(gate.clone());
+    let (ts, mut guard) = ctx
+        .quiesce_for_checkpoint_allocating()
+        .expect("allocating quiesce");
+    assert!(gate.is_paused(), "freeze must hold the txn gate");
+    guard.release_early();
+    assert!(!gate.is_paused(), "early release resumes new transactions");
+    assert!(gate.is_checkpoint_active());
+    assert!(gate.is_in_storage_phase());
+    assert!(gate.acquire_write().is_ok());
+    gate.release_write();
+    guard.complete();
+    assert!(!gate.is_checkpoint_active());
+    ctx.abort_write_timestamp(ts);
+}
+
+#[test]
+fn test_second_allocating_quiesce_aborts_its_slot_on_timeout() {
+    use std::time::Duration;
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let mut config = PersistenceConfig::for_work_dir(temp_dir.path());
+    config.property_graph_config.resources.operation_timeout = Duration::from_secs(1);
+    let ctx = GraphStorageContext::new_with_persistence(temp_dir.path().to_path_buf(), config)
+        .expect("Failed to create storage context");
+    let (ts, mut guard) = ctx
+        .quiesce_for_checkpoint_allocating()
+        .expect("first quiesce");
+    guard.release_early();
+    let pending_before = ctx.version_manager().pending_write_ages().len();
+    let second = ctx.quiesce_for_checkpoint_allocating();
+    assert!(
+        second.is_err(),
+        "second quiesce must wait out the first storage phase"
+    );
+    assert_eq!(
+        ctx.version_manager().pending_write_ages().len(),
+        pending_before,
+        "timed-out allocating quiesce must abort its own timestamp"
+    );
+    guard.complete();
+    ctx.abort_write_timestamp(ts);
+}
+
+#[test]
+fn test_checkpoint_fence_parks_writer_until_table_flush() {
+    use crate::engine::graph_storage::schema_writer::{create_space, create_tag};
+    use crate::engine::transaction::TransactionOps;
+    use linkrs_core::types::{PropertyDef, SpaceInfo, TagInfo};
+    use std::time::Duration;
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let ctx = create_context(&temp_dir).expect("Failed to create storage context");
+    let window = ctx
+        .begin_auto_commit_batch()
+        .expect("auto-commit window should bind");
+    let bound = window.bind_statement().expect("statement should bind");
+    let mut space = SpaceInfo::new("test_space".to_string()).with_vid_type(DataType::BigInt);
+    create_space(&bound, &mut space).expect("create space should succeed");
+    bound.finalize_operation(true).expect("space commit");
+    let bound = window.bind_statement().expect("statement should bind");
+    let tag = TagInfo::new("Person".to_string())
+        .with_properties(vec![PropertyDef::new("id".into(), DataType::BigInt)]);
+    let tag_id = create_tag(&bound, "test_space", &tag).expect("create tag should succeed");
+    bound.finalize_operation(true).expect("tag commit");
+    drop(window);
+    super::create_checkpoint(&ctx).expect("baseline checkpoint");
+
+    // Freeze + fence + early release: the writer below must park at
+    // the vertex fence until the flush serializes the frozen state.
+    let (ts, mut guard) = ctx
+        .quiesce_for_checkpoint_allocating()
+        .expect("allocating quiesce");
+    let lists = ctx.checkpoint_table_lists();
+    ctx.install_checkpoint_fences(&lists);
+    guard.release_early();
+
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<StorageResult<()>>();
+    let writer_ctx = ctx.clone();
+    let writer = std::thread::spawn(move || {
+        let result = (|| -> StorageResult<()> {
+            let window = writer_ctx
+                .begin_auto_commit_batch()
+                .expect("writer window should bind");
+            let bound = window
+                .bind_statement()
+                .expect("writer statement should bind");
+            let vid = VertexId::try_from_int64(1001).expect("test vertex id");
+            let properties: Vec<(std::sync::Arc<str>, Value)> =
+                vec![("id".into(), Value::BigInt(1001))];
+            bound.data_store().with_vertex_tables_mut(|tables| {
+                TransactionOps::add_vertex(tables, tag_id, vid, &properties, 10)
+                    .map(|_| ())
+                    .map_err(|e| StorageError::db_error(e.to_string()))
+            })?;
+            bound.append_wal_redo(
+                WalOpType::InsertVertex,
+                10,
+                &InsertVertexRedo {
+                    label: tag_id,
+                    vid,
+                    properties: properties.clone(),
+                },
+            )?;
+            bound.finalize_operation(true)
+        })();
+        let _ = done_tx.send(result);
+    });
+    assert!(
+        done_rx.recv_timeout(Duration::from_millis(300)).is_err(),
+        "writer must park at the checkpoint fence"
+    );
+    let flush_dir = temp_dir.path().join("fence_flush");
+    ctx.flush_tables_to_checkpoint(&flush_dir, &lists)
+        .expect("fenced flush should serialize the frozen state");
+    let writer_result = done_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("writer must complete after the flush clears the fence");
+    writer_result.expect("writer insert should succeed");
+    writer.join().expect("writer thread");
+    guard.complete();
+    ctx.abort_write_timestamp(ts);
+
+    // The parked write lands in the next checkpoint and survives reopen.
+    super::create_checkpoint(&ctx).expect("post-fence checkpoint");
+    drop(ctx);
+    let ctx2 = create_context(&temp_dir).expect("reopen should succeed");
+    super::initialize_with_recovery(&ctx2).expect("recovery initialization should succeed");
+    let vertex = ctx2
+        .get_vertex_by_i64(tag_id, 1001, 100)
+        .expect("fenced writer row must survive reopen");
+    assert_eq!(vertex.vid.as_int64(), Some(1001));
+}
+
+#[test]
 fn test_zero_dirty_checkpoint_writes_incremental_delta() {
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
     let ctx = create_context(&temp_dir).expect("Failed to create storage context");

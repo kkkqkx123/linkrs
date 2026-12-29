@@ -55,6 +55,7 @@ impl ShardedVertexTable {
         ts: Timestamp,
     ) -> StorageResult<u32> {
         let idx = self.shard_index_by_str(external_id);
+        self.wait_shard_checkpoint_fence(idx);
         // Point inserts run under the shard read guard: the identity step
         // inside the table serializes duplicate check plus allocation on
         // the identity latch, and the data step uses segment latches, so
@@ -72,6 +73,7 @@ impl ShardedVertexTable {
         ts: Timestamp,
     ) -> StorageResult<u32> {
         let idx = self.shard_index_by_i64(external_id);
+        self.wait_shard_checkpoint_fence(idx);
         let table = self.shards[idx].read();
         let local_id = table.insert_by_i64(external_id, properties, ts)?;
         Ok(self.record_allocation(idx, local_id))
@@ -85,6 +87,7 @@ impl ShardedVertexTable {
         ts: Timestamp,
     ) -> StorageResult<()> {
         let (idx, local_id) = self.decode_id(global_id);
+        self.wait_shard_checkpoint_fence(idx);
         let table = self.shards[idx].read();
         table.update_property(local_id, col_name, value, ts)
     }
@@ -96,12 +99,14 @@ impl ShardedVertexTable {
         ts: Timestamp,
     ) -> StorageResult<()> {
         let (idx, local_id) = self.decode_id(global_id);
+        self.wait_shard_checkpoint_fence(idx);
         let table = self.shards[idx].read();
         table.delete_property(local_id, col_name, ts)
     }
 
     pub fn delete_by_internal_id(&self, global_id: u32, ts: Timestamp) -> StorageResult<()> {
         let (idx, local_id) = self.decode_id(global_id);
+        self.wait_shard_checkpoint_fence(idx);
         let table = self.shards[idx].read();
         table.delete_by_internal_id(local_id, ts)
     }
@@ -242,6 +247,7 @@ impl ShardedVertexTable {
         rows: &[(&str, &[PropertyRow])],
         ts: Timestamp,
     ) -> Vec<StorageResult<u32>> {
+        self.wait_checkpoint_fence();
         let mut by_shard: Vec<Vec<usize>> = vec![Vec::new(); self.layout.num_shards];
         let estimate = rows.len().div_ceil(self.layout.num_shards.max(1)).max(1);
         for group in by_shard.iter_mut() {
@@ -278,6 +284,7 @@ impl ShardedVertexTable {
         rows: &[(i64, &[PropertyRow])],
         ts: Timestamp,
     ) -> Vec<StorageResult<u32>> {
+        self.wait_checkpoint_fence();
         let mut by_shard: Vec<Vec<usize>> = vec![Vec::new(); self.layout.num_shards];
         let estimate = rows.len().div_ceil(self.layout.num_shards.max(1)).max(1);
         for group in by_shard.iter_mut() {
@@ -335,6 +342,7 @@ impl ShardedVertexTable {
             IdKey::Text(name) => self.shard_index_by_str(name),
             IdKey::Int(n) => self.shard_index_by_i64(*n),
         };
+        self.wait_shard_checkpoint_fence(idx);
         let local_id = self.shards[idx].read().reserve_identity(key)?;
         Ok(self.record_allocation(idx, local_id))
     }
@@ -344,6 +352,7 @@ impl ShardedVertexTable {
     /// paths only need single ownership of the reservation.
     pub fn release_reserved_vertex(&self, global_id: u32) {
         let (idx, local_id) = self.decode_id(global_id);
+        self.wait_shard_checkpoint_fence(idx);
         self.shards[idx].read().release_reserved_identity(local_id);
     }
 
@@ -352,6 +361,7 @@ impl ShardedVertexTable {
     /// longer a reclaimable release and the caller must reserve a fresh one.
     pub fn try_reclaim_reserved_vertex(&self, global_id: u32) -> bool {
         let (idx, local_id) = self.decode_id(global_id);
+        self.wait_shard_checkpoint_fence(idx);
         self.shards[idx]
             .read()
             .try_reclaim_reserved_identity(local_id)
@@ -376,6 +386,7 @@ impl ShardedVertexTable {
         scope.ensure_same_write_ts(ts)?;
         let key = IdKey::Text(external_id.to_string());
         let idx = self.shard_index_by_str(external_id);
+        self.wait_shard_checkpoint_fence(idx);
         let table = self.shards[idx].read();
         let prepared = table.prepare_insert(&key, properties)?;
         let reserved = table.reserve_identity(&key)?;
@@ -401,6 +412,7 @@ impl ShardedVertexTable {
         scope.ensure_same_write_ts(ts)?;
         let key = IdKey::Int(external_id);
         let idx = self.shard_index_by_i64(external_id);
+        self.wait_shard_checkpoint_fence(idx);
         let table = self.shards[idx].read();
         let prepared = table.prepare_insert(&key, properties)?;
         let reserved = table.reserve_identity(&key)?;
@@ -624,6 +636,10 @@ impl ShardedVertexTable {
         scope: &mut WriteScope,
         ts: Timestamp,
     ) -> StorageResult<CommitApplied> {
+        // A checkpoint in its storage phase has fenced this table:
+        // wait outside every shard lock so its flush serializes the
+        // frozen state, then apply against the flushed baseline.
+        self.wait_checkpoint_fence();
         scope.ensure_same_write_ts(ts)?;
         if let Err(error) = self.prevalidate_staged(scope, ts) {
             self.rollback_write_scope(scope, ts);
@@ -677,6 +693,10 @@ impl ShardedVertexTable {
     /// revived, updates and column tombstones pop their version entry,
     /// inserts drop their keys.
     pub fn undo_applied_commit(&self, applied: &CommitApplied, ts: Timestamp) {
+        // Undoing into a fenced shard would pull the row out of the
+        // checkpoint tree after the WAL frontier was captured; wait
+        // for the flush that serializes the pre-undo state.
+        self.wait_checkpoint_fence();
         for global_id in applied.deletes.iter().rev() {
             let (idx, local_id) = self.decode_id(*global_id);
             self.shards[idx].read().revert_delete(local_id);
@@ -959,6 +979,7 @@ impl ShardedVertexTable {
     /// mutation recording): each key is dropped and its timestamp slot
     /// invalidated, matching the in-apply failure undo.
     pub fn undo_applied_ids(&self, global_ids: &[u32]) {
+        self.wait_checkpoint_fence();
         for &global_id in global_ids {
             let (idx, local_id) = self.decode_id(global_id);
             self.shards[idx].read().undo_apply_insert(local_id);

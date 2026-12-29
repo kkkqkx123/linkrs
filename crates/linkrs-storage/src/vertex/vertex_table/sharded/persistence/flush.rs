@@ -56,7 +56,65 @@ fn cleanup_orphans_tolerant(dir: &Path) {
     }
 }
 
+impl super::super::super::core::VertexTable {
+    pub(crate) fn set_checkpoint_fence(&mut self) {
+        self.checkpoint_fenced = true;
+    }
+
+    pub(crate) fn clear_checkpoint_fence(&mut self) {
+        self.checkpoint_fenced = false;
+    }
+
+    pub(crate) fn is_checkpoint_fenced(&self) -> bool {
+        self.checkpoint_fenced
+    }
+}
+
 impl ShardedVertexTable {
+    /// Install the checkpoint write fence on every shard. Called by
+    /// the graph layer while the global write pause is still active;
+    /// each shard flush clears its own fence when done.
+    pub(crate) fn set_checkpoint_fence(&self) {
+        for shard in &self.shards {
+            shard.write().set_checkpoint_fence();
+        }
+    }
+
+    /// Clear the checkpoint write fence on every shard. Used on
+    /// checkpoint failure paths; successful flushes clear per shard.
+    pub(crate) fn clear_checkpoint_fence(&self) {
+        for shard in &self.shards {
+            shard.write().clear_checkpoint_fence();
+        }
+    }
+
+    /// Wait until no shard carries the checkpoint fence. Applies call
+    /// this before mutating so a checkpoint flushing this table
+    /// serializes exactly the state it froze.
+    pub(crate) fn wait_checkpoint_fence(&self) {
+        loop {
+            let fenced = self
+                .shards
+                .iter()
+                .any(|shard| shard.read().is_checkpoint_fenced());
+            if !fenced {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    /// Wait until one shard's checkpoint fence clears. Point paths
+    /// mutate a single shard and wait only for that shard.
+    pub(crate) fn wait_shard_checkpoint_fence(&self, idx: usize) {
+        loop {
+            if !self.shards[idx].read().is_checkpoint_fenced() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
     /// Delete temp/staging leftovers without failing. Orphan files and
     /// manifest-external files are always tolerated; only manifest-listed
     /// content is strict.
@@ -103,9 +161,12 @@ impl ShardedVertexTable {
         self.shards
             .par_iter()
             .enumerate()
-            .try_for_each(|(i, shard)| {
+            .try_for_each(|(i, shard)| -> StorageResult<()> {
                 let shard_dir = path.join(format!("shard_{}", i));
-                shard.write().flush(&shard_dir, compression)
+                let mut table = shard.write();
+                table.flush(&shard_dir, compression)?;
+                table.clear_checkpoint_fence();
+                Ok(())
             })?;
         // Full flushes pin this completion time in the table manifest so
         // the baseline-age signal survives restarts. Stored before the
@@ -170,17 +231,23 @@ impl ShardedVertexTable {
                 // write nothing: the replay falls back to the baseline.
                 if dirty.is_empty() && table.id_indexer.delta_len() == 0 && !anchor {
                     let _ = std::fs::create_dir_all(&shard_dir);
+                    table.clear_checkpoint_fence();
                     return Ok(());
                 }
                 if dirty.is_empty() && table.total_count() == 0 {
                     let _ = std::fs::create_dir_all(&shard_dir);
+                    table.clear_checkpoint_fence();
                     return Ok(());
                 }
-                if dirty.is_empty() {
+                let result = if dirty.is_empty() {
                     table.flush_incremental_with_anchor(&shard_dir, &[], compression, anchor)
                 } else {
                     table.flush_incremental_with_anchor(&shard_dir, &dirty, compression, anchor)
+                };
+                if result.is_ok() {
+                    table.clear_checkpoint_fence();
                 }
+                result
             })?;
         self.write_table_manifest(path)?;
         self.write_commit_manifest(path, epoch, CommitKind::Incremental, base_epoch)?;

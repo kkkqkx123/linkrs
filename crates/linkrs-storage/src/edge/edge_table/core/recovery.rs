@@ -93,9 +93,22 @@ impl EdgeStore {
         // Same post-flush tail as a real flush: live redo owns the new
         // directory from here, and the previous directory keeps its own
         // log untouched for the retained snapshot.
+        self.checkpoint_fenced = false;
         self.wal_dir = Some(new_dir.to_path_buf());
         let _ = super::super::wal::truncate(new_dir);
         Ok(true)
+    }
+
+    pub(crate) fn set_checkpoint_fence(&mut self) {
+        self.checkpoint_fenced = true;
+    }
+
+    pub(crate) fn clear_checkpoint_fence(&mut self) {
+        self.checkpoint_fenced = false;
+    }
+
+    pub(crate) fn is_checkpoint_fenced(&self) -> bool {
+        self.checkpoint_fenced
     }
 
     /// Record that a live-directory flush persisted this table outside

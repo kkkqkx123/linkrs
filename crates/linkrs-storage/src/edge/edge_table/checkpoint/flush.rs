@@ -216,6 +216,7 @@ impl EdgeStore {
         flushed_bytes += file_bytes(&manifest_path(dir));
 
         self.properties_dirty = false;
+        self.checkpoint_fenced = false;
         self.out_csr.clear_all_column_dirty();
         self.in_csr.clear_all_column_dirty();
         // A checkpoint re-establishes the base: any pre-checkpoint switch is
