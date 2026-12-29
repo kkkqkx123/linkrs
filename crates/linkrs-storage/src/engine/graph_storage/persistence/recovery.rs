@@ -135,7 +135,14 @@ fn finish_recovery(
     // checkpoint path creates the next combined baseline after projection
     // recovery completes.
     if !has_durable_outbox(ctx) {
-        let _ = create_checkpoint(ctx)?;
+        // The replay already succeeded; a checkpoint failure here (disk
+        // full, transient IO) must not brick the open. The WAL tail
+        // stays retained and the next checkpoint cycle converges it.
+        if let Err(error) = create_checkpoint(ctx) {
+            log::warn!(
+                "post-recovery checkpoint failed (open continues on replayed state): {error}"
+            );
+        }
     }
 
     // Update read_ts so recovered data is visible to subsequent reads.

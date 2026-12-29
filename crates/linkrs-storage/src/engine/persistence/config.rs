@@ -45,9 +45,9 @@ pub struct PersistenceConfig {
     /// Enable background async WAL flush; false preserves sync behavior.
     pub wal_enable_async_flush: bool,
     /// Create one final checkpoint when the storage is closed explicitly via
-    /// [`crate::engine::graph_storage::GraphStorage::close`]. Off by default
-    /// so close stays fast; a close checkpoint failure is logged and never
-    /// blocks the close.
+    /// [`crate::engine::graph_storage::GraphStorage::close`]. On by default
+    /// so an explicit close leaves a checkpointed store; a close checkpoint
+    /// failure is logged and never blocks the close.
     pub checkpoint_on_close: bool,
 }
 
@@ -75,7 +75,7 @@ impl Default for PersistenceConfig {
             wal_buffer_size: 256 * 1024,
             wal_flush_interval_ms: 10,
             wal_enable_async_flush: true,
-            checkpoint_on_close: false,
+            checkpoint_on_close: true,
         }
     }
 }

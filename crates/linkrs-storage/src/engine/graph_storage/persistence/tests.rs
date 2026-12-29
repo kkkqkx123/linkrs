@@ -316,9 +316,78 @@ fn test_migration_history_survives_restart() {
 }
 
 #[test]
-fn test_persistence_config_checkpoint_on_close_defaults_off() {
-    assert!(!PersistenceConfig::default().checkpoint_on_close);
-    assert!(!PersistenceConfig::for_work_dir("/tmp/linkrs_probe").checkpoint_on_close);
+fn test_checkpoint_quiesce_drains_older_pending_writes() {
+    use std::time::Duration;
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let ctx = create_context(&temp_dir).expect("Failed to create storage context");
+    let version_manager = ctx.version_manager().clone();
+    let older = version_manager
+        .try_next_write_timestamp()
+        .expect("older write timestamp");
+    let settler_vm = version_manager.clone();
+    let settler = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(120));
+        settler_vm
+            .commit_ordered(older)
+            .expect("older writer settles");
+    });
+    let checkpoint_ts = version_manager
+        .try_next_write_timestamp()
+        .expect("checkpoint timestamp");
+    let started = std::time::Instant::now();
+    let guard = ctx
+        .quiesce_for_checkpoint(checkpoint_ts)
+        .expect("quiesce must drain the older pending writer");
+    assert!(
+        started.elapsed() >= Duration::from_millis(100),
+        "quiesce returned before the older writer settled"
+    );
+    drop(guard);
+    ctx.abort_write_timestamp(checkpoint_ts);
+    settler.join().expect("settler thread");
+}
+
+#[test]
+fn test_zero_dirty_checkpoint_writes_incremental_delta() {
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let ctx = create_context(&temp_dir).expect("Failed to create storage context");
+    ctx.create_vertex_type_with_id(
+        "space_1:tag:person",
+        "person",
+        1,
+        vec![
+            StoragePropertyDef::new("id".into(), DataType::BigInt),
+            StoragePropertyDef::new("name".into(), DataType::String),
+        ],
+        "id",
+    )
+    .expect("Failed to create vertex type");
+    super::create_checkpoint(&ctx).expect("first checkpoint");
+    // No writes between checkpoints: the second must be an incremental
+    // delta against the published base, not another full rewrite.
+    super::create_checkpoint(&ctx).expect("second checkpoint");
+    let meta = fs::read_to_string(
+        temp_dir
+            .path()
+            .join("checkpoint")
+            .join("checkpoint_2")
+            .join("checkpoint.meta"),
+    )
+    .expect("second checkpoint meta");
+    assert!(
+        meta.contains("format_version=2"),
+        "zero-dirty checkpoint must be incremental: {meta}"
+    );
+    assert!(
+        meta.contains("base_checkpoint_id=1"),
+        "incremental checkpoint must reference its base: {meta}"
+    );
+}
+
+#[test]
+fn test_persistence_config_checkpoint_on_close_defaults_on() {
+    assert!(PersistenceConfig::default().checkpoint_on_close);
+    assert!(PersistenceConfig::for_work_dir("/tmp/linkrs_probe").checkpoint_on_close);
 }
 
 #[test]
@@ -360,7 +429,10 @@ fn test_close_with_checkpoint_on_close_writes_baseline() {
 fn test_close_without_checkpoint_on_close_skips_checkpoint() {
     use std::sync::atomic::Ordering;
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
-    let ctx = create_context(&temp_dir).expect("Failed to create storage context");
+    let mut config = PersistenceConfig::for_work_dir(temp_dir.path());
+    config.checkpoint_on_close = false;
+    let ctx = GraphStorageContext::new_with_persistence(temp_dir.path().to_path_buf(), config)
+        .expect("Failed to create storage context");
     assert!(!ctx.checkpoint_on_close_enabled());
     ctx.close();
     assert!(!ctx.is_open_flag().load(Ordering::Acquire));

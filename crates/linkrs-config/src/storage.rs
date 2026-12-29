@@ -160,8 +160,8 @@ pub struct StorageConfig {
     pub background_idle_maintenance_secs: u64,
 
     /// Create one final checkpoint when the storage is closed explicitly.
-    /// Off by default so close stays fast.
-    #[serde(default = "default_false")]
+    /// On by default so explicit close leaves a checkpointed store.
+    #[serde(default = "default_true")]
     pub checkpoint_on_close: bool,
 
     /// Maximum maintenance operation duration in seconds.
@@ -442,7 +442,7 @@ impl Default for StorageConfig {
             vertex_gc_background_enabled: default_false(),
             background_gc_auto_start_enabled: default_false(),
             background_idle_maintenance_secs: default_background_idle_maintenance_secs(),
-            checkpoint_on_close: default_false(),
+            checkpoint_on_close: default_true(),
             operation_timeout_secs: default_operation_timeout_secs(),
             dirty_flush_operations: default_dirty_flush_operations(),
             dirty_flush_bytes: default_dirty_flush_bytes(),
@@ -702,7 +702,7 @@ mod tests {
         assert!(!config.vertex_gc_background_enabled);
         assert!(!config.background_gc_auto_start_enabled);
         assert_eq!(config.background_idle_maintenance_secs, 30);
-        assert!(!config.checkpoint_on_close);
+        assert!(config.checkpoint_on_close);
         assert_eq!(config.checkpoint_executor_threads, 1);
     }
 

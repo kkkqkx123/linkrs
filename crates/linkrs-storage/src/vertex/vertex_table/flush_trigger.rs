@@ -155,59 +155,6 @@ pub fn decide(signals: FlushSignals) -> FlushPlan {
     }
 }
 
-/// Whole-checkpoint flush-kind policy: the strategy-selection layer turns
-/// per-table verdicts plus reason counts into one global kind.
-///
-/// Exactly two outcomes: any table overdue for a baseline escalates the
-/// whole checkpoint to full, otherwise the checkpoint stays incremental.
-/// Single-table upgrades stay forbidden: the flush loop must publish the
-/// returned kind for every table and refuse a table that flips to full
-/// underneath a globally incremental checkpoint (see
-/// [`check_single_table_kind`]).
-pub fn select_whole_db_kind(plans: &[FlushPlan]) -> (FlushKind, [(FlushReason, usize); 6]) {
-    let mut counts = [
-        (FlushReason::Idle, 0usize),
-        (FlushReason::DeltaPending, 0usize),
-        (FlushReason::CompactionMovedRows, 0usize),
-        (FlushReason::DeltaThreshold, 0usize),
-        (FlushReason::BaselineAge, 0usize),
-        (FlushReason::PageFragmentation, 0usize),
-    ];
-    for plan in plans {
-        if let Some(slot) = counts.iter_mut().find(|(reason, _)| *reason == plan.reason) {
-            slot.1 += 1;
-        }
-    }
-    let kind = if plans.iter().any(|plan| plan.kind == FlushKind::Full) {
-        FlushKind::Full
-    } else {
-        FlushKind::Incremental
-    };
-    (kind, counts)
-}
-
-/// Single-table upgrade guard: a table verdict of full inside a globally
-/// incremental checkpoint must error, never silently upgrade. Upgrading
-/// one table while the checkpoint keeps its global incremental identity
-/// splits the recovery contract: the full table directory is misused when
-/// recovery overlays deltas onto it.
-pub fn check_single_table_kind(
-    table: &str,
-    table_kind: FlushKind,
-    global_kind: FlushKind,
-    reason: FlushReason,
-) -> linkrs_core::StorageResult<()> {
-    if table_kind == FlushKind::Full && global_kind == FlushKind::Incremental {
-        return Err(linkrs_core::StorageError::invalid_operation(format!(
-            "vertex table '{table}' verdict is full (reason={}) inside a globally \
-             incremental checkpoint: single-table upgrades are forbidden; escalate \
-             the whole checkpoint through flush policy selection instead",
-            reason.as_str(),
-        )));
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -292,55 +239,5 @@ mod tests {
     fn test_reason_codes_stable() {
         assert_eq!(FlushReason::DeltaThreshold.as_str(), "delta_threshold");
         assert_eq!(FlushReason::BaselineAge.as_str(), "baseline_age");
-    }
-
-    #[test]
-    fn test_whole_db_kind_escalates_on_any_full() {
-        let incremental = FlushPlan {
-            kind: FlushKind::Incremental,
-            reason: FlushReason::DeltaPending,
-            merge_pages: false,
-        };
-        let (kind, counts) = select_whole_db_kind(&[incremental, incremental]);
-        assert_eq!(kind, FlushKind::Incremental);
-        assert_eq!(
-            counts
-                .iter()
-                .find(|(reason, _)| *reason == FlushReason::DeltaPending)
-                .map(|(_, count)| *count),
-            Some(2)
-        );
-        let full = FlushPlan {
-            kind: FlushKind::Full,
-            reason: FlushReason::BaselineAge,
-            merge_pages: false,
-        };
-        let (kind, _) = select_whole_db_kind(&[incremental, full]);
-        assert_eq!(kind, FlushKind::Full);
-    }
-
-    #[test]
-    fn test_single_table_upgrade_is_forbidden() {
-        assert!(check_single_table_kind(
-            "person",
-            FlushKind::Full,
-            FlushKind::Incremental,
-            FlushReason::BaselineAge,
-        )
-        .is_err());
-        assert!(check_single_table_kind(
-            "person",
-            FlushKind::Full,
-            FlushKind::Full,
-            FlushReason::BaselineAge,
-        )
-        .is_ok());
-        assert!(check_single_table_kind(
-            "person",
-            FlushKind::Incremental,
-            FlushKind::Incremental,
-            FlushReason::DeltaPending,
-        )
-        .is_ok());
     }
 }

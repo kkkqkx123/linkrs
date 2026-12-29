@@ -44,7 +44,7 @@ pub struct DatabaseConfig {
     pub read_only: bool,
     /// Should it be created if it does not exist?
     pub create_if_missing: bool,
-    /// Create one final checkpoint on explicit close. Off by default.
+    /// Create one final checkpoint on explicit close. On by default.
     pub checkpoint_on_close: bool,
     /// Whether each checkpoint also creates a full snapshot copy. Snapshots
     /// double checkpoint storage and are optional for read-mostly benchmarks.
@@ -186,7 +186,7 @@ impl DatabaseConfig {
             sync_mode: SyncMode::Normal,
             read_only: false,
             create_if_missing: true,
-            checkpoint_on_close: false,
+            checkpoint_on_close: true,
             enable_snapshots: true,
             snapshot_retention_count: 10,
             snapshot_interval: None,
@@ -212,7 +212,7 @@ impl DatabaseConfig {
             sync_mode: SyncMode::Normal,
             read_only: false,
             create_if_missing: true,
-            checkpoint_on_close: false,
+            checkpoint_on_close: true,
             enable_snapshots: true,
             snapshot_retention_count: 10,
             snapshot_interval: None,
@@ -401,7 +401,7 @@ mod tests {
         assert!(config.is_memory());
         assert_eq!(config.cache_size_mb, 64);
         assert_eq!(config.default_timeout, Duration::from_secs(30));
-        assert!(!config.checkpoint_on_close);
+        assert!(config.checkpoint_on_close);
         assert!(config.enable_snapshots);
         assert_eq!(config.snapshot_retention_count, 10);
         assert_eq!(config.snapshot_interval, None);

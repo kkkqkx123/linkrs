@@ -128,7 +128,17 @@ impl crate::engine::persistence_coordinator::PersistenceCoordinator {
     /// full baseline releases the whole ancestry at once).
     pub fn cleanup_old_checkpoints(&self, max_checkpoints: usize) -> StorageResult<usize> {
         let keep = max_checkpoints.max(1);
-        let current_sequence = self.checkpoint_manager.read().current_seq();
+        // The published manifest is the authoritative current checkpoint
+        // (recovery selects by it); the transaction-layer sequence can
+        // lag it after a registration failure, so prefer the manifest
+        // and fall back to the sequence only when no manifest loads.
+        let current_sequence = self
+            .manifest_manager
+            .load_latest()
+            .ok()
+            .flatten()
+            .map(|manifest| manifest.checkpoint_id)
+            .unwrap_or_else(|| self.checkpoint_manager.read().current_seq());
         let retained_by_snapshot = self
             .snapshot_manager
             .as_ref()

@@ -112,6 +112,22 @@ pub(crate) struct AutoCommitWriteGate {
     /// Cumulative admission counters (see [`WriteGateStats`]).
     acquisitions: AtomicU64,
     wait_nanos: AtomicU64,
+    /// Checkpoint write pause: while active, unbound write-timestamp
+    /// allocation is refused and explicit-transaction commit applies with
+    /// a write timestamp newer than the checkpoint's wait here. The
+    /// checkpoint thread itself holds every shard, so auto-commit
+    /// admission is blocked by the shard leases regardless of this flag;
+    /// the flag covers the paths that never take a shard lease.
+    checkpoint_pause: Mutex<CheckpointPauseState>,
+    checkpoint_pause_cv: parking_lot::Condvar,
+}
+
+/// Checkpoint pause state: the snapshot timestamp whose flush must not
+/// observe newer writes.
+#[derive(Debug, Default)]
+struct CheckpointPauseState {
+    active: bool,
+    checkpoint_ts: Timestamp,
 }
 
 impl AutoCommitWriteGate {
@@ -125,6 +141,8 @@ impl AutoCommitWriteGate {
             next_shard: AtomicU64::new(0),
             acquisitions: AtomicU64::new(0),
             wait_nanos: AtomicU64::new(0),
+            checkpoint_pause: Mutex::new(CheckpointPauseState::default()),
+            checkpoint_pause_cv: parking_lot::Condvar::new(),
         })
     }
 
@@ -231,6 +249,54 @@ impl AutoCommitWriteGate {
         })
     }
 
+    /// Activate the checkpoint pause for `checkpoint_ts`, waiting for a
+    /// previous pause to end first. Returns false when the wait budget
+    /// elapses with another checkpoint still pausing writes.
+    pub(crate) fn begin_checkpoint_pause(
+        &self,
+        checkpoint_ts: Timestamp,
+        timeout: std::time::Duration,
+    ) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        let mut state = self.checkpoint_pause.lock();
+        while state.active {
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            self.checkpoint_pause_cv
+                .wait_for(&mut state, deadline - now);
+        }
+        state.active = true;
+        state.checkpoint_ts = checkpoint_ts;
+        true
+    }
+
+    /// End the checkpoint pause and wake every waiter.
+    pub(crate) fn end_checkpoint_pause(&self) {
+        let mut state = self.checkpoint_pause.lock();
+        state.active = false;
+        state.checkpoint_ts = 0;
+        drop(state);
+        self.checkpoint_pause_cv.notify_all();
+    }
+
+    /// Whether a checkpoint currently pauses writes.
+    pub(crate) fn is_checkpoint_paused(&self) -> bool {
+        self.checkpoint_pause.lock().active
+    }
+
+    /// Block an explicit-transaction commit apply whose write timestamp is
+    /// newer than the pausing checkpoint's snapshot: its rows must not
+    /// enter the checkpoint being flushed. Applies stamped at or before
+    /// the snapshot proceed; the checkpoint's drain waits for them.
+    pub(crate) fn wait_checkpoint_pause_after(&self, entry_ts: Timestamp) {
+        let mut state = self.checkpoint_pause.lock();
+        while state.active && entry_ts > state.checkpoint_ts {
+            self.checkpoint_pause_cv.wait(&mut state);
+        }
+    }
+
     pub(crate) fn stats(&self) -> WriteGateStats {
         WriteGateStats {
             acquisitions: self.acquisitions.load(Ordering::Relaxed),
@@ -295,6 +361,21 @@ impl Drop for AutoCommitAllLease {
         if self.held.swap(false, Ordering::AcqRel) {
             self.gate.release_all();
         }
+    }
+}
+
+/// Checkpoint quiesce guard: holds the checkpoint write pause and every
+/// auto-commit gate shard for the flush duration. Dropping it ends the
+/// pause first (waking explicit-transaction commit applies) and then
+/// releases the shards (waking auto-commit admissions).
+pub(crate) struct CheckpointQuiesceGuard {
+    gate: Arc<AutoCommitWriteGate>,
+    _lease: Arc<AutoCommitAllLease>,
+}
+
+impl Drop for CheckpointQuiesceGuard {
+    fn drop(&mut self) {
+        self.gate.end_checkpoint_pause();
     }
 }
 
@@ -724,6 +805,53 @@ impl GraphStorageContext {
         self.persistent
             .next_auto_transaction_id
             .fetch_max(max_transaction_id.saturating_add(1), Ordering::SeqCst);
+    }
+
+    /// Quiesce write admission for one checkpoint flush stamped `ts`:
+    /// activate the pause, take every auto-commit shard, then wait until
+    /// no pending write slot older than `ts` remains (the checkpoint's
+    /// own slot equals `ts`). Writers newer than `ts` are excluded by
+    /// the pause itself, so the drain only settles pre-checkpoint work.
+    /// Times out with the configured operation timeout; the caller must
+    /// then abort the checkpoint instead of flushing a torn snapshot.
+    pub(crate) fn quiesce_for_checkpoint(
+        &self,
+        ts: Timestamp,
+    ) -> StorageResult<CheckpointQuiesceGuard> {
+        let timeout = self
+            .persistent
+            .config
+            .resources
+            .operation_timeout
+            .max(std::time::Duration::from_secs(1));
+        let gate = self.persistent.auto_commit_write_gate.clone();
+        if !gate.begin_checkpoint_pause(ts, timeout) {
+            return Err(StorageError::invalid_operation(
+                "checkpoint quiesce timed out waiting for a previous checkpoint pause",
+            ));
+        }
+        let guard = CheckpointQuiesceGuard {
+            _lease: gate.acquire_all(),
+            gate: gate.clone(),
+        };
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            let older_pending = self
+                .persistent
+                .version_manager
+                .pending_write_ages()
+                .iter()
+                .any(|(slot_ts, _)| *slot_ts < ts);
+            if !older_pending {
+                return Ok(guard);
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(StorageError::invalid_operation(format!(
+                    "checkpoint quiesce timed out after {timeout:?} waiting for in-flight writes older than snapshot timestamp {ts} to settle"
+                )));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
     }
 
     pub(crate) fn abort_write_timestamp(&self, timestamp: Timestamp) {

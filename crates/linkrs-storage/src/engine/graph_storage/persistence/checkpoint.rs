@@ -31,6 +31,24 @@ pub(crate) fn create_checkpoint_with_reason(
         mgr.record_checkpoint_trigger(reason, age);
     }
 
+    // Dirt generations captured before the flush: the success path
+    // forgets only dirt at or before these generations.
+    let tracking_snapshot = ctx.checkpoint_tracking_snapshot();
+    // Quiesce write admission for the flush: the pause plus shard leases
+    // stop new auto-commit statements, and the drain settles every
+    // in-flight write older than this checkpoint's timestamp, so the
+    // flushed tables are exactly the committed state at `ts`.
+    let quiesce = match ctx.quiesce_for_checkpoint(ts) {
+        Ok(guard) => guard,
+        Err(error) => {
+            ctx.abort_write_timestamp(ts);
+            if let Some(mgr) = ctx.stats_manager().cloned() {
+                mgr.record_checkpoint_failure();
+            }
+            return Err(error);
+        }
+    };
+
     let result = persistence.read().create_checkpoint_with_reason(
         |checkpoint_dir, _timestamp| write_checkpoint_payload(&graph, checkpoint_dir),
         ts,
@@ -39,10 +57,20 @@ pub(crate) fn create_checkpoint_with_reason(
 
     let stats = match result {
         Ok(stats) => {
-            ctx.commit_write_timestamp_ordered(ts)?;
+            // The checkpoint is already published; a failure to publish
+            // its own timestamp must not turn the durable checkpoint
+            // into a reported failure. Abort the slot and warn instead.
+            if let Err(error) = ctx.commit_write_timestamp_ordered(ts) {
+                log::warn!(
+                    "checkpoint {} published but its timestamp {ts} failed to publish: {error}",
+                    stats.checkpoint_seq
+                );
+                ctx.abort_write_timestamp(ts);
+            }
+            drop(quiesce);
             // The published snapshot now anchors every table: later
             // checkpoints may carry over tables untouched since here.
-            ctx.clear_checkpoint_tracking();
+            ctx.clear_checkpoint_tracking(&tracking_snapshot);
             if let Some(mgr) = ctx.stats_manager().cloned() {
                 mgr.record_checkpoint_success(
                     stats.duration,
@@ -75,6 +103,14 @@ pub(crate) fn create_checkpoint_with_guard(
     };
     let ts = ctx.get_write_timestamp()?;
     let graph = ctx.clone();
+    let tracking_snapshot = ctx.checkpoint_tracking_snapshot();
+    let quiesce = match ctx.quiesce_for_checkpoint(ts) {
+        Ok(guard) => guard,
+        Err(error) => {
+            ctx.abort_write_timestamp(ts);
+            return Err(error);
+        }
+    };
     let result = persistence.read().create_checkpoint_with_guard(
         guard,
         |checkpoint_dir, _timestamp| write_checkpoint_payload(&graph, checkpoint_dir),
@@ -83,8 +119,15 @@ pub(crate) fn create_checkpoint_with_guard(
     );
     match result {
         Ok(stats) => {
-            ctx.commit_write_timestamp_ordered(ts)?;
-            ctx.clear_checkpoint_tracking();
+            if let Err(error) = ctx.commit_write_timestamp_ordered(ts) {
+                log::warn!(
+                    "checkpoint {} published but its timestamp {ts} failed to publish: {error}",
+                    stats.checkpoint_seq
+                );
+                ctx.abort_write_timestamp(ts);
+            }
+            drop(quiesce);
+            ctx.clear_checkpoint_tracking(&tracking_snapshot);
             crate::engine::allocator::release_free_pages();
             Ok(Some(stats))
         }
@@ -132,13 +175,32 @@ fn write_checkpoint_payload(
     let vertex_count = graph.total_vertex_count() as u64;
     let edge_count = graph.total_edge_count() as u64;
 
-    let data_size = std::fs::metadata(&data_dir).map(|m| m.len()).unwrap_or(0);
+    let data_size = tree_size_bytes(&data_dir)?;
 
     Ok(CheckpointData {
         vertex_count,
         edge_count,
         data_size,
     })
+}
+
+/// Total size of every regular file under `root`, the honest byte count
+/// for checkpoint stats and metadata (a directory's own metadata length
+/// is not the payload size).
+fn tree_size_bytes(root: &Path) -> StorageResult<u64> {
+    let mut total: u64 = 0;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir)? {
+            let path = entry?.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.is_file() {
+                total = total.saturating_add(std::fs::metadata(&path)?.len());
+            }
+        }
+    }
+    Ok(total)
 }
 
 pub(crate) fn verify_snapshot(ctx: &GraphStorageContext, snapshot_id: u64) -> StorageResult<bool> {

@@ -292,9 +292,19 @@ impl PersistenceCoordinator {
                     config.snapshot_dir.display()
                 ))
             })?;
-            Some(Arc::new(manager))
+            // Seed the snapshot throttle clock from the latest durable
+            // snapshot so the first checkpoint after an open does not
+            // force an immediate whole-tree snapshot copy.
+            let last_snapshot_time = manager.get_latest_snapshot().map(|info| {
+                std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(info.created_at)
+            });
+            Some((Arc::new(manager), last_snapshot_time))
         } else {
             None
+        };
+        let (snapshot_manager, last_snapshot_time) = match snapshot_manager {
+            Some((manager, last_snapshot_time)) => (Some(manager), last_snapshot_time),
+            None => (None, None),
         };
 
         Ok(Self {
@@ -308,7 +318,7 @@ impl PersistenceCoordinator {
             last_flush_time: RwLock::new(Instant::now()),
             last_checkpoint_lsn: RwLock::new(Lsn::ZERO),
             last_flush_lsn: RwLock::new(Lsn::ZERO),
-            last_snapshot_time: RwLock::new(None),
+            last_snapshot_time: RwLock::new(last_snapshot_time),
             last_checkpoint_error: RwLock::new(None),
             last_snapshot_error: RwLock::new(None),
             last_checkpoint_stats: RwLock::new(None),
@@ -666,6 +676,52 @@ mod tests {
         coordinator.mark_checkpointed(Lsn::new(40));
         assert!(!coordinator.should_flush());
         assert!(!coordinator.should_checkpoint());
+    }
+
+    #[test]
+    fn test_time_triggers_require_new_wal_bytes() {
+        let temp_dir = TempDir::new().expect("Failed to create temp dir");
+        let config = PersistenceConfig {
+            data_dir: temp_dir.path().join("data"),
+            wal_dir: temp_dir.path().join("wal"),
+            checkpoint_dir: temp_dir.path().join("checkpoint"),
+            snapshot_dir: temp_dir.path().join("snapshots"),
+            auto_flush_interval: Duration::from_secs(3600),
+            auto_checkpoint_interval: Duration::from_secs(3600),
+            checkpoint_threshold: u64::MAX,
+            max_wal_size: u64::MAX,
+            enable_snapshots: false,
+            snapshot_interval: Duration::from_secs(3600),
+            enable_wal: true,
+            sync_policy: Some(SyncPolicy::EveryWrite),
+            property_graph_config: PropertyGraphConfig::default(),
+            ..Default::default()
+        };
+        let coordinator =
+            PersistenceCoordinator::new(config).expect("Failed to create coordinator");
+        let append_entry = |coordinator: &PersistenceCoordinator| {
+            let wal = coordinator.wal_manager().expect("WAL should be enabled");
+            wal.write()
+                .append_entry(
+                    linkrs_core::wal::types::WalOpType::InsertVertex,
+                    0 as linkrs_core::types::Timestamp,
+                    &[],
+                )
+                .expect("test WAL append should succeed");
+            let current = wal.read().current_lsn();
+            current
+        };
+        let current = append_entry(&coordinator);
+        coordinator.mark_checkpointed(current);
+        // Backdate both baselines far past their intervals with zero new
+        // WAL bytes: an idle database must not trigger either path.
+        *coordinator.last_checkpoint_time.write() = Instant::now() - Duration::from_secs(7200);
+        *coordinator.last_flush_time.write() = Instant::now() - Duration::from_secs(7200);
+        assert!(!coordinator.should_checkpoint());
+        assert!(!coordinator.should_flush());
+        append_entry(&coordinator);
+        assert!(coordinator.should_checkpoint());
+        assert!(coordinator.should_flush());
     }
 
     #[test]

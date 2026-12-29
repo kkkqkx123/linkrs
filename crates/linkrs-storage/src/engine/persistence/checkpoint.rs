@@ -137,9 +137,10 @@ impl crate::engine::persistence_coordinator::PersistenceCoordinator {
         }
         let last_flush_lsn = *self.last_flush_lsn.read();
         let last_flush = *self.last_flush_time.read();
+        let wal_bytes = self.wal_bytes_since(last_flush_lsn);
 
-        self.wal_bytes_since(last_flush_lsn) >= self.config.checkpoint_threshold
-            || last_flush.elapsed() >= self.config.auto_flush_interval
+        wal_bytes >= self.config.checkpoint_threshold
+            || (wal_bytes > 0 && last_flush.elapsed() >= self.config.auto_flush_interval)
     }
 
     pub fn should_checkpoint(&self) -> bool {
@@ -157,7 +158,8 @@ impl crate::engine::persistence_coordinator::PersistenceCoordinator {
 
         wal_bytes_since_checkpoint >= self.config.checkpoint_threshold
             || wal_bytes_since_checkpoint >= self.config.max_wal_size
-            || last_checkpoint.elapsed() >= self.config.auto_checkpoint_interval
+            || (wal_bytes_since_checkpoint > 0
+                && last_checkpoint.elapsed() >= self.config.auto_checkpoint_interval)
     }
 
     pub fn checkpoint_trigger_reason(&self) -> Option<CheckpointTriggerReason> {
@@ -168,7 +170,9 @@ impl crate::engine::persistence_coordinator::PersistenceCoordinator {
             || wal_bytes_since_checkpoint >= self.config.checkpoint_threshold
         {
             Some(CheckpointTriggerReason::WalSizeExceeded)
-        } else if last_checkpoint.elapsed() >= self.config.auto_checkpoint_interval {
+        } else if wal_bytes_since_checkpoint > 0
+            && last_checkpoint.elapsed() >= self.config.auto_checkpoint_interval
+        {
             Some(CheckpointTriggerReason::TimeSinceLastCheckpoint)
         } else {
             None
@@ -271,8 +275,30 @@ impl crate::engine::persistence_coordinator::PersistenceCoordinator {
         timestamp: Timestamp,
         trigger_reason: CheckpointTriggerReason,
     ) -> StorageResult<CheckpointStats> {
-        let guard = self
-            .enter_state(crate::engine::persistence_coordinator::PersistenceState::Checkpointing)?;
+        // Synchronous callers wait for an in-flight checkpoint to settle
+        // (bounded by the operation timeout) instead of failing on the
+        // transient overlap; the scheduler path keeps its non-blocking
+        // try-enter through `create_checkpoint_with_guard`.
+        let timeout = self
+            .config
+            .property_graph_config
+            .resources
+            .operation_timeout
+            .max(Duration::from_secs(1));
+        let deadline = Instant::now() + timeout;
+        let guard = loop {
+            match self.enter_state(
+                crate::engine::persistence_coordinator::PersistenceState::Checkpointing,
+            ) {
+                Ok(guard) => break guard,
+                Err(error) => {
+                    if Instant::now() >= deadline {
+                        return Err(error);
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        };
         self.create_checkpoint_inner_with_guard(guard, flush_data, timestamp, trigger_reason)
     }
 
@@ -439,6 +465,75 @@ impl crate::engine::persistence_coordinator::PersistenceCoordinator {
             crate::engine::persistence_coordinator::PersistenceFaultPoint::CheckpointFsyncAfter,
         )?;
 
+        self.fail_if_injected(
+            crate::engine::persistence_coordinator::PersistenceFaultPoint::CheckpointVisibilityPublish,
+        )?;
+        match self.publish_checkpoint_manifest(&checkpoint, &data, &checkpoint_dir, wal_lsn) {
+            Ok((snapshot_ts, safe_lsn)) => {
+                // Refresh the checkpoint watermark observed by GC passes.
+                // In-memory only, so it cannot fail the checkpoint: the
+                // durable twin of the same values is the published manifest,
+                // which passes lazily reload after a restart.
+                self.refresh_checkpoint_watermark(snapshot_ts, safe_lsn);
+            }
+            Err(error) => return Err(error),
+        }
+
+        // The combined manifest above is the durable commit point. The
+        // remaining registrations only reconcile in-memory and WAL-side
+        // sequence state, which the next checkpoint prepare and the next
+        // open both re-adopt from the manifest, so their failure warns
+        // instead of reporting a durable checkpoint as failed.
+        {
+            let mut cm = self.checkpoint_manager.write();
+            if let Err(error) = cm.publish_checkpoint(&checkpoint) {
+                log::warn!(
+                    "checkpoint {} manifest published but sequence registration failed (reconciled on next checkpoint): {error}",
+                    checkpoint.seq
+                );
+            }
+        }
+
+        if let Some(ref wal) = self.wal_manager {
+            if let Err(error) = wal.read().set_checkpoint_seq(checkpoint.seq) {
+                log::warn!(
+                    "checkpoint {} manifest published but WAL sequence registration failed: {error}",
+                    checkpoint.seq
+                );
+            }
+        }
+
+        self.mark_checkpointed(wal_lsn);
+
+        let safe_wal_lsn = if let Some(ref wal) = self.wal_manager {
+            let manifest_safe_lsn = self.manifest_manager.latest_safe_lsn().map_err(|error| {
+                StorageError::db_error(format!("Failed to get safe LSN: {}", error))
+            })?;
+            let outbox_safe_lsn = self
+                .outbox_frontier_provider
+                .read()
+                .as_ref()
+                .map(|provider| provider())
+                .transpose()?
+                .flatten()
+                .map(|lsn| lsn.get());
+            let safe_lsn = outbox_safe_lsn.map_or(manifest_safe_lsn.get(), |outbox| {
+                manifest_safe_lsn.get().min(outbox)
+            });
+            let safe_wal_lsn = Lsn::new(safe_lsn);
+            wal.read().truncate(safe_wal_lsn)?;
+            if safe_wal_lsn != Lsn::ZERO {
+                self.notify_wal_truncated(safe_wal_lsn.into());
+            }
+            safe_wal_lsn
+        } else {
+            wal_lsn
+        };
+
+        // Snapshots copy the now-published, immutable checkpoint tree.
+        // Running after manifest publication keeps snapshot cost off the
+        // checkpoint's visibility path; a snapshot failure never fails
+        // the already-durable checkpoint.
         let snapshot_created = if self.should_snapshot() {
             *self.state.write() =
                 crate::engine::persistence_coordinator::PersistenceState::Snapshotting;
@@ -471,58 +566,6 @@ impl crate::engine::persistence_coordinator::PersistenceCoordinator {
             }
         } else {
             false
-        };
-
-        self.fail_if_injected(
-            crate::engine::persistence_coordinator::PersistenceFaultPoint::CheckpointVisibilityPublish,
-        )?;
-        match self.publish_checkpoint_manifest(&checkpoint, &data, &checkpoint_dir, wal_lsn) {
-            Ok((snapshot_ts, safe_lsn)) => {
-                // Refresh the checkpoint watermark observed by GC passes.
-                // In-memory only, so it cannot fail the checkpoint: the
-                // durable twin of the same values is the published manifest,
-                // which passes lazily reload after a restart.
-                self.refresh_checkpoint_watermark(snapshot_ts, safe_lsn);
-            }
-            Err(error) => return Err(error),
-        }
-
-        {
-            let mut cm = self.checkpoint_manager.write();
-            cm.publish_checkpoint(&checkpoint).map_err(|e| {
-                StorageError::db_error(format!("Failed to publish checkpoint: {}", e))
-            })?;
-        }
-
-        if let Some(ref wal) = self.wal_manager {
-            wal.read().set_checkpoint_seq(checkpoint.seq)?;
-        }
-
-        self.mark_checkpointed(wal_lsn);
-
-        let safe_wal_lsn = if let Some(ref wal) = self.wal_manager {
-            let manifest_safe_lsn = self.manifest_manager.latest_safe_lsn().map_err(|error| {
-                StorageError::db_error(format!("Failed to get safe LSN: {}", error))
-            })?;
-            let outbox_safe_lsn = self
-                .outbox_frontier_provider
-                .read()
-                .as_ref()
-                .map(|provider| provider())
-                .transpose()?
-                .flatten()
-                .map(|lsn| lsn.get());
-            let safe_lsn = outbox_safe_lsn.map_or(manifest_safe_lsn.get(), |outbox| {
-                manifest_safe_lsn.get().min(outbox)
-            });
-            let safe_wal_lsn = Lsn::new(safe_lsn);
-            wal.read().truncate(safe_wal_lsn)?;
-            if safe_wal_lsn != Lsn::ZERO {
-                self.notify_wal_truncated(safe_wal_lsn.into());
-            }
-            safe_wal_lsn
-        } else {
-            wal_lsn
         };
 
         if snapshot_created {
@@ -606,26 +649,30 @@ impl crate::engine::persistence_coordinator::PersistenceCoordinator {
         true
     }
 
-    /// Newest published manifest whose storage snapshot validates and
-    /// whose index bundles are complete. Bundle-incomplete checkpoints
-    /// (for example pre-bundle-format trees whose live generation
-    /// directories were reclaimed) are skipped for the next older
-    /// recoverable point instead of opening with an empty index.
-    fn select_published_manifest(&self) -> StorageResult<Option<CheckpointManifest>> {
+    /// Published manifests newest-first whose index bundles are
+    /// complete. Bundle-incomplete checkpoints (for example
+    /// pre-bundle-format trees whose live generation directories were
+    /// reclaimed) are excluded so recovery never opens with an empty
+    /// index; tree-level validation happens per candidate in
+    /// `load_latest_checkpoint`, which falls back to older candidates
+    /// when a newer tree is corrupt.
+    fn published_manifest_candidates(&self) -> StorageResult<Vec<CheckpointManifest>> {
         let ids = self
             .manifest_manager
             .list_manifests()
             .map_err(StorageError::db_error)?;
+        let mut candidates = Vec::new();
         for id in ids.into_iter().rev() {
             match self.manifest_manager.load(id) {
                 Ok(Some(manifest)) => {
                     if Self::checkpoint_index_bundles_complete(&manifest.storage_snapshot.path) {
-                        return Ok(Some(manifest));
+                        candidates.push(manifest);
+                    } else {
+                        log::warn!(
+                            "Skipping checkpoint manifest {} with incomplete index bundles",
+                            id
+                        );
                     }
-                    log::warn!(
-                        "Skipping checkpoint manifest {} with incomplete index bundles",
-                        id
-                    );
                 }
                 Ok(None) => {}
                 Err(error) => {
@@ -633,12 +680,12 @@ impl crate::engine::persistence_coordinator::PersistenceCoordinator {
                 }
             }
         }
-        Ok(None)
+        Ok(candidates)
     }
 
     pub fn load_latest_checkpoint(
         &self,
-        load_data: impl FnOnce(&Path) -> StorageResult<()>,
+        mut load_data: impl FnMut(&Path) -> StorageResult<()>,
     ) -> StorageResult<Option<CheckpointInfo>> {
         self.fail_if_injected(
             crate::engine::persistence_coordinator::PersistenceFaultPoint::RecoveryScan,
@@ -664,8 +711,8 @@ impl crate::engine::persistence_coordinator::PersistenceCoordinator {
             }
         }
 
-        let published_manifest = self.select_published_manifest()?;
-        let Some(published_manifest) = published_manifest else {
+        let published_candidates = self.published_manifest_candidates()?;
+        if published_candidates.is_empty() {
             // No manifest validates. Before failing closed, fall back
             // to the newest checkpoint directory carrying readable,
             // checksum-verified metadata: the trees plus retained WAL
@@ -733,42 +780,64 @@ impl crate::engine::persistence_coordinator::PersistenceCoordinator {
             }
             return Ok(None);
         };
-        let published_checkpoint = published_manifest.storage_snapshot.checkpoint_seq;
-        let mut checkpoints: Vec<(u64, PathBuf)> = std::fs::read_dir(checkpoints_dir)?
-            .filter_map(|entry| entry.ok())
-            .filter_map(|entry| {
-                let path = entry.path();
-                if path.is_dir() && path.join("checkpoint.meta").is_file() {
-                    let name = path.file_name()?.to_string_lossy();
-                    if name.starts_with("checkpoint_") {
-                        let id: u64 = name.trim_start_matches("checkpoint_").parse().ok()?;
-                        (id == published_checkpoint).then_some((id, path))
-                    } else {
-                        None
-                    }
-                } else {
-                    None
+        // Newest-first: a corrupt newest tree (unreadable metadata,
+        // failed file verification, or a restore failure) falls back to
+        // the next older published checkpoint plus retained WAL instead
+        // of bricking the open over a single damaged tree.
+        let mut last_error: Option<String> = None;
+        for manifest in &published_candidates {
+            let checkpoint_path = manifest.storage_snapshot.path.clone();
+            let (info, files) = match self.load_checkpoint_metadata(&checkpoint_path) {
+                Ok(pair) => pair,
+                Err(error) => {
+                    log::warn!(
+                        "Skipping checkpoint {} with unreadable metadata: {}",
+                        checkpoint_path.display(),
+                        error
+                    );
+                    last_error = Some(error.to_string());
+                    continue;
                 }
-            })
-            .collect();
-
-        checkpoints.sort_by_key(|(id, _)| std::cmp::Reverse(*id));
-
-        if let Some((_, checkpoint_path)) = checkpoints.first() {
-            let (info, files) = self.load_checkpoint_metadata(checkpoint_path)?;
-            Self::verify_checkpoint_files(checkpoint_path, &files)?;
-
-            load_data(checkpoint_path)?;
-
+            };
+            if let Err(error) = Self::verify_checkpoint_files(&checkpoint_path, &files) {
+                log::warn!(
+                    "Skipping checkpoint {} failing file verification: {}",
+                    checkpoint_path.display(),
+                    error
+                );
+                last_error = Some(error.to_string());
+                continue;
+            }
+            if let Err(error) = load_data(&checkpoint_path) {
+                log::warn!(
+                    "Skipping checkpoint {} failing restore: {}",
+                    checkpoint_path.display(),
+                    error
+                );
+                last_error = Some(error.to_string());
+                continue;
+            }
             if let Some(ref wal) = self.wal_manager {
                 wal.read().set_checkpoint_seq(info.checkpoint_id)?;
                 wal.read().set_recovery_baseline_lsn(info.lsn)?;
             }
-
             return Ok(Some(info));
         }
 
-        Ok(None)
+        // Keep the newest failure's reason in the error: when no older
+        // candidate exists the caller must still see why the newest tree
+        // was rejected, not just that all candidates failed.
+        Err(StorageError::deserialize_error(match last_error {
+            Some(error) => format!(
+                "Published checkpoint manifests exist but every candidate tree failed validation. \
+                 Checkpoint files or manifests may be corrupted. Last failure: {error}"
+            ),
+            None => {
+                "Published checkpoint manifests exist but every candidate tree failed validation. \
+                     Checkpoint files or manifests may be corrupted."
+                    .to_string()
+            }
+        }))
     }
 
     /// Publish a combined checkpoint manifest that atomically references the
@@ -778,8 +847,12 @@ impl crate::engine::persistence_coordinator::PersistenceCoordinator {
     /// caller can refresh the checkpoint watermark observed by
     /// `GcCoordinator`. The snapshot timestamp is the checkpoint input: the
     /// storage checkpoint path is the authoritative producer of checkpoint
-    /// snapshots (the gated transaction-layer checkpoint transaction is a
-    /// separate path and is not consulted here).
+    /// snapshots. It quiesces write admission and drains in-flight writes
+    /// older than the timestamp before flushing (see
+    /// `GraphStorageContext::quiesce_for_checkpoint`), so the flushed tree
+    /// is the committed state at that timestamp; the gated
+    /// transaction-layer checkpoint transaction remains a separate path
+    /// used by online migration fences.
     fn publish_checkpoint_manifest(
         &self,
         checkpoint: &linkrs_transaction::wal::Checkpoint,

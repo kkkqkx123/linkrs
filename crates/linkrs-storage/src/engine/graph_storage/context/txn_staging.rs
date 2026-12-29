@@ -1543,6 +1543,13 @@ impl super::GraphStorageContext {
             return Ok(Vec::new());
         };
         let ts = buffer.lock().write_ts();
+        // A commit stamped after an in-progress checkpoint's snapshot
+        // must not install rows into the tables being flushed; it waits
+        // for the checkpoint pause to end. Older stamps proceed and the
+        // checkpoint drain waits for them to settle.
+        self.persistent
+            .auto_commit_write_gate
+            .wait_checkpoint_pause_after(ts);
         // The guard must not outlive this statement: a `for` expression would
         // keep it alive across the loop body, which locks the buffer again.
         let labels = buffer.lock().labels();

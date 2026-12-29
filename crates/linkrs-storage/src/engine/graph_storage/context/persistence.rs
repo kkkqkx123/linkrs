@@ -465,17 +465,12 @@ impl GraphStorageContext {
                 .map(|(label_id, table)| (*label_id, table.clone()))
                 .collect()
         });
-        // Whole-checkpoint flush-kind policy: per-table verdicts plus
-        // reason counts select exactly one global kind. Any table overdue
-        // for a baseline escalates the whole checkpoint to full; the flush
-        // loop below publishes that kind for every table and refuses a
-        // table that flips to full underneath a globally incremental
-        // checkpoint instead of silently upgrading it.
-        let verdicts: Vec<crate::vertex::vertex_table::flush_trigger::FlushPlan> = vertex_tables
-            .iter()
-            .map(|(_, table)| table.flush_plan())
-            .collect();
-        for ((_, table), plan) in vertex_tables.iter().zip(verdicts.iter()) {
+        // Per-table flush-kind policy: each table's verdict decides its
+        // own flush kind for this checkpoint. A table overdue for a
+        // baseline rewrites only itself; other tables keep their delta
+        // path. Recovery dispatches per table on the commit manifest.
+        for (_, table) in vertex_tables.iter() {
+            let plan = table.flush_plan();
             if plan.kind == crate::vertex::vertex_table::flush_trigger::FlushKind::Full {
                 log::info!(
                     "vertex table '{}' overdue for a full baseline: reason={}",
@@ -483,19 +478,6 @@ impl GraphStorageContext {
                     plan.reason.as_str(),
                 );
             }
-        }
-        let (verdict_kind, reason_counts) =
-            crate::vertex::vertex_table::flush_trigger::select_whole_db_kind(&verdicts);
-        {
-            let distribution = reason_counts
-                .iter()
-                .map(|(reason, count)| format!("{}={}", reason.as_str(), count))
-                .collect::<Vec<_>>()
-                .join(" ");
-            log::info!(
-                "flush policy selected: whole_db_kind={:?} {distribution}",
-                verdict_kind,
-            );
         }
         // Incremental selection trusts the per-table flush-policy verdicts
         // (`decide`: delta thresholds, baseline age, fragmentation) instead of
@@ -506,7 +488,7 @@ impl GraphStorageContext {
         // was incremental — the O(n²) bulk-load pathology. Writing only the
         // dirty pages as deltas is strictly cheaper than a full rewrite at
         // any ratio; the `PAGE_MERGE_RATIO` (0.5) consensus stays as the
-        // escalation guard, and a Full table verdict still escalates below.
+        // eligibility guard, and a Full verdict rewrites only its own table.
         // Bulk exception: inside a bulk-load session an explicit checkpoint
         // is a progress anchor, and the escalations above (ratio band,
         // baseline age past five minutes) turn every mid-import anchor into
@@ -531,13 +513,12 @@ impl GraphStorageContext {
                 .persistence
                 .as_ref()
                 .is_some_and(|coordinator| coordinator.read().bulk_load_active());
-        let mut use_incremental =
-            bulk_window || (global_dirty_ratio > 0.0 && global_dirty_ratio < 0.5);
-        if !bulk_window
-            && verdict_kind == crate::vertex::vertex_table::flush_trigger::FlushKind::Full
-        {
-            use_incremental = false;
-        }
+        // Incremental eligibility is global (published base exists and
+        // the merge-ratio guard holds); the per-table verdict then picks
+        // the kind. Zero dirt with a published base is the cheapest
+        // delta of all: clean shards write nothing.
+        let incremental_eligible = has_published_base && global_dirty_ratio < 0.5;
+        let any_incremental = std::sync::Mutex::new(false);
 
         // Collect dirty pages for incremental meta
         let (all_dirty_pages, total_pages) = {
@@ -556,36 +537,51 @@ impl GraphStorageContext {
             (pages, total)
         };
 
+        let vertex_flush_start = std::time::Instant::now();
         self.runtime
             .checkpoint_flush_pool
             .install(|| -> StorageResult<()> {
                 vertex_tables.par_iter().try_for_each(|(label_id, table)| {
                     let table_dir = vertex_dir.join(format!("label_{}", label_id));
-                    if use_incremental {
-                        // A table that flipped to a full verdict after policy
-                        // selection must error, never silently upgrade inside a
-                        // globally incremental checkpoint. Bulk anchors are
-                        // the deliberate exception: their full verdicts
-                        // (baseline age, delta cost) defer to the close
-                        // checkpoint, so the delta write proceeds and the
-                        // deferral is logged with its reason.
-                        let plan = table.flush_plan();
-                        if bulk_window
-                            && plan.kind
-                                == crate::vertex::vertex_table::flush_trigger::FlushKind::Full
+                    // Fresh verdict at flush time: a table that flipped
+                    // to full since policy selection rewrites itself in
+                    // full instead of erroring, and recovery dispatches
+                    // on this table's commit manifest kind.
+                    let plan = table.flush_plan();
+                    // A live-directory flush (save/flush) since the base
+                    // checkpoint consumes the in-memory dirt without
+                    // advancing the checkpoint baseline: an empty delta
+                    // would then miss those writes entirely. The tracker
+                    // still marks the table, so rewrite it in full.
+                    let live_flushed_since_base = table.total_dirty_pages() == 0
+                        && table.flush_signals().delta_entries == 0
+                        && self
+                            .persistent
+                            .table_tracker
+                            .is_modified_since_checkpoint(&TableId::vertex(*label_id));
+                    let table_incremental = if live_flushed_since_base {
+                        false
+                    } else if bulk_window {
+                        if plan.kind
+                            == crate::vertex::vertex_table::flush_trigger::FlushKind::Full
                         {
                             log::info!(
                                 "bulk checkpoint: vertex table '{}' full verdict ({}) deferred to incremental delta; full baseline lands at close",
                                 table.label_name(),
                                 plan.reason.as_str(),
                             );
-                        } else {
-                            crate::vertex::vertex_table::flush_trigger::check_single_table_kind(
-                                table.label_name(),
-                                plan.kind,
-                                crate::vertex::vertex_table::flush_trigger::FlushKind::Incremental,
-                                plan.reason,
-                            )?;
+                        }
+                        true
+                    } else if plan.kind
+                        == crate::vertex::vertex_table::flush_trigger::FlushKind::Full
+                    {
+                        false
+                    } else {
+                        incremental_eligible
+                    };
+                    if table_incremental {
+                        if let Ok(mut guard) = any_incremental.lock() {
+                            *guard = true;
                         }
                         let epoch = self.checkpoint_epoch_hint();
                         let base = (epoch > 1).then_some(epoch - 1);
@@ -604,18 +600,20 @@ impl GraphStorageContext {
                 Ok(())
             })?;
 
+        let vertex_flush_elapsed = vertex_flush_start.elapsed();
+        let any_incremental = any_incremental.lock().map(|guard| *guard).unwrap_or(false);
         if std::env::var("LINKRS_COPY_PHASES").is_ok() {
             eprintln!(
                 "CKPT-FLUSH-DIAG vertex_done={}ms incremental={} bulk={}",
                 ckpt_vertex_start.elapsed().as_millis(),
-                use_incremental,
+                any_incremental,
                 bulk_window,
             );
         }
-        // Persist incremental checkpoint meta if incremental selected.
+        // Persist incremental checkpoint meta if any table wrote a delta.
         // Written via shadow file so a crash cannot leave a half-written
         // meta next to a fully renamed data tree.
-        if use_incremental {
+        if any_incremental {
             // base checkpoint is latest published sequence
             let base_checkpoint_id = self.persistent.persistence.as_ref().and_then(|p| {
                 p.read()
@@ -654,14 +652,11 @@ impl GraphStorageContext {
                 }
             }
             if let Some(stats) = self.persistent.stats_manager.as_ref() {
-                stats.record_incremental_checkpoint(
-                    std::time::Duration::from_micros(all_dirty_pages.len() as u64 * 100),
-                    total_pages as u64,
-                );
+                stats.record_incremental_checkpoint(vertex_flush_elapsed, total_pages as u64);
             }
         } else if let Some(stats) = self.persistent.stats_manager.as_ref() {
             // Full/Hybrid still records ratio
-            stats.record_incremental_checkpoint(std::time::Duration::ZERO, total_pages as u64);
+            stats.record_incremental_checkpoint(vertex_flush_elapsed, total_pages as u64);
         }
 
         let edge_dir = data_dir.join("edges");
@@ -805,7 +800,7 @@ impl GraphStorageContext {
             eprintln!(
                 "CKPT-FLUSH-DIAG edge_done_total={}ms incremental={} bulk={}",
                 ckpt_vertex_start.elapsed().as_millis(),
-                use_incremental,
+                any_incremental,
                 bulk_window,
             );
         }
@@ -919,17 +914,47 @@ impl GraphStorageContext {
                                                     label_str.parse::<LabelId>()
                                                 {
                                                     if let Some(table) =
-                                                        vertex_tables.get(&label_id)
+                                                        vertex_tables.get(&label_id).cloned()
                                                     {
-                                                        table.apply_delta_pages(&path).map_err(|err| {
-                                                            linkrs_core::StorageError::deserialize_error(format!(
-                                                                "incremental epoch {} label {} delta at {}: {}",
-                                                                base_id,
-                                                                label_id,
-                                                                path.display(),
-                                                                err
-                                                            ))
-                                                        })?;
+                                                        // Mixed-kind leaf: tables whose verdict was
+                                                        // full rewrote their baseline in this epoch
+                                                        // and load whole; the rest overlay deltas.
+                                                        let commit_manifest =
+                                                            crate::vertex::vertex_table::ShardedVertexTable::read_commit_manifest(&path)
+                                                                .map_err(|err| {
+                                                                    linkrs_core::StorageError::deserialize_error(format!(
+                                                                        "incremental epoch {} label {} commit manifest at {}: {}",
+                                                                        base_id,
+                                                                        label_id,
+                                                                        path.display(),
+                                                                        err
+                                                                    ))
+                                                                })?;
+                                                        let is_full = commit_manifest.as_ref().is_some_and(|m| m.kind == crate::vertex::vertex_table::CommitKind::Full);
+                                                        if is_full {
+                                                            if let Some(lineage) = crate::vertex::vertex_table::ShardedVertexTable::manifest_layout(&path)? {
+                                                                if lineage.layout != table.layout() || lineage.generation != table.generation() {
+                                                                    let rebuilt = std::sync::Arc::new(crate::vertex::vertex_table::ShardedVertexTable::open_at(label_id, table.label_name().to_string(), table.schema(), &path)?);
+                                                                    rebuilt.apply_encoding_thresholds(&self.persistent.config.encoding_thresholds);
+                                                                    vertex_tables.insert(label_id, rebuilt.clone());
+                                                                    rebuilt.load(&path).map_err(|err| linkrs_core::StorageError::deserialize_error(format!("incremental epoch {} label {} full baseline at {}: {}", base_id, label_id, path.display(), err)))?;
+                                                                } else {
+                                                                    table.load(&path).map_err(|err| linkrs_core::StorageError::deserialize_error(format!("incremental epoch {} label {} full baseline at {}: {}", base_id, label_id, path.display(), err)))?;
+                                                                }
+                                                            } else {
+                                                                table.load(&path).map_err(|err| linkrs_core::StorageError::deserialize_error(format!("incremental epoch {} label {} full baseline at {}: {}", base_id, label_id, path.display(), err)))?;
+                                                            }
+                                                        } else {
+                                                            table.apply_delta_pages(&path).map_err(|err| {
+                                                                linkrs_core::StorageError::deserialize_error(format!(
+                                                                    "incremental epoch {} label {} delta at {}: {}",
+                                                                    base_id,
+                                                                    label_id,
+                                                                    path.display(),
+                                                                    err
+                                                                ))
+                                                            })?;
+                                                        }
                                                     }
                                                 }
                                             }
@@ -960,6 +985,13 @@ impl GraphStorageContext {
                                         ) {
                                             let key =
                                                 EdgeTableKey::new(src_label, dst_label, edge_label);
+                                            // The leaf edge directory is a complete table
+                                            // snapshot (every group base is rewritten into
+                                            // the fresh tree), so load it into a fresh table
+                                            // exactly like the non-incremental path. Loading
+                                            // onto the base-loaded table would leave residual
+                                            // property/authority rows the copy audit rejects.
+                                            self.persistent.data_store.drop_edge_partition(key)?;
                                             let arc = self.ensure_edge_table_for_restore(key)?;
                                             let mut table = arc.write();
                                             table.load(&path)?;

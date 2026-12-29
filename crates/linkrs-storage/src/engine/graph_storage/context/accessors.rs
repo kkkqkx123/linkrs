@@ -29,6 +29,18 @@ impl GraphStorageContext {
                 StorageError::db_error("No write timestamp is available for this operation")
             })
         } else {
+            // Unbound writes take no admission lease, so the checkpoint
+            // pause is their only exclusion: refuse new timestamp
+            // allocation while a checkpoint flush is in progress.
+            if self
+                .persistent
+                .auto_commit_write_gate
+                .is_checkpoint_paused()
+            {
+                return Err(StorageError::invalid_operation(
+                    "writes are paused during checkpoint flush",
+                ));
+            }
             self.persistent
                 .version_manager
                 .try_next_write_timestamp()
@@ -760,14 +772,30 @@ impl GraphStorageContext {
             .mark_modified_since_checkpoint(id);
     }
 
-    /// Forget per-table checkpoint dirt after a checkpoint publishes.
+    /// Snapshot the per-table checkpoint-dirt generations before a
+    /// checkpoint flush. Pair with `clear_checkpoint_tracking`: only
+    /// dirt at or before these generations is forgotten, so a write
+    /// landing during the flush keeps its dirt for the next checkpoint.
+    pub(crate) fn checkpoint_tracking_snapshot(
+        &self,
+    ) -> std::collections::HashMap<linkrs_core::types::TableId, u64> {
+        self.persistent.table_tracker.checkpoint_tracking_snapshot()
+    }
+
+    /// Forget per-table checkpoint dirt up to the captured generations
+    /// after a checkpoint publishes.
     ///
     /// Callers run this only on the publish-success path: the published
     /// snapshot anchors every table, so later checkpoints may carry over
     /// tables untouched since here. Clearing on any earlier failure would
     /// let a carryover skip data the published snapshot never anchored.
-    pub(crate) fn clear_checkpoint_tracking(&self) {
-        self.persistent.table_tracker.clear_checkpoint_tracking();
+    pub(crate) fn clear_checkpoint_tracking(
+        &self,
+        snapshot: &std::collections::HashMap<linkrs_core::types::TableId, u64>,
+    ) {
+        self.persistent
+            .table_tracker
+            .clear_checkpoint_tracking_up_to(snapshot);
     }
 
     pub fn wal_metrics(&self) -> Option<crate::WalMetrics> {

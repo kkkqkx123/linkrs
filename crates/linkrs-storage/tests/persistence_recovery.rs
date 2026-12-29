@@ -189,7 +189,19 @@ fn test_corrupt_commit_manifest_refuses_open() {
     // Corrupt every copy (data dir and checkpoint dirs): whichever copy the
     // open path trusts is corrupt, so a strict loader must refuse the open.
     // Copies the loader never reads are harmless to corrupt.
+    // Snapshot copies hardlink checkpoint files, so several collected
+    // paths can name one inode: flip each unique inode exactly once.
+    let mut corrupted_inodes = std::collections::HashSet::new();
     for target in &manifests {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if let Ok(metadata) = std::fs::metadata(target) {
+                if !corrupted_inodes.insert((metadata.dev(), metadata.ino())) {
+                    continue;
+                }
+            }
+        }
         let mut bytes = std::fs::read(target).expect("commit manifest should be readable");
         assert!(!bytes.is_empty(), "commit manifest should not be empty");
         let mid = bytes.len() / 2;

@@ -782,7 +782,7 @@ mod tests {
     fn test_idle_maintenance_mapping_defaults_to_30s() {
         let storage = crate::config::StorageConfig::default();
         assert_eq!(storage.background_idle_maintenance_secs, 30);
-        assert!(!storage.checkpoint_on_close);
+        assert!(storage.checkpoint_on_close);
         let mapped = property_graph_config_from_config(&storage);
         assert_eq!(
             mapped.resources.background_idle_maintenance_interval,
@@ -867,6 +867,7 @@ mod tests {
     fn test_service_close_skips_checkpoint_when_disabled() {
         let temp = tempfile::TempDir::new().expect("temp dir");
         let storage_config = crate::config::StorageConfig {
+            checkpoint_on_close: false,
             background_idle_maintenance_secs: 0,
             ..crate::config::StorageConfig::default()
         };

@@ -31,8 +31,11 @@ pub struct MvccWatermarks {
     /// upper bound when no snapshot is active.
     pub last_published_commit: Timestamp,
     /// Snapshot timestamp captured at the start of the current checkpoint, if
-    /// any.  Checkpoint output includes exactly the data visible at this
-    /// timestamp.  `None` when no checkpoint is active.
+    /// any.  The storage checkpoint path quiesces write admission and drains
+    /// in-flight writes older than this timestamp before flushing, so the
+    /// checkpoint output is exactly the data visible at this timestamp;
+    /// writes newer than it are excluded and left to WAL replay. `None` when
+    /// no checkpoint is active.
     pub checkpoint_snapshot: Option<Timestamp>,
     /// WAL reclaim LSN derived from the last published checkpoint manifest
     /// and the sync outbox safe LSN.  WAL segments with LSN <= this value

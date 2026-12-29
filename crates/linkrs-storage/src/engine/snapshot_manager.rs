@@ -436,8 +436,14 @@ impl SnapshotManager {
                 })?;
                 self.copy_directory(&src_path, &dst_path, total_size)?;
             } else if file_type.is_file() {
-                fs::copy(&src_path, &dst_path)
-                    .map_err(|e| StorageError::io_error(format!("Failed to copy file: {}", e)))?;
+                // Snapshot sources are immutable published checkpoint
+                // trees (or sealed bundles): hardlink first so the copy
+                // costs metadata only, byte-copy as the fallback.
+                if fs::hard_link(&src_path, &dst_path).is_err() {
+                    fs::copy(&src_path, &dst_path).map_err(|e| {
+                        StorageError::io_error(format!("Failed to copy file: {}", e))
+                    })?;
+                }
 
                 if let Ok(metadata) = fs::metadata(&src_path) {
                     *total_size += metadata.len();

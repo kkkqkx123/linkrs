@@ -675,6 +675,38 @@ mod tests {
     }
 
     #[test]
+    fn test_auto_commit_write_gate_checkpoint_pause_blocks_newer_applies() {
+        let gate = AutoCommitWriteGate::new();
+        assert!(gate.begin_checkpoint_pause(100, std::time::Duration::from_secs(1)));
+        assert!(gate.is_checkpoint_paused());
+        assert!(
+            !gate.begin_checkpoint_pause(200, std::time::Duration::from_millis(20)),
+            "a second checkpoint pause must time out while the first is active"
+        );
+        // Stamps at or before the snapshot pass immediately.
+        gate.wait_checkpoint_pause_after(100);
+        gate.wait_checkpoint_pause_after(50);
+        let admitted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let admitted_clone = admitted.clone();
+        let spawned = thread::spawn({
+            let gate = gate.clone();
+            move || {
+                gate.wait_checkpoint_pause_after(101);
+                admitted_clone.store(true, AtomicOrdering::SeqCst);
+            }
+        });
+        thread::sleep(std::time::Duration::from_millis(50));
+        assert!(
+            !admitted.load(AtomicOrdering::SeqCst),
+            "a newer commit apply must wait out the checkpoint pause"
+        );
+        gate.end_checkpoint_pause();
+        spawned.join().unwrap();
+        assert!(admitted.load(AtomicOrdering::SeqCst));
+        assert!(!gate.is_checkpoint_paused());
+    }
+
+    #[test]
     fn test_auto_commit_write_gate_release_is_idempotent() {
         let gate = AutoCommitWriteGate::new();
         let lease = gate.acquire();

@@ -3,7 +3,7 @@
 //! Tracks modified tables for efficient checkpointing and incremental flushing.
 //! This is a simplified replacement for the page-based dirty tracking system.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -96,8 +96,10 @@ pub struct TableTracker {
     flush_threshold: usize,
     /// Flush interval (time-based)
     flush_interval: Duration,
-    /// Tables modified since last checkpoint
-    tables_since_checkpoint: RwLock<HashSet<TableId>>,
+    /// Tables modified since last checkpoint, each with a per-table
+    /// generation bumped on every mark. Generations let a checkpoint
+    /// forget only the dirt captured before its flush began.
+    tables_since_checkpoint: RwLock<HashMap<TableId, u64>>,
     /// Modification counter
     modification_count: AtomicU64,
 }
@@ -109,7 +111,7 @@ impl TableTracker {
             last_flush: RwLock::new(Instant::now()),
             flush_threshold,
             flush_interval,
-            tables_since_checkpoint: RwLock::new(HashSet::new()),
+            tables_since_checkpoint: RwLock::new(HashMap::new()),
             modification_count: AtomicU64::new(0),
         }
     }
@@ -134,19 +136,36 @@ impl TableTracker {
             .fetch_add(table_ids.len() as u64, Ordering::Relaxed);
     }
 
-    /// Mark a table as modified since checkpoint
+    /// Mark a table as modified since checkpoint, bumping its dirt
+    /// generation so a concurrent checkpoint's snapshot-clear cannot
+    /// forget this mark.
     pub fn mark_modified_since_checkpoint(&self, table_id: TableId) {
-        self.tables_since_checkpoint.write().insert(table_id);
+        let mut dirt = self.tables_since_checkpoint.write();
+        let generation = dirt.entry(table_id).or_insert(0);
+        *generation = generation.saturating_add(1);
     }
 
     /// Check if a table was modified since last checkpoint
     pub fn is_modified_since_checkpoint(&self, table_id: &TableId) -> bool {
-        self.tables_since_checkpoint.read().contains(table_id)
+        self.tables_since_checkpoint.read().contains_key(table_id)
     }
 
-    /// Clear checkpoint tracking (call after checkpoint completes)
-    pub fn clear_checkpoint_tracking(&self) {
-        self.tables_since_checkpoint.write().clear();
+    /// Capture the current per-table dirt generations. Taken before a
+    /// checkpoint flush begins; pair with
+    /// `clear_checkpoint_tracking_up_to` on the publish-success path.
+    pub fn checkpoint_tracking_snapshot(&self) -> HashMap<TableId, u64> {
+        self.tables_since_checkpoint.read().clone()
+    }
+
+    /// Forget checkpoint dirt at or before the captured generations.
+    /// Tables marked again after the snapshot keep their dirt.
+    pub fn clear_checkpoint_tracking_up_to(&self, snapshot: &HashMap<TableId, u64>) {
+        let mut dirt = self.tables_since_checkpoint.write();
+        dirt.retain(|table_id, generation| {
+            snapshot
+                .get(table_id)
+                .is_none_or(|captured| *generation > *captured)
+        });
     }
 
     /// Unmark a table as modified
@@ -206,7 +225,7 @@ impl TableTracker {
     pub fn get_tables_for_full_write(&self) -> Vec<TableId> {
         self.tables_since_checkpoint
             .read()
-            .iter()
+            .keys()
             .copied()
             .collect()
     }
@@ -295,7 +314,26 @@ mod tests {
         tracker.mark_modified_since_checkpoint(table_id);
         assert!(tracker.is_modified_since_checkpoint(&table_id));
 
-        tracker.clear_checkpoint_tracking();
+        let snapshot = tracker.checkpoint_tracking_snapshot();
+        tracker.clear_checkpoint_tracking_up_to(&snapshot);
         assert!(!tracker.is_modified_since_checkpoint(&table_id));
+    }
+
+    #[test]
+    fn test_checkpoint_tracking_keeps_marks_after_snapshot() {
+        let tracker = TableTracker::new(10, Duration::from_secs(60));
+        let table_id = TableId::vertex(1);
+        let other = TableId::edge(2);
+
+        tracker.mark_modified_since_checkpoint(table_id);
+        let snapshot = tracker.checkpoint_tracking_snapshot();
+        // A write landing during the checkpoint bumps the generation
+        // past the snapshot and must survive the snapshot-clear.
+        tracker.mark_modified_since_checkpoint(table_id);
+        tracker.mark_modified_since_checkpoint(other);
+        tracker.clear_checkpoint_tracking_up_to(&snapshot);
+
+        assert!(tracker.is_modified_since_checkpoint(&table_id));
+        assert!(tracker.is_modified_since_checkpoint(&other));
     }
 }
