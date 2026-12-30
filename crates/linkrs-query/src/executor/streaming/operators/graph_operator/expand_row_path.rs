@@ -10,7 +10,9 @@ use linkrs_core::{Edge, EdgeDirection, Value};
 
 use super::expand_buffer::{visible_rows, ExpandOutputBuffer};
 use super::expand_columnar::check_output_layout;
-use super::expand_dispatch::{dst_bypass_value, edge_bypass_value, hop_bypass};
+use super::expand_dispatch::{
+    dst_bypass_value, dst_vertices_batch, edge_bypass_value, edge_projection, hop_bypass,
+};
 use super::expand_seeds::{
     identity_seed_ids, lightweight_seed_row, materialize_rowless_rows, seed_slot, seed_vid,
 };
@@ -142,18 +144,33 @@ pub(super) fn expand_single_step(
         seed_idx: usize,
         edge: Edge,
         dst: VertexId,
-        tag: String,
+        tag_slot: u32,
     }
 
     let mut pending: Vec<PendingExpand> = Vec::new();
     let mut successful_seeds: std::collections::HashSet<usize> = std::collections::HashSet::new();
-    let mut tag_groups: HashMap<String, Vec<VertexId>> = HashMap::new();
+    let mut tag_slots: Vec<Arc<str>> = Vec::new();
+    let mut slot_of_tag: HashMap<Arc<str>, u32> = HashMap::new();
     // One batched edge read serves the whole chunk: per-seed reads pay one
     // storage round-trip per source vertex, while the batched form amortizes
     // it across all seeds with identical edge semantics (`None` projection
     // keeps full `Edge` objects, matching `get_node_edges`).
-    let edge_batches = reader
-        .get_node_edges_projected_batch(space_name, &seed_vids, direction, edge_types, None)?;
+    // Decode only demanded edge properties. TTL edge types keep the
+    // full read: the expiry verdict reads the TTL column from the
+    // decoded edge, so projecting it away would leak expired edges.
+    let edge_ttl = ctx.edge_ttl_active(reader)?;
+    let projection = if edge_ttl {
+        None
+    } else {
+        edge_projection(ctx.edge_required_props.as_deref())
+    };
+    let edge_batches = reader.get_node_edges_projected_batch(
+        space_name,
+        &seed_vids,
+        direction,
+        edge_types,
+        projection.as_deref(),
+    )?;
     // Move edges out of the owned batch into pending; the batch has no
     // other consumer, so surviving edges pay no clone here.
     for ((seed_idx, vid), edges) in seed_vids.iter().enumerate().zip(edge_batches) {
@@ -169,35 +186,56 @@ pub(super) fn expand_single_step(
                     }
                 }
             };
-            let Some(neighbor_tag) = crate::executor::traversal::graph_reader::resolve_neighbor_tag(
-                reader,
-                space_name,
-                &edge,
-                &dst_vid,
-                ctx.dst_tag,
-            ) else {
+            let Some(neighbor_tag) =
+                ctx.neighbor_tag(reader, edge.edge_type(), dst_vid == *edge.dst())
+            else {
                 continue;
             };
-            tag_groups
-                .entry(neighbor_tag.clone())
-                .or_default()
-                .push(dst_vid);
+            let tag_slot = match slot_of_tag.get(&neighbor_tag) {
+                Some(&slot) => slot,
+                None => {
+                    let slot = tag_slots.len() as u32;
+                    tag_slots.push(Arc::clone(&neighbor_tag));
+                    slot_of_tag.insert(neighbor_tag, slot);
+                    slot
+                }
+            };
             pending.push(PendingExpand {
                 seed_idx,
                 edge,
                 dst: dst_vid,
-                tag: neighbor_tag,
+                tag_slot,
             });
         }
     }
 
-    // Batch-read vertices per tag group.
-    let mut vertex_map: HashMap<(String, VertexId), Value> = HashMap::new();
-    for (tag, ids) in &tag_groups {
-        let vertices = reader.get_vertices_batch(space_name, tag, ids)?;
-        for (id, vertex) in ids.iter().zip(vertices.iter()) {
-            if let Some(v) = vertex {
-                vertex_map.insert((tag.clone(), *id), Value::Vertex(Box::new(v.clone())));
+    // Batch-read unique destinations per tag slot. Fanout repeats the
+    // same neighbor across seeds; decoding it once per tag beats
+    // decoding per occurrence, and the demanded projection keeps
+    // unrequested attributes out of the row clones below. The map is
+    // keyed by numeric slot so assembly needs no string allocation
+    // per surviving edge.
+    let mut vertex_map: HashMap<(u32, VertexId), Value> =
+        HashMap::with_capacity(pending.len());
+    {
+        let mut ids_by_slot: Vec<Vec<VertexId>> = vec![Vec::new(); tag_slots.len()];
+        let mut seen_by_slot: Vec<std::collections::HashSet<VertexId>> =
+            vec![Default::default(); tag_slots.len()];
+        for req in &pending {
+            let slot = req.tag_slot as usize;
+            if seen_by_slot[slot].insert(req.dst) {
+                ids_by_slot[slot].push(req.dst);
+            }
+        }
+        for (slot, ids) in ids_by_slot.iter().enumerate() {
+            if ids.is_empty() {
+                continue;
+            }
+            let vertices = dst_vertices_batch(reader, space_name, &tag_slots[slot], ctx, ids)?;
+            for (id, vertex) in ids.iter().zip(vertices) {
+                if let Some(v) = vertex {
+                    vertex_map.insert((slot as u32, *id), Value::Vertex(Box::new(v)));
+                }
             }
         }
     }
@@ -218,7 +256,7 @@ pub(super) fn expand_single_step(
     let dst_bypass = dst_bypass_opt.unwrap_or_default();
     let mut bypass_rows: Vec<(Vec<Value>, Vec<Value>)> = Vec::new();
     for req in pending {
-        if let Some(dst_vertex) = vertex_map.get(&(req.tag.clone(), req.dst)) {
+        if let Some(dst_vertex) = vertex_map.get(&(req.tag_slot, req.dst)) {
             let edge_values: Vec<Value> = edge_bypass
                 .iter()
                 .map(|prop| edge_bypass_value(&req.edge, prop))

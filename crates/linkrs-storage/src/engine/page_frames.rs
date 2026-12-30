@@ -263,15 +263,17 @@ struct SampleScratch {
     mincore: Vec<u8>,
 }
 
-/// Sample resident pages of every addressable frame right now, freshly
+/// Sample resident pages of every addressable range right now, freshly
 /// walks all ranges. Linux-only residency bits; other platforms read 0.
-fn sample_all_locked(frames: &HashMap<u64, FrameState>) -> [u64; 4] {
+/// Runs on a snapshot of the frame ranges taken under the ledger lock,
+/// so the pagemap walk itself holds no lock.
+fn sample_all_ranges(frames: &[(FrameKind, usize, u64)]) -> [u64; 4] {
     let mut by_kind = [0u64; 4];
     let mut scratch = SampleScratch::default();
-    for frame in frames.values() {
-        if frame.addr != 0 && frame.sampled_len > 0 {
-            by_kind[kind_index(frame.kind)] = by_kind[kind_index(frame.kind)]
-                .saturating_add(sample_range(frame.addr, frame.sampled_len, &mut scratch));
+    for &(kind, addr, sampled_len) in frames {
+        if addr != 0 && sampled_len > 0 {
+            by_kind[kind_index(kind)] =
+                by_kind[kind_index(kind)].saturating_add(sample_range(addr, sampled_len, &mut scratch));
         }
     }
     // Overlapping ranges (several segment frames over one sidecar
@@ -315,18 +317,38 @@ pub fn refresh_sampled_resident_bytes() -> u64 {
 }
 
 fn sampled_by_kind_fresh(force: bool) -> [u64; 4] {
-    let mut cache = SAMPLE_CACHE.lock().expect("sample cache poisoned");
     let now = std::time::Instant::now();
+    {
+        let cache = SAMPLE_CACHE.lock().expect("sample cache poisoned");
+        if !force
+            && cache
+                .0
+                .is_some_and(|at| now.duration_since(at) < SAMPLE_TTL)
+        {
+            return cache.1;
+        }
+    }
+    // Snapshot the addressable ranges under the ledger lock, then walk
+    // pagemap/mincore with no lock held: a large mapping makes the walk
+    // long, and concurrent admission snapshots must not serialize
+    // behind the sample cache for its duration.
+    let frames: Vec<(FrameKind, usize, u64)> = {
+        let ledger = ledger().lock().expect("page frame ledger poisoned");
+        ledger
+            .frames
+            .values()
+            .map(|frame| (frame.kind, frame.addr, frame.sampled_len))
+            .collect()
+    };
+    let sampled = sample_all_ranges(&frames);
+    let mut cache = SAMPLE_CACHE.lock().expect("sample cache poisoned");
     if !force
         && cache
             .0
-            .is_some_and(|at| now.duration_since(at) < SAMPLE_TTL)
+            .is_some_and(|at| std::time::Instant::now().duration_since(at) < SAMPLE_TTL)
     {
         return cache.1;
     }
-    let ledger = ledger().lock().expect("page frame ledger poisoned");
-    let sampled = sample_all_locked(&ledger.frames);
-    drop(ledger);
     cache.0 = Some(now);
     cache.1 = sampled;
     sampled

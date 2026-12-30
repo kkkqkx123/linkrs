@@ -476,9 +476,12 @@ pub(crate) fn get_node_edges_projected(
             }
             EdgeDirection::Both => {
                 // A self-loop lives in both legs, so the out pass and the in
-                // pass below would emit it twice. Deduplicate on the logical
-                // edge key, matching the batch neighbor paths.
-                let mut seen: HashSet<(VertexId, VertexId, i64)> = HashSet::new();
+                // pass below would emit it twice. Only self-loops can
+                // appear on both sides (within-side records are unique by
+                // neighbor and rank in the CSR row), so deduplication
+                // tracks just the out-leg self-loop ranks instead of
+                // hashing every edge key.
+                let mut loop_ranks: HashSet<i64> = HashSet::new();
                 let out_records = match remaining {
                     Some(limit) => ctx
                         .out_edges_projected_limit(
@@ -494,10 +497,12 @@ pub(crate) fn get_node_edges_projected(
                         .out_edges_projected(edge_label_id, src_label_id, node_vid, ts, projection)
                         .unwrap_or_default(),
                 };
-                for record in out_records {
-                    if !seen.insert((node_vid, record.dst_vid, record.rank)) {
-                        continue;
+                for record in &out_records {
+                    if record.dst_vid == node_vid {
+                        loop_ranks.insert(record.rank);
                     }
+                }
+                for record in out_records {
                     let dst = record.dst_vid;
                     let edge = edge_record_to_edge_with_projection(
                         record,
@@ -531,7 +536,7 @@ pub(crate) fn get_node_edges_projected(
                         .unwrap_or_default(),
                 };
                 for record in in_records {
-                    if !seen.insert((record.src_vid, node_vid, record.rank)) {
+                    if record.src_vid == node_vid && loop_ranks.contains(&record.rank) {
                         continue;
                     }
                     let src = record.src_vid;
@@ -677,13 +682,19 @@ pub(crate) fn get_node_edges_projected_batch(
                 for (index, (out_records, in_records)) in
                     out_batches.into_iter().zip(in_batches).enumerate()
                 {
-                    let mut seen: HashSet<(VertexId, VertexId, i64)> = HashSet::new();
+                    // Only self-loops appear on both legs (within-side
+                    // records are unique by neighbor and rank), so track
+                    // out-leg self-loop ranks instead of hashing every
+                    // logical edge key per seed.
+                    let mut loop_ranks: HashSet<i64> = HashSet::new();
+                    for record in &out_records {
+                        if record.dst_vid == normalized[index] {
+                            loop_ranks.insert(record.rank);
+                        }
+                    }
                     for record in out_records {
                         let dst = record.dst_vid;
                         let rank = record.rank;
-                        if !seen.insert((normalized[index], dst, rank)) {
-                            continue;
-                        }
                         let edge = edge_record_to_edge_with_projection(
                             record,
                             edge_type_name,
@@ -698,7 +709,7 @@ pub(crate) fn get_node_edges_projected_batch(
                     for record in in_records {
                         let src = record.src_vid;
                         let rank = record.rank;
-                        if !seen.insert((src, normalized[index], rank)) {
+                        if src == normalized[index] && loop_ranks.contains(&rank) {
                             continue;
                         }
                         let edge = edge_record_to_edge_with_projection(
@@ -1237,7 +1248,14 @@ pub(crate) fn packed_node_edge_headers_batch(
     };
 
     let mut events: Vec<Event> = Vec::new();
-    let mut seen: HashSet<(usize, VertexId, VertexId, i64)> = HashSet::new();
+    // Cross-type topology dedup keyed by (parent, src, dst, rank) keeps
+    // its existing semantics; pre-size from the fetched entry counts.
+    let seen_capacity: usize = by_type
+        .iter()
+        .map(|(_, out_b, in_b)| out_b.entries.len() + in_b.entries.len())
+        .sum();
+    let mut seen: HashSet<(usize, VertexId, VertexId, i64)> =
+        HashSet::with_capacity(seen_capacity);
 
     for (type_id, out_batches, in_batches) in by_type {
         for parent in 0..normalized.len() {

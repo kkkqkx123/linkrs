@@ -611,13 +611,16 @@ fn expand_packed_identity(
     let mut unique = Vec::with_capacity(far_ids.len());
     let mut handles = Vec::with_capacity(far_ids.len());
     let mut weights: Vec<u64> = Vec::with_capacity(far_ids.len());
-    let mut slots: std::collections::HashMap<VertexId, usize> = std::collections::HashMap::new();
+    let mut slots: std::collections::HashMap<VertexId, usize> =
+        std::collections::HashMap::with_capacity(far_ids.len());
     for (id, handle) in far_ids.iter().zip(&packed.destination_handles) {
-        let slot = match slots.get(id) {
-            Some(&slot) => slot,
-            None => {
+        // One probe per edge: entry API avoids the double hash of
+        // get-then-insert on first sight of each destination.
+        let slot = match slots.entry(*id) {
+            std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
                 let slot = unique.len();
-                slots.insert(*id, slot);
+                entry.insert(slot);
                 unique.push(*id);
                 handles.push(*handle);
                 weights.push(0);

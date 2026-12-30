@@ -292,7 +292,8 @@ impl PersistenceCoordinator {
         checkpoint_dir: &Path,
         files: &[CheckpointFileEntry],
     ) -> StorageResult<()> {
-        for entry in files {
+        use std::io::Read as _;
+        'files: for entry in files {
             if entry.path.is_absolute()
                 || entry
                     .path
@@ -312,24 +313,50 @@ impl PersistenceCoordinator {
             // sites, never a reason to refuse the open. Only
             // authoritative files fail verification.
             let derived = linkrs_sync::checkpoint_manifest::is_derived_sidecar(&entry.path);
-            let bytes = match std::fs::read(&path) {
-                Ok(bytes) => bytes,
+            // Stream the file through the checksum in bounded chunks:
+            // authoritative files can be the largest in the tree, and
+            // reading each one whole spikes open-time memory by the
+            // biggest file on every candidate the resolver tries.
+            let mut reader = match std::fs::File::open(&path) {
+                Ok(file) => std::io::BufReader::with_capacity(256 * 1024, file),
                 Err(error) if derived && error.kind() == std::io::ErrorKind::NotFound => {
                     log::warn!(
                         "derived checkpoint sidecar {} recorded in inventory is missing; discarding cache, opening anyway",
                         path.display()
                     );
-                    continue;
+                    continue 'files;
                 }
                 Err(error) => return Err(error.into()),
             };
-            if bytes.len() as u64 != entry.size || crc32fast::hash(&bytes) != entry.checksum {
+            let mut hasher = crc32fast::Hasher::new();
+            let mut total_bytes: u64 = 0;
+            let mut buffer = [0u8; 64 * 1024];
+            loop {
+                match reader.read(&mut buffer) {
+                    Ok(0) => break,
+                    Ok(read) => {
+                        hasher.update(&buffer[..read]);
+                        total_bytes = total_bytes.saturating_add(read as u64);
+                    }
+                    Err(error) => {
+                        if derived {
+                            log::warn!(
+                                "derived checkpoint sidecar {} unreadable during verification; discarding cache, opening anyway: {error}",
+                                path.display()
+                            );
+                            continue 'files;
+                        }
+                        return Err(error.into());
+                    }
+                }
+            }
+            if total_bytes != entry.size || hasher.finalize() != entry.checksum {
                 if derived {
                     log::warn!(
                         "derived checkpoint sidecar {} changed since publish; discarding cache, opening anyway",
                         path.display()
                     );
-                    continue;
+                    continue 'files;
                 }
                 return Err(StorageError::deserialize_error(format!(
                     "Checkpoint file verification failed: {}",

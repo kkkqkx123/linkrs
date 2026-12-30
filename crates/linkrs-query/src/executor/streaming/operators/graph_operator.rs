@@ -74,6 +74,28 @@ pub(super) struct ExpandCtx<'a> {
     /// the resolved values live only in this context and never enter the
     /// physical plan cache. Subquery execution stays with the filter.
     pub(super) eval_env: crate::executor::streaming::subquery::EvalEnv,
+    /// Cross-chunk caches shared with the owning operator instance.
+    /// Schema decisions and filter compilations are execution constants;
+    /// resolving them once per operator instead of once per chunk keeps
+    /// per-edge and per-chunk schema reads off the hot path.
+    pub(super) shared_caches: Arc<SharedExpandCaches>,
+    /// Per-context endpoint tag decisions behind the shared cache, so the
+    /// common hit path needs no lock.
+    pub(super) endpoint_local: std::collections::HashMap<String, Option<(Arc<str>, Arc<str>)>>,
+    /// Plan destination tag as a shared string, built once per context.
+    pub(super) dst_tag_arc: Option<Arc<str>>,
+}
+
+/// Execution-lifetime caches owned by one graph operator instance.
+///
+/// Operators are instantiated per execution, so the filter compilations
+/// resolved from the statement environment stay private to that
+/// execution and never enter the physical plan cache.
+#[derive(Debug, Default)]
+pub(super) struct SharedExpandCaches {
+    endpoint_tags: RwLock<std::collections::HashMap<String, Option<(Arc<str>, Arc<str>)>>>,
+    edge_mask: std::sync::OnceLock<Arc<Option<expand_mask::EdgeMask>>>,
+    dst_keys: std::sync::OnceLock<Arc<Option<expand_mask::BuildKeySet>>>,
 }
 
 impl ExpandCtx<'_> {
@@ -201,6 +223,8 @@ pub struct GraphOperator {
     pub runtime: Option<Arc<ExecutionRuntime>>,
     pub output_layout: Arc<SlotLayout>,
     pub config: OperatorConfig,
+    /// Execution-lifetime schema and filter caches shared across chunks.
+    pub shared_caches: Arc<SharedExpandCaches>,
 }
 
 impl GraphOperator {
@@ -375,6 +399,7 @@ impl GraphOperator {
             runtime: None,
             output_layout,
             config: OperatorConfig::default(),
+            shared_caches: Arc::new(SharedExpandCaches::default()),
         }
     }
 

@@ -618,12 +618,12 @@ impl GraphStorageContext {
                 .persistence
                 .as_ref()
                 .is_some_and(|coordinator| coordinator.read().bulk_load_active());
-        // Incremental eligibility is global (published base exists and
-        // the merge-ratio guard holds); the per-table verdict then picks
-        // the kind. Zero dirt with a published base is the cheapest
+        // Incremental eligibility is decided per table in the flush loop
+        // below (published base exists, no forced baseline, and the
+        // table's own merge-ratio guard holds). A single hot table must
+        // not force every other table into a full rewrite through a
+        // global ratio. Zero dirt with a published base is the cheapest
         // delta of all: clean shards write nothing.
-        let incremental_eligible =
-            has_published_base && global_dirty_ratio < 0.5 && !force_full_baseline;
         let any_incremental = std::sync::Mutex::new(false);
 
         // Collect dirty pages for incremental meta
@@ -683,7 +683,12 @@ impl GraphStorageContext {
                     {
                         false
                     } else {
-                        incremental_eligible
+                        let dirty_pages = table.total_dirty_pages();
+                        let total_table_pages = table.total_pages();
+                        has_published_base
+                            && !force_full_baseline
+                            && (total_table_pages == 0
+                                || (dirty_pages as f64) < 0.5 * (total_table_pages as f64))
                     };
                     if table_incremental {
                         if let Ok(mut guard) = any_incremental.lock() {
@@ -731,7 +736,7 @@ impl GraphStorageContext {
             });
             let meta = crate::persistence::dirty_page::IncrementalCheckpointMeta {
                 base_checkpoint_id,
-                dirty_pages: all_dirty_pages.clone(),
+                dirty_pages: all_dirty_pages,
                 page_checksums: std::collections::HashMap::new(),
                 total_pages,
                 dirty_ratio: global_dirty_ratio,
@@ -740,7 +745,7 @@ impl GraphStorageContext {
             // Write incremental.meta alongside data_dir (checkpoint root = data_dir parent)
             if let Some(parent) = data_dir.parent() {
                 let meta_path = parent.join("incremental.meta");
-                if let Ok(json) = serde_json::to_string_pretty(&meta) {
+                if let Ok(json) = serde_json::to_string(&meta) {
                     if let Err(e) =
                         crate::compression::write_shadow_file(&meta_path, json.as_bytes())
                     {

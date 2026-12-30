@@ -87,6 +87,9 @@ pub(super) fn handle(
         handle_count_binding: None,
         runtime: count_runtime.clone(),
         eval_env: eval_env_from_runtime(count_runtime.as_deref()),
+        shared_caches: Arc::clone(&op.shared_caches),
+        endpoint_local: Default::default(),
+        dst_tag_arc: None,
     };
     while let Some(chunk) = input.advance()? {
         if let Some(reader) = reader_guard.as_deref() {
@@ -242,6 +245,9 @@ pub(super) fn handle_all(
         handle_count_binding: None,
         runtime: count_runtime.clone(),
         eval_env: eval_env_from_runtime(count_runtime.as_deref()),
+        shared_caches: Arc::clone(&op.shared_caches),
+        endpoint_local: Default::default(),
+        dst_tag_arc: None,
     };
     let mut count_total: i64 = 0;
     while let Some(chunk) = input.advance()? {

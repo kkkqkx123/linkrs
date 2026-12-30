@@ -399,6 +399,64 @@ impl Column {
         Ok(value)
     }
 
+    /// Split batch rows into base-visible positions and history rows.
+    /// Positions are grouped by chunk first so each chunk state is
+    /// acquired once per run instead of once per row; the caller fills
+    /// visible positions through the page-grouped base batch and this
+    /// helper writes history values into `out` (aligned by position).
+    fn classify_visible_rows(
+        &self,
+        rows: &[usize],
+        query_ts: Timestamp,
+        chunks: &[super::ColumnChunk],
+        out: &mut [Option<Value>],
+    ) -> Vec<usize> {
+        let capacity = self.chunk_capacity();
+        let mut order: Vec<(usize, usize)> = rows
+            .iter()
+            .enumerate()
+            .map(|(pos, &row)| (row / capacity.max(1), pos))
+            .collect();
+        order.sort_by_key(|&(chunk_idx, _)| chunk_idx);
+        let mut visible: Vec<usize> = Vec::new();
+        let mut run_start = 0;
+        while run_start < order.len() {
+            let chunk_idx = order[run_start].0;
+            let mut run_end = run_start + 1;
+            while run_end < order.len() && order[run_end].0 == chunk_idx {
+                run_end += 1;
+            }
+            if let Some(chunk) = chunks.get(chunk_idx) {
+                let state = chunk.read_state();
+                for &(_, pos) in &order[run_start..run_end] {
+                    let row = rows[pos];
+                    if row < chunk.row_offset || row >= chunk.row_offset + chunk.row_count {
+                        continue;
+                    }
+                    let local = row - chunk.row_offset;
+                    let start_ts = state
+                        .visibility
+                        .create_ts()
+                        .get(local)
+                        .copied()
+                        .unwrap_or(0);
+                    if crate::mvcc_visibility::Visibility::is_column_visible(query_ts, start_ts) {
+                        visible.push(pos);
+                    } else {
+                        out[pos] = state
+                            .version_chains
+                            .as_ref()
+                            .and_then(|c| c.get(&local))
+                            .and_then(|chain| Self::search_chain(chain, query_ts))
+                            .and_then(|(_, value)| value);
+                    }
+                }
+            }
+            run_start = run_end;
+        }
+        visible
+    }
+
     /// Batch form of [`Self::try_get_at_ts`]: same visibility discipline
     /// and per-row failures, aligned with input order. Rows visible at
     /// `query_ts` read through one page-grouped base batch (evicted
@@ -416,34 +474,7 @@ impl Column {
             }
         }
         let chunks = self.chunks.read();
-        let capacity = self.chunk_capacity();
-        let mut visible: Vec<usize> = Vec::new();
-        for (pos, &row) in rows.iter().enumerate() {
-            let Some(chunk) = chunks.get(row / capacity.max(1)) else {
-                continue;
-            };
-            if row < chunk.row_offset || row >= chunk.row_offset + chunk.row_count {
-                continue;
-            }
-            let local = row - chunk.row_offset;
-            let state = chunk.read_state();
-            let start_ts = state
-                .visibility
-                .create_ts()
-                .get(local)
-                .copied()
-                .unwrap_or(0);
-            if crate::mvcc_visibility::Visibility::is_column_visible(query_ts, start_ts) {
-                visible.push(pos);
-            } else {
-                out[pos] = state
-                    .version_chains
-                    .as_ref()
-                    .and_then(|c| c.get(&local))
-                    .and_then(|chain| Self::search_chain(chain, query_ts))
-                    .and_then(|(_, value)| value);
-            }
-        }
+        let visible = self.classify_visible_rows(rows, query_ts, &chunks, &mut out);
         if !visible.is_empty() {
             let base_rows: Vec<usize> = visible.iter().map(|&pos| rows[pos]).collect();
             let values = self.try_get_many_in(&chunks, &base_rows)?;
@@ -466,34 +497,7 @@ impl Column {
             }
         }
         let chunks = self.chunks.read();
-        let capacity = self.chunk_capacity();
-        let mut visible: Vec<usize> = Vec::new();
-        for (pos, &row) in rows.iter().enumerate() {
-            let Some(chunk) = chunks.get(row / capacity.max(1)) else {
-                continue;
-            };
-            if row < chunk.row_offset || row >= chunk.row_offset + chunk.row_count {
-                continue;
-            }
-            let local = row - chunk.row_offset;
-            let state = chunk.read_state();
-            let start_ts = state
-                .visibility
-                .create_ts()
-                .get(local)
-                .copied()
-                .unwrap_or(0);
-            if crate::mvcc_visibility::Visibility::is_column_visible(query_ts, start_ts) {
-                visible.push(pos);
-            } else {
-                out[pos] = state
-                    .version_chains
-                    .as_ref()
-                    .and_then(|c| c.get(&local))
-                    .and_then(|chain| Self::search_chain(chain, query_ts))
-                    .and_then(|(_, value)| value);
-            }
-        }
+        let visible = self.classify_visible_rows(rows, query_ts, &chunks, &mut out);
         if !visible.is_empty() {
             let base_rows: Vec<usize> = visible.iter().map(|&pos| rows[pos]).collect();
             match self.try_get_many_in(&chunks, &base_rows) {

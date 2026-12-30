@@ -27,7 +27,7 @@ use linkrs_sync::vector_sync::VectorSyncCoordinator;
 use linkrs_sync::SyncManager;
 use parking_lot::RwLock;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 /// Query pipeline chain (sole ordering reference): parse, DML shape templating,
@@ -98,10 +98,13 @@ pub struct QueryPipelineManager<S: QueryStorage + 'static> {
     pub sequence_manager: Arc<linkrs_core::metadata::SequenceManager>,
     /// Serializes statistics collection to prevent concurrent re-collection.
     pub(crate) statistics_collect_lock: Arc<parking_lot::Mutex<()>>,
+    /// True while a background cold-start collection is in flight, so
+    /// concurrent first queries do not spawn duplicate collectors.
+    pub(crate) statistics_collect_inflight: Arc<AtomicBool>,
     /// Microseconds spent in the last statistics collection pass.
-    pub(crate) last_statistics_collection_us: AtomicU64,
+    pub(crate) last_statistics_collection_us: Arc<AtomicU64>,
     /// Times a non-forced collection was skipped due to lock contention.
-    pub(crate) statistics_collection_skips: AtomicU64,
+    pub(crate) statistics_collection_skips: Arc<AtomicU64>,
     /// Sample cap for per-tag/per-edge-type degree estimation during collection.
     pub(crate) statistics_sample_limit: usize,
     /// Minimum data-epoch advance that triggers an automatic refresh.
@@ -126,7 +129,7 @@ pub struct QueryPipelineManager<S: QueryStorage + 'static> {
     pub(crate) compiled_plan_memo: PrebindPlanMemo<CompiledPlanMemoKey>,
     /// Bumped by every statistics collection so an explicit ANALYZE retires
     /// plans priced under the previous statistics snapshot.
-    pub(crate) plan_stats_epoch: AtomicU64,
+    pub(crate) plan_stats_epoch: Arc<AtomicU64>,
     /// Parsed ASTs of normalized DML templates (`INSERT ... VALUES
     /// (@__dml_0, ...)`), avoiding a re-parse per execution. Bounded
     /// multi-entry map keyed by exact normalized text. Unlike plan memos it
@@ -216,8 +219,9 @@ impl<S: QueryStorage + 'static> QueryPipelineManager<S> {
             sequence_manager: Arc::new(linkrs_core::metadata::SequenceManager::new()),
             session_controller: parking_lot::RwLock::new(None),
             statistics_collect_lock: Arc::new(parking_lot::Mutex::new(())),
-            last_statistics_collection_us: AtomicU64::new(0),
-            statistics_collection_skips: AtomicU64::new(0),
+            statistics_collect_inflight: Arc::new(AtomicBool::new(false)),
+            last_statistics_collection_us: Arc::new(AtomicU64::new(0)),
+            statistics_collection_skips: Arc::new(AtomicU64::new(0)),
             statistics_sample_limit: Self::DEFAULT_STATISTICS_SAMPLE_LIMIT,
             statistics_min_epoch_delta: Self::DEFAULT_STATISTICS_MIN_EPOCH_DELTA,
             default_cost_profile_label: String::new(),
@@ -225,7 +229,7 @@ impl<S: QueryStorage + 'static> QueryPipelineManager<S> {
             dml_shape_cache_enabled: true,
             dml_plan_memo: PrebindPlanMemo::new(DML_PLAN_MEMO_CAP, "dml"),
             compiled_plan_memo: PrebindPlanMemo::new(COMPILED_PLAN_MEMO_CAP, "read"),
-            plan_stats_epoch: AtomicU64::new(0),
+            plan_stats_epoch: Arc::new(AtomicU64::new(0)),
             dml_template_ast: BoundedLru::new(DML_SHAPE_CACHE_CAP),
             dml_template_ast_parse_count: std::sync::atomic::AtomicU64::new(0),
             dml_template_ast_hit_count: std::sync::atomic::AtomicU64::new(0),
@@ -472,6 +476,14 @@ impl<S: QueryStorage + 'static> QueryPipelineManager<S> {
             Some(storage) => storage.read().stats_epoch(),
             None => return 0,
         };
+        // Cold start (no stamp at all) collects in the background: the
+        // first query on a freshly opened database must not pay the
+        // full-space sampling pass, and statistics only steer planning,
+        // so early queries plan over the previous (or empty) snapshot
+        // while the collector runs. A stamp that exists but went stale
+        // beyond the delta keeps the synchronous refresh, preserving
+        // the established freshness semantics for warm workloads.
+        let mut cold_start = true;
         if schema_version != 0 && data_epoch != 0 {
             let stamp = if counts_only {
                 stats_manager.counts_stamp(space)
@@ -492,8 +504,14 @@ impl<S: QueryStorage + 'static> QueryPipelineManager<S> {
                 {
                     return 0;
                 }
-                _ => {}
+                Some(_) => {
+                    cold_start = false;
+                }
             }
+        }
+        if cold_start {
+            self.spawn_statistics_collect(space, counts_only, property_allowlist, table_allowlist);
+            return 0;
         }
         let result = if counts_only {
             self.collect_counts(space, table_allowlist)
@@ -582,6 +600,151 @@ impl<S: QueryStorage + 'static> QueryPipelineManager<S> {
         result
     }
 
+    /// Spawn the one background cold-start collector for this space.
+    /// The in-flight flag dedupes concurrent first queries; the shared
+    /// collection lock inside the runner serializes against foreground
+    /// ANALYZE and refresh passes. Failures degrade to no-statistics
+    /// fallbacks on the next query, which re-arms the spawn.
+    fn spawn_statistics_collect(
+        &self,
+        space: &str,
+        counts_only: bool,
+        property_allowlist: Option<&std::collections::HashSet<String>>,
+        table_allowlist: Option<&std::collections::HashSet<String>>,
+    ) {
+        if self
+            .statistics_collect_inflight
+            .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            return;
+        }
+        let Some(storage) = self.storage.clone() else {
+            self.statistics_collect_inflight
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+            return;
+        };
+        let lock = Arc::clone(&self.statistics_collect_lock);
+        let plan_epoch = Arc::clone(&self.plan_stats_epoch);
+        let skips = Arc::clone(&self.statistics_collection_skips);
+        let last_us = Arc::clone(&self.last_statistics_collection_us);
+        let schema_generation = Arc::clone(&self.schema_generation);
+        let stats_manager = self.optimizer_engine.stats_manager().clone();
+        let sample_limit = self.statistics_sample_limit;
+        let space = space.to_string();
+        let property_allowlist = property_allowlist.cloned();
+        let table_allowlist = table_allowlist.cloned();
+        let inflight = Arc::clone(&self.statistics_collect_inflight);
+        log::debug!(
+            "Statistics cold-start collection deferred to background for space '{}'",
+            space
+        );
+        let spawned = std::thread::Builder::new()
+            .name("stats-collect".to_string())
+            .spawn(move || {
+                struct InflightGuard(Arc<AtomicBool>);
+                impl Drop for InflightGuard {
+                    fn drop(&mut self) {
+                        self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+                    }
+                }
+                let _guard = InflightGuard(inflight);
+                Self::run_background_statistics_collect(
+                    lock,
+                    plan_epoch,
+                    skips,
+                    last_us,
+                    stats_manager,
+                    storage,
+                    schema_generation,
+                    sample_limit,
+                    &space,
+                    counts_only,
+                    property_allowlist.as_ref(),
+                    table_allowlist.as_ref(),
+                );
+            });
+        if spawned.is_err() {
+            self.statistics_collect_inflight
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// Background twin of the foreground collection bodies: same lock,
+    /// same plan-epoch bump, same collector entry points. Runs detached;
+    /// the in-flight flag owned by the closure resets on drop.
+    #[allow(clippy::too_many_arguments)]
+    fn run_background_statistics_collect(
+        lock: Arc<parking_lot::Mutex<()>>,
+        plan_epoch: Arc<AtomicU64>,
+        skips: Arc<AtomicU64>,
+        last_us: Arc<AtomicU64>,
+        stats_manager: Arc<crate::optimizer::stats::StatisticsManager>,
+        storage: Arc<RwLock<S>>,
+        schema_generation: Arc<AtomicU64>,
+        sample_limit: usize,
+        space: &str,
+        counts_only: bool,
+        property_allowlist: Option<&std::collections::HashSet<String>>,
+        table_allowlist: Option<&std::collections::HashSet<String>>,
+    ) {
+        let start = std::time::Instant::now();
+        let _guard = match lock.try_lock() {
+            Some(guard) => guard,
+            None => {
+                skips.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return;
+            }
+        };
+        plan_epoch.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let schema_version = schema_generation.load(std::sync::atomic::Ordering::Relaxed);
+        let storage_dyn: Arc<RwLock<dyn QueryStorage>> = storage;
+        let data_epoch = storage_dyn.read().stats_epoch();
+        let result = if counts_only {
+            crate::optimizer::stats::StatisticsCollector::collect_counts_only(
+                &stats_manager,
+                &storage_dyn,
+                space,
+                schema_version,
+                data_epoch,
+                sample_limit,
+                table_allowlist,
+            )
+        } else {
+            crate::optimizer::stats::StatisticsCollector::collect_space(
+                &stats_manager,
+                &storage_dyn,
+                space,
+                schema_version,
+                data_epoch,
+                sample_limit,
+                property_allowlist,
+                table_allowlist,
+            )
+        };
+        last_us.store(
+            start.elapsed().as_micros() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        match result {
+            Ok(summary) => {
+                log::info!(
+                    "Background statistics collection for space '{}': {} tags, {} edge types{}",
+                    space,
+                    summary.tags,
+                    summary.edge_types,
+                    if summary.cached { " (cached)" } else { "" }
+                );
+            }
+            Err(error) => {
+                log::warn!(
+                    "Background statistics collection for space '{}' failed: {}",
+                    space,
+                    error
+                );
+            }
+        }
+    }
+
     pub fn with_query_registry(mut self, registry: Arc<QueryRegistry>) -> Self {
         self.query_registry = Some(registry);
         self
@@ -667,8 +830,9 @@ impl<S: QueryStorage + 'static> QueryPipelineManager<S> {
             sequence_manager: Arc::new(linkrs_core::metadata::SequenceManager::new()),
             session_controller: parking_lot::RwLock::new(None),
             statistics_collect_lock: Arc::new(parking_lot::Mutex::new(())),
-            last_statistics_collection_us: AtomicU64::new(0),
-            statistics_collection_skips: AtomicU64::new(0),
+            statistics_collect_inflight: Arc::new(AtomicBool::new(false)),
+            last_statistics_collection_us: Arc::new(AtomicU64::new(0)),
+            statistics_collection_skips: Arc::new(AtomicU64::new(0)),
             statistics_sample_limit: Self::DEFAULT_STATISTICS_SAMPLE_LIMIT,
             statistics_min_epoch_delta: Self::DEFAULT_STATISTICS_MIN_EPOCH_DELTA,
             default_cost_profile_label: String::new(),
@@ -676,7 +840,7 @@ impl<S: QueryStorage + 'static> QueryPipelineManager<S> {
             dml_shape_cache_enabled: true,
             dml_plan_memo: PrebindPlanMemo::new(DML_PLAN_MEMO_CAP, "dml"),
             compiled_plan_memo: PrebindPlanMemo::new(COMPILED_PLAN_MEMO_CAP, "read"),
-            plan_stats_epoch: AtomicU64::new(0),
+            plan_stats_epoch: Arc::new(AtomicU64::new(0)),
             dml_template_ast: BoundedLru::new(DML_SHAPE_CACHE_CAP),
             dml_template_ast_parse_count: std::sync::atomic::AtomicU64::new(0),
             dml_template_ast_hit_count: std::sync::atomic::AtomicU64::new(0),

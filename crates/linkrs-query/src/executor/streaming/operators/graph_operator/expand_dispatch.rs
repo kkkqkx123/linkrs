@@ -17,7 +17,7 @@ use linkrs_core::{Edge, EdgeDirection, Value, Vertex};
 use super::super::visited_set::VisitedSet;
 use super::expand_buffer::visible_rows;
 use super::expand_columnar::check_output_layout;
-use super::expand_mask::{compile_edge_mask, EdgeMask};
+use super::expand_mask::{compile_dst_key_set, compile_edge_mask, BuildKeySet, EdgeMask};
 use super::expand_seeds::{materialize_rowless_rows, row_passes_filter, seed_slot};
 use super::ExpandCtx;
 
@@ -85,6 +85,95 @@ impl ExpandCtx<'_> {
             .map(std::sync::Arc::new);
         self.handle_count_binding = Some(binding.clone());
         binding
+    }
+
+    /// Edge endpoint labels for one edge type, resolved once per operator
+    /// execution. The schema is fixed for the execution snapshot, so every
+    /// chunk and edge after the first pays one map probe instead of a
+    /// schema-manager scan per edge.
+    fn endpoint_tags(
+        &mut self,
+        reader: &dyn QueryStorage,
+        edge_type: &str,
+    ) -> Option<(Arc<str>, Arc<str>)> {
+        if let Some(hit) = self.endpoint_local.get(edge_type) {
+            return hit.clone();
+        }
+        {
+            let shared = self.shared_caches.endpoint_tags.read();
+            if let Some(hit) = shared.get(edge_type) {
+                let hit = hit.clone();
+                drop(shared);
+                self.endpoint_local.insert(edge_type.to_string(), hit.clone());
+                return hit;
+            }
+        }
+        let resolved = match reader.get_edge_type(self.space_name, edge_type) {
+            Ok(Some(info)) if !info.src_tag_name.is_empty() && !info.dst_tag_name.is_empty() => {
+                Some((
+                    Arc::from(info.src_tag_name.as_str()),
+                    Arc::from(info.dst_tag_name.as_str()),
+                ))
+            }
+            _ => None,
+        };
+        self.endpoint_local
+            .insert(edge_type.to_string(), resolved.clone());
+        self.shared_caches
+            .endpoint_tags
+            .write()
+            .insert(edge_type.to_string(), resolved.clone());
+        resolved
+    }
+
+    /// Neighbor label for one hop edge: the plan destination tag when the
+    /// plan fixes one, otherwise the schema endpoint on the neighbor side.
+    /// Replaces per-edge schema reads with the execution endpoint cache.
+    pub(super) fn neighbor_tag(
+        &mut self,
+        reader: &dyn QueryStorage,
+        edge_type: &str,
+        neighbor_is_dst: bool,
+    ) -> Option<Arc<str>> {
+        if !self.dst_tag.is_empty() {
+            if self.dst_tag_arc.is_none() {
+                self.dst_tag_arc = Some(Arc::from(self.dst_tag));
+            }
+            return self.dst_tag_arc.clone();
+        }
+        let (src_tag, dst_tag) = self.endpoint_tags(reader, edge_type)?;
+        Some(if neighbor_is_dst { dst_tag } else { src_tag })
+    }
+
+    /// Static edge-predicate mask for this execution, compiled once.
+    /// The filter and statement environment are execution constants, so
+    /// every chunk reuses the same compiled conditions.
+    pub(super) fn edge_mask(&self) -> Arc<Option<EdgeMask>> {
+        self.shared_caches
+            .edge_mask
+            .get_or_init(|| {
+                Arc::new(compile_edge_mask(
+                    self.filter_expr,
+                    &self.col_names_template,
+                    Some(&self.eval_env),
+                ))
+            })
+            .clone()
+    }
+
+    /// Destination key set for this execution, compiled once. See
+    /// [`Self::edge_mask`] for the lifetime rationale.
+    pub(super) fn dst_keys(&self) -> Arc<Option<BuildKeySet>> {
+        self.shared_caches
+            .dst_keys
+            .get_or_init(|| {
+                Arc::new(compile_dst_key_set(
+                    self.filter_expr,
+                    &self.col_names_template,
+                    Some(&self.eval_env),
+                ))
+            })
+            .clone()
     }
 }
 
@@ -317,7 +406,11 @@ pub(super) fn expand_on_chunk(
     // chain. Edges that fail a maskable conjunct can never pass the row
     // filter, so they skip row assembly below. A mask hit still runs the
     // full row filter; no mask keeps the prior path byte-identical.
-    let edge_mask = compile_edge_mask(filter_expr, &ctx.col_names_template, Some(&ctx.eval_env));
+    let edge_mask = ctx.edge_mask();
+    let edge_mask_ref: Option<&EdgeMask> = match &*edge_mask {
+        Some(mask) => Some(mask),
+        None => None,
+    };
 
     // Build the list of seed vertex IDs: from the chunk rows, or from explicit src_vids.
     // Seeds prefer full vertex values (preserving tags); bare ids without
@@ -476,7 +569,7 @@ pub(super) fn expand_on_chunk(
             &seed_vertices,
             &edge_bypass,
             &dst_bypass,
-            edge_mask.as_ref(),
+            edge_mask_ref,
         )? {
             return finish_expand_chunk(batched, output_layout);
         }
@@ -542,7 +635,7 @@ pub(super) fn expand_on_chunk(
             // Mask pre-check before assembly: a miss implies the row
             // filter would drop this edge. Edges without materialized
             // properties fall through to the row filter unchanged.
-            if let (Some(mask), Some(edge)) = (edge_mask.as_ref(), event.edge.as_ref()) {
+            if let (Some(mask), Some(edge)) = (edge_mask_ref, event.edge.as_ref()) {
                 if !mask.matches(edge) {
                     continue;
                 }
@@ -627,13 +720,50 @@ fn finish_expand_chunk(
 /// single hops: visited contains only the seed, per-path checks reduce to a
 /// self-loop guard, and every surviving edge still runs the full row
 /// filter. Returns `None` when the shape needs the per-seed runtime path.
+/// Batch-read destination vertices decoding only the demanded
+/// properties. A non-empty plan demand projects the read unless the
+/// tag carries TTL: the expiry verdict reads the TTL column from the
+/// decoded record, so projecting it away would resurrect expired
+/// vertices. Every other demand shape keeps the full read.
+pub(super) fn dst_vertices_batch(
+    reader: &dyn QueryStorage,
+    space_name: &str,
+    tag: &str,
+    ctx: &ExpandCtx,
+    ids: &[VertexId],
+) -> Result<Vec<Option<Vertex>>, linkrs_core::StorageError> {
+    let projected = match ctx.dst_required_props.as_ref() {
+        Some(props) if !props.is_empty() => {
+            let tag_ttl = reader
+                .get_tag(space_name, tag)
+                .map(|tag| tag.is_some_and(|info| info.ttl_duration.is_some()))
+                .unwrap_or(true);
+            if tag_ttl {
+                None
+            } else {
+                Some(
+                    props
+                        .iter()
+                        .map(|s| Arc::from(s.as_str()))
+                        .collect::<Vec<Arc<str>>>(),
+                )
+            }
+        }
+        _ => None,
+    };
+    match projected {
+        Some(projection) => reader.get_vertices_projected_batch(space_name, tag, ids, &projection),
+        None => reader.get_vertices_batch(space_name, tag, ids),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn expand_single_layer_batched(
     reader: &dyn QueryStorage,
     space_name: &str,
     edge_types: &[String],
     direction: EdgeDirection,
-    ctx: &ExpandCtx,
+    ctx: &mut ExpandCtx,
     seed_vids: &[VertexId],
     seed_rows: &[Vec<Value>],
     seed_vertices: &[Option<Vertex>],
@@ -644,20 +774,32 @@ fn expand_single_layer_batched(
     if seed_vids.is_empty() {
         return Ok(Some(Vec::new()));
     }
-    let dst_keys = super::expand_mask::compile_dst_key_set(
-        ctx.filter_expr,
-        &ctx.col_names_template,
-        Some(&ctx.eval_env),
-    );
+    let dst_keys = ctx.dst_keys();
+    let dst_keys_ref: Option<&BuildKeySet> = match &*dst_keys {
+        Some(keys) => Some(keys),
+        None => None,
+    };
     // Push the key-set groups into the storage read so far-end neighbors
     // outside every key group skip property decoding. The exact key check
     // below still runs per edge; an empty group set keeps the full read.
-    let dst_groups = dst_keys.as_ref().and_then(|keys| {
+    let dst_groups = dst_keys_ref.and_then(|keys| {
         let groups = keys.groups();
         (!groups.is_empty()).then_some(groups)
     });
+    // Decode only the demanded edge properties. TTL types keep the full
+    // read: the expiry check reads the TTL column from the decoded edge,
+    // so a projection without it would leak expired edges.
+    let edge_ttl = match reader.edge_types_ttl_active(space_name, edge_types) {
+        Ok(active) => active,
+        Err(_) => return Ok(None),
+    };
+    let projection = if edge_ttl {
+        None
+    } else {
+        edge_projection(ctx.edge_required_props.as_deref())
+    };
     let batches = match reader.get_node_edges_projected_batch_with_dst_groups(
-        space_name, seed_vids, direction, edge_types, None, dst_groups,
+        space_name, seed_vids, direction, edge_types, projection.as_deref(), dst_groups,
     ) {
         Ok(batches) => batches,
         Err(_) => return Ok(None),
@@ -698,7 +840,7 @@ fn expand_single_layer_batched(
                     }
                 }
             };
-            if let Some(keys) = dst_keys.as_ref() {
+            if let Some(keys) = dst_keys_ref {
                 if !keys.contains(&dst) {
                     continue;
                 }
@@ -735,35 +877,65 @@ fn expand_single_layer_batched(
         }
         return Ok(Some(out_rows));
     }
-    let dst_tag = match ctx.dst_tag.is_empty() {
-        true => None,
-        false => Some(ctx.dst_tag),
-    };
-    let all_dst: Vec<VertexId> = kept.iter().map(|k| k.dst).collect();
-    let destinations: Vec<Option<Vertex>> = if let Some(tag) = dst_tag.as_deref() {
-        match reader.get_vertices_batch(space_name, tag, &all_dst) {
-            Ok(rows) => rows,
-            Err(_) => return Ok(None),
-        }
-    } else {
-        let mut resolved: Vec<Option<Vertex>> = Vec::with_capacity(all_dst.len());
+    // Resolve destinations once per unique (tag, id). Fanout shapes
+    // reference the same neighbor from many seeds, so per-edge reads
+    // repeat the same column decoding; unique ids are batch-read per
+    // tag and each kept edge clones its destination from that set.
+    // Neighbor tags come from the execution endpoint cache instead of
+    // a schema lookup per edge.
+    let destinations: Vec<Option<Vertex>> = {
+        let mut tag_slots: Vec<Arc<str>> = Vec::new();
+        let mut slot_of_tag: std::collections::HashMap<Arc<str>, usize> =
+            std::collections::HashMap::new();
+        let mut kept_slot: Vec<Option<usize>> = Vec::with_capacity(kept.len());
         for k in &kept {
-            let tag_opt = crate::executor::traversal::graph_reader::resolve_neighbor_tag(
-                reader,
-                space_name,
-                &k.edge,
-                &k.dst,
-                ctx.dst_tag,
-            );
-            match tag_opt {
-                Some(tag) => match reader.get_vertex(space_name, &tag, &k.dst) {
-                    Ok(v) => resolved.push(v),
-                    Err(_) => return Ok(None),
-                },
-                None => resolved.push(None),
+            let tag = ctx.neighbor_tag(reader, k.edge.edge_type(), k.dst == *k.edge.dst());
+            kept_slot.push(match tag {
+                Some(tag) => Some(match slot_of_tag.get(&tag) {
+                    Some(&slot) => slot,
+                    None => {
+                        let slot = tag_slots.len();
+                        tag_slots.push(Arc::clone(&tag));
+                        slot_of_tag.insert(tag, slot);
+                        slot
+                    }
+                }),
+                None => None,
+            });
+        }
+        let mut unique_by_slot: Vec<Vec<VertexId>> = vec![Vec::new(); tag_slots.len()];
+        let mut seen_by_slot: Vec<std::collections::HashSet<VertexId>> =
+            vec![Default::default(); tag_slots.len()];
+        for (k, slot) in kept.iter().zip(kept_slot.iter()) {
+            if let Some(slot) = slot {
+                if seen_by_slot[*slot].insert(k.dst) {
+                    unique_by_slot[*slot].push(k.dst);
+                }
             }
         }
-        resolved
+        let mut unique_vertices: std::collections::HashMap<(usize, VertexId), Vertex> =
+            std::collections::HashMap::new();
+        for (slot, ids) in unique_by_slot.iter().enumerate() {
+            if ids.is_empty() {
+                continue;
+            }
+            let rows = match dst_vertices_batch(reader, space_name, &tag_slots[slot], ctx, ids) {
+                Ok(rows) => rows,
+                Err(_) => return Ok(None),
+            };
+            for (id, vertex) in ids.iter().zip(rows) {
+                if let Some(vertex) = vertex {
+                    unique_vertices.insert((slot, *id), vertex);
+                }
+            }
+        }
+        kept.iter()
+            .enumerate()
+            .map(|(idx, k)| match kept_slot[idx] {
+                Some(slot) => unique_vertices.get(&(slot, k.dst)).cloned(),
+                None => None,
+            })
+            .collect()
     };
     // Consume kept edges and destinations by value: assembly moves each
     // edge into its row instead of cloning it per emitted row, and the
