@@ -2,7 +2,7 @@
 
 use super::super::core::EdgeStore;
 use super::layout::{in_append_path, in_group_path, out_append_path, out_group_path};
-use super::snapshot_cache::{backfill_snapshot_file, sync_snapshot_file};
+use super::snapshot_cache::{backfill_snapshot_file, pack_variant_snapshot, sync_snapshot_file};
 use crate::edge::edge_table::checkpoint::snapshot::{
     snapshot_path_for, write_snapshot_file, MappedFrozen,
 };
@@ -167,6 +167,8 @@ impl EdgeStore {
                             dir_edge_count: demote_edges,
                         },
                     )?;
+                    drop(shards);
+                    self.attach_fresh_snapshot(outgoing, gid, &base_path);
                 }
                 rebalanced |= had_delete_dirt;
             } else {
@@ -234,6 +236,8 @@ impl EdgeStore {
                                 dir_edge_count: demote_edges,
                             },
                         )?;
+                        drop(shards);
+                        self.attach_fresh_snapshot(outgoing, gid, &base_path);
                     }
                 } else {
                     let ops = encode_append_ops(manifest, &merged_inserts, &merged_deletes);
@@ -262,6 +266,42 @@ impl EdgeStore {
             }
         }
         Ok((written, rebalanced))
+    }
+
+    /// Attach the just-synced snapshot sidecar to a group demoted to a
+    /// mutable shell by this flush, so post-flush reads serve from the
+    /// mapping instead of the lazy decode cache. An open failure leaves
+    /// the decode path in charge and is counted, mirroring the load-side
+    /// fallback accounting.
+    fn attach_fresh_snapshot(&mut self, outgoing: bool, gid: usize, base_path: &Path) {
+        let snapshot = snapshot_path_for(base_path);
+        match MappedFrozen::open_with_intent(&snapshot, self.config.memory_intent) {
+            Ok(mapped) => {
+                let shards = if outgoing {
+                    &mut self.out_csr
+                } else {
+                    &mut self.in_csr
+                };
+                if let Err(error) = shards.attach_shell_mapped(gid, mapped) {
+                    log::debug!(
+                        "demoted group {} snapshot attach declined: {}",
+                        gid,
+                        error
+                    );
+                }
+            }
+            Err(error) => {
+                log::debug!(
+                    "demoted group {} snapshot attach unavailable ({}): {}",
+                    gid,
+                    snapshot.display(),
+                    error,
+                );
+                if let Some(stats) = &self.stats_manager {
+                    stats.add_value(linkrs_metrics::MetricType::SnapshotFallbackCount);
+                }
+            }
+        }
     }
 
     /// Unwrap one append-sidecar page payload: checks the section header,
@@ -382,17 +422,96 @@ impl EdgeStore {
             let snapshot = snapshot_path_for(&path);
             let has_append_delta = append_path.exists();
             if !dir_entry.frozen {
-                // The base decodes lazily, but a pending append sidecar
-                // is validated at open: a torn delta must fail the load
-                // closed here, not surface later on first touch. The
-                // decoded ops are discarded; materialization replays
-                // them onto the decoded base.
+                // A pending append sidecar rides in the locator and
+                // replays on materialization, so the group keeps the
+                // lazy decode path: a mapped read view cannot absorb
+                // the delta. The delta is validated at open so a torn
+                // sidecar fails the load closed here, not on first
+                // touch; the decoded ops are discarded.
                 if has_append_delta {
                     let (raw, _) = super::super::persistence::read_pages_from_file(&append_path)?;
                     let carried = Self::unwrap_append_sidecar(&raw, append_section)?;
                     decode_append_ops(&carried, manifest)?;
+                    shards.install_mutable_shell(gid, shell)?;
+                    shards.clear_group_dirty(gid);
+                    continue;
                 }
-                shards.install_mutable_shell(gid, shell)?;
+                // No delta: the base is immutable inside this epoch
+                // directory, so a snapshot sidecar derived from it is a
+                // valid mapped read source. Attach it when it opens and
+                // its live edge count matches the directory record;
+                // otherwise transcode this one group (decode once,
+                // rewrite the sidecar, attach the mapping) and drop the
+                // heap transient back to the shell placeholder. Any
+                // failure leaves the lazy decode path in charge and is
+                // counted, never fatal to the open.
+                let mut mapped_attached = false;
+                if snapshot.exists() {
+                    match MappedFrozen::open_with_intent(&snapshot, self.config.memory_intent) {
+                        Ok(mapped) if mapped.edge_count() == dir_entry.edge_count => {
+                            shards.install_mutable_shell(gid, shell.clone())?;
+                            shards.attach_shell_mapped(gid, mapped)?;
+                            mapped_attached = true;
+                        }
+                        Ok(mapped) => log::debug!(
+                            "mutable group {} snapshot edge count {} differs from directory {}; transcoding",
+                            gid,
+                            mapped.edge_count(),
+                            dir_entry.edge_count,
+                        ),
+                        Err(error) => log::debug!(
+                            "snapshot cache miss for mutable group {} ({}), transcoding single group: {}",
+                            gid,
+                            snapshot.display(),
+                            error,
+                        ),
+                    }
+                }
+                if !mapped_attached {
+                    let transcoded = (|| -> StorageResult<MappedFrozen> {
+                        let variant = shards.group_variant_mut(gid).ok_or_else(|| {
+                            StorageError::deserialize_error(format!(
+                                "group {} missing on load",
+                                gid
+                            ))
+                        })?;
+                        super::super::persistence::load_csr(&path, variant, expected)?;
+                        let packed = pack_variant_snapshot(variant).ok_or_else(|| {
+                            StorageError::deserialize_error(format!(
+                                "mutable group {} base holds no packable rows",
+                                gid
+                            ))
+                        })?;
+                        if packed.edge_count() != dir_entry.edge_count {
+                            return Err(StorageError::deserialize_error(format!(
+                                "mutable group {} packed edge count {} differs from directory {}",
+                                gid,
+                                packed.edge_count(),
+                                dir_entry.edge_count,
+                            )));
+                        }
+                        write_snapshot_file(&packed, &snapshot)?;
+                        MappedFrozen::open_with_intent(&snapshot, self.config.memory_intent)
+                    })();
+                    shards.clear_group_to_empty(gid);
+                    match transcoded {
+                        Ok(mapped) => {
+                            shards.install_mutable_shell(gid, shell)?;
+                            shards.attach_shell_mapped(gid, mapped)?;
+                        }
+                        Err(error) => {
+                            log::warn!(
+                                "mutable group {} snapshot transcode unavailable ({}); serving from lazy decode",
+                                gid,
+                                error,
+                            );
+                            if let Some(stats) = &self.stats_manager {
+                                stats.add_value(linkrs_metrics::MetricType::SnapshotFallbackCount);
+                            }
+                            shards.install_mutable_shell(gid, shell)?;
+                        }
+                    }
+                }
                 shards.clear_group_dirty(gid);
                 continue;
             }

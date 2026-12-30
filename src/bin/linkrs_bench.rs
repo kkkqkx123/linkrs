@@ -1529,6 +1529,19 @@ fn cmd_run(args: &[String]) {
     if let Some(kb) = rss_peak_kb() {
         println!("[run] VmHWM peak at end: {kb} kB");
     }
+    let (
+        decode_calls,
+        decode_us,
+        read_hits,
+        read_misses,
+        evictions,
+        insert_bytes,
+        budget_total,
+        consumers,
+    ) = linkrs::storage::edge::shell_read_stats();
+    println!(
+        "[run] shell_read_stats decode_calls={decode_calls} decode_us={decode_us} read_hits={read_hits} read_misses={read_misses} evictions={evictions} insert_bytes={insert_bytes} budget_total={budget_total} consumers={consumers}"
+    );
     drop(session);
     database.close();
     // Checkpoint retention runs during close, so the failure counter is only

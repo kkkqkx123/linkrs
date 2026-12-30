@@ -87,6 +87,7 @@ pub use manifest::{GroupDirEntry, TableShardManifest};
 pub use stats::NodeGroupStats;
 
 pub(crate) use append_log::{decode_append_ops, encode_append_ops, ShardAppendLog};
+pub use shell::shell_read_stats;
 
 #[derive(Debug, Clone)]
 struct Shard {
@@ -195,6 +196,7 @@ impl ShellCache {
     /// variants for the caller to drop outside the cache lock.
     fn put(&mut self, gid: usize, variant: CsrVariant, budget: usize) -> Vec<CsrVariant> {
         let bytes = variant.used_memory_size();
+        shell::note_shell_cache_insert(bytes);
         if let Some((_, old_bytes)) = self.entries.insert(gid, (variant, bytes)) {
             self.bytes = self.bytes.saturating_sub(old_bytes);
             if let Some(position) = self.order.iter().position(|&cached| cached == gid) {

@@ -535,8 +535,9 @@ fn missing_groups_leave_no_files() {
             );
         }
     }
-    // Mutable groups never carry a snapshot sidecar either.
-    assert!(!snapshot_path_for(&dir.path().join(out_group_file(244))).exists());
+    // Mutable groups carry a snapshot sidecar synced with their base
+    // at flush, as the mapped read form for shell groups.
+    assert!(snapshot_path_for(&dir.path().join(out_group_file(244))).exists());
     let mut loaded = make_table();
     loaded.load(dir.path()).expect("load should succeed");
     assert_eq!(

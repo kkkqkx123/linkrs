@@ -4,6 +4,7 @@ use super::super::core::EdgeStore;
 use super::layout::{
     file_bytes, in_group_path, manifest_path, out_group_path, props_group_path, ts_group_path,
 };
+use super::snapshot::snapshot_path_for;
 use super::topology::GroupFlush;
 use crate::edge::node_group::{EdgeCheckpointKind, TableShardManifest};
 use crate::edge::CsrBase;
@@ -66,13 +67,16 @@ impl EdgeStore {
 
     /// Link clean authoritative files from the previous checkpoint tree
     /// into the fresh one. Only files this flush will not rewrite are
-    /// linked: clean topology groups (no dirt, no append log), timestamp
-    /// shards of clean owners, and property shards of clean owners other
-    /// than the fallback owner. Dirty or append-carrying groups are
-    /// rewritten below exactly as without carryover, so a later in-place
-    /// rewrite can never alias the previous tree. Derived cache files
-    /// are never linked; the load side rebuilds them. Every failure
-    /// degrades to the ordinary missing-file rewrite path.
+    /// linked: clean topology groups (no dirt, no append log) together
+    /// with their snapshot sidecars, timestamp shards of clean owners,
+    /// and property shards of clean owners other than the fallback
+    /// owner. Dirty or append-carrying groups are rewritten below
+    /// exactly as without carryover, so a later in-place rewrite can
+    /// never alias the previous tree; sidecar writes swap in through a
+    /// temp rename, so a linked sidecar is never mutated through the
+    /// alias either. Other derived cache files are never linked; the
+    /// load side rebuilds them. Every failure degrades to the ordinary
+    /// missing-file rewrite path.
     fn link_carryover_files(&mut self, previous: &Path, dir: &Path) {
         fn carry(source: &Path, target: &Path) {
             if !source.is_file() || target.exists() {
@@ -98,6 +102,9 @@ impl EdgeStore {
                     (in_group_path(previous, gid), in_group_path(dir, gid))
                 };
                 carry(&source, &target);
+                // The sidecar rides with its clean base: identical base
+                // bytes make the carried mapping valid for this epoch.
+                carry(&snapshot_path_for(&source), &snapshot_path_for(&target));
             }
         };
         carry_groups(&self.out_csr, true);

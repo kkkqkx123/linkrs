@@ -39,8 +39,18 @@ fn record_phase(counter: &AtomicU64, started: Instant) {
 pub(crate) fn recovery_phase_snapshot() -> String {
     let (materialize_calls, materialize_hits) = crate::edge::node_group::shell::materialize_stats();
     let (spill_groups, spill_bytes) = crate::edge::edge_table::core::spill::spill_stats();
+    let (
+        decode_calls,
+        decode_us,
+        read_hits,
+        read_misses,
+        evictions,
+        insert_bytes,
+        budget,
+        consumers,
+    ) = crate::edge::node_group::shell::shell_read_stats();
     format!(
-        "edge_inserts={} resolve_ms={} insert_ms={} shell_materialize={} shell_cache_hits={} spill_groups={} spill_freed_bytes={} shell_load_failures={}",
+        "edge_inserts={} resolve_ms={} insert_ms={} shell_materialize={} shell_cache_hits={} spill_groups={} spill_freed_bytes={} shell_load_failures={} shell_decode_calls={} shell_decode_us={} shell_read_hits={} shell_read_misses={} shell_evictions={} shell_insert_bytes={} shell_budget_total={} shell_consumers={}",
         INSERT_OPS.load(Ordering::Relaxed),
         RESOLVE_NS.load(Ordering::Relaxed) / 1_000_000,
         INSERT_NS.load(Ordering::Relaxed) / 1_000_000,
@@ -49,6 +59,14 @@ pub(crate) fn recovery_phase_snapshot() -> String {
         spill_groups,
         spill_bytes,
         crate::edge::node_group::shell::shell_load_failure_count(),
+        decode_calls,
+        decode_us,
+        read_hits,
+        read_misses,
+        evictions,
+        insert_bytes,
+        budget,
+        consumers,
     )
 }
 

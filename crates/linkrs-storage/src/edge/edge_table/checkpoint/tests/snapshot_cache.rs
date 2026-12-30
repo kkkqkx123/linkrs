@@ -148,7 +148,7 @@ fn corrupt_snapshot_falls_back_to_authoritative() {
 }
 
 #[test]
-fn mutable_flush_removes_stale_snapshot() {
+fn mutable_flush_refreshes_stale_snapshot() {
     use linkrs_core::types::Timestamp;
     let mut table = make_table();
     table
@@ -166,8 +166,12 @@ fn mutable_flush_removes_stale_snapshot() {
     assert!(snapshot.exists());
 
     // Unfreezing makes the group mutable again; the next flush rewrites
-    // the base and must drop the stale snapshot file with it.
+    // the base and refreshes the snapshot sidecar from the mutable
+    // rows, so the sidecar never describes the pre-unfreeze frozen form.
     table.unfreeze_group(true, 0).unwrap();
+    table
+        .insert_edge(0, 2, 0, &[("weight".into(), Value::Double(2.0))], 250)
+        .unwrap();
     table
         .flush(
             dir.path(),
@@ -175,9 +179,14 @@ fn mutable_flush_removes_stale_snapshot() {
         )
         .expect("flush should succeed");
     assert!(
-        !snapshot.exists(),
-        "mutable bases must not keep a frozen snapshot file"
+        snapshot.exists(),
+        "mutable bases carry a snapshot refreshed from their own rows"
     );
+    let mut loaded = make_table();
+    loaded.load(dir.path()).expect("load should succeed");
+    assert!(loaded.out_csr.group_has_mapped(0));
+    assert!(loaded.has_edge(0, 2, 0, 300));
+    assert_eq!(loaded.edge_count(), 2);
 }
 
 #[test]
@@ -259,10 +268,11 @@ fn snapshot_state_machine_full_cycle() {
     ));
     assert!(remapped.out_csr.group_has_mapped(0));
 
-    // Delete: unfreezing plus flush drops the stale sidecar with the base.
+    // Refresh: unfreezing plus flush rewrites the sidecar from the
+    // mutable base rows, keeping base and sidecar in sync.
     table.unfreeze_group(true, 0).unwrap();
     flush(&mut table);
-    assert!(!snapshot.exists());
+    assert!(snapshot.exists());
     assert!(table.audit_copy_drift().is_empty());
 }
 
@@ -358,8 +368,8 @@ fn reshard_drill_syncs_routes_manifest_and_snapshot() {
         )
         .expect("post-reshard flush should succeed");
     assert!(
-        !snapshot_path_for(&dir.path().join(out_group_file(0))).exists(),
-        "pre-reshard snapshot sidecar must not survive the width change"
+        snapshot_path_for(&dir.path().join(out_group_file(0))).exists(),
+        "post-reshard flush refreshes the snapshot sidecar for the rebuilt group"
     );
 
     let mut loaded = EdgeStore::with_config(
@@ -542,7 +552,202 @@ fn incremental_generation_opens_as_shell_with_append_delta() {
         loaded.out_csr.group_is_shell(0),
         "append-carrying group opens as shell"
     );
+    assert!(
+        !loaded.out_csr.group_has_mapped(0),
+        "append-carrying group never attaches the mapped read form"
+    );
     assert_eq!(loaded.edge_count(), 2);
     assert!(loaded.has_edge(0, 1, 0, 300));
     assert!(loaded.has_edge(0, 2, 0, 300));
+}
+
+#[test]
+fn mutable_flush_writes_snapshot_and_load_attaches_mapped() {
+    // A mutable group flushes its base together with the mapped snapshot
+    // sidecar. Reopening installs a mutable shell (form stays mutable)
+    // serving reads from the mapping; a write touch materializes the
+    // group and drops the mapping so later reads see the write.
+    let mut table = make_table();
+    table
+        .insert_edge(0, 1, 0, &[("weight".into(), Value::Double(1.0))], 100)
+        .unwrap();
+    table
+        .insert_edge(0, 2, 0, &[("weight".into(), Value::Double(2.0))], 100)
+        .unwrap();
+    let before: Vec<_> = table
+        .out_edges(0, 200)
+        .into_iter()
+        .map(|e| e.dst_vid)
+        .collect();
+    let dir = tempfile::tempdir().expect("temporary edge table directory");
+    table
+        .flush(
+            dir.path(),
+            crate::compression::CompressionType::Zstd { level: 3 },
+        )
+        .expect("flush should succeed");
+    let snapshot = snapshot_path_for(&dir.path().join(out_group_file(0)));
+    assert!(
+        snapshot.exists(),
+        "flush writes the snapshot sidecar for mutable groups"
+    );
+
+    let mut loaded = make_table();
+    loaded.load(dir.path()).expect("load should succeed");
+    assert!(loaded.out_csr.group_is_shell(0), "out group 0 is a shell");
+    assert!(
+        !matches!(loaded.out_csr.group_variant(0), Some(CsrVariant::Frozen(_))),
+        "mutable shell placeholder keeps the mutable form"
+    );
+    assert!(
+        loaded.out_csr.group_has_mapped(0),
+        "mutable shell without append delta attaches the mapping"
+    );
+    let after: Vec<_> = loaded
+        .out_edges(0, 200)
+        .into_iter()
+        .map(|e| e.dst_vid)
+        .collect();
+    assert_eq!(after, before);
+
+    loaded
+        .insert_edge(0, 3, 0, &[("weight".into(), Value::Double(3.0))], 300)
+        .unwrap();
+    assert!(
+        !loaded.out_csr.group_has_mapped(0),
+        "write materialization drops the mapping"
+    );
+    assert!(!loaded.out_csr.group_is_shell(0), "write materialized");
+    assert!(loaded.has_edge(0, 3, 0, 400));
+    assert!(loaded.delete_edge(0, 1, 0, 400).unwrap());
+    assert!(!loaded.has_edge(0, 1, 0, 500));
+    assert!(loaded.has_edge(0, 2, 0, 500));
+}
+
+#[test]
+fn mutable_snapshot_missing_transcodes_on_load() {
+    // A mutable group whose sidecar is missing (older checkpoint) is
+    // transcoded once at open: the base decodes, the sidecar rewrites,
+    // and the mapping attaches for this and later opens.
+    let mut table = make_table();
+    table
+        .insert_edge(0, 1, 0, &[("weight".into(), Value::Double(1.0))], 100)
+        .unwrap();
+    table
+        .insert_edge(0, 2, 0, &[("weight".into(), Value::Double(2.0))], 100)
+        .unwrap();
+    let before: Vec<_> = table
+        .out_edges(0, 200)
+        .into_iter()
+        .map(|e| e.dst_vid)
+        .collect();
+    let dir = tempfile::tempdir().expect("temporary edge table directory");
+    table
+        .flush(
+            dir.path(),
+            crate::compression::CompressionType::Zstd { level: 3 },
+        )
+        .expect("flush should succeed");
+    let snapshot = snapshot_path_for(&dir.path().join(out_group_file(0)));
+    std::fs::remove_file(&snapshot).unwrap();
+
+    let mut loaded = make_table();
+    loaded.load(dir.path()).expect("load should succeed");
+    assert!(
+        snapshot.exists(),
+        "open transcode rewrites the missing sidecar"
+    );
+    assert!(
+        loaded.out_csr.group_has_mapped(0),
+        "transcoded mutable shell attaches the mapping"
+    );
+    let after: Vec<_> = loaded
+        .out_edges(0, 200)
+        .into_iter()
+        .map(|e| e.dst_vid)
+        .collect();
+    assert_eq!(after, before);
+}
+
+#[test]
+fn mutable_snapshot_corrupt_transcodes_on_load() {
+    // A corrupt sidecar fails header validation at open; the load
+    // transcodes from the authoritative base and serves correct rows
+    // from the rewritten mapping.
+    let mut table = make_table();
+    table
+        .insert_edge(0, 1, 0, &[("weight".into(), Value::Double(1.0))], 100)
+        .unwrap();
+    let before: Vec<_> = table
+        .out_edges(0, 200)
+        .into_iter()
+        .map(|e| e.dst_vid)
+        .collect();
+    let dir = tempfile::tempdir().expect("temporary edge table directory");
+    table
+        .flush(
+            dir.path(),
+            crate::compression::CompressionType::Zstd { level: 3 },
+        )
+        .expect("flush should succeed");
+    let snapshot = snapshot_path_for(&dir.path().join(out_group_file(0)));
+    let mut bytes = std::fs::read(&snapshot).unwrap();
+    let mid = bytes.len() / 2;
+    bytes[mid] ^= 0xFF;
+    std::fs::write(&snapshot, &bytes).unwrap();
+
+    let mut loaded = make_table();
+    loaded.load(dir.path()).expect("load should succeed");
+    assert!(
+        loaded.out_csr.group_has_mapped(0),
+        "corrupt sidecar is rewritten by transcode and attaches"
+    );
+    let after: Vec<_> = loaded
+        .out_edges(0, 200)
+        .into_iter()
+        .map(|e| e.dst_vid)
+        .collect();
+    assert_eq!(after, before);
+}
+
+#[test]
+fn mutable_mapped_reads_respect_tombstone_timestamps() {
+    // Tombstones pack verbatim into the mutable snapshot: the mapped
+    // form serves the deleted edge before its delete stamp and hides
+    // it after, exactly like the heap form.
+    let mut table = make_table();
+    table
+        .insert_edge(0, 1, 0, &[("weight".into(), Value::Double(1.0))], 100)
+        .unwrap();
+    table
+        .insert_edge(0, 2, 0, &[("weight".into(), Value::Double(2.0))], 100)
+        .unwrap();
+    assert!(table.delete_edge(0, 1, 0, 200).unwrap());
+    let dir = tempfile::tempdir().expect("temporary edge table directory");
+    table
+        .flush(
+            dir.path(),
+            crate::compression::CompressionType::Zstd { level: 3 },
+        )
+        .expect("flush should succeed");
+
+    let mut loaded = make_table();
+    loaded.load(dir.path()).expect("load should succeed");
+    assert!(
+        loaded.out_csr.group_has_mapped(0),
+        "mutable shell with tombstone attaches the mapping"
+    );
+    let stamps_150: Vec<_> = loaded
+        .out_edges(0, 150)
+        .into_iter()
+        .map(|e| e.dst_vid)
+        .collect();
+    assert_eq!(stamps_150.len(), 2, "both edges visible before the delete");
+    let stamps_250: Vec<_> = loaded
+        .out_edges(0, 250)
+        .into_iter()
+        .map(|e| e.dst_vid)
+        .collect();
+    assert_eq!(stamps_250.len(), 1, "deleted edge hidden after its stamp");
+    assert_eq!(loaded.edge_count(), 1);
 }

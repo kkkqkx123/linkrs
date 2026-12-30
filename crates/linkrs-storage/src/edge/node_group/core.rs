@@ -268,7 +268,9 @@ impl CsrShardSet {
     /// Derived serving cache of one group, if the checkpoint load attached one.
     ///
     /// Clones share one mapping through the reference count, so snapshotting
-    /// the handle for a reader is cheap. Only frozen groups ever carry one.
+    /// the handle for a reader is cheap. Frozen groups and mutable shells
+    /// whose snapshot validated against the directory carry one; heap
+    /// groups never do.
     pub fn group_mapped(&self, gid: usize) -> Option<MappedFrozen> {
         self.shards.get(&gid).and_then(|shard| shard.mapped.clone())
     }
@@ -280,8 +282,9 @@ impl CsrShardSet {
             .is_some_and(|shard| shard.mapped.is_some())
     }
 
-    /// Attach a derived serving cache to a frozen group. Non-frozen groups
-    /// reject the handle so residency never shadows a writable heap.
+    /// Attach a derived serving cache to a frozen heap group. Non-frozen
+    /// groups reject the handle so residency never shadows a writable heap;
+    /// shell groups attach through `attach_shell_mapped` instead.
     pub fn set_group_mapped(&mut self, gid: usize, mapped: MappedFrozen) -> StorageResult<()> {
         let shard = self.shards.get_mut(&gid).ok_or_else(|| {
             StorageError::deserialize_error(format!("group {} missing on mapped attach", gid))

@@ -3,12 +3,15 @@
 //!
 //! A shell replaces the heap variant with a locator (base file, append
 //! sidecar, section ids, manifest for append replay, directory record).
-//! Frozen shells additionally carry the mapped snapshot as their read
-//! source and an empty frozen placeholder variant. Mutable shells load
-//! on first touch: writes materialize into the heap variant, reads
-//! decode through the set's single-entry cache. Materialization is
-//! all-or-nothing per group — a corrupt base fails the touching
-//! operation instead of serving partial rows.
+//! Frozen shells carry the mapped snapshot as their read source plus an
+//! empty frozen placeholder variant. Mutable shells without a pending
+//! append delta may carry the same mapped snapshot when it validates
+//! against the directory record; reads then serve from the mapping with
+//! zero decode. Other mutable shells load on first touch: writes
+//! materialize into the heap variant, reads decode through the set's
+//! decoded cache. Materialization is all-or-nothing per group — a
+//! corrupt base fails the touching operation instead of serving
+//! partial rows.
 
 use std::io::Read;
 use std::path::PathBuf;
@@ -43,6 +46,44 @@ static SHELL_CACHE_CONSUMERS: AtomicU64 = AtomicU64::new(0);
 /// serves the group as empty and increments this counter so the
 /// isolation stays observable.
 static SHELL_LOAD_FAILURES: AtomicU64 = AtomicU64::new(0);
+/// Sparse read-path counters for mutable shell decodes: decode calls
+/// and cumulative decode microseconds, decoded-cache read hits and
+/// misses, evictions, and cumulative insert-byte estimates. These
+/// attribute read time to repeated group decodes without per-row
+/// instrumentation; the hot hit path pays one relaxed increment.
+static SHELL_DECODE_CALLS: AtomicU64 = AtomicU64::new(0);
+static SHELL_DECODE_TOTAL_US: AtomicU64 = AtomicU64::new(0);
+static SHELL_CACHE_READ_HITS: AtomicU64 = AtomicU64::new(0);
+static SHELL_CACHE_READ_MISSES: AtomicU64 = AtomicU64::new(0);
+static SHELL_CACHE_EVICTIONS: AtomicU64 = AtomicU64::new(0);
+static SHELL_CACHE_INSERT_BYTES: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn note_shell_cache_insert(bytes: usize) {
+    SHELL_CACHE_INSERT_BYTES.fetch_add(bytes as u64, Ordering::Relaxed);
+}
+
+fn note_shell_cache_evictions(count: usize) {
+    if count > 0 {
+        SHELL_CACHE_EVICTIONS.fetch_add(count as u64, Ordering::Relaxed);
+    }
+}
+
+/// Cumulative mutable-shell read counters since process start:
+/// decode calls, decode microseconds, cache read hits, cache read
+/// misses, cache evictions, cumulative cache insert bytes, the
+/// process-wide shell budget total, and the live consumer count.
+pub fn shell_read_stats() -> (u64, u64, u64, u64, u64, u64, u64, u64) {
+    (
+        SHELL_DECODE_CALLS.load(Ordering::Relaxed),
+        SHELL_DECODE_TOTAL_US.load(Ordering::Relaxed),
+        SHELL_CACHE_READ_HITS.load(Ordering::Relaxed),
+        SHELL_CACHE_READ_MISSES.load(Ordering::Relaxed),
+        SHELL_CACHE_EVICTIONS.load(Ordering::Relaxed),
+        SHELL_CACHE_INSERT_BYTES.load(Ordering::Relaxed),
+        shell_cache_total_budget() as u64,
+        shell_cache_consumer_count(),
+    )
+}
 
 pub(crate) fn set_shell_cache_total_budget(bytes: usize) {
     SHELL_CACHE_TOTAL_BUDGET.store(bytes as u64, Ordering::Relaxed);
@@ -203,6 +244,7 @@ impl CsrShardSet {
     /// freed. Entries drop after the cache lock releases.
     pub(crate) fn evict_shell_cache_to(&self, budget: usize) -> usize {
         let (evicted, freed) = self.shell_cache.write().evict_to(budget);
+        note_shell_cache_evictions(evicted.len());
         drop(evicted);
         freed
     }
@@ -231,6 +273,7 @@ impl CsrShardSet {
     fn shell_cache_put(&self, gid: usize, variant: CsrVariant) {
         let budget = self.effective_shell_cache_budget();
         let evicted = self.shell_cache.write().put(gid, variant, budget);
+        note_shell_cache_evictions(evicted.len());
         drop(evicted);
     }
 
@@ -260,6 +303,7 @@ impl CsrShardSet {
                 let cache = self.shell_cache.read();
                 if cache.is_recent(gid) {
                     if let Some((variant, _)) = cache.entries.get(&gid) {
+                        SHELL_CACHE_READ_HITS.fetch_add(1, Ordering::Relaxed);
                         return Ok(f(variant));
                     }
                 }
@@ -267,12 +311,14 @@ impl CsrShardSet {
             if self.shell_cache_write_touch(gid) {
                 let cache = self.shell_cache.read();
                 if let Some((variant, _)) = cache.entries.get(&gid) {
+                    SHELL_CACHE_READ_HITS.fetch_add(1, Ordering::Relaxed);
                     return Ok(f(variant));
                 }
                 // Evicted between touch and read by a concurrent
                 // insert; reload below instead of serving a miss.
                 continue;
             }
+            SHELL_CACHE_READ_MISSES.fetch_add(1, Ordering::Relaxed);
             let loaded = match self.load_shell_variant(&shell) {
                 Ok(loaded) => loaded,
                 Err(error) => {
@@ -334,10 +380,19 @@ impl CsrShardSet {
     }
 
     /// Decode a mutable shell's base plus append delta into a fresh
-    /// variant. The append replay mirrors
-    /// [`super::append_log::CsrShardSet::replay_group_append_log`] on a
-    /// standalone variant.
+    /// variant, timing the decode for the sparse shell counters.
     fn load_shell_variant(&self, shell: &GroupShell) -> StorageResult<CsrVariant> {
+        SHELL_DECODE_CALLS.fetch_add(1, Ordering::Relaxed);
+        let started = std::time::Instant::now();
+        let result = self.load_shell_variant_inner(shell);
+        SHELL_DECODE_TOTAL_US.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+        result
+    }
+
+    /// Decode core of [`Self::load_shell_variant`]. The append replay
+    /// mirrors [`super::append_log::CsrShardSet::replay_group_append_log`]
+    /// on a standalone variant.
+    fn load_shell_variant_inner(&self, shell: &GroupShell) -> StorageResult<CsrVariant> {
         let mut variant = self.fresh_variant()?;
         let base_path = resolve_shell_file(&shell.base_path);
         crate::edge::edge_table::persistence::load_csr(
@@ -442,6 +497,9 @@ impl CsrShardSet {
             let shard = self.shards.get_mut(&gid).expect("shell group exists");
             shard.variant = variant;
             shard.shell = None;
+            // The mapping described the persisted base; the heap now
+            // owns the group, so reads must not keep serving it.
+            shard.mapped = None;
         }
         self.shell_cache_remove(gid);
         let shard = self.shards.get_mut(&gid).expect("shell group exists");
@@ -513,6 +571,30 @@ impl CsrShardSet {
             StorageError::deserialize_error(format!("group {} missing on shell install", gid))
         })?;
         shard.shell = Some(shell);
+        Ok(())
+    }
+
+    /// Attach a validated mapped snapshot as the read source of an
+    /// installed shell. The shell locator stays installed, so writes
+    /// still materialize through the base (dropping the mapping) and
+    /// reads without a mapping fall back to the decoded cache. The
+    /// caller guarantees the mapping describes the shell's base with
+    /// no pending append delta.
+    pub fn attach_shell_mapped(
+        &mut self,
+        gid: usize,
+        mapped: super::super::MappedFrozen,
+    ) -> StorageResult<()> {
+        let shard = self.shards.get_mut(&gid).ok_or_else(|| {
+            StorageError::deserialize_error(format!("group {} missing on mapped attach", gid))
+        })?;
+        if shard.shell.is_none() {
+            return Err(StorageError::deserialize_error(format!(
+                "group {} has no shell to attach a mapping to",
+                gid
+            )));
+        }
+        shard.mapped = Some(mapped);
         Ok(())
     }
 
