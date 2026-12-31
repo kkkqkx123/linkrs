@@ -41,7 +41,7 @@ pub(super) fn expand_multi_hop_frontier(
     if !ctx.closed_loop {
         return Ok(ColumnarOutcome::Declined);
     }
-    if step_limit <= 1 || !src_vids.is_empty() || ctx.filter_expr.is_some() {
+    if step_limit <= 1 || !src_vids.is_empty() {
         return Ok(ColumnarOutcome::Declined);
     }
     if let Some(sem) = ctx.path_semantic.clone() {
@@ -85,8 +85,11 @@ pub(super) fn expand_multi_hop_frontier(
         ctx.dst_required_props.as_ref(),
         &input_layout,
     );
-    let rowless_tail =
-        ctx.skip_rows && edge_bypass_opt.is_some() && dst_bypass_opt.is_some() && !conflict;
+    let rowless_tail = ctx.skip_rows
+        && ctx.filter_expr.is_none()
+        && edge_bypass_opt.is_some()
+        && dst_bypass_opt.is_some()
+        && !conflict;
     let edge_bypass = edge_bypass_opt.clone().unwrap_or_default();
     let dst_bypass = dst_bypass_opt.clone().unwrap_or_default();
     let input_typed = chunk.typed_columns.clone();
@@ -316,7 +319,7 @@ pub(super) fn expand_variable_frontier(
     if step_limits.is_empty() {
         return Ok(ColumnarOutcome::Empty);
     }
-    if !src_vids.is_empty() || ctx.filter_expr.is_some() {
+    if !src_vids.is_empty() {
         return Ok(ColumnarOutcome::Declined);
     }
     if let Some(sem) = ctx.path_semantic.clone() {
@@ -368,8 +371,11 @@ pub(super) fn expand_variable_frontier(
         ctx.dst_required_props.as_ref(),
         &input_layout,
     );
-    let rowless_emit =
-        ctx.skip_rows && edge_bypass_opt.is_some() && dst_bypass_opt.is_some() && !conflict;
+    let rowless_emit = ctx.skip_rows
+        && ctx.filter_expr.is_none()
+        && edge_bypass_opt.is_some()
+        && dst_bypass_opt.is_some()
+        && !conflict;
     let edge_bypass = edge_bypass_opt.clone().unwrap_or_default();
     let dst_bypass = dst_bypass_opt.clone().unwrap_or_default();
     let input_typed = chunk.typed_columns.clone();

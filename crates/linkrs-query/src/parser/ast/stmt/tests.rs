@@ -79,6 +79,7 @@ fn test_stmt_category_exhaustive() {
                 skip: None,
                 join_hint: None,
                 optional: false,
+                pattern_optional: vec![],
                 delete_clause: None,
             }),
             Dql,
@@ -847,6 +848,7 @@ fn test_match_stmt() {
         skip: None,
         join_hint: None,
         optional: false,
+        pattern_optional: vec![],
         delete_clause: None,
     });
 

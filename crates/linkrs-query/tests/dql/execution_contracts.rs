@@ -61,6 +61,87 @@ fn test_optional_match_empty_graph_returns_null_rows() {
         .assert_result_count(2);
 }
 
+#[test]
+fn test_two_clause_optional_correlates_on_bound_variable() {
+    // Regression: `MATCH (a) OPTIONAL MATCH (a)-[:KNOWS]->(b)` planned
+    // the OPTIONAL clause as an independent scan cross-joined with
+    // the first clause (9 rows on this graph instead of 3). The
+    // optional pattern must expand per bound `a` and null-extend the
+    // seeds without KNOWS edges.
+    let scenario = TestScenario::new()
+        .expect("Failed to create test scenario")
+        .setup_space("ec_optional_two_clause")
+        .exec_ddl("CREATE TAG Person(id INT, name STRING)")
+        .exec_ddl("CREATE EDGE KNOWS(since INT)")
+        .exec_dml("INSERT VERTEX Person(name) VALUES 1:('Alice'), 2:('Bob'), 3:('Charlie')")
+        .exec_dml("INSERT EDGE KNOWS(since) VALUES 1 -> 2:(1)")
+        .assert_success()
+        .query("MATCH (a:Person) OPTIONAL MATCH (a)-[:KNOWS]->(b:Person) RETURN a.name, b.name")
+        .assert_success()
+        .assert_result_count(3);
+    let _ = scenario.assert_result_contains(vec![Value::string("Alice"), Value::string("Bob")]);
+}
+
+#[test]
+fn test_two_clause_optional_first_hop_stays_required() {
+    // Only the OPTIONAL clause may null-extend. The leading MATCH hop
+    // stays required: Alice->Bob matches, and Bob's missing KNOWS
+    // edge null-extends `c` instead of fabricating rows.
+    TestScenario::new()
+        .expect("Failed to create test scenario")
+        .setup_space("ec_optional_first_hop")
+        .exec_ddl("CREATE TAG Person(id INT, name STRING)")
+        .exec_ddl("CREATE EDGE KNOWS(since INT)")
+        .exec_dml("INSERT VERTEX Person(name) VALUES 1:('Alice'), 2:('Bob'), 3:('Charlie')")
+        .exec_dml("INSERT EDGE KNOWS(since) VALUES 1 -> 2:(1)")
+        .assert_success()
+        .query(
+            "MATCH (a:Person)-[:KNOWS]->(b:Person) OPTIONAL MATCH (b)-[:KNOWS]->(c:Person) RETURN a.name, b.name, c.name",
+        )
+        .assert_success()
+        .assert_result_count(1);
+}
+
+#[test]
+fn test_two_clause_plain_match_correlates_on_bound_variable() {
+    // A plain second MATCH clause sharing `a` must correlate on `a`
+    // rather than cross-join: only Alice has a KNOWS edge.
+    TestScenario::new()
+        .expect("Failed to create test scenario")
+        .setup_space("ec_plain_two_clause")
+        .exec_ddl("CREATE TAG Person(id INT, name STRING)")
+        .exec_ddl("CREATE EDGE KNOWS(since INT)")
+        .exec_dml("INSERT VERTEX Person(name) VALUES 1:('Alice'), 2:('Bob'), 3:('Charlie')")
+        .exec_dml("INSERT EDGE KNOWS(since) VALUES 1 -> 2:(1)")
+        .assert_success()
+        .query("MATCH (a:Person) MATCH (a)-[:KNOWS]->(b:Person) RETURN a.name, b.name")
+        .assert_success()
+        .assert_result_count(1);
+}
+
+#[test]
+fn test_two_clause_optional_dst_shared_joins_on_shared_variable() {
+    // The OPTIONAL pattern is headed by a fresh variable `x` and
+    // shares destination `b` with the leading pattern: it must join
+    // on `b` (Alice->Bob and Charlie->Bob both qualify), not
+    // cross-join and not anchor on the head.
+    TestScenario::new()
+        .expect("Failed to create test scenario")
+        .setup_space("ec_optional_dst_shared")
+        .exec_ddl("CREATE TAG Person(id INT, name STRING)")
+        .exec_ddl("CREATE EDGE KNOWS(since INT)")
+        .exec_dml("INSERT VERTEX Person(name) VALUES 1:('Alice'), 2:('Bob'), 3:('Charlie')")
+        .exec_dml("INSERT EDGE KNOWS(since) VALUES 1 -> 2:(1), 3 -> 2:(1)")
+        .assert_success()
+        .query(
+            "MATCH (a:Person)-[:KNOWS]->(b:Person) OPTIONAL MATCH (x:Person)-[:KNOWS]->(b:Person) RETURN a.name, x.name, b.name",
+        )
+        .assert_success()
+        // Two left rows (Alice->Bob, Charlie->Bob) each match both
+        // inbound KNOWS edges to Bob: 2 x 2 = 4 rows.
+        .assert_result_count(4);
+}
+
 // ==================== Variable-length range execution ====================
 
 #[test]

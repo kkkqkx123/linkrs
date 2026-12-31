@@ -91,6 +91,38 @@ pub(crate) struct GraphStoragePersistent {
     /// Spaces whose edge types were already seeded into `dangling_unproven`
     /// after a restart. Guards the one-time lazy seeding in the token check.
     pub(crate) dangling_seed_done: Arc<dashmap::DashSet<String>>,
+    /// Restart certificate of proven dangling-free `(space, edge_type)`
+    /// pairs loaded from the restored snapshot (`dangling_proven.tsv`).
+    /// Empty when the snapshot carries no certificate: the lazy seeding
+    /// then marks every edge type unproven, preserving the legacy proof.
+    pub(crate) dangling_proven_cert: Arc<
+        RwLock<
+            std::collections::HashMap<String, std::collections::HashSet<String>>,
+        >,
+    >,
+    /// Per-table used-bytes atomics backing admission snapshots. Exact
+    /// walks (public snapshots, relief refreshes) reconcile the counters;
+    /// admission reads the maintained total between refreshes, bounded by
+    /// an admission-age counter so staleness stays limited. See
+    /// `refresh_table_bytes_counters` in `resource_admission.rs`.
+    pub(crate) table_bytes_vertex: Arc<
+        dashmap::DashMap<LabelId, Arc<std::sync::atomic::AtomicU64>>,
+    >,
+    pub(crate) table_bytes_edge: Arc<
+        dashmap::DashMap<
+            crate::engine::data_store::EdgeTableKey,
+            Arc<std::sync::atomic::AtomicU64>,
+        >,
+    >,
+    pub(crate) table_bytes_total: Arc<std::sync::atomic::AtomicU64>,
+    pub(crate) table_bytes_initialized: Arc<std::sync::atomic::AtomicBool>,
+    pub(crate) table_bytes_admission_age: Arc<std::sync::atomic::AtomicU64>,
+    /// Write timestamp and background-maintenance progress recorded at the
+    /// last completed data flush. The zero-dirty checkpoint short-circuit
+    /// compares both: any later write or maintenance pass changes the
+    /// epoch and forces a full checkpoint publish.
+    pub(crate) last_checkpoint_flush_ts: Arc<std::sync::atomic::AtomicU64>,
+    pub(crate) last_checkpoint_flush_progress: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl GraphStoragePersistent {
@@ -264,6 +296,14 @@ impl GraphStoragePersistent {
             committed_write_sets: Arc::new(super::conflict::CommittedWriteSetWindow::new()),
             dangling_unproven: Arc::new(dashmap::DashSet::new()),
             dangling_seed_done: Arc::new(dashmap::DashSet::new()),
+            dangling_proven_cert: Arc::new(RwLock::new(std::collections::HashMap::new())),
+            table_bytes_vertex: Arc::new(dashmap::DashMap::new()),
+            table_bytes_edge: Arc::new(dashmap::DashMap::new()),
+            table_bytes_total: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            table_bytes_initialized: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            table_bytes_admission_age: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            last_checkpoint_flush_ts: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            last_checkpoint_flush_progress: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
     }
 
@@ -381,6 +421,14 @@ impl GraphStoragePersistent {
             committed_write_sets: Arc::new(super::conflict::CommittedWriteSetWindow::new()),
             dangling_unproven: Arc::new(dashmap::DashSet::new()),
             dangling_seed_done: Arc::new(dashmap::DashSet::new()),
+            dangling_proven_cert: Arc::new(RwLock::new(std::collections::HashMap::new())),
+            table_bytes_vertex: Arc::new(dashmap::DashMap::new()),
+            table_bytes_edge: Arc::new(dashmap::DashMap::new()),
+            table_bytes_total: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            table_bytes_initialized: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            table_bytes_admission_age: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            last_checkpoint_flush_ts: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            last_checkpoint_flush_progress: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         })
     }
 }

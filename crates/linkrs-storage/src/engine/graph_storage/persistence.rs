@@ -247,6 +247,7 @@ pub(crate) fn save_data_to_dir(ctx: &GraphStorageContext, dir: &Path) -> Storage
         // without it the reloaded version manager restarts at 1 and every
         // pre-save row becomes invisible to new reads and deletes.
         write_version_high_water(&data_dir, ctx.version_manager().write_timestamp())?;
+        ctx.write_dangling_proven_cert(dir)?;
         Ok(())
     })();
     match flush_result {
@@ -254,6 +255,8 @@ pub(crate) fn save_data_to_dir(ctx: &GraphStorageContext, dir: &Path) -> Storage
             if let Err(error) = ctx.commit_write_timestamp_ordered(ts) {
                 log::warn!("save flush timestamp {ts} failed to publish: {error}");
                 ctx.abort_write_timestamp(ts);
+            } else {
+                ctx.note_data_flush_completed(ts);
             }
             drop(quiesce);
         }

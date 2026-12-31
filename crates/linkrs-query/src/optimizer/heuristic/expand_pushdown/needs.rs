@@ -24,6 +24,17 @@ pub(super) fn expand_prop_needs(
     let mut dst_props: BTreeSet<String> = BTreeSet::new();
     let mut edge_full = false;
     let mut dst_full = false;
+    if let Some(expr) = expand.filter().and_then(|f| f.get_expression()) {
+        collect_expr_needs(
+            &expr,
+            &edge_var,
+            &dst_var,
+            &mut edge_props,
+            &mut dst_props,
+            &mut edge_full,
+            &mut dst_full,
+        );
+    }
     for (pos, anc) in ancestors.iter().enumerate() {
         let is_root = pos == 0;
         if !known_reference_ancestor(anc) {

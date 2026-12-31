@@ -554,6 +554,7 @@ impl PersistenceCoordinator {
     pub fn set_outbox_materialized_lsn_provider(&self, provider: OutboxFrontierProvider) {
         *self.outbox_frontier_provider.write() = Some(provider);
     }
+
 }
 
 #[cfg(test)]

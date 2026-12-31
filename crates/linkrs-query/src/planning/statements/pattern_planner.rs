@@ -36,7 +36,8 @@ mod path;
 pub use edge::{plan_pattern_edge, plan_pattern_edge_with_input};
 pub use node::{plan_node_pattern, plan_pattern_node};
 pub use path::{
-    plan_alternative_patterns, plan_optional_element, plan_path_pattern, plan_repeated_element,
+    plan_alternative_patterns, plan_optional_element, plan_path_pattern,
+    plan_path_pattern_anchored, plan_repeated_element,
 };
 
 use logical_mirror::logical_argument;
@@ -217,6 +218,78 @@ pub fn plan_variable_pattern(
     let logical_root = logical_argument(&var.name);
     let sub_plan = SubPlan::from_dual(Some(arg_root.clone()), Some(arg_root), Some(logical_root));
     Ok(sub_plan)
+}
+
+/// Variable names bound by a pattern (node and edge variables).
+pub(crate) fn pattern_variable_names(pattern: &Pattern) -> HashSet<String> {
+    let mut names = HashSet::new();
+    collect_pattern_variables(pattern, &mut names);
+    names
+}
+
+fn collect_pattern_variables(pattern: &Pattern, names: &mut HashSet<String>) {
+    match pattern {
+        Pattern::Node(node) => {
+            if let Some(var) = &node.variable {
+                names.insert(var.clone());
+            }
+        }
+        Pattern::Edge(edge) => {
+            if let Some(var) = &edge.variable {
+                names.insert(var.clone());
+            }
+        }
+        Pattern::Path(path) => {
+            for element in &path.elements {
+                collect_path_element_variables(element, names);
+            }
+        }
+        Pattern::Variable(var) => {
+            names.insert(var.name.clone());
+        }
+    }
+}
+
+fn collect_path_element_variables(element: &PathElement, names: &mut HashSet<String>) {
+    match element {
+        PathElement::Node(node) => {
+            if let Some(var) = &node.variable {
+                names.insert(var.clone());
+            }
+        }
+        PathElement::Edge(edge) => {
+            if let Some(var) = &edge.variable {
+                names.insert(var.clone());
+            }
+        }
+        PathElement::Alternative(patterns) => {
+            for pattern in patterns {
+                collect_pattern_variables(pattern, names);
+            }
+        }
+        PathElement::Optional(inner) => collect_path_element_variables(inner, names),
+        PathElement::Repeated(inner, _) => collect_path_element_variables(inner, names),
+        PathElement::CreateEdge(_) | PathElement::Recursive(_) => {}
+    }
+}
+
+/// Head variable of a path pattern shaped `[Node(var), Edge, ..]`.
+///
+/// Such a pattern can be planned anchored on an already-bound `var`:
+/// the head node scan is skipped and the edge chain consumes rows
+/// seeded by the variable.
+pub(crate) fn pattern_anchored_head(pattern: &Pattern) -> Option<String> {
+    let Pattern::Path(path) = pattern else {
+        return None;
+    };
+    let (first, second) = (path.elements.first()?, path.elements.get(1)?);
+    let PathElement::Node(node) = first else {
+        return None;
+    };
+    if !matches!(second, PathElement::Edge(_)) {
+        return None;
+    }
+    node.variable.clone()
 }
 
 pub(crate) fn extract_edge_type_from_patterns(patterns: &[Pattern]) -> Option<String> {

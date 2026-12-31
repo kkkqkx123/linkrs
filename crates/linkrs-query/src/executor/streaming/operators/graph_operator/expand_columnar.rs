@@ -758,8 +758,11 @@ pub(super) fn expand_single_step_columnar(
         ctx.dst_required_props.as_ref(),
         &input_layout,
     );
-    let rowless =
-        ctx.skip_rows && edge_bypass_opt.is_some() && dst_bypass_opt.is_some() && !conflict;
+    let rowless = ctx.skip_rows
+        && ctx.filter_expr.is_none()
+        && edge_bypass_opt.is_some()
+        && dst_bypass_opt.is_some()
+        && !conflict;
     let edge_bypass = edge_bypass_opt.clone().unwrap_or_default();
     let dst_bypass = dst_bypass_opt.clone().unwrap_or_default();
     let typed_complete = chunk

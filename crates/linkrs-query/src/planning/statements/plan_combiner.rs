@@ -427,6 +427,145 @@ pub fn join_edge_expansions(
     }
 }
 
+/// Join two pattern sides on the variables both sides bind.
+///
+/// A shared variable name denotes the same vertex on both sides, so
+/// the combination is an equi-join on those names instead of a
+/// cartesian product. `left_join` selects the left-outer variant
+/// (unmatched left rows survive with null-extended right columns).
+pub fn join_on_shared_variables(
+    left: SubPlan,
+    right: SubPlan,
+    vars: &[String],
+    context: &std::sync::Arc<
+        linkrs_core::types::expr::expression_context::ExpressionAnalysisContext,
+    >,
+    left_join: bool,
+) -> Result<SubPlan, PlannerError> {
+    let (build_keys, probe_keys) = join_keys::shared_variable_keys(vars, context);
+    if left_join {
+        keyed_left_join_plans(left, right, build_keys, probe_keys)
+    } else {
+        keyed_inner_join_plans(left, right, build_keys, probe_keys)
+    }
+}
+
+/// Build a keyed inner join between two sub-plans.
+///
+/// The build keys are evaluated on the right side and the probe keys
+/// on the left side, matching the executor's default build side. The
+/// hash algorithm is pinned because shared-variable keys carry the
+/// same name on both sides, which a combined-row condition cannot
+/// tell apart (`b == b` would always hold).
+fn keyed_inner_join_plans(
+    mut left: SubPlan,
+    mut right: SubPlan,
+    build_keys: Vec<ContextualExpression>,
+    probe_keys: Vec<ContextualExpression>,
+) -> Result<SubPlan, PlannerError> {
+    let Some(left_root) = left.root.take() else {
+        return Ok(right);
+    };
+    let Some(right_root) = right.root.take() else {
+        left.root = Some(left_root);
+        return Ok(left);
+    };
+    let (left_id, right_id) = (left_root.id(), right_root.id());
+
+    let mut join_node = crate::planning::plan::core::nodes::InnerJoinNode::new(
+        left_root,
+        right_root,
+        build_keys.clone(),
+        probe_keys.clone(),
+    )
+    .map_err(|e| PlannerError::JoinFailed(format!("Inner join node creation failed: {}", e)))?;
+    join_node.set_algorithm(Some(crate::optimizer::JoinAlgorithm::HashJoin {
+        build_side: right_id.to_string(),
+        probe_side: left_id.to_string(),
+    }));
+    let join_node = PlanNodeEnum::InnerJoin(join_node);
+
+    let logical_root = match (left.logical_root.take(), right.logical_root.take()) {
+        (Some(left_logical), Some(right_logical)) => Some(LogicalNodeEnum::InnerJoin(
+            crate::planning::plan::logical::logical_nodes::join::LogicalInnerJoinNode {
+                id: next_node_id(),
+                left: Box::new(left_logical),
+                right: Box::new(right_logical),
+                hash_keys: build_keys,
+                probe_keys,
+                recommended_algorithm: None,
+                output_var: None,
+                col_names: join_node.col_names().to_vec(),
+                column_types: vec![],
+            },
+        )),
+        _ => None,
+    };
+
+    Ok(SubPlan::from_dual(
+        Some(join_node),
+        left.tail.or(right.tail),
+        logical_root,
+    ))
+}
+
+/// Build a keyed left join between two sub-plans.
+///
+/// The build keys are evaluated on the right side and the probe keys
+/// on the left side, matching the executor's default build side.
+fn keyed_left_join_plans(
+    mut left: SubPlan,
+    mut right: SubPlan,
+    build_keys: Vec<ContextualExpression>,
+    probe_keys: Vec<ContextualExpression>,
+) -> Result<SubPlan, PlannerError> {
+    let Some(left_root) = left.root.take() else {
+        return Ok(right);
+    };
+    let Some(right_root) = right.root.take() else {
+        left.root = Some(left_root);
+        return Ok(left);
+    };
+
+    let (left_id, right_id) = (left_root.id(), right_root.id());
+    let mut left_join_node = crate::planning::plan::core::nodes::LeftJoinNode::new(
+        left_root,
+        right_root,
+        build_keys.clone(),
+        probe_keys.clone(),
+    )
+    .map_err(|e| PlannerError::JoinFailed(format!("Left join node creation failed: {}", e)))?;
+    // Pin the hash algorithm: shared-variable keys carry the same name
+    // on both sides, which a combined-row condition cannot tell apart.
+    left_join_node.set_algorithm(Some(crate::optimizer::JoinAlgorithm::HashJoin {
+        build_side: right_id.to_string(),
+        probe_side: left_id.to_string(),
+    }));
+    let join_node = PlanNodeEnum::LeftJoin(left_join_node);
+
+    let logical_root = match (left.logical_root.take(), right.logical_root.take()) {
+        (Some(left_logical), Some(right_logical)) => Some(LogicalNodeEnum::LeftJoin(
+            crate::planning::plan::logical::logical_nodes::join::LogicalLeftJoinNode {
+                id: next_node_id(),
+                left: Box::new(left_logical),
+                right: Box::new(right_logical),
+                hash_keys: build_keys,
+                probe_keys,
+                output_var: None,
+                col_names: join_node.col_names().to_vec(),
+                column_types: vec![],
+            },
+        )),
+        _ => None,
+    };
+
+    Ok(SubPlan::from_dual(
+        Some(join_node),
+        left.tail.or(right.tail),
+        logical_root,
+    ))
+}
+
 pub fn left_join_plans(left: SubPlan, right: SubPlan) -> Result<SubPlan, PlannerError> {
     let left_root = match left.root {
         Some(ref r) => r,

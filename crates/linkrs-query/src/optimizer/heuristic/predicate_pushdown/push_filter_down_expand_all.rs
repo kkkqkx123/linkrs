@@ -12,6 +12,8 @@ use crate::planning::plan::core::nodes::base::plan_node_traits::{
     MultipleInputNode, PlanNode, SingleInputNode,
 };
 use crate::planning::plan::core::nodes::traversal::traversal_node::ExpandAllNode;
+use crate::planning::scan_predicate::{and_of, split_conjuncts};
+use linkrs_core::types::expr::{ContextualExpression, ExpressionMeta};
 
 /// Rules that push the filtering criteria forward to the ExpandAll operation
 ///
@@ -81,122 +83,82 @@ impl RewriteRule for PushFilterDownExpandAllRule {
         // Obtain the filtering criteria
         let filter_condition = filter_node.condition();
 
-        // If the filter references only the anchor (input) columns, push it
-        // BELOW the expand so only matching anchor vertices are expanded.
-        // Example: `WHERE a.value < 100` on `(a)-[:R]->(b)` should filter the
-        // anchor scan, not expand all 100k anchors and filter afterwards.
-        //
-        // This is attempted before the output-column guard: a multi-hop filter
-        // over an earlier variable (`WHERE id(a)==0` above the second expand)
-        // references `a`, which is absent from the second expand's own output
-        // but present in its anchor input. The output guard would reject it
-        // outright, so the anchor-only rewrite must run first.
-        if Self::filter_references_only_input(filter_condition, expand_all) {
-            let new_filter = filter_node.clone();
-            let mut new_expand_all = expand_all.clone();
-            if let Some(anchor) = expand_all.inputs().first() {
-                // Descend through row-preserving `Flatten` wrappers so the
-                // filter lands directly above the node that produces the
-                // anchor variable. Otherwise the filter stops above the
-                // wrapper and the earlier hop still expands every scanned
-                // anchor. `Flatten` replays child rows without evaluating
-                // columns, so a filter below it observes the same rows.
-                let rebuilt = insert_filter_below_row_preserving(anchor, new_filter);
-                new_expand_all.inputs_mut().clear();
-                new_expand_all.add_input(rebuilt);
-                let mut result = TransformResult::new();
-                result.erase_curr = true;
-                result.add_new_node(PlanNodeEnum::ExpandAll(new_expand_all));
-                return Ok(Some(result));
+        // Split the filter into top-level conjuncts and route each one:
+        // anchor-only conjuncts go below the expand (so non-matching
+        // anchors are never expanded), this hop's output conjuncts become
+        // the hop filter (enabling the columnar mask path), and the rest
+        // stay in a residual filter above the expand. A compound filter
+        // such as an anchored tail predicate must not be rejected whole
+        // just because one conjunct references an earlier variable.
+        let Some(expression) = filter_condition.get_expression() else {
+            return Ok(None);
+        };
+        let conjuncts: Vec<linkrs_core::types::expr::Expression> =
+            split_conjuncts(&expression).into_iter().cloned().collect();
+        let output_cols = expand_all.col_names().clone();
+        let input_cols: Vec<String> = expand_all
+            .inputs()
+            .first()
+            .map(|input| available_columns(input).to_vec())
+            .unwrap_or_default();
+        let special_vars = ["$$", "$^", "edge", "src", "dst", "target"];
+        let mut input_only: Vec<linkrs_core::types::expr::Expression> = Vec::new();
+        let mut output_only: Vec<linkrs_core::types::expr::Expression> = Vec::new();
+        let mut residual: Vec<linkrs_core::types::expr::Expression> = Vec::new();
+        for conjunct in conjuncts {
+            let vars = conjunct.get_variables();
+            if !input_cols.is_empty() && vars.iter().all(|v| input_cols.contains(v)) {
+                input_only.push(conjunct);
+            } else if vars
+                .iter()
+                .all(|v| special_vars.contains(&v.as_str()) || output_cols.contains(v))
+            {
+                output_only.push(conjunct);
+            } else {
+                residual.push(conjunct);
             }
         }
-
-        // Check if the filter references columns that are available in the ExpandAll's output
-        // This is important for multi-hop MATCH queries where a filter on an earlier variable
-        // should not be pushed down to a later ExpandAll that doesn't produce that variable
-        if !Self::can_push_filter_to_expand(filter_condition, expand_all) {
+        if input_only.is_empty() && output_only.is_empty() {
             return Ok(None);
         }
-
-        // Create a new ExpandAll node.
         let mut new_expand_all = expand_all.clone();
-
-        // Set the filter
-        new_expand_all.set_filter(filter_condition.clone());
-
-        // Construct the translation result.
+        if !output_only.is_empty() {
+            if expand_all.filter().is_some() {
+                residual.extend(output_only);
+            } else {
+                let pushed = and_of(output_only).expect("non-empty conjuncts");
+                let ctx = filter_condition.context().clone();
+                let id = ctx.register_expression(ExpressionMeta::new(pushed));
+                new_expand_all.set_filter(ContextualExpression::new(id, ctx));
+            }
+        }
+        if !input_only.is_empty() {
+            let Some(anchor) = expand_all.inputs().first() else {
+                return Ok(None);
+            };
+            let pushed = and_of(input_only).expect("non-empty conjuncts");
+            let ctx = filter_condition.context().clone();
+            let id = ctx.register_expression(ExpressionMeta::new(pushed));
+            let mut new_filter = filter_node.clone();
+            new_filter.set_condition(ContextualExpression::new(id, ctx));
+            let rebuilt = insert_filter_below_row_preserving(anchor, new_filter);
+            new_expand_all.inputs_mut().clear();
+            new_expand_all.add_input(rebuilt);
+        }
         let mut result = TransformResult::new();
-        result.erase_curr = true;
-        result.add_new_node(PlanNodeEnum::ExpandAll(new_expand_all));
-
+        if residual.is_empty() {
+            result.erase_curr = true;
+            result.add_new_node(PlanNodeEnum::ExpandAll(new_expand_all));
+        } else {
+            let residual_expr = and_of(residual).expect("non-empty conjuncts");
+            let ctx = filter_condition.context().clone();
+            let id = ctx.register_expression(ExpressionMeta::new(residual_expr));
+            let mut new_filter = filter_node.clone();
+            new_filter.set_condition(ContextualExpression::new(id, ctx));
+            new_filter.set_input(PlanNodeEnum::ExpandAll(new_expand_all));
+            result.add_new_node(PlanNodeEnum::Filter(new_filter));
+        }
         Ok(Some(result))
-    }
-}
-
-impl PushFilterDownExpandAllRule {
-    /// Check whether the filter references only variables produced by the
-    /// expand's anchor input. Such filters are safe to evaluate on the anchor
-    /// before expansion, avoiding full expansion of non-matching anchors.
-    fn filter_references_only_input(
-        filter_condition: &linkrs_core::types::ContextualExpression,
-        expand_all: &ExpandAllNode,
-    ) -> bool {
-        let Some(expression) = filter_condition.get_expression() else {
-            return false;
-        };
-        let referenced_vars = expression.get_variables();
-        let Some(first_input) = expand_all.inputs().first() else {
-            return false;
-        };
-        // Use the first real anchor node's own output columns, not the whole
-        // subtree: a deeper node may produce a variable that an intervening
-        // column-dropping operator (aggregate/project) removes before it
-        // reaches the expand input. `Flatten` is row-preserving but may carry
-        // no `col_names` of its own, so it is transparent here.
-        let input_cols = available_columns(first_input);
-        referenced_vars.iter().all(|var| input_cols.contains(var))
-    }
-    /// Check if a filter can be pushed down to an ExpandAll node.
-    ///
-    /// The filter can only be pushed down if all variables it references
-    /// are available in the ExpandAll's output columns.
-    fn can_push_filter_to_expand(
-        filter_condition: &linkrs_core::types::ContextualExpression,
-        expand_all: &ExpandAllNode,
-    ) -> bool {
-        // Get the expression from the contextual expression
-        let Some(expression) = filter_condition.get_expression() else {
-            // If we can't get the expression, don't push down
-            return false;
-        };
-
-        // Get all variables referenced in the filter
-        let referenced_vars = expression.get_variables();
-
-        // If no variables are referenced, we can push down
-        if referenced_vars.is_empty() {
-            return true;
-        }
-
-        // Get the output columns of the ExpandAll
-        let output_cols = expand_all.col_names();
-
-        // Check if all referenced variables are in the output columns
-        // Also allow special variables like "$$", "$^", "edge", "src", "dst"
-        let special_vars = ["$$", "$^", "edge", "src", "dst", "target"];
-
-        for var in &referenced_vars {
-            // Skip special variables that are handled specially
-            if special_vars.contains(&var.as_str()) {
-                continue;
-            }
-            // Check if the variable is in the output columns
-            if !output_cols.contains(var) {
-                return false;
-            }
-        }
-
-        true
     }
 }
 
@@ -493,6 +455,61 @@ mod tests {
         assert!(
             expanded.filter().is_some(),
             "neighbor filter must stay absorbed on the expand"
+        );
+    }
+
+    #[test]
+    fn pushes_output_conjuncts_of_compound_filter_into_hop() {
+        use linkrs_core::types::expr::expression_context::ExpressionAnalysisContext;
+        use linkrs_core::types::operators::BinaryOperator;
+        use linkrs_core::Value;
+        use std::sync::Arc;
+
+        fn comparison(var: &str, prop: &str) -> Expression {
+            Expression::Binary {
+                left: Box::new(Expression::Property {
+                    object: Box::new(Expression::Variable(var.to_string())),
+                    property: prop.to_string(),
+                }),
+                op: BinaryOperator::GreaterThan,
+                right: Box::new(Expression::Literal(Value::Int(1))),
+            }
+        }
+
+        let mut expand_all = ExpandAllNode::new(1, vec!["Link".to_string()], "OUT");
+        expand_all.set_col_names(vec!["b".to_string(), "r".to_string(), "c".to_string()]);
+        expand_all.add_input(anchor_scan("b"));
+        let compound = Expression::Binary {
+            left: Box::new(comparison("a", "value")),
+            op: BinaryOperator::And,
+            right: Box::new(comparison("r", "weight")),
+        };
+        let ctx = Arc::new(ExpressionAnalysisContext::new());
+        let id = ctx.register_expression(ExpressionMeta::new(compound));
+        let condition = ContextualExpression::new(id, ctx);
+        let filter = filter_above(condition, PlanNodeEnum::ExpandAll(expand_all));
+
+        let rule = PushFilterDownExpandAllRule::new();
+        let result = rule
+            .apply(
+                &mut crate::optimizer::heuristic::context::RewriteContext::new(),
+                &filter,
+            )
+            .expect("rewrite")
+            .expect("some result");
+        let new_node = result.new_nodes.first().expect("node");
+        let PlanNodeEnum::Filter(retained) = new_node else {
+            panic!("full filter must stay above the expand, got {new_node:?}");
+        };
+        let PlanNodeEnum::ExpandAll(expanded) = retained.input() else {
+            panic!("expected ExpandAll below retained filter");
+        };
+        let hop_filter = expanded.filter().expect("hop filter must be set");
+        let hop_expr = hop_filter.get_expression().expect("hop filter expression");
+        assert_eq!(
+            hop_expr.get_variables(),
+            vec!["r".to_string()],
+            "only the output-var conjunct may be pushed into the hop"
         );
     }
 }

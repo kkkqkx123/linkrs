@@ -254,19 +254,25 @@ impl MatchStatementPlanner {
                     .map(|w| bound_expr_to_contextual(&w.condition, &expr_ctx))
                     .transpose()
                     .map_err(PlannerError::PlanGenerationFailed)?;
-                let planning_ctx = PlanningContext {
-                    space_id,
-                    space_name,
-                    known_variables,
-                    qctx,
-                    enable_index_optimization: self.config.enable_index_optimization,
-                    metadata_context: &self.metadata_context,
-                    expr_context: &self.expr_context,
-                    where_expression: bound_where_ctx
-                        .as_ref()
-                        .or(match_stmt.where_clause.as_ref()),
-                    optional: match_stmt.optional,
-                };
+                // Each pattern plans under its own optionality and the
+                // variables bound by the patterns planned before it.
+                macro_rules! pattern_ctx {
+                    ($optional:expr, $known:expr) => {
+                        PlanningContext {
+                            space_id,
+                            space_name,
+                            known_variables: $known,
+                            qctx,
+                            enable_index_optimization: self.config.enable_index_optimization,
+                            metadata_context: &self.metadata_context,
+                            expr_context: &self.expr_context,
+                            where_expression: bound_where_ctx
+                                .as_ref()
+                                .or(match_stmt.where_clause.as_ref()),
+                            optional: $optional,
+                        }
+                    };
+                }
 
                 // The join-order path covers every pattern at once; the
                 // fallback path plans the first pattern here and cross joins
@@ -288,21 +294,76 @@ impl MatchStatementPlanner {
                     (join_plan, true)
                 } else {
                     let first_pattern = &match_stmt.patterns[0];
+                    let first_ctx =
+                        pattern_ctx!(match_stmt.pattern_is_optional(0), known_variables);
                     (
-                        pattern_planner::plan_path_pattern(first_pattern, &planning_ctx)?,
+                        pattern_planner::plan_path_pattern(first_pattern, &first_ctx)?,
                         false,
                     )
                 };
 
                 if !joined_by_optimizer {
                     // Equi-join keys come from the same resolved condition
-                    // the filter step plans below.
+                    // the filter step plans below. Patterns that share a
+                    // variable with the accumulated plan correlate on it:
+                    // a pattern headed by a bound variable stacks its edge
+                    // chain onto the accumulated rows (optional clauses
+                    // null-extend per seed), other shared variables join
+                    // on equality, and only disjoint patterns fall back
+                    // to the WHERE-keyed or cartesian combination.
                     let join_condition = bound_where_ctx
                         .as_ref()
                         .or(match_stmt.where_clause.as_ref());
-                    for pattern in match_stmt.patterns.iter().skip(1) {
-                        let path_plan = pattern_planner::plan_path_pattern(pattern, &planning_ctx)?;
-                        plan = plan_combiner::join_plans(plan, path_plan, join_condition)?;
+                    let mut bound_variables: std::collections::HashSet<String> =
+                        known_variables.clone();
+                    if let Some(root) = plan.root.as_ref() {
+                        bound_variables.extend(root.col_names().iter().cloned());
+                    }
+                    for (idx, pattern) in match_stmt.patterns.iter().enumerate().skip(1) {
+                        let pat_optional = match_stmt.pattern_is_optional(idx);
+                        let pat_ctx = pattern_ctx!(pat_optional, &bound_variables);
+                        let plan_cols: std::collections::HashSet<String> = plan
+                            .root
+                            .as_ref()
+                            .map(|root| root.col_names().iter().cloned().collect())
+                            .unwrap_or_default();
+                        let anchored_head = pattern_planner::pattern_anchored_head(pattern)
+                            .filter(|head| plan_cols.contains(head));
+                        if let Some(head) = anchored_head {
+                            let anchored = pattern_planner::plan_path_pattern_anchored(
+                                pattern, &pat_ctx, &head,
+                            )?;
+                            plan = if anchored.root.is_some() {
+                                plan_combiner::connect_node_to_edge_expansion(
+                                    plan, anchored, &head,
+                                )?
+                            } else {
+                                plan
+                            };
+                        } else {
+                            let pat_vars = pattern_planner::pattern_variable_names(pattern);
+                            let mut shared: Vec<String> =
+                                pat_vars.intersection(&plan_cols).cloned().collect();
+                            shared.sort();
+                            let path_plan = pattern_planner::plan_path_pattern(pattern, &pat_ctx)?;
+                            plan = if !shared.is_empty() {
+                                plan_combiner::join_on_shared_variables(
+                                    plan,
+                                    path_plan,
+                                    &shared,
+                                    &expr_ctx,
+                                    pat_optional,
+                                )?
+                            } else if pat_optional {
+                                plan_combiner::left_join_plans(plan, path_plan)?
+                            } else {
+                                plan_combiner::join_plans(plan, path_plan, join_condition)?
+                            };
+                        }
+                        bound_variables = known_variables.clone();
+                        if let Some(root) = plan.root.as_ref() {
+                            bound_variables.extend(root.col_names().iter().cloned());
+                        }
                     }
                 }
 
@@ -431,7 +492,10 @@ impl MatchStatementPlanner {
         space_name: &str,
         join_stats: Option<&JoinOrderStats>,
     ) -> Option<SubPlan> {
-        if match_stmt.optional || match_stmt.delete_clause.is_some() {
+        if match_stmt.optional
+            || match_stmt.pattern_optional.iter().any(|o| *o)
+            || match_stmt.delete_clause.is_some()
+        {
             return None;
         }
         // Single-pattern queries use the ExpandAll chain because
@@ -439,6 +503,21 @@ impl MatchStatementPlanner {
         // node-rel pairs (rel-only base scans don't include endpoint
         // nodes, leading to cross products).
         if match_stmt.patterns.len() <= 1 {
+            return None;
+        }
+        // A pattern without an edge contributes only a node scan, and
+        // the enumerator cannot correlate that scan with the endpoint
+        // of another pattern's rel scan (same cross-product failure
+        // as the single-pattern case). Such statements take the
+        // fallback chain, which anchors shared variables directly.
+        let all_patterns_have_edges = match_stmt.patterns.iter().all(|pattern| {
+            matches!(pattern, crate::parser::ast::pattern::Pattern::Path(path)
+            if path.elements.iter().any(|element| matches!(
+                element,
+                crate::parser::ast::pattern::PathElement::Edge(_)
+            )))
+        });
+        if !all_patterns_have_edges {
             return None;
         }
         // Prefer the bound query graph; fall back to the AST converter for
@@ -553,6 +632,7 @@ mod tests {
     }
 
     fn stmt(patterns: Vec<Pattern>, join_hint: Option<JoinHintAst>, optional: bool) -> MatchStmt {
+        let pattern_optional = vec![optional; patterns.len()];
         MatchStmt {
             span: Span::default(),
             patterns,
@@ -563,6 +643,7 @@ mod tests {
             limit: None,
             skip: None,
             optional,
+            pattern_optional,
             delete_clause: None,
         }
     }

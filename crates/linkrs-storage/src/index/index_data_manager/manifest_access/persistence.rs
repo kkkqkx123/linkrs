@@ -41,6 +41,7 @@ impl IndexDataManagerImpl {
             ));
         }
         self.refresh_legacy_checkpoint_pins();
+        let phases_on = std::env::var_os("LINKRS_INDEX_PHASES").is_some();
         let path = path.as_ref();
         let manifest_dir = path.join("native_index_manifests");
         std::fs::create_dir_all(&manifest_dir)?;
@@ -57,7 +58,9 @@ impl IndexDataManagerImpl {
             // generation mid-export.
             let gate = self.rebuild_gate();
             let _guard = gate.write();
+            let phase_start = std::time::Instant::now();
             self.publish_pending_delta(identity)?;
+            let publish_ms = phase_start.elapsed().as_millis();
             let needs_materialize =
                 match self.manifest_catalog(identity.space_id, identity.index_id) {
                     Some(catalog) => {
@@ -72,6 +75,7 @@ impl IndexDataManagerImpl {
             if needs_materialize {
                 self.compact_native_index_impl(identity, Timestamp::MAX, true)?;
             }
+            let materialize_ms = phase_start.elapsed().as_millis();
             let catalog = self
                 .manifest_catalog(identity.space_id, identity.index_id)
                 .ok_or_else(|| {
@@ -86,6 +90,7 @@ impl IndexDataManagerImpl {
             let live_root = self.index_root.as_deref();
             let relative_generation = relative_generation_path(&manifest, live_root, live_root);
             let source_generation_dir = generation_dir_of(&manifest.shards[0].checkpoint_file);
+            let seal_ms = phase_start.elapsed().as_millis();
             self.export_generation_bundle(
                 &manifest,
                 &relative_generation,
@@ -94,6 +99,7 @@ impl IndexDataManagerImpl {
                 previous_indexes_root,
                 runtime_present,
             )?;
+            let export_ms = phase_start.elapsed().as_millis();
             // The stored manifest references the exported bundle under
             // the destination root, relativized against it.
             let mut local_manifest = manifest.clone();
@@ -110,6 +116,19 @@ impl IndexDataManagerImpl {
                 &manifest_dir.join(format!("{}-{}.bin", identity.space_id, identity.index_id)),
                 path,
             )?;
+            if phases_on {
+                eprintln!(
+                    "INDEX-PHASE space={} index={} publish={}ms materialize_cum={}ms seal_cum={}ms export_cum={}ms total_cum={}ms materialized={}",
+                    identity.space_id,
+                    identity.index_id,
+                    publish_ms,
+                    materialize_ms,
+                    seal_ms,
+                    export_ms,
+                    phase_start.elapsed().as_millis(),
+                    needs_materialize,
+                );
+            }
         }
         self.resync_counts();
         Ok(())
@@ -171,7 +190,10 @@ impl IndexDataManagerImpl {
             }
             return Ok(());
         }
-        clone_tree(source_generation_dir, &dest_generation_dir, false)
+        // Generation bundles are immutable once sealed, so the export
+        // hardlinks instead of copying: same-filesystem checkpoints pay
+        // no data copy, cross-device exports fall back per file.
+        clone_tree(source_generation_dir, &dest_generation_dir, true)
     }
 
     /// Previous checkpoint's generation directory for `manifest` when

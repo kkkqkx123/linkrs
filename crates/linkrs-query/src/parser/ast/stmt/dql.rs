@@ -14,7 +14,21 @@ pub struct MatchStmt {
     pub limit: Option<LimitClause>,
     pub skip: Option<SkipClause>,
     pub optional: bool,
+    /// Per-pattern optionality, aligned with `patterns`: entry `i` is
+    /// true when `patterns[i]` came from an OPTIONAL MATCH clause.
+    /// `optional` remains the statement-level flag (true when the
+    /// leading clause or any later clause before RETURN is optional).
+    pub pattern_optional: Vec<bool>,
     pub delete_clause: Option<MatchDeleteClause>,
+}
+
+impl MatchStmt {
+    /// Whether the pattern at `idx` was declared by an OPTIONAL MATCH
+    /// clause. Hand-built statements without per-pattern data treat
+    /// every pattern as required.
+    pub fn pattern_is_optional(&self, idx: usize) -> bool {
+        self.pattern_optional.get(idx).copied().unwrap_or(false)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

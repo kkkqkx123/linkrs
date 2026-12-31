@@ -80,6 +80,40 @@ pub(super) fn row_passes_filter(
     )
 }
 
+/// Whether every variable referenced by `expr` is present in `known` (the
+/// output layout names). Columnar expand paths may then evaluate the hop
+/// filter on assembled rows; anything else keeps the row dispatch path.
+pub(super) fn filter_references_known_vars(expr: &Expression, known: &[String]) -> bool {
+    match expr {
+        Expression::Variable(name) => known.iter().any(|k| k == name),
+        Expression::EdgeProperty { edge_name, .. } => known.iter().any(|k| k == edge_name),
+        Expression::TagProperty { tag_name, .. } => known.iter().any(|k| k == tag_name),
+        _ => expr
+            .children()
+            .iter()
+            .all(|child| filter_references_known_vars(child, known)),
+    }
+}
+
+/// Retain only rows passing the hop filter. Returns `None` when no row
+/// survives, matching the empty-outcome convention of the columnar paths.
+pub(super) fn retain_filter_passing(
+    mut chunk: DataChunk,
+    layout: &SlotLayout,
+    filter: &Option<Expression>,
+) -> Option<DataChunk> {
+    if filter.is_none() || chunk.rows.is_empty() {
+        return Some(chunk);
+    }
+    let names = layout.names();
+    chunk.rows.retain(|row| row_passes_filter(row, &names, filter));
+    if chunk.rows.is_empty() {
+        return None;
+    }
+    chunk.typed_columns = None;
+    Some(chunk)
+}
+
 /// Pre-resolve the seed-variable slot for the fast expand paths.  Mirrors the
 /// historical extraction priority (`"vid"`, `"src"`, the first col-name
 /// template entry, then the input's destination column) without building a

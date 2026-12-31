@@ -101,6 +101,26 @@ pub fn equi_join_keys(
     Some((build_keys, probe_keys))
 }
 
+/// Equi-join keys equating identically named variables on both sides.
+///
+/// The same variable name bound by both pattern sides denotes the same
+/// vertex, so each shared name contributes one build key (evaluated on
+/// the right side) and one probe key (evaluated on the left side).
+pub fn shared_variable_keys(
+    vars: &[String],
+    context: &Arc<ExpressionAnalysisContext>,
+) -> (Vec<ContextualExpression>, Vec<ContextualExpression>) {
+    let build_keys: Vec<ContextualExpression> = vars
+        .iter()
+        .map(|var| to_contextual(Expression::Variable(var.clone()), context))
+        .collect();
+    let probe_keys: Vec<ContextualExpression> = vars
+        .iter()
+        .map(|var| to_contextual(Expression::Variable(var.clone()), context))
+        .collect();
+    (build_keys, probe_keys)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

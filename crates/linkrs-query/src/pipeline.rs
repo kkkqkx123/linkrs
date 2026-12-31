@@ -79,6 +79,10 @@ pub struct QueryPipelineManager<S: QueryStorage + 'static> {
     pub(crate) query_manager: Option<Arc<QueryManager>>,
     /// Engine-level shared scheduler, created once and reused across queries.
     pub(crate) shared_scheduler: Option<Arc<SharedScheduler>>,
+    /// Lazily created shared scheduler for direct-pipeline execution
+    /// (no explicitly installed scheduler): created once on first
+    /// parallel execution instead of spawning a worker pool per query.
+    pub(crate) shared_scheduler_lazy: Arc<std::sync::OnceLock<Arc<SharedScheduler>>>,
     pub(crate) session_controller: parking_lot::RwLock<Option<Arc<SessionTransactionController>>>,
     /// Shared macro catalog (user-defined macros), engine-wide.
     ///
@@ -213,6 +217,7 @@ impl<S: QueryStorage + 'static> QueryPipelineManager<S> {
             index_generation: Arc::new(AtomicU64::new(1)),
             query_registry: None,
             shared_scheduler: None,
+            shared_scheduler_lazy: Arc::new(std::sync::OnceLock::new()),
             query_manager: None,
             macro_manager: Arc::new(linkrs_core::metadata::MacroManager::new()),
             type_alias_manager: Arc::new(linkrs_core::metadata::TypeAliasManager::new()),
@@ -772,6 +777,24 @@ impl<S: QueryStorage + 'static> QueryPipelineManager<S> {
         self.shared_scheduler.clone()
     }
 
+    /// Scheduler for one execution: the explicitly installed instance when
+    /// present, otherwise a lazily created pipeline-wide pool sized by the
+    /// partitioning config. Serial configs (workers <= 1) stay pool-free.
+    pub(crate) fn resolve_shared_scheduler(&self) -> Option<Arc<SharedScheduler>> {
+        if let Some(scheduler) = &self.shared_scheduler {
+            return Some(scheduler.clone());
+        }
+        let workers = self.optimizer_engine.partitioning_config().max_workers;
+        if workers <= 1 {
+            return None;
+        }
+        Some(
+            self.shared_scheduler_lazy
+                .get_or_init(|| Arc::new(SharedScheduler::new(workers)))
+                .clone(),
+        )
+    }
+
     /// Access the query registry instance, if any.
     pub fn query_registry(&self) -> Option<Arc<QueryRegistry>> {
         self.query_registry.clone()
@@ -824,6 +847,7 @@ impl<S: QueryStorage + 'static> QueryPipelineManager<S> {
             index_generation: Arc::new(AtomicU64::new(1)),
             query_registry: None,
             shared_scheduler: None,
+            shared_scheduler_lazy: Arc::new(std::sync::OnceLock::new()),
             query_manager: None,
             macro_manager: Arc::new(linkrs_core::metadata::MacroManager::new()),
             type_alias_manager: Arc::new(linkrs_core::metadata::TypeAliasManager::new()),

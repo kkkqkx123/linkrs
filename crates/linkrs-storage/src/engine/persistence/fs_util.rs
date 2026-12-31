@@ -133,8 +133,11 @@ fn clone_dir(
 }
 
 fn clone_file(source: &Path, dest: &Path, hardlink_first: bool) -> StorageResult<()> {
+    // Hardlinked files share the source inode, whose contents were already
+    // synced when the source was written; per-file sync here would only
+    // re-pay fsync cost per file. Directory syncs in `clone_tree` plus the
+    // checkpoint collect pass cover link durability before publish.
     if hardlink_first && std::fs::hard_link(source, dest).is_ok() {
-        linkrs_core::fs::sync_file(dest)?;
         return Ok(());
     }
     let mut src = std::fs::File::open(source)?;

@@ -50,8 +50,9 @@ pub struct PartitioningConfig {
     /// scalar count merged by the existing `SUM(_expand_count)` rewrite.
     pub allow_parallel_count_frontier: bool,
     /// Parallel fixed startup overhead in row-equivalents (fragment startup,
-    /// exchange coordination). All-zero cost params disable the economic
-    /// gate and leave the row-count threshold as the only gate.
+    /// exchange coordination). Defaults carry the calibrated economic
+    /// triple; explicit all-zero cost params disable the economic gate and
+    /// leave the row-count threshold as the only gate.
     pub fixed_overhead_rows: u64,
     /// Scan-shape fixed startup overhead in row-equivalents. Scan rows are
     /// the cheapest per row, so partitioning them needs the highest bar;
@@ -79,10 +80,10 @@ impl Default for PartitioningConfig {
             allow_global_aggregate: false,
             allow_ordered_parallel_expand: true,
             allow_parallel_count_frontier: true,
-            fixed_overhead_rows: 0,
-            scan_fixed_overhead_rows: 0,
-            per_partition_rows: 0,
-            exchange_row_per_mille: 0,
+            fixed_overhead_rows: 2048,
+            scan_fixed_overhead_rows: 16000,
+            per_partition_rows: 256,
+            exchange_row_per_mille: 50,
         }
     }
 }

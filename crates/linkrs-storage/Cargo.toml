@@ -112,3 +112,19 @@ harness = false
 [[bench]]
 name = "write_path_ab_bench"
 harness = false
+
+[[bench]]
+name = "checkpoint_fold_bench"
+harness = false
+
+[[bench]]
+name = "admission_cost_bench"
+harness = false
+
+[[bench]]
+name = "replay_segment_bench"
+harness = false
+
+[[bench]]
+name = "index_open_probe_bench"
+harness = false

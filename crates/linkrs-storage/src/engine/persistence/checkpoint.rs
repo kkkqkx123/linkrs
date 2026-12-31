@@ -72,6 +72,23 @@ impl crate::engine::persistence_coordinator::PersistenceCoordinator {
         Ok(())
     }
 
+    /// Published checkpoint sequence when the latest manifest's safe LSN
+    /// covers the durable WAL frontier, i.e. a zero-dirty checkpoint may
+    /// skip publishing a new snapshot. `None` forces a full publish.
+    pub(crate) fn published_checkpoint_seq_covering_wal(&self) -> Option<u64> {
+        let wal_lsn = self
+            .wal_manager
+            .as_ref()
+            .map(|wal| wal.read().durable_lsn().0)
+            .unwrap_or(0);
+        let safe_lsn = self.manifest_manager.latest_safe_lsn().ok()?;
+        if safe_lsn.get() >= wal_lsn {
+            Self::latest_published_sequence(&self.manifest_manager).ok()
+        } else {
+            None
+        }
+    }
+
     pub(crate) fn latest_published_sequence(
         manifest_manager: &CheckpointManifestManager,
     ) -> StorageResult<u64> {

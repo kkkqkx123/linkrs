@@ -92,6 +92,62 @@ impl GraphStorageContext {
         self.persistent.dangling_seed_done.insert(space.to_string());
     }
 
+    /// Persist the dangling-free certificate for this snapshot: every
+    /// seeded space contributes its edge types absent from the unproven
+    /// set. Spaces never seeded in this process contribute nothing, so
+    /// they reopen unproven and take the full proof path.
+    pub(crate) fn write_dangling_proven_cert(
+        &self,
+        root_dir: &std::path::Path,
+    ) -> StorageResult<()> {
+        let mut lines: Vec<String> = Vec::new();
+        if let Ok(spaces) = self.persistent.schema_manager.list_spaces() {
+            for space_info in &spaces {
+                let space = &space_info.space_name;
+                if !self.persistent.dangling_seed_done.contains(space) {
+                    continue;
+                }
+                if let Ok(types) = self.persistent.schema_manager.list_edge_types(space) {
+                    for info in &types {
+                        let edge_type = &info.edge_type_name;
+                        if space.contains(['\t', '\n']) || edge_type.contains(['\t', '\n']) {
+                            continue;
+                        }
+                        let key = (space.clone(), edge_type.clone());
+                        if !self.persistent.dangling_unproven.contains(&key) {
+                            lines.push(format!("{space}\t{edge_type}"));
+                        }
+                    }
+                }
+            }
+        }
+        lines.sort();
+        let content = lines.join("\n");
+        std::fs::write(root_dir.join("dangling_proven.tsv"), content)
+            .map_err(|e| StorageError::io_error(e.to_string()))
+    }
+
+    /// Load the dangling-free certificate from a restored snapshot root.
+    /// A missing file leaves any previously loaded certificate untouched
+    /// (incremental leaves without one keep the baseline certificate);
+    /// malformed lines are skipped, which only ever widens the unproven
+    /// set.
+    pub(crate) fn load_dangling_proven_cert(&self, root_dir: &std::path::Path) {
+        let Ok(content) = std::fs::read_to_string(root_dir.join("dangling_proven.tsv")) else {
+            return;
+        };
+        let mut cert: std::collections::HashMap<String, std::collections::HashSet<String>> =
+            std::collections::HashMap::new();
+        for line in content.lines() {
+            if let Some((space, edge_type)) = line.split_once('\t') {
+                cert.entry(space.to_string())
+                    .or_default()
+                    .insert(edge_type.to_string());
+            }
+        }
+        *self.persistent.dangling_proven_cert.write() = cert;
+    }
+
     /// Whether any vertex tag in the space configures TTL expiry. Coarse
     /// space-level gate for dangling-free fast paths: expired vertices are
     /// filtered by timestamp-valid lookups, so those paths stay closed
@@ -136,10 +192,16 @@ impl GraphStorageContext {
         if self.persistent.dangling_seed_done.insert(space.to_string()) {
             match self.schema_manager().list_edge_types(space) {
                 Ok(types) => {
+                    let cert = self.persistent.dangling_proven_cert.read();
+                    let proven = cert.get(space);
                     for info in &types {
-                        self.persistent
-                            .dangling_unproven
-                            .insert((space.to_string(), info.edge_type_name.clone()));
+                        let certified = proven
+                            .is_some_and(|set| set.contains(&info.edge_type_name));
+                        if !certified {
+                            self.persistent
+                                .dangling_unproven
+                                .insert((space.to_string(), info.edge_type_name.clone()));
+                        }
                     }
                 }
                 // Unknown history must stay unproven; a schema read

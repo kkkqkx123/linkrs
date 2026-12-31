@@ -91,6 +91,7 @@ impl<'a> ParseContext<'a> {
             | TokenKind::God
             | TokenKind::Dba
             | TokenKind::Guest
+            | TokenKind::Comment
             | TokenKind::Space => {
                 let s = self.current_token.lexeme.clone();
                 self.next_token();

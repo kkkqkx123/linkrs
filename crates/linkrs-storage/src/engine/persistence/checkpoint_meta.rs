@@ -133,7 +133,8 @@ impl PersistenceCoordinator {
     ) -> std::collections::HashMap<PathBuf, CheckpointFileEntry> {
         let mut reuse = std::collections::HashMap::new();
         // Carried table names come from the shard manifest the flush just
-        // wrote into the new tree; anything unreadable disables reuse.
+        // wrote into the new tree; anything unreadable disables edge reuse
+        // (index bundle reuse below does not depend on it).
         let manifest_path = root.join("data").join("edges").join("_shard_manifest.json");
         let Ok(bytes) = std::fs::read(&manifest_path) else {
             return reuse;
@@ -149,9 +150,6 @@ impl PersistenceCoordinator {
             .filter_map(|v| v.as_str())
             .map(|name| PathBuf::from("data").join("edges").join(name))
             .collect();
-        if carried_prefixes.is_empty() {
-            return reuse;
-        }
         let previous = match self.manifest_manager.load_latest() {
             Ok(Some(manifest)) => manifest.checkpoint_id,
             _ => return reuse,
@@ -163,8 +161,18 @@ impl PersistenceCoordinator {
         let Ok((_, files)) = self.load_checkpoint_metadata(&previous_dir) else {
             return reuse;
         };
+        // Sealed index generation bundles are immutable and export by
+        // hardlink, so unchanged generations are byte-identical to the
+        // previous checkpoint's files and reuse their checksums the same
+        // way carried edge tables do. The manifest directory is rewritten
+        // per checkpoint and stays on the read-and-hash path.
+        let index_root = PathBuf::from("data").join("indexes");
+        let index_manifests = index_root.join("native_index_manifests");
         for entry in files {
-            if carried_prefixes.iter().any(|p| entry.path.starts_with(p)) {
+            let carried_edge = carried_prefixes.iter().any(|p| entry.path.starts_with(p));
+            let carried_index = entry.path.starts_with(&index_root)
+                && !entry.path.starts_with(&index_manifests);
+            if carried_edge || carried_index {
                 reuse.insert(entry.path.clone(), entry);
             }
         }
@@ -270,7 +278,23 @@ impl PersistenceCoordinator {
                     }
                 }
                 let bytes = std::fs::read(&task.path)?;
-                linkrs_core::fs::sync_file(&task.path)?;
+                // Hardlinked files (carried tables, exported index bundles)
+                // share inodes whose contents were synced when first
+                // written (seal/flush) or by the checkpoint that produced
+                // them; re-syncing every link only re-pays fsync latency.
+                // Directory syncs below still cover link durability.
+                #[cfg(unix)]
+                let already_linked = std::fs::metadata(&task.path)
+                    .map(|m| {
+                        use std::os::unix::fs::MetadataExt;
+                        m.nlink() > 1
+                    })
+                    .unwrap_or(false);
+                #[cfg(not(unix))]
+                let already_linked = false;
+                if !already_linked {
+                    linkrs_core::fs::sync_file(&task.path)?;
+                }
                 Ok(Some(CheckpointFileEntry {
                     path: task.relative,
                     size: bytes.len() as u64,

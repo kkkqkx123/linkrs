@@ -392,6 +392,107 @@ fn prop_needs_collects_edge_and_dst_props() {
     );
 }
 
+fn hop_filtered(
+    edge: &str,
+    vars: [&str; 3],
+    filter_var: &str,
+    filter_prop: &str,
+    input: PlanNodeEnum,
+) -> PlanNodeEnum {
+    let mut expand = ExpandAllNode::new(1, vec![edge.to_string()], "OUT");
+    expand.set_step_limit(1);
+    expand.set_col_names(vars.iter().map(|s| s.to_string()).collect());
+    expand.set_dst_tag("Node".to_string());
+    expand.set_filter(ctx_expr(Expression::Binary {
+        left: Box::new(Expression::Property {
+            object: Box::new(Expression::Variable(filter_var.to_string())),
+            property: filter_prop.to_string(),
+        }),
+        op: linkrs_core::types::operators::BinaryOperator::GreaterThan,
+        right: Box::new(Expression::Literal(Value::Int(1))),
+    }));
+    expand.add_input(input);
+    PlanNodeEnum::ExpandAll(expand)
+}
+
+#[test]
+fn own_edge_filter_props_collected_when_unprojected() {
+    let chain = hop_filtered("Link", ["a", "r", "b"], "r", "weight", anchor_scan("a"));
+    let (annotated, _) = annotate_expand_all(&chain);
+    let hops = expand_alls(&annotated);
+    assert_eq!(
+        hop_by_dst(&hops, "b").edge_required_props(),
+        Some(&vec!["weight".to_string()][..]),
+        "own-hop edge filter property must be demanded even when unprojected"
+    );
+}
+
+#[test]
+fn own_dst_filter_props_collected_when_unprojected() {
+    let chain = hop_filtered("Link", ["a", "r", "b"], "b", "name", anchor_scan("a"));
+    let (annotated, _) = annotate_expand_all(&chain);
+    let hops = expand_alls(&annotated);
+    assert_eq!(
+        hop_by_dst(&hops, "b").dst_required_props(),
+        Some(&vec!["name".to_string()][..]),
+        "own-hop destination filter property must be demanded even when unprojected"
+    );
+}
+
+#[test]
+fn own_filter_props_merge_with_projected_props() {
+    let chain = project_prop_col(
+        hop_filtered("Link", ["a", "r", "b"], "r", "weight", anchor_scan("a")),
+        "r",
+        "weight",
+        "w",
+    );
+    let (annotated, _) = annotate_expand_all(&chain);
+    let hops = expand_alls(&annotated);
+    assert_eq!(
+        hop_by_dst(&hops, "b").edge_required_props(),
+        Some(&vec!["weight".to_string()][..]),
+        "projected and filtered demand for the same property must not duplicate"
+    );
+}
+
+#[test]
+fn own_filter_props_demanded_under_count() {
+    let chain = count_field_agg(
+        hop_filtered("Link", ["a", "r", "b"], "r", "weight", anchor_scan("a")),
+        "b",
+    );
+    let (annotated, _) = annotate_expand_all(&chain);
+    let hops = expand_alls(&annotated);
+    assert_eq!(
+        hop_by_dst(&hops, "b").edge_required_props(),
+        Some(&vec!["weight".to_string()][..]),
+        "counted hop with own edge filter must still demand the filtered property"
+    );
+}
+
+#[test]
+fn first_hop_own_filter_props_demanded_in_two_hop_chain() {
+    let chain = project_prop_col(
+        hop_tagged(
+            "Link",
+            ["b", "e2", "c"],
+            "Node",
+            hop_filtered("Link", ["a", "e1", "b"], "e1", "weight", anchor_scan("a")),
+        ),
+        "c",
+        "name",
+        "n",
+    );
+    let (annotated, _) = annotate_expand_all(&chain);
+    let hops = expand_alls(&annotated);
+    assert_eq!(
+        hop_by_dst(&hops, "b").edge_required_props(),
+        Some(&vec!["weight".to_string()][..]),
+        "first-hop own filter property must be demanded in a two-hop chain"
+    );
+}
+
 #[test]
 fn full_edge_use_blocks_narrowing() {
     let chain = project_pass_var(

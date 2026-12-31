@@ -210,9 +210,17 @@ pub(super) fn handle_all(
     // `expand_single_step`; it is not a reason to fall back to the generic
     // runtime path. Only a real filter, literal seed ids or a path semantic
     // require the generic walk.
+    let filter_columnar_ok = filter_expr.as_ref().is_some_and(|expr| {
+        expand_seeds::filter_references_known_vars(expr, &op.output_layout.names())
+    });
+    let filter_absent_or_true = filter_expr.is_none()
+        || matches!(
+            filter_expr,
+            Some(linkrs_core::types::expr::Expression::Literal(Value::Bool(true)))
+        );
     let use_fast_path = step_limit == 1
         && step_limits.is_none()
-        && filter_expr.is_none()
+        && (filter_expr.is_none() || filter_columnar_ok)
         && src_vids.is_empty()
         && path_semantic.is_none();
 
@@ -249,6 +257,9 @@ pub(super) fn handle_all(
         endpoint_local: Default::default(),
         dst_tag_arc: None,
     };
+    if filter_columnar_ok {
+        ctx.skip_rows = false;
+    }
     let mut count_total: i64 = 0;
     while let Some(chunk) = input.advance()? {
         if let Some(reader) = reader_guard.as_deref() {
@@ -257,6 +268,7 @@ pub(super) fn handle_all(
             // count-only plan with property demands is a contract error:
             // attribute counts observe nullability, not edge degrees.
             if count_only
+                && filter_absent_or_true
                 && matches!(
                     path_semantic,
                     None | Some(crate::parser::ast::pattern::PathSemantic::Walk)
@@ -289,7 +301,7 @@ pub(super) fn handle_all(
             let expand_result = if let Some(limits) = step_limits.clone() {
                 let var_eligible = !limits.is_empty()
                     && src_vids.is_empty()
-                    && filter_expr.is_none()
+                    && (filter_expr.is_none() || filter_columnar_ok)
                     && matches!(
                         path_semantic,
                         None | Some(crate::parser::ast::pattern::PathSemantic::Walk)
@@ -305,7 +317,9 @@ pub(super) fn handle_all(
                         &limits,
                         &mut ctx,
                     )? {
-                        ColumnarOutcome::Produced(out) => Some(out),
+                        ColumnarOutcome::Produced(out) => {
+                            expand_seeds::retain_filter_passing(out, &op.output_layout, filter_expr)
+                        }
                         ColumnarOutcome::Empty => None,
                         ColumnarOutcome::Declined => expand_frontier::expand_variable_row_union(
                             chunk,
@@ -328,7 +342,7 @@ pub(super) fn handle_all(
                 }
             } else if !use_fast_path && step_limit > 1 {
                 let multi_eligible = src_vids.is_empty()
-                    && filter_expr.is_none()
+                    && (filter_expr.is_none() || filter_columnar_ok)
                     && matches!(
                         path_semantic,
                         None | Some(crate::parser::ast::pattern::PathSemantic::Walk)
@@ -344,7 +358,9 @@ pub(super) fn handle_all(
                         step_limit,
                         &mut ctx,
                     )? {
-                        ColumnarOutcome::Produced(out) => Some(out),
+                        ColumnarOutcome::Produced(out) => {
+                            expand_seeds::retain_filter_passing(out, &op.output_layout, filter_expr)
+                        }
                         ColumnarOutcome::Empty => None,
                         ColumnarOutcome::Declined => expand_dispatch::expand_on_chunk(
                             chunk,
@@ -374,16 +390,40 @@ pub(super) fn handle_all(
                         src_vids.clone(),
                         &mut ctx,
                     )? {
-                        ColumnarOutcome::Produced(out) => Some(out),
+                        ColumnarOutcome::Produced(out) => {
+                            expand_seeds::retain_filter_passing(out, &op.output_layout, filter_expr)
+                        }
                         ColumnarOutcome::Empty => None,
-                        ColumnarOutcome::Declined => expand_row_path::expand_single_step(
-                            chunk,
-                            Arc::clone(&op.output_layout),
-                            reader,
-                            src_vids.clone(),
-                            &mut ctx,
-                        )?,
+                        ColumnarOutcome::Declined => {
+                            if filter_expr.is_some() {
+                                expand_dispatch::expand_on_chunk(
+                                    chunk,
+                                    Arc::clone(&op.output_layout),
+                                    reader,
+                                    src_vids.clone(),
+                                    step_limit,
+                                    &mut ctx,
+                                )?
+                            } else {
+                                expand_row_path::expand_single_step(
+                                    chunk,
+                                    Arc::clone(&op.output_layout),
+                                    reader,
+                                    src_vids.clone(),
+                                    &mut ctx,
+                                )?
+                            }
+                        }
                     }
+                } else if filter_expr.is_some() {
+                    expand_dispatch::expand_on_chunk(
+                        chunk,
+                        Arc::clone(&op.output_layout),
+                        reader,
+                        src_vids.clone(),
+                        step_limit,
+                        &mut ctx,
+                    )?
                 } else {
                     expand_row_path::expand_single_step(
                         chunk,

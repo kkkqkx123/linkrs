@@ -110,6 +110,49 @@ fn repair_reestablishes_proof() {
 }
 
 #[test]
+fn certificate_restores_proof_after_restart_seeding() {
+    let mut first = create_test_storage();
+    setup_space(&mut first);
+    setup_person_tag(&mut first);
+    setup_knows_edge(&mut first);
+    insert_test_vertex(&mut first, 1, "Alice");
+    insert_test_vertex(&mut first, 2, "Bob");
+    insert_knows(&mut first, 1, 2);
+    assert!(first.edge_type_dangling_free("test_space", "KNOWS"));
+
+    let dir = tempfile::tempdir().expect("cert dir");
+    first
+        .ctx
+        .write_dangling_proven_cert(dir.path())
+        .expect("write certificate");
+
+    // Simulate a restart: drop the seed guard so the next token check
+    // re-seeds from the loaded certificate instead of the in-process
+    // creation record.
+    let mut second = create_test_storage();
+    setup_space(&mut second);
+    setup_person_tag(&mut second);
+    setup_knows_edge(&mut second);
+    second.ctx.forget_space_dangling("test_space");
+    second.ctx.load_dangling_proven_cert(dir.path());
+    assert!(
+        second.edge_type_dangling_free("test_space", "KNOWS"),
+        "certified edge type must reopen proven without a repair pass"
+    );
+
+    // Without the certificate the same restart seeding stays unproven.
+    let mut third = create_test_storage();
+    setup_space(&mut third);
+    setup_person_tag(&mut third);
+    setup_knows_edge(&mut third);
+    third.ctx.forget_space_dangling("test_space");
+    assert!(
+        !third.edge_type_dangling_free("test_space", "KNOWS"),
+        "missing certificate must keep the full-proof seeding"
+    );
+}
+
+#[test]
 fn cascade_delete_preserves_proof() {
     let mut storage = create_test_storage();
     setup_space(&mut storage);

@@ -637,6 +637,43 @@ mod tests {
     }
 
     #[test]
+    fn test_optional_clause_marks_only_its_patterns_optional() {
+        // The second clause is optional; per-pattern optionality must
+        // align with `patterns` so the planner can null-extend only
+        // the OPTIONAL MATCH patterns.
+        let stmt =
+            parse_statement("MATCH (a:tag) OPTIONAL MATCH (a)-[:KNOWS]->(b:tag) RETURN a, b")
+                .expect("two-clause optional match should parse");
+
+        let Stmt::Match(match_stmt) = stmt else {
+            panic!("expected Match statement");
+        };
+        assert_eq!(match_stmt.patterns.len(), 2, "both clauses merge");
+        assert_eq!(
+            match_stmt.pattern_optional,
+            vec![false, true],
+            "only the OPTIONAL MATCH pattern is optional"
+        );
+        assert!(
+            match_stmt.optional,
+            "statement-level optional flag records any optional clause"
+        );
+        assert!(!match_stmt.pattern_is_optional(0));
+        assert!(match_stmt.pattern_is_optional(1));
+    }
+
+    #[test]
+    fn test_leading_optional_marks_its_patterns_optional() {
+        let stmt = parse_statement("OPTIONAL MATCH (a:tag)-[:KNOWS]->(b:tag) RETURN a, b")
+            .expect("leading optional match should parse");
+
+        let Stmt::Match(match_stmt) = stmt else {
+            panic!("expected Match statement");
+        };
+        assert_eq!(match_stmt.pattern_optional, vec![true]);
+    }
+
+    #[test]
     fn test_consecutive_match_no_merge_after_return() {
         // A RETURN clause ends the MATCH statement; a following MATCH is left
         // for the outer parser to reject.
@@ -1155,6 +1192,25 @@ mod tests {
         } else {
             panic!("expected AlterFulltextIndex statement, got {:?}", stmt);
         }
+    }
+
+    #[test]
+    fn test_keyword_label_parse() {
+        // `Comment` lexes as the COMMENT keyword token but is a schema
+        // label in LSQB/LDBC datasets; in label position it must parse
+        // as an identifier with its original spelling.
+        let stmt = parse_statement("MATCH (a:Comment)-[:HAS_TAG]->(b:Tag) RETURN a")
+            .expect("keyword label should parse");
+        let Stmt::Match(match_stmt) = &stmt else {
+            panic!("expected MATCH statement, got {stmt:?}");
+        };
+        let linkrs_core::types::pattern::Pattern::Path(path) = &match_stmt.patterns[0] else {
+            panic!("expected path pattern, got {:?}", match_stmt.patterns[0]);
+        };
+        let linkrs_core::types::pattern::PathElement::Node(node) = &path.elements[0] else {
+            panic!("expected node element, got {:?}", path.elements[0]);
+        };
+        assert_eq!(node.labels, vec!["Comment".to_string()]);
     }
 
     #[test]

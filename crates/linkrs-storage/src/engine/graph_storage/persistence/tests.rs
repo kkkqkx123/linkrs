@@ -485,7 +485,7 @@ fn test_checkpoint_fence_parks_writer_until_table_flush() {
 }
 
 #[test]
-fn test_zero_dirty_checkpoint_writes_incremental_delta() {
+fn test_zero_dirty_checkpoint_skips_publish() {
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
     let ctx = create_context(&temp_dir).expect("Failed to create storage context");
     ctx.create_vertex_type_with_id(
@@ -499,25 +499,27 @@ fn test_zero_dirty_checkpoint_writes_incremental_delta() {
         "id",
     )
     .expect("Failed to create vertex type");
-    super::create_checkpoint(&ctx).expect("first checkpoint");
-    // No writes between checkpoints: the second must be an incremental
-    // delta against the published base, not another full rewrite.
-    super::create_checkpoint(&ctx).expect("second checkpoint");
-    let meta = fs::read_to_string(
-        temp_dir
+    let first = super::create_checkpoint(&ctx)
+        .expect("first checkpoint")
+        .expect("first checkpoint stats");
+    assert!(first.snapshot_created, "first checkpoint must publish");
+    // No writes between checkpoints: the second must short-circuit
+    // without publishing a new snapshot tree.
+    let second = super::create_checkpoint(&ctx)
+        .expect("second checkpoint")
+        .expect("second checkpoint stats");
+    assert!(
+        !second.snapshot_created,
+        "zero-dirty checkpoint must skip publishing"
+    );
+    assert_eq!(second.checkpoint_seq, first.checkpoint_seq);
+    assert!(
+        !temp_dir
             .path()
             .join("checkpoint")
             .join("checkpoint_2")
-            .join("checkpoint.meta"),
-    )
-    .expect("second checkpoint meta");
-    assert!(
-        meta.contains("format_version=2"),
-        "zero-dirty checkpoint must be incremental: {meta}"
-    );
-    assert!(
-        meta.contains("base_checkpoint_id=1"),
-        "incremental checkpoint must reference its base: {meta}"
+            .exists(),
+        "zero-dirty checkpoint must not create a new checkpoint directory"
     );
 }
 

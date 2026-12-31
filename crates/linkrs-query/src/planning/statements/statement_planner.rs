@@ -151,6 +151,7 @@ mod tests {
             skip: None,
             join_hint: None,
             optional: false,
+            pattern_optional: vec![],
             delete_clause: None,
         });
         let ctx = Arc::new(ExpressionAnalysisContext::new());

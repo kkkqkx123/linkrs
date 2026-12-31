@@ -479,7 +479,7 @@ impl<S: QueryStorage + 'static> QueryPipelineManager<S> {
             MemoryBudget::default_budget_tracked()
         };
         context.spill_config = request.spill_config.clone().unwrap_or_default();
-        context.shared_scheduler = self.shared_scheduler.clone();
+        context.shared_scheduler = self.resolve_shared_scheduler();
         context.macro_manager = Some(self.macro_manager.clone());
         context.type_alias_manager = Some(self.type_alias_manager.clone());
         context.sequence_manager = Some(self.sequence_manager.clone());

@@ -142,6 +142,7 @@ mod tests {
             skip: skip(5),
             join_hint: None,
             optional: false,
+            pattern_optional: vec![],
             delete_clause: None,
         });
 
@@ -162,6 +163,7 @@ mod tests {
             skip: None,
             join_hint: None,
             optional: false,
+            pattern_optional: vec![],
             delete_clause: None,
         });
 
@@ -182,6 +184,7 @@ mod tests {
             skip: None,
             join_hint: None,
             optional: false,
+            pattern_optional: vec![],
             delete_clause: None,
         });
 
@@ -202,6 +205,7 @@ mod tests {
             skip: skip(15),
             join_hint: None,
             optional: false,
+            pattern_optional: vec![],
             delete_clause: None,
         });
 
@@ -222,6 +226,7 @@ mod tests {
             skip: skip(5),
             join_hint: None,
             optional: false,
+            pattern_optional: vec![],
             delete_clause: None,
         });
 
@@ -266,6 +271,7 @@ mod tests {
             skip: None,
             join_hint: None,
             optional: false,
+            pattern_optional: vec![],
             delete_clause: None,
         });
 
@@ -310,6 +316,7 @@ mod tests {
             skip: skip(5),
             join_hint: None,
             optional: false,
+            pattern_optional: vec![],
             delete_clause: None,
         });
 

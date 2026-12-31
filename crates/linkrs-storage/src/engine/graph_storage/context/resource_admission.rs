@@ -1,4 +1,5 @@
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 
 use crate::engine::resource_budget::{
     MemoryCategory, MemoryPressureLevel, ReliefStep, ResidencyBreakdown, ResourceSnapshot,
@@ -87,7 +88,7 @@ impl GraphStorageContext {
     }
 
     pub fn resource_snapshot(&self) -> ResourceSnapshot {
-        self.resource_snapshot_inner(true)
+        self.resource_snapshot_inner(true, false)
     }
 
     /// Structural attribution of the current admission snapshot:
@@ -219,7 +220,75 @@ impl GraphStorageContext {
     /// exact. The first post-bulk snapshot walks again; the public
     /// [`Self::resource_snapshot`] stays exact at all times.
     pub(crate) fn resource_snapshot_for_admission(&self, bulk_window: bool) -> ResourceSnapshot {
-        self.resource_snapshot_inner(!bulk_window)
+        self.resource_snapshot_inner(!bulk_window, true)
+    }
+
+    /// Admission checks served from the maintained per-table counters
+    /// between exact refreshes. The age bound keeps the stale reading
+    /// from outliving a bounded number of admission checks.
+    const TABLE_BYTES_ADMISSION_REFRESH_INTERVAL: u64 = 256;
+
+    /// Walk every table's used bytes into the per-table atomics and
+    /// return the total to report. Exact mode stores the walked values;
+    /// reconcile mode keeps the high-water mark per table (only ever
+    /// overestimates) for public snapshots. Dropped tables lose their
+    /// counters so the total never retains dead tables.
+    fn refresh_table_bytes_counters(&self, exact: bool) -> u64 {
+        let mut total: u64 = 0;
+        let mut seen_vertex: Vec<linkrs_core::types::LabelId> = Vec::new();
+        self.persistent.data_store.with_vertex_tables(|tables| {
+            for (label, table) in tables.iter() {
+                seen_vertex.push(*label);
+                let walked = table.used_memory_size() as u64;
+                let counter = self
+                    .persistent
+                    .table_bytes_vertex
+                    .entry(*label)
+                    .or_insert_with(|| Arc::new(std::sync::atomic::AtomicU64::new(0)));
+                let stored = if exact {
+                    counter.store(walked, Ordering::Relaxed);
+                    walked
+                } else {
+                    counter.fetch_max(walked, Ordering::Relaxed).max(walked)
+                };
+                total = total.saturating_add(stored);
+            }
+        });
+        self.persistent
+            .table_bytes_vertex
+            .retain(|label, _| seen_vertex.contains(label));
+        let mut seen_edge: Vec<crate::engine::data_store::EdgeTableKey> = Vec::new();
+        self.persistent.data_store.with_edge_tables(|tables| {
+            for (key, table) in tables.iter() {
+                seen_edge.push(*key);
+                let walked = table.read().used_memory_size() as u64;
+                let counter = self
+                    .persistent
+                    .table_bytes_edge
+                    .entry(*key)
+                    .or_insert_with(|| Arc::new(std::sync::atomic::AtomicU64::new(0)));
+                let stored = if exact {
+                    counter.store(walked, Ordering::Relaxed);
+                    walked
+                } else {
+                    counter.fetch_max(walked, Ordering::Relaxed).max(walked)
+                };
+                total = total.saturating_add(stored);
+            }
+        });
+        self.persistent
+            .table_bytes_edge
+            .retain(|key, _| seen_edge.contains(key));
+        self.persistent
+            .table_bytes_total
+            .store(total, Ordering::Relaxed);
+        self.persistent
+            .table_bytes_initialized
+            .store(true, Ordering::Relaxed);
+        self.persistent
+            .table_bytes_admission_age
+            .store(0, Ordering::Relaxed);
+        total
     }
 
     /// Whether the `call_no`-th admission invocation (1-based) runs its
@@ -317,26 +386,49 @@ impl GraphStorageContext {
             .store(window, Ordering::Relaxed);
     }
 
-    fn resource_snapshot_inner(&self, include_tables: bool) -> ResourceSnapshot {
-        if include_tables
-            && !self.memory_window_lookup(
+    fn resource_snapshot_inner(
+        &self,
+        include_tables: bool,
+        admission: bool,
+    ) -> ResourceSnapshot {
+        if include_tables {
+            let window = self
+                .persistent
+                .config
+                .resources
+                .memory_window_cache_statements;
+            // Admission reads the maintained per-table counters between
+            // exact refreshes: no table walk on the check path. The age
+            // bound forces a periodic exact refresh so growth cannot hide
+            // behind a stale total indefinitely.
+            let served_by_counters = admission
+                && self
+                    .persistent
+                    .table_bytes_initialized
+                    .load(Ordering::Relaxed)
+                && self
+                    .persistent
+                    .table_bytes_admission_age
+                    .fetch_add(1, Ordering::Relaxed)
+                    < Self::TABLE_BYTES_ADMISSION_REFRESH_INTERVAL;
+            if served_by_counters {
+                let total = self.persistent.table_bytes_total.load(Ordering::Relaxed);
                 self.persistent
-                    .config
-                    .resources
-                    .memory_window_cache_statements,
-            )
-        {
-            let fresh = self.used_storage_size() as u64;
-            self.persistent
-                .resource_accounting
-                .report_usage(MemoryCategory::Data, fresh);
-            self.memory_window_store(
+                    .resource_accounting
+                    .report_usage(MemoryCategory::Data, total);
+            } else if admission {
+                let fresh = self.refresh_table_bytes_counters(true);
                 self.persistent
-                    .config
-                    .resources
-                    .memory_window_cache_statements,
-                fresh,
-            );
+                    .resource_accounting
+                    .report_usage(MemoryCategory::Data, fresh);
+                self.memory_window_store(window, fresh);
+            } else if !self.memory_window_lookup(window) {
+                let fresh = self.refresh_table_bytes_counters(false);
+                self.persistent
+                    .resource_accounting
+                    .report_usage(MemoryCategory::Data, fresh);
+                self.memory_window_store(window, fresh);
+            }
         }
         let index_bytes = self
             .persistent
@@ -356,7 +448,7 @@ impl GraphStorageContext {
         // admission variant (include_tables=false) reuses the last exact
         // total instead of re-walking per check. The public snapshot
         // always recomputes and refreshes the cache.
-        let version_chain_bytes = if include_tables {
+        let version_chain_bytes = if include_tables && !admission {
             let fresh = self.version_chain_memory_bytes();
             self.version_chain_cached_bytes
                 .store(fresh, Ordering::Relaxed);
@@ -423,7 +515,11 @@ impl GraphStorageContext {
         self.persistent
             .resource_accounting
             .report_usage(MemoryCategory::PinnedMapped, frames.sampled_resident_bytes);
-        let _ = self.persistent.cache_manager.refresh_memory_usage();
+        if admission {
+            let _ = self.persistent.cache_manager.refresh_memory_usage_no_prune();
+        } else {
+            let _ = self.persistent.cache_manager.refresh_memory_usage();
+        }
         // Periodic export point: push collected bloom pre-check counters to
         // the StatsManager alongside the other resource metrics.
         self.persistent
@@ -845,9 +941,10 @@ impl GraphStorageContext {
     }
 
     fn refresh_snapshot_totals(&self) -> ResourceSnapshot {
+        let table_bytes = self.refresh_table_bytes_counters(true);
         self.persistent
             .resource_accounting
-            .report_usage(MemoryCategory::Data, self.used_storage_size() as u64);
+            .report_usage(MemoryCategory::Data, table_bytes);
         let index_bytes = self
             .persistent
             .index_data_manager
@@ -1314,6 +1411,50 @@ mod tests {
             ctx.memory_window_remaining.load(Ordering::Relaxed),
             3,
             "invalidation must not consume window budget"
+        );
+    }
+
+    #[test]
+    fn table_bytes_counters_serve_admission_between_refreshes() {
+        use std::sync::atomic::Ordering;
+        let ctx = GraphStorageContext::new_with_config(PropertyGraphConfig::test())
+            .expect("storage context");
+        assert!(
+            !ctx.persistent
+                .table_bytes_initialized
+                .load(Ordering::Relaxed)
+        );
+        let _ = ctx.resource_snapshot_for_admission(false);
+        assert!(
+            ctx.persistent
+                .table_bytes_initialized
+                .load(Ordering::Relaxed),
+            "first admission snapshot must initialize the counters"
+        );
+        assert_eq!(
+            ctx.persistent
+                .table_bytes_admission_age
+                .load(Ordering::Relaxed),
+            0
+        );
+        let _ = ctx.resource_snapshot_for_admission(false);
+        assert_eq!(
+            ctx.persistent
+                .table_bytes_admission_age
+                .load(Ordering::Relaxed),
+            1,
+            "second admission snapshot must serve from the counters"
+        );
+        ctx.persistent
+            .table_bytes_admission_age
+            .store(256, Ordering::Relaxed);
+        let _ = ctx.resource_snapshot_for_admission(false);
+        assert_eq!(
+            ctx.persistent
+                .table_bytes_admission_age
+                .load(Ordering::Relaxed),
+            0,
+            "reaching the age bound must force an exact refresh"
         );
     }
 

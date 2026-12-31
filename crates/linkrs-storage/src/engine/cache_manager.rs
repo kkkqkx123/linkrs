@@ -58,6 +58,18 @@ impl CacheManager {
         }
     }
 
+    /// Admission variant: report current cache bytes without the expired
+    /// sweep. The sweep walks every cache entry and dominates per-check
+    /// admission cost at scale; exact snapshots still sweep.
+    pub fn refresh_memory_usage_no_prune(&self) -> Option<RecordCacheStats> {
+        let stats = self.record_cache.as_ref().map(|cache| cache.stats())?;
+        let bytes = stats
+            .vertex_weighted_size
+            .saturating_add(stats.id_index_weighted_size);
+        self.accounting.report_usage(MemoryCategory::Cache, bytes);
+        Some(stats)
+    }
+
     pub fn refresh_memory_usage(&self) -> Option<RecordCacheStats> {
         // Opportunistically sweep expired TTL/TTI entries before reporting.
         self.prune_expired_cache();

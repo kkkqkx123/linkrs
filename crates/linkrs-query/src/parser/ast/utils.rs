@@ -338,6 +338,7 @@ impl StmtFactory {
             limit,
             skip,
             optional: false,
+            pattern_optional: vec![],
             delete_clause: None,
         })
     }

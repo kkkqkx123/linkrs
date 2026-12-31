@@ -18,6 +18,7 @@ impl TraversalParser {
         ctx.expect_token(TokenKind::Match)?;
 
         let first = self.parse_match_clause(ctx)?;
+        let mut pattern_optional: Vec<bool> = first.patterns.iter().map(|_| optional).collect();
         let mut patterns = first.patterns;
         let mut join_hint = first.join_hint;
         let mut where_clause = first.where_clause;
@@ -32,12 +33,16 @@ impl TraversalParser {
                 || (ctx.check_token(TokenKind::Optional)
                     && ctx.peek_token().kind == TokenKind::Match))
         {
-            if ctx.check_token(TokenKind::Optional) {
+            let clause_optional = if ctx.check_token(TokenKind::Optional) {
                 ctx.expect_token(TokenKind::Optional)?;
                 optional = true;
-            }
+                true
+            } else {
+                false
+            };
             ctx.expect_token(TokenKind::Match)?;
             let next = self.parse_match_clause(ctx)?;
+            pattern_optional.extend(next.patterns.iter().map(|_| clause_optional));
             patterns.extend(next.patterns);
 
             match (where_explicit, next.where_explicit) {
@@ -82,6 +87,7 @@ impl TraversalParser {
             limit,
             skip,
             optional,
+            pattern_optional,
             delete_clause,
         }))
     }

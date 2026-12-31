@@ -40,6 +40,7 @@ fn test_extract_distinct_flag() {
         skip: None,
         join_hint: None,
         optional: false,
+        pattern_optional: vec![],
         delete_clause: None,
     });
 
@@ -77,6 +78,7 @@ fn test_extract_return_columns() {
         skip: None,
         join_hint: None,
         optional: false,
+        pattern_optional: vec![],
         delete_clause: None,
     });
 
@@ -106,6 +108,7 @@ fn test_extract_return_columns_empty() {
         skip: None,
         join_hint: None,
         optional: false,
+        pattern_optional: vec![],
         delete_clause: None,
     });
 
@@ -180,6 +183,7 @@ fn test_transform_clause() {
         skip: None,
         join_hint: None,
         optional: false,
+        pattern_optional: vec![],
         delete_clause: None,
     });
 
@@ -242,6 +246,7 @@ fn test_transform_clause_with_distinct() {
         skip: None,
         join_hint: None,
         optional: false,
+        pattern_optional: vec![],
         delete_clause: None,
     });
 
@@ -303,6 +308,7 @@ fn test_transform_clause_empty_input_plan() {
         skip: None,
         join_hint: None,
         optional: false,
+        pattern_optional: vec![],
         delete_clause: None,
     });
 

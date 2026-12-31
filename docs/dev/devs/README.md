@@ -32,6 +32,7 @@
 | 文档 | 内容 |
 |------|------|
 | `docs/dev/devs/bench-env.md`（本目录） | 基准 Python 环境：版本清单、构建记录、已知问题、重建步骤 |
+| `docs/dev/devs/datasets-and-copies.md`（本目录） | 数据集与数据库副本位置：LSQB/social-network 数据、存活副本与已删逐轮副本、重新生成方法 |
 | `docs/dev/build/devs-sync.md` | linkrs 代码同步规范（日常包排除 `graphdb-ben/`） |
 | `docs/tests/remote_bench_server_design.md` | 绑核隔离与运行流程（基准独占 node1、构建限 node0） |
 | `docs/tests/compile_server_build_env.md` | 远端编译规范与 sudo 政策 |
@@ -42,3 +43,5 @@
 - 大包非高峰传，超约 2GB 用 `rsync --partial --append-verify`。
 - 预编译二进制/.so 必须兼容 glibc 2.27；Arch/新发行版产物大概率不可直接用。
 - Python 相关一律走 `/data/kkkqkx/tools` + venv，不动系统 Python。
+- 数据集与数据库副本只放 `/data/kkkqkx`（`/data/kkkqkx/graphdb-ben/data/` 源数据、`linkrs/work/` 副本与工作目录），禁止用共享 tmpfs `/dev/shm`（16G 多租户，2026-12-31 曾写满）；细节见 datasets-and-copies.md。
+- 长任务一律 `setsid` 脱离 ssh 会话启动并重定向日志，禁止 ssh 前台长跑；进度靠轮询日志。

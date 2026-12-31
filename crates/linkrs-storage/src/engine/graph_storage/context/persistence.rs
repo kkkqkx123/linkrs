@@ -278,6 +278,48 @@ impl GraphStorageContext {
         });
     }
 
+    /// Whether any write or background-maintenance pass landed after the
+    /// last completed data flush. The coordinator consults this probe to
+    /// skip zero-dirty checkpoint publishes entirely.
+    pub(crate) fn checkpoint_data_clean(&self) -> bool {
+        let flushed_ts = self
+            .persistent
+            .last_checkpoint_flush_ts
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if flushed_ts == 0 {
+            return false;
+        }
+        if !self.persistent.txn_staging.is_empty() || !self.persistent.staged_wal.is_empty() {
+            return false;
+        }
+        self.version_manager().write_timestamp() == flushed_ts
+            && self.runtime.background_maintenance_task.progress_runs()
+                == self
+                    .persistent
+                    .last_checkpoint_flush_progress
+                    .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Record a completed data flush in the checkpoint epoch and wire the
+    /// coordinator clean probe. Called once per successful flush.
+    pub(crate) fn note_data_flush_completed(&self, _ts: linkrs_core::types::Timestamp) {
+        // Store the post-commit write timestamp: committing the flush
+        // timestamp itself advances the watermark, so the epoch baseline
+        // is the current value after commit, not the flush timestamp.
+        self.persistent
+            .last_checkpoint_flush_ts
+            .store(
+                self.version_manager().write_timestamp(),
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        self.persistent
+            .last_checkpoint_flush_progress
+            .store(
+                self.runtime.background_maintenance_task.progress_runs(),
+                std::sync::atomic::Ordering::Relaxed,
+            );
+    }
+
     pub(crate) fn flush_tables_to_dir(&self, data_dir: &Path) -> StorageResult<()> {
         use std::fs;
 
@@ -1006,6 +1048,7 @@ impl GraphStorageContext {
                     )));
                 }
                 self.restore_from_checkpoint_inner(&base_path, false)?;
+                self.load_dangling_proven_cert(checkpoint_dir);
                 // Base restored; overlay this epoch strictly. Commit-manifest
                 // covered files propagate corruption instead of warn-skip.
                 let checkpoint_paths = crate::engine::paths::StoragePaths::new(checkpoint_dir);
@@ -1143,6 +1186,7 @@ impl GraphStorageContext {
             }
         }
 
+        self.load_dangling_proven_cert(checkpoint_dir);
         let checkpoint_paths = crate::engine::paths::StoragePaths::new(checkpoint_dir);
 
         let vertex_dir = checkpoint_paths.vertices_dir();

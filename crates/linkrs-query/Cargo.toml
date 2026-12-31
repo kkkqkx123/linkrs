@@ -90,3 +90,11 @@ harness = false
 [[bench]]
 name = "ppr_fusion_bench"
 harness = false
+
+[[bench]]
+name = "compile_attribution_bench"
+harness = false
+
+[[bench]]
+name = "frontier_filter_probe_bench"
+harness = false

@@ -130,6 +130,39 @@ fn finish_checkpoint_post_publish(
     persistence.read().finish_checkpoint_retention();
 }
 
+/// Zero-dirty checkpoint short-circuit: when no write or maintenance
+/// progress landed since the last completed flush and the latest
+/// published manifest covers the durable WAL frontier, publishing a new
+/// snapshot would only re-walk and re-sync the same tree. Returns the
+/// skip stats to report instead of running the publish flow.
+fn zero_dirty_checkpoint_skip(
+    ctx: &GraphStorageContext,
+    persistence: &Arc<parking_lot::RwLock<crate::engine::persistence_coordinator::PersistenceCoordinator>>,
+    reason: linkrs_metrics::CheckpointTriggerReason,
+    started: std::time::Instant,
+) -> Option<CheckpointStats> {
+    if !ctx.checkpoint_data_clean() {
+        return None;
+    }
+    let seq = persistence.read().published_checkpoint_seq_covering_wal()?;
+    log::info!("Checkpoint skipped (zero-dirty since last flush): seq={seq}");
+    Some(CheckpointStats {
+        checkpoint_id: seq,
+        data_flushed: 0,
+        wal_truncated: 0,
+        duration: started.elapsed(),
+        snapshot_created: false,
+        checkpoint_seq: seq,
+        data_files_created: 0,
+        bytes_flushed: 0,
+        wal_files_truncated: 0,
+        trigger_reason: reason,
+        vertex_count: 0,
+        edge_count: 0,
+        snapshot_timestamp: ctx.version_manager().write_timestamp(),
+    })
+}
+
 pub(crate) fn create_checkpoint(
     ctx: &GraphStorageContext,
 ) -> StorageResult<Option<CheckpointStats>> {
@@ -145,6 +178,10 @@ pub(crate) fn create_checkpoint_with_reason(
         None => return Ok(None),
     };
 
+    let started = std::time::Instant::now();
+    if let Some(stats) = zero_dirty_checkpoint_skip(ctx, persistence, reason, started) {
+        return Ok(Some(stats));
+    }
     let graph = ctx.clone();
     if let Some(mgr) = ctx.stats_manager().cloned() {
         let age = persistence.read().last_checkpoint_time.read().elapsed();
@@ -201,6 +238,8 @@ pub(crate) fn create_checkpoint_with_reason(
                     stats.checkpoint_seq
                 );
                 ctx.abort_write_timestamp(ts);
+            } else {
+                ctx.note_data_flush_completed(ts);
             }
             // The published snapshot now anchors every table: later
             // checkpoints may carry over tables untouched since here.
@@ -237,6 +276,10 @@ pub(crate) fn create_checkpoint_with_guard(
         Some(p) => p.clone(),
         None => return Ok(None),
     };
+    let started = std::time::Instant::now();
+    if let Some(stats) = zero_dirty_checkpoint_skip(ctx, &persistence, reason, started) {
+        return Ok(Some(stats));
+    }
     let graph = ctx.clone();
     let tracking_snapshot = ctx.checkpoint_tracking_snapshot();
     pre_checkpoint_maintenance(ctx);
@@ -263,6 +306,8 @@ pub(crate) fn create_checkpoint_with_guard(
                     stats.checkpoint_seq
                 );
                 ctx.abort_write_timestamp(ts);
+            } else {
+                ctx.note_data_flush_completed(ts);
             }
             ctx.clear_checkpoint_tracking(&tracking_snapshot);
             ctx.clear_live_flush_pending_marks();

@@ -244,6 +244,17 @@ fn build_join_with_condition(
     probe_keys: &[linkrs_core::types::expr::ContextualExpression],
     default: JoinSpec,
 ) -> Result<JoinSpec, PlanBuildError> {
+    // A combined-row condition cannot tell apart identical key
+    // expressions on both sides (shared-variable keys equate `b` with
+    // `b`, which would always hold). Such joins take the hash form,
+    // which evaluates each side's keys against its own rows.
+    let same_name_key = hash_keys
+        .iter()
+        .zip(probe_keys.iter())
+        .any(|(build, probe)| build.get_expression() == probe.get_expression());
+    if same_name_key {
+        return build_join_with_keys(hash_keys, probe_keys, default);
+    }
     let Some(condition) = equi_condition_from_keys(hash_keys, probe_keys)? else {
         return Ok(default);
     };

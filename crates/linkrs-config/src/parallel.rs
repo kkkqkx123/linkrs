@@ -28,8 +28,9 @@ pub struct ParallelConfig {
     /// Optional trusted upper bound (exclusive) of the vertex-id range.
     pub vertex_id_end: Option<i64>,
     /// Parallel fixed startup overhead in row-equivalents (fragment startup,
-    /// exchange coordination). All three economic-gated cost terms default to
-    /// zero, which leaves the row-count threshold as the only gate. They are
+    /// exchange coordination). The three economic-gated cost terms carry
+    /// calibrated defaults; explicit zeros disable the economic gate and
+    /// leave the row-count threshold as the only gate. They are
     /// machine-dependent and should be calibrated per hardware.
     #[serde(default)]
     pub fixed_overhead_rows: u64,
@@ -78,10 +79,10 @@ impl Default for ParallelConfig {
             max_buffered_chunks: 10,
             vertex_id_start: None,
             vertex_id_end: None,
-            fixed_overhead_rows: 0,
-            scan_fixed_overhead_rows: 0,
-            per_partition_rows: 0,
-            exchange_row_per_mille: 0,
+            fixed_overhead_rows: 2048,
+            scan_fixed_overhead_rows: 16000,
+            per_partition_rows: 256,
+            exchange_row_per_mille: 50,
             allow_pure_count_chain: false,
             allow_global_aggregate: false,
             allow_ordered_parallel_expand: true,
@@ -134,10 +135,10 @@ mod tests {
         assert_eq!(config.max_buffered_chunks, 10);
         assert!(config.vertex_id_range().is_none());
         assert!(!config.enabled);
-        assert_eq!(config.fixed_overhead_rows, 0);
-        assert_eq!(config.scan_fixed_overhead_rows, 0);
-        assert_eq!(config.per_partition_rows, 0);
-        assert_eq!(config.exchange_row_per_mille, 0);
+        assert_eq!(config.fixed_overhead_rows, 2048);
+        assert_eq!(config.scan_fixed_overhead_rows, 16000);
+        assert_eq!(config.per_partition_rows, 256);
+        assert_eq!(config.exchange_row_per_mille, 50);
         assert!(config.allow_ordered_parallel_expand);
         assert!(!config.allow_pure_count_chain);
         assert!(!config.allow_global_aggregate);

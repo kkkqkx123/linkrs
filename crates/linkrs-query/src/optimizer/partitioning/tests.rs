@@ -130,6 +130,10 @@ fn storage_self_proven_domain_enables_partitioning_without_config_range() {
         min_rows_per_partition: 1_000,
         max_partitions: 4,
         max_workers: 4,
+        fixed_overhead_rows: 0,
+        scan_fixed_overhead_rows: 0,
+        per_partition_rows: 0,
+        exchange_row_per_mille: 0,
         ..PartitioningConfig::default()
     });
 
