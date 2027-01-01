@@ -101,6 +101,51 @@ SEXP C_linkrs_column_types(SEXP r_res);
 SEXP C_linkrs_execution_time_ms(SEXP r_res);
 SEXP C_linkrs_rows_scanned(SEXP r_res);
 
+
+SEXP C_linkrs_batch_create(SEXP r_sess, SEXP r_size);
+SEXP C_linkrs_batch_free(SEXP r_batch);
+SEXP C_linkrs_batch_add_vertex(SEXP r_batch, SEXP r_vid, SEXP r_tag);
+SEXP C_linkrs_batch_add_vertices(SEXP r_batch, SEXP r_vids, SEXP r_tag);
+SEXP C_linkrs_batch_add_edge(SEXP r_batch, SEXP r_src, SEXP r_dst, SEXP r_type);
+SEXP C_linkrs_batch_add_edges(SEXP r_batch, SEXP r_srcs, SEXP r_dsts, SEXP r_type);
+SEXP C_linkrs_batch_execute(SEXP r_batch);
+SEXP C_linkrs_batch_vertices_inserted(SEXP r_batch);
+SEXP C_linkrs_batch_edges_inserted(SEXP r_batch);
+SEXP C_linkrs_batch_buffered_vertices(SEXP r_batch);
+SEXP C_linkrs_batch_buffered_edges(SEXP r_batch);
+SEXP C_linkrs_batch_result_json(SEXP r_batch);
+SEXP C_linkrs_prepare(SEXP r_sess, SEXP r_sql);
+SEXP C_linkrs_stmt_bind(SEXP r_stmt, SEXP r_name, SEXP r_value);
+SEXP C_linkrs_stmt_bind_many(SEXP r_stmt, SEXP r_params);
+SEXP C_linkrs_stmt_clear_bindings(SEXP r_stmt);
+SEXP C_linkrs_stmt_reset(SEXP r_stmt);
+SEXP C_linkrs_stmt_execute(SEXP r_stmt);
+SEXP C_linkrs_stmt_execute_update(SEXP r_stmt);
+SEXP C_linkrs_stmt_param_count(SEXP r_stmt);
+SEXP C_linkrs_stmt_param_name(SEXP r_stmt, SEXP r_index);
+SEXP C_linkrs_stmt_param_names(SEXP r_stmt);
+SEXP C_linkrs_stmt_execute_repeated(SEXP r_stmt, SEXP r_batches);
+SEXP C_linkrs_stmt_query(SEXP r_stmt);
+SEXP C_linkrs_stmt_free(SEXP r_stmt);
+SEXP C_linkrs_set_variable(SEXP r_sess, SEXP r_name, SEXP r_value);
+SEXP C_linkrs_remove_variable(SEXP r_sess, SEXP r_name);
+SEXP C_linkrs_get_variable(SEXP r_sess, SEXP r_name);
+SEXP C_linkrs_variables_snapshot(SEXP r_sess);
+SEXP C_linkrs_fulltext_search(SEXP r_sess, SEXP r_tag, SEXP r_field, SEXP r_query,
+                              SEXP r_limit);
+SEXP C_linkrs_hybrid_search(SEXP r_sess, SEXP r_tag, SEXP r_field, SEXP r_strategy,
+                            SEXP r_alpha, SEXP r_rrf_k, SEXP r_per_branch, SEXP r_fused,
+                            SEXP r_yield, SEXP r_query_text, SEXP r_vector);
+SEXP C_linkrs_vector_create_index(SEXP r_sess, SEXP r_tag, SEXP r_field, SEXP r_size,
+                                  SEXP r_distance);
+SEXP C_linkrs_vector_drop_index(SEXP r_sess, SEXP r_tag, SEXP r_field);
+SEXP C_linkrs_vector_search(SEXP r_sess, SEXP r_tag, SEXP r_field, SEXP r_vector,
+                            SEXP r_limit, SEXP r_threshold);
+SEXP C_linkrs_migration_plan_json(SEXP r_db, SEXP r_space, SEXP r_label, SEXP r_is_edge,
+                                  SEXP r_from, SEXP r_to, SEXP r_expand);
+SEXP C_linkrs_migration_execute(SEXP r_db, SEXP r_plan);
+SEXP C_linkrs_migration_rollback(SEXP r_db, SEXP r_plan);
+
 static const R_CallMethodDef call_methods[] = {
     {"C_linkrs_open", (DL_FUNC) &C_linkrs_open, 1},
     {"C_linkrs_open_memory", (DL_FUNC) &C_linkrs_open_memory, 0},
@@ -199,6 +244,43 @@ static const R_CallMethodDef call_methods[] = {
     {"C_linkrs_column_types", (DL_FUNC) &C_linkrs_column_types, 1},
     {"C_linkrs_execution_time_ms", (DL_FUNC) &C_linkrs_execution_time_ms, 1},
     {"C_linkrs_rows_scanned", (DL_FUNC) &C_linkrs_rows_scanned, 1},
+    {"C_linkrs_batch_create", (DL_FUNC) &C_linkrs_batch_create, 2},
+    {"C_linkrs_batch_free", (DL_FUNC) &C_linkrs_batch_free, 1},
+    {"C_linkrs_batch_add_vertex", (DL_FUNC) &C_linkrs_batch_add_vertex, 3},
+    {"C_linkrs_batch_add_vertices", (DL_FUNC) &C_linkrs_batch_add_vertices, 3},
+    {"C_linkrs_batch_add_edge", (DL_FUNC) &C_linkrs_batch_add_edge, 4},
+    {"C_linkrs_batch_add_edges", (DL_FUNC) &C_linkrs_batch_add_edges, 4},
+    {"C_linkrs_batch_execute", (DL_FUNC) &C_linkrs_batch_execute, 1},
+    {"C_linkrs_batch_vertices_inserted", (DL_FUNC) &C_linkrs_batch_vertices_inserted, 1},
+    {"C_linkrs_batch_edges_inserted", (DL_FUNC) &C_linkrs_batch_edges_inserted, 1},
+    {"C_linkrs_batch_buffered_vertices", (DL_FUNC) &C_linkrs_batch_buffered_vertices, 1},
+    {"C_linkrs_batch_buffered_edges", (DL_FUNC) &C_linkrs_batch_buffered_edges, 1},
+    {"C_linkrs_batch_result_json", (DL_FUNC) &C_linkrs_batch_result_json, 1},
+    {"C_linkrs_prepare", (DL_FUNC) &C_linkrs_prepare, 2},
+    {"C_linkrs_stmt_bind", (DL_FUNC) &C_linkrs_stmt_bind, 3},
+    {"C_linkrs_stmt_bind_many", (DL_FUNC) &C_linkrs_stmt_bind_many, 2},
+    {"C_linkrs_stmt_clear_bindings", (DL_FUNC) &C_linkrs_stmt_clear_bindings, 1},
+    {"C_linkrs_stmt_reset", (DL_FUNC) &C_linkrs_stmt_reset, 1},
+    {"C_linkrs_stmt_execute", (DL_FUNC) &C_linkrs_stmt_execute, 1},
+    {"C_linkrs_stmt_execute_update", (DL_FUNC) &C_linkrs_stmt_execute_update, 1},
+    {"C_linkrs_stmt_param_count", (DL_FUNC) &C_linkrs_stmt_param_count, 1},
+    {"C_linkrs_stmt_param_name", (DL_FUNC) &C_linkrs_stmt_param_name, 2},
+    {"C_linkrs_stmt_param_names", (DL_FUNC) &C_linkrs_stmt_param_names, 1},
+    {"C_linkrs_stmt_execute_repeated", (DL_FUNC) &C_linkrs_stmt_execute_repeated, 2},
+    {"C_linkrs_stmt_query", (DL_FUNC) &C_linkrs_stmt_query, 1},
+    {"C_linkrs_stmt_free", (DL_FUNC) &C_linkrs_stmt_free, 1},
+    {"C_linkrs_set_variable", (DL_FUNC) &C_linkrs_set_variable, 3},
+    {"C_linkrs_remove_variable", (DL_FUNC) &C_linkrs_remove_variable, 2},
+    {"C_linkrs_get_variable", (DL_FUNC) &C_linkrs_get_variable, 2},
+    {"C_linkrs_variables_snapshot", (DL_FUNC) &C_linkrs_variables_snapshot, 1},
+    {"C_linkrs_fulltext_search", (DL_FUNC) &C_linkrs_fulltext_search, 5},
+    {"C_linkrs_hybrid_search", (DL_FUNC) &C_linkrs_hybrid_search, 11},
+    {"C_linkrs_vector_create_index", (DL_FUNC) &C_linkrs_vector_create_index, 5},
+    {"C_linkrs_vector_drop_index", (DL_FUNC) &C_linkrs_vector_drop_index, 3},
+    {"C_linkrs_vector_search", (DL_FUNC) &C_linkrs_vector_search, 6},
+    {"C_linkrs_migration_plan_json", (DL_FUNC) &C_linkrs_migration_plan_json, 7},
+    {"C_linkrs_migration_execute", (DL_FUNC) &C_linkrs_migration_execute, 2},
+    {"C_linkrs_migration_rollback", (DL_FUNC) &C_linkrs_migration_rollback, 2},
     {NULL, NULL, 0}
 };
 

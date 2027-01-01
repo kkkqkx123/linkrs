@@ -57,6 +57,28 @@ check_session <- function(session) check_open(session, "linkrs_session", "sessio
 check_result <- function(result) check_open(result, "linkrs_result", "result")
 check_txn <- function(txn) check_open(txn, "linkrs_txn", "transaction")
 check_config <- function(config) check_open(config, "linkrs_config", "config")
+check_batch <- function(batch) check_open(batch, "linkrs_batch", "batch")
+check_stmt <- function(stmt) check_open(stmt, "linkrs_stmt", "statement")
+
+as_scalar_list <- function(x, what) {
+  if (is.null(x)) {
+    return(list())
+  }
+  if (!is.list(x)) {
+    return(as.list(x))
+  }
+  x
+}
+
+to_json_array_arg <- function(x, what) {
+  if (is.null(x)) {
+    return("[]")
+  }
+  if (is.character(x) && length(x) == 1L && !is.na(x)) {
+    return(as.character(x))
+  }
+  to_json_or_null(unname(as.list(x)))
+}
 
 #' Open the database at a path.
 #'
@@ -1026,4 +1048,388 @@ linkrs_rows_scanned <- function(result) {
   check_result(result)
   res <- .Call(C_linkrs_rows_scanned, result$ptr)
   payload_or_raise(res)
+}
+
+#' Create a batch inserter bound to a session.
+#' @export
+linkrs_batch_create <- function(session, batch_size = 100L) {
+  check_session(session)
+  res <- .Call(C_linkrs_batch_create, session$ptr, as.integer(batch_size))
+  batch <- new_handle("linkrs_batch", payload_or_raise(res, session), parent = session)
+  reg.finalizer(batch,
+    function(e) tryCatch(linkrs_batch_free(e), error = function(unused) NULL),
+    onexit = TRUE)
+  batch
+}
+
+#' Free a batch inserter; safe to call more than once.
+#' @export
+linkrs_batch_free <- function(batch) {
+  if (!inherits(batch, "linkrs_batch") || is.null(batch$ptr)) {
+    return(invisible(FALSE))
+  }
+  res <- .Call(C_linkrs_batch_free, batch$ptr)
+  batch$ptr <- NULL
+  raise_if_failed(res, batch$parent)
+  invisible(TRUE)
+}
+
+#' Whether the batch inserter has been closed.
+#' @export
+linkrs_batch_closed <- function(batch) {
+  if (!inherits(batch, "linkrs_batch") || is.null(batch$ptr)) {
+    return(TRUE)
+  }
+  FALSE
+}
+
+#' Buffer one vertex id under a single tag.
+#' @export
+linkrs_batch_add_vertex <- function(batch, vid, tag) {
+  check_batch(batch)
+  res <- .Call(C_linkrs_batch_add_vertex, batch$ptr, vid, tostring(tag, "tag"))
+  raise_if_failed(res, batch$parent)
+  invisible(NULL)
+}
+
+#' Buffer many vertex ids under one tag, in order.
+#' @export
+linkrs_batch_add_vertices <- function(batch, vids, tag) {
+  check_batch(batch)
+  res <- .Call(C_linkrs_batch_add_vertices, batch$ptr,
+    as_scalar_list(vids, "vids"), tostring(tag, "tag"))
+  raise_if_failed(res, batch$parent)
+  invisible(NULL)
+}
+
+#' Buffer one edge between two vertex ids.
+#' @export
+linkrs_batch_add_edge <- function(batch, src_vid, dst_vid, edge_type) {
+  check_batch(batch)
+  res <- .Call(C_linkrs_batch_add_edge, batch$ptr, src_vid, dst_vid,
+    tostring(edge_type, "edge_type"))
+  raise_if_failed(res, batch$parent)
+  invisible(NULL)
+}
+
+#' Buffer edges from parallel source and destination lists.
+#' @export
+linkrs_batch_add_edges <- function(batch, src_vids, dst_vids, edge_type) {
+  check_batch(batch)
+  sources <- as_scalar_list(src_vids, "src_vids")
+  targets <- as_scalar_list(dst_vids, "dst_vids")
+  if (length(sources) != length(targets)) {
+    stop_linkrs(20L, "src_vids and dst_vids must have the same length")
+  }
+  res <- .Call(C_linkrs_batch_add_edges, batch$ptr, sources, targets,
+    tostring(edge_type, "edge_type"))
+  raise_if_failed(res, batch$parent)
+  invisible(NULL)
+}
+
+#' Flush all buffered vertices and edges.
+#' @export
+linkrs_batch_execute <- function(batch) {
+  check_batch(batch)
+  res <- .Call(C_linkrs_batch_execute, batch$ptr)
+  raise_if_failed(res, batch$parent)
+  invisible(NULL)
+}
+
+#' Number of vertices inserted so far.
+#' @export
+linkrs_batch_vertices_inserted <- function(batch) {
+  check_batch(batch)
+  res <- .Call(C_linkrs_batch_vertices_inserted, batch$ptr)
+  as.integer(payload_or_raise(res, batch$parent))
+}
+
+#' Number of edges inserted so far.
+#' @export
+linkrs_batch_edges_inserted <- function(batch) {
+  check_batch(batch)
+  res <- .Call(C_linkrs_batch_edges_inserted, batch$ptr)
+  as.integer(payload_or_raise(res, batch$parent))
+}
+
+#' Number of vertices waiting to be flushed.
+#' @export
+linkrs_batch_buffered_vertices <- function(batch) {
+  check_batch(batch)
+  res <- .Call(C_linkrs_batch_buffered_vertices, batch$ptr)
+  as.integer(payload_or_raise(res, batch$parent))
+}
+
+#' Number of edges waiting to be flushed.
+#' @export
+linkrs_batch_buffered_edges <- function(batch) {
+  check_batch(batch)
+  res <- .Call(C_linkrs_batch_buffered_edges, batch$ptr)
+  as.integer(payload_or_raise(res, batch$parent))
+}
+
+#' Batch counters and recorded errors as a parsed list.
+#' @export
+linkrs_batch_result <- function(batch) {
+  check_batch(batch)
+  res <- .Call(C_linkrs_batch_result_json, batch$ptr)
+  from_json(payload_or_raise(res, batch$parent))
+}
+
+#' Prepare a statement whose @name parameters can be bound.
+#' @export
+linkrs_prepare <- function(session, sql) {
+  check_session(session)
+  res <- .Call(C_linkrs_prepare, session$ptr, tostring(sql, "sql"))
+  stmt <- new_handle("linkrs_stmt", payload_or_raise(res, session), parent = session)
+  reg.finalizer(stmt,
+    function(e) tryCatch(linkrs_stmt_free(e), error = function(unused) NULL),
+    onexit = TRUE)
+  stmt
+}
+
+#' Free a prepared statement; safe to call more than once.
+#' @export
+linkrs_stmt_free <- function(stmt) {
+  if (!inherits(stmt, "linkrs_stmt") || is.null(stmt$ptr)) {
+    return(invisible(FALSE))
+  }
+  res <- .Call(C_linkrs_stmt_free, stmt$ptr)
+  stmt$ptr <- NULL
+  raise_if_failed(res, stmt$parent)
+  invisible(TRUE)
+}
+
+#' Whether the prepared statement has been closed.
+#' @export
+linkrs_stmt_closed <- function(stmt) {
+  if (!inherits(stmt, "linkrs_stmt") || is.null(stmt$ptr)) {
+    return(TRUE)
+  }
+  FALSE
+}
+
+#' Bind one @name parameter; rebinding replaces the previous value.
+#' @export
+linkrs_stmt_bind <- function(stmt, name, value) {
+  check_stmt(stmt)
+  res <- .Call(C_linkrs_stmt_bind, stmt$ptr, tostring(name, "name"), value)
+  raise_if_failed(res, stmt$parent)
+  invisible(NULL)
+}
+
+#' Merge a named list of @name bindings into the statement.
+#' @export
+linkrs_stmt_bind_many <- function(stmt, params = list()) {
+  check_stmt(stmt)
+  if (!is.list(params)) {
+    stop_linkrs(20L, "params must be a named list of scalars")
+  }
+  res <- .Call(C_linkrs_stmt_bind_many, stmt$ptr, params)
+  raise_if_failed(res, stmt$parent)
+  invisible(NULL)
+}
+
+#' Remove every bound parameter.
+#' @export
+linkrs_stmt_clear_bindings <- function(stmt) {
+  check_stmt(stmt)
+  res <- .Call(C_linkrs_stmt_clear_bindings, stmt$ptr)
+  raise_if_failed(res, stmt$parent)
+  invisible(NULL)
+}
+
+#' Reset the statement for re-execution.
+#' @export
+linkrs_stmt_reset <- function(stmt) {
+  check_stmt(stmt)
+  res <- .Call(C_linkrs_stmt_reset, stmt$ptr)
+  raise_if_failed(res, stmt$parent)
+  invisible(NULL)
+}
+
+#' Execute the statement with its current bindings.
+#' @export
+linkrs_stmt_execute <- function(stmt) {
+  check_stmt(stmt)
+  res <- .Call(C_linkrs_stmt_execute, stmt$ptr)
+  session <- stmt$parent
+  result <- new_handle("linkrs_result", payload_or_raise(res, session), parent = session)
+  reg.finalizer(result,
+    function(e) tryCatch(linkrs_result_free(e), error = function(unused) NULL),
+    onexit = TRUE)
+  result
+}
+
+#' Execute the statement and return the number of rows returned.
+#' @export
+linkrs_stmt_execute_update <- function(stmt) {
+  check_stmt(stmt)
+  res <- .Call(C_linkrs_stmt_execute_update, stmt$ptr)
+  payload_or_raise(res, stmt$parent)
+}
+
+#' Number of distinct @name parameters in the statement.
+#' @export
+linkrs_stmt_param_count <- function(stmt) {
+  check_stmt(stmt)
+  res <- .Call(C_linkrs_stmt_param_count, stmt$ptr)
+  as.integer(payload_or_raise(res, stmt$parent))
+}
+
+#' Parameter name at a 1-based index, or NULL when out of range.
+#' @export
+linkrs_stmt_param_name <- function(stmt, index) {
+  check_stmt(stmt)
+  res <- .Call(C_linkrs_stmt_param_name, stmt$ptr, as.integer(index) - 1L)
+  payload_or_raise(res, stmt$parent)
+}
+
+#' Every parameter name in prepare-text order.
+#' @export
+linkrs_stmt_param_names <- function(stmt) {
+  check_stmt(stmt)
+  res <- .Call(C_linkrs_stmt_param_names, stmt$ptr)
+  payload_or_raise(res, stmt$parent)
+}
+
+#' Execute once per parameter object; returns total rows returned.
+#' @export
+linkrs_stmt_execute_repeated <- function(stmt, batches) {
+  check_stmt(stmt)
+  res <- .Call(C_linkrs_stmt_execute_repeated, stmt$ptr,
+    to_json_text(batches, "batches"))
+  payload_or_raise(res, stmt$parent)
+}
+
+#' SQL text the statement was prepared from.
+#' @export
+linkrs_stmt_query <- function(stmt) {
+  check_stmt(stmt)
+  res <- .Call(C_linkrs_stmt_query, stmt$ptr)
+  payload_or_raise(res, stmt$parent)
+}
+
+#' Assign a $name session variable.
+#' @export
+linkrs_set_variable <- function(session, name, value) {
+  check_session(session)
+  res <- .Call(C_linkrs_set_variable, session$ptr, tostring(name, "name"), value)
+  raise_if_failed(res, session)
+  invisible(NULL)
+}
+
+#' Remove a session variable; raises not-found when absent.
+#' @export
+linkrs_remove_variable <- function(session, name) {
+  check_session(session)
+  res <- .Call(C_linkrs_remove_variable, session$ptr, tostring(name, "name"))
+  raise_if_failed(res, session)
+  invisible(NULL)
+}
+
+#' Read one session variable in engine serde encoding.
+#' @export
+linkrs_get_variable <- function(session, name) {
+  check_session(session)
+  res <- .Call(C_linkrs_get_variable, session$ptr, tostring(name, "name"))
+  from_json(payload_or_raise(res, session))
+}
+
+#' All session variables in engine serde encoding.
+#' @export
+linkrs_variables_snapshot <- function(session) {
+  check_session(session)
+  res <- .Call(C_linkrs_variables_snapshot, session$ptr)
+  from_json(payload_or_raise(res, session))
+}
+
+#' Search the fulltext index over (tag, field).
+#' @export
+linkrs_fulltext_search <- function(session, tag, field, query, limit = 10L) {
+  check_session(session)
+  res <- .Call(C_linkrs_fulltext_search, session$ptr, tostring(tag, "tag"),
+    tostring(field, "field"), tostring(query, "query"), as.numeric(limit))
+  from_json(payload_or_raise(res, session))
+}
+
+#' Fused fulltext + vector search over (tag, field).
+#' @export
+linkrs_hybrid_search <- function(session, tag, field, strategy = "rrf",
+                                 alpha = 0.5, rrf_k = 0L, per_branch_limit = 10L,
+                                 fused_limit = 10L, yield_fields = list(),
+                                 query_text = "", vector = list()) {
+  check_session(session)
+  res <- .Call(C_linkrs_hybrid_search, session$ptr, tostring(tag, "tag"),
+    tostring(field, "field"), tostring(strategy, "strategy"), as.numeric(alpha),
+    as.integer(rrf_k), as.numeric(per_branch_limit), as.numeric(fused_limit),
+    to_json_array_arg(yield_fields, "yield_fields"), tostring(query_text, "query_text"),
+    to_json_array_arg(vector, "vector"))
+  from_json(payload_or_raise(res, session))
+}
+
+#' Create a vector index over (tag, field) and return its collection name.
+#' @export
+linkrs_vector_create_index <- function(session, tag, field, vector_size,
+                                       distance = "cosine") {
+  check_session(session)
+  res <- .Call(C_linkrs_vector_create_index, session$ptr, tostring(tag, "tag"),
+    tostring(field, "field"), as.numeric(vector_size), tostring(distance, "distance"))
+  payload_or_raise(res, session)
+}
+
+#' Drop the vector index over (tag, field).
+#' @export
+linkrs_vector_drop_index <- function(session, tag, field) {
+  check_session(session)
+  res <- .Call(C_linkrs_vector_drop_index, session$ptr, tostring(tag, "tag"),
+    tostring(field, "field"))
+  raise_if_failed(res, session)
+  invisible(NULL)
+}
+
+#' Search the vector index over (tag, field).
+#' @export
+linkrs_vector_search <- function(session, tag, field, vector, limit = 10L,
+                                 threshold = -1) {
+  check_session(session)
+  res <- .Call(C_linkrs_vector_search, session$ptr, tostring(tag, "tag"),
+    tostring(field, "field"), to_json_array_arg(vector, "vector"),
+    as.numeric(limit), as.numeric(threshold))
+  from_json(payload_or_raise(res, session))
+}
+
+#' Generate a migration plan for a label.
+#' @export
+linkrs_migration_plan <- function(db, space, label, is_edge = FALSE,
+                                  from_version = 0, to_version = 0,
+                                  expand_contract = FALSE) {
+  check_db(db)
+  res <- .Call(C_linkrs_migration_plan_json, db$ptr, tostring(space, "space"),
+    tostring(label, "label"), to_flag(is_edge, "is_edge"), as.numeric(from_version),
+    as.numeric(to_version), to_flag(expand_contract, "expand_contract"))
+  from_json(payload_or_raise(res))
+}
+
+migration_report_from_payload <- function(res) {
+  report <- payload_or_raise(res)
+  report$errors <- from_json(report$errors_json)
+  report$errors_json <- NULL
+  report
+}
+
+#' Execute a migration plan (list or JSON string); returns a report list.
+#' @export
+linkrs_migration_execute <- function(db, plan) {
+  check_db(db)
+  res <- .Call(C_linkrs_migration_execute, db$ptr, to_json_text(plan, "plan"))
+  migration_report_from_payload(res)
+}
+
+#' Roll back a migration plan (list or JSON string); returns a report list.
+#' @export
+linkrs_migration_rollback <- function(db, plan) {
+  check_db(db)
+  res <- .Call(C_linkrs_migration_rollback, db$ptr, to_json_text(plan, "plan"))
+  migration_report_from_payload(res)
 }

@@ -95,6 +95,36 @@ def _encode_json_text(value):
     return json.dumps(value).encode("utf-8")
 
 
+def _encode_json_arg(value, default=None):
+    """JSON array/object argument with a default when value is None."""
+    if value is None:
+        value = [] if default is None else default
+    if isinstance(value, str):
+        return value.encode("utf-8")
+    return json.dumps(value).encode("utf-8")
+
+
+def _take_migration_report(addr):
+    """Copy a migration report out of C memory and release it."""
+    if not addr:
+        raise errors.LinkrsError(_last_message())
+    report = addr.contents
+    try:
+        raw_errors = (
+            ctypes.string_at(report.errors_json).decode("utf-8")
+            if report.errors_json
+            else "[]"
+        )
+        return {
+            "success": bool(report.success),
+            "steps_completed": int(report.steps_completed),
+            "rows_migrated": int(report.rows_migrated),
+            "errors": json.loads(raw_errors),
+        }
+    finally:
+        _lib.linkrs_migration_report_free(addr)
+
+
 def _pack_named(params):
     """Build parallel name and value arrays from a name->scalar mapping."""
     if not hasattr(params, "items"):
@@ -488,6 +518,254 @@ class Transaction:
         return _lib.linkrs_txn_find_savepoint(self._handle, _encode_str(name))
 
 
+class Batch:
+    """Owner of one linkrs_batch_t handle; keeps its session alive."""
+
+    def __init__(self, handle, session):
+        self._handle = handle
+        self._session = session
+
+    def close(self):
+        if self._handle is not None:
+            _lib.linkrs_batch_free(self._handle)
+            self._handle = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        self.close()
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
+
+    def _check_open(self):
+        if self._handle is None:
+            raise errors.MisuseError("batch is closed", code=errors.LINKRS_MISUSE)
+        return self._handle
+
+    def add_vertex(self, vid, tag):
+        """Buffer one vertex id under a single tag."""
+        handle = self._check_open()
+        values, keepalive = _pack_values([vid])
+        self._session._check(
+            _lib.linkrs_batch_add_vertex(handle, values, _encode_str(str(tag)))
+        )
+        keepalive.clear()
+
+    def add_vertices(self, vids, tag):
+        """Buffer many vertex ids under one tag, in order."""
+        handle = self._check_open()
+        items = list(vids)
+        if not items:
+            self._session._check(
+                _lib.linkrs_batch_add_vertices(
+                    handle, None, 0, _encode_str(str(tag))
+                )
+            )
+            return
+        values, keepalive = _pack_values(items)
+        self._session._check(
+            _lib.linkrs_batch_add_vertices(
+                handle, values, len(items), _encode_str(str(tag))
+            )
+        )
+        keepalive.clear()
+
+    def add_edge(self, src_vid, dst_vid, edge_type):
+        """Buffer one edge between two vertex ids."""
+        handle = self._check_open()
+        src_values, src_keep = _pack_values([src_vid])
+        dst_values, dst_keep = _pack_values([dst_vid])
+        self._session._check(
+            _lib.linkrs_batch_add_edge(
+                handle, src_values, dst_values, _encode_str(str(edge_type))
+            )
+        )
+        src_keep.clear()
+        dst_keep.clear()
+
+    def add_edges(self, edges, edge_type):
+        """Buffer edges from an iterable of ``(src_vid, dst_vid)`` pairs."""
+        handle = self._check_open()
+        pairs = list(edges)
+        sources = [pair[0] for pair in pairs]
+        targets = [pair[1] for pair in pairs]
+        src_values, src_keep = _pack_values(sources)
+        dst_values, dst_keep = _pack_values(targets)
+        self._session._check(
+            _lib.linkrs_batch_add_edges(
+                handle,
+                src_values if sources else None,
+                dst_values if targets else None,
+                len(pairs),
+                _encode_str(str(edge_type)),
+            )
+        )
+        src_keep.clear()
+        dst_keep.clear()
+
+    def execute(self):
+        """Flush all buffered vertices and edges."""
+        handle = self._check_open()
+        self._session._check(_lib.linkrs_batch_execute(handle))
+
+    def vertices_inserted(self):
+        handle = self._check_open()
+        count = ctypes.c_int()
+        self._session._check(
+            _lib.linkrs_batch_vertices_inserted(handle, ctypes.byref(count))
+        )
+        return count.value
+
+    def edges_inserted(self):
+        handle = self._check_open()
+        count = ctypes.c_int()
+        self._session._check(
+            _lib.linkrs_batch_edges_inserted(handle, ctypes.byref(count))
+        )
+        return count.value
+
+    def buffered_vertices(self):
+        handle = self._check_open()
+        count = _lib.linkrs_batch_buffered_vertices(handle)
+        if count < 0:
+            raise errors.LinkrsError(_last_message())
+        return count
+
+    def buffered_edges(self):
+        handle = self._check_open()
+        count = _lib.linkrs_batch_buffered_edges(handle)
+        if count < 0:
+            raise errors.LinkrsError(_last_message())
+        return count
+
+    def result(self):
+        """Batch counters and recorded errors as a parsed JSON object."""
+        handle = self._check_open()
+        out = ctypes.c_void_p()
+        self._session._check(
+            _lib.linkrs_batch_result_json(handle, ctypes.byref(out))
+        )
+        return _take_json(out.value)
+
+
+class Statement:
+    """Owner of one linkrs_stmt_t handle; keeps its session alive."""
+
+    def __init__(self, handle, session):
+        self._handle = handle
+        self._session = session
+
+    def close(self):
+        if self._handle is not None:
+            _lib.linkrs_stmt_free(self._handle)
+            self._handle = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        self.close()
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
+
+    def _check_open(self):
+        if self._handle is None:
+            raise errors.MisuseError("statement is closed", code=errors.LINKRS_MISUSE)
+        return self._handle
+
+    def bind(self, name, value):
+        """Bind one ``@name`` parameter; rebinding replaces the old value."""
+        handle = self._check_open()
+        values, keepalive = _pack_values([value])
+        self._session._check(
+            _lib.linkrs_stmt_bind(handle, _encode_str(str(name)), values)
+        )
+        keepalive.clear()
+
+    def bind_many(self, params):
+        """Merge a mapping of ``@name`` bindings into the statement."""
+        handle = self._check_open()
+        params = dict(params)
+        if not params:
+            return
+        names, values, keepalive = _pack_named(params)
+        self._session._check(
+            _lib.linkrs_stmt_bind_many(handle, names, values, len(params))
+        )
+        keepalive.clear()
+
+    def clear_bindings(self):
+        handle = self._check_open()
+        self._session._check(_lib.linkrs_stmt_clear_bindings(handle))
+
+    def reset(self):
+        handle = self._check_open()
+        self._session._check(_lib.linkrs_stmt_reset(handle))
+
+    def execute(self):
+        """Execute with the current bindings and return a result set."""
+        handle = self._check_open()
+        out = ctypes.c_void_p()
+        self._session._check(_lib.linkrs_stmt_execute(handle, ctypes.byref(out)))
+        return Result(out.value, self._session)
+
+    def execute_update(self):
+        """Execute and return the number of rows returned."""
+        handle = self._check_open()
+        out = ctypes.c_uint64()
+        self._session._check(
+            _lib.linkrs_stmt_execute_update(handle, ctypes.byref(out))
+        )
+        return out.value
+
+    def param_count(self):
+        handle = self._check_open()
+        out = ctypes.c_int()
+        self._session._check(
+            _lib.linkrs_stmt_param_count(handle, ctypes.byref(out))
+        )
+        return out.value
+
+    def param_name(self, index):
+        """Parameter name at a zero-based index, or None when out of range."""
+        handle = self._check_open()
+        addr = _lib.linkrs_stmt_param_name(handle, int(index))
+        if not addr:
+            return None
+        return _take_string(addr)
+
+    def param_names(self):
+        return [self.param_name(i) for i in range(self.param_count())]
+
+    def execute_repeated(self, batches):
+        """Execute once per parameter object; returns total rows returned."""
+        handle = self._check_open()
+        out = ctypes.c_uint64()
+        self._session._check(
+            _lib.linkrs_stmt_execute_repeated(
+                handle, _encode_json_text(batches), ctypes.byref(out)
+            )
+        )
+        return out.value
+
+    def query(self):
+        """SQL text the statement was prepared from."""
+        handle = self._check_open()
+        addr = _lib.linkrs_stmt_query(handle)
+        if not addr:
+            raise errors.LinkrsError(_last_message())
+        return _take_string(addr)
+
+
 class Session:
     """Owner of one linkrs_session_t handle; keeps its database alive."""
 
@@ -728,6 +1006,138 @@ class Session:
         p_keep.clear()
         v_keep.clear()
         return Result(out.value, self)
+
+    def batch(self, batch_size=100):
+        """Create a batch inserter bound to this session."""
+        self._check_open()
+        out = ctypes.c_void_p()
+        self._check(
+            _lib.linkrs_batch_inserter_create(
+                self._handle, int(batch_size), ctypes.byref(out)
+            )
+        )
+        return Batch(out.value, self)
+
+    def prepare(self, query):
+        """Prepare a statement whose ``@name`` parameters can be bound."""
+        self._check_open()
+        out = ctypes.c_void_p()
+        self._check(_lib.linkrs_prepare(self._handle, _encode_str(query), ctypes.byref(out)))
+        return Statement(out.value, self)
+
+    def set_variable(self, name, value):
+        """Assign a ``$name`` session variable (transaction-aware)."""
+        self._check_open()
+        values, keepalive = _pack_values([value])
+        self._check(
+            _lib.linkrs_session_set_variable(
+                self._handle, _encode_str(str(name)), values
+            )
+        )
+        keepalive.clear()
+
+    def get_variable(self, name):
+        """Read one session variable in engine serde encoding, or raise."""
+        self._check_open()
+        out = ctypes.c_void_p()
+        self._check(
+            _lib.linkrs_session_get_variable(
+                self._handle, _encode_str(str(name)), ctypes.byref(out)
+            )
+        )
+        return _take_json(out.value)
+
+    def remove_variable(self, name):
+        """Remove a session variable; raises not-found when absent."""
+        self._check_open()
+        self._check(
+            _lib.linkrs_session_remove_variable(self._handle, _encode_str(str(name)))
+        )
+
+    def variables(self):
+        """All session variables as a parsed JSON object."""
+        self._check_open()
+        addr = _lib.linkrs_session_variables_snapshot(self._handle)
+        if not addr:
+            self._check(errors.LINKRS_ERROR)
+        return _take_json(addr)
+
+    def fulltext_search(self, tag, field, query, limit=10):
+        """Fulltext search over ``(tag, field)`` as a parsed hit list."""
+        self._check_open()
+        out = ctypes.c_void_p()
+        self._check(
+            _lib.linkrs_fulltext_search(
+                self._handle, _encode_str(str(tag)), _encode_str(str(field)),
+                _encode_str(str(query)), int(limit), ctypes.byref(out),
+            )
+        )
+        return _take_json(out.value)
+
+    def hybrid_search(
+        self,
+        tag,
+        field,
+        strategy="rrf",
+        alpha=0.5,
+        rrf_k=0,
+        per_branch_limit=10,
+        fused_limit=10,
+        yield_fields=None,
+        query_text="",
+        vector=None,
+    ):
+        """Fused fulltext + vector search over ``(tag, field)``."""
+        self._check_open()
+        out = ctypes.c_void_p()
+        self._check(
+            _lib.linkrs_hybrid_search(
+                self._handle, _encode_str(str(tag)), _encode_str(str(field)),
+                _encode_str(str(strategy)), float(alpha), int(rrf_k),
+                int(per_branch_limit), int(fused_limit),
+                _encode_json_arg(yield_fields, []),
+                _encode_str(str(query_text)),
+                _encode_json_arg(vector, []),
+                ctypes.byref(out),
+            )
+        )
+        return _take_json(out.value)
+
+    def vector_create_index(self, tag, field, vector_size, distance="cosine"):
+        """Create a vector index over ``(tag, field)``; returns its collection."""
+        self._check_open()
+        out = ctypes.c_void_p()
+        self._check(
+            _lib.linkrs_vector_create_index(
+                self._handle, _encode_str(str(tag)), _encode_str(str(field)),
+                int(vector_size), _encode_str(str(distance)), ctypes.byref(out),
+            )
+        )
+        if not out.value:
+            return None
+        return _take_string(out.value)
+
+    def vector_drop_index(self, tag, field):
+        """Drop the vector index over ``(tag, field)``."""
+        self._check_open()
+        self._check(
+            _lib.linkrs_vector_drop_index(
+                self._handle, _encode_str(str(tag)), _encode_str(str(field))
+            )
+        )
+
+    def vector_search(self, tag, field, vector, limit=10, threshold=-1.0):
+        """Vector search over ``(tag, field)`` as a parsed hit list."""
+        self._check_open()
+        out = ctypes.c_void_p()
+        self._check(
+            _lib.linkrs_vector_search(
+                self._handle, _encode_str(str(tag)), _encode_str(str(field)),
+                _encode_json_arg(vector, []), int(limit), float(threshold),
+                ctypes.byref(out),
+            )
+        )
+        return _take_json(out.value)
 
     def export_result_to_file(self, result, path, format=0):
         """Write an executed result to CSV (0) or JSONL (1); returns row count."""
@@ -1010,3 +1420,39 @@ class Database:
         if not addr:
             self._check(errors.LINKRS_ERROR)
         return _take_json(addr)
+
+    def migration_plan(
+        self,
+        space,
+        label,
+        is_edge=False,
+        from_version=0,
+        to_version=0,
+        expand_contract=False,
+    ):
+        """Generate a migration plan as a parsed JSON object."""
+        self._check_open()
+        addr = _lib.linkrs_migration_plan_json(
+            self._handle, _encode_str(space), _encode_str(label),
+            1 if is_edge else 0, int(from_version), int(to_version),
+            1 if expand_contract else 0,
+        )
+        if not addr:
+            self._check(errors.LINKRS_ERROR)
+        return _take_json(addr)
+
+    def migration_execute(self, plan):
+        """Execute a migration plan (mapping or JSON string); returns a report."""
+        self._check_open()
+        addr = _lib.linkrs_migration_execute(
+            self._handle, _encode_json_text(plan)
+        )
+        return _take_migration_report(addr)
+
+    def migration_rollback(self, plan):
+        """Roll back a migration plan; returns a report."""
+        self._check_open()
+        addr = _lib.linkrs_migration_rollback(
+            self._handle, _encode_json_text(plan)
+        )
+        return _take_migration_report(addr)

@@ -323,4 +323,142 @@ public final class Session implements AutoCloseable {
             return rows[0];
         }
     }
+
+    /** Create a batch inserter bound to this session. */
+    public Batch batch(int batchSize) {
+        synchronized (lock) {
+            long handle = requireOpen();
+            long[] out = new long[1];
+            Json.check(NativeLib.nBatchCreate(handle, batchSize, out), handle);
+            return new Batch(out[0], this);
+        }
+    }
+
+    /** Create a batch inserter with the default window. */
+    public Batch batch() {
+        return batch(100);
+    }
+
+    /** Prepare a statement for repeated execution with {@code @name} parameters. */
+    public Statement prepare(String sql) {
+        synchronized (lock) {
+            long handle = requireOpen();
+            long[] out = new long[1];
+            Json.check(NativeLib.nPrepare(handle, NativeLib.utf8(sql), out), handle);
+            return new Statement(out[0], this);
+        }
+    }
+
+    /** Assign a {@code $name} session variable. */
+    public void setVariable(String name, Object value) {
+        Transaction.ParamArrays packed =
+                Transaction.ParamArrays.pack(java.util.Collections.singletonList(value));
+        synchronized (lock) {
+            long handle = requireOpen();
+            Json.check(NativeLib.nSessionSetVariable(handle, NativeLib.utf8(name),
+                    packed.types, packed.longs, packed.doubles, packed.strings), handle);
+        }
+    }
+
+    /** Read one session variable in engine serde encoding. */
+    public Object getVariable(String name) {
+        synchronized (lock) {
+            long handle = requireOpen();
+            byte[][] out = new byte[1][];
+            Json.check(NativeLib.nSessionGetVariable(handle, NativeLib.utf8(name), out), handle);
+            return Json.value(out[0]);
+        }
+    }
+
+    /** Remove a session variable; raises not-found when absent. */
+    public void removeVariable(String name) {
+        synchronized (lock) {
+            long handle = requireOpen();
+            Json.check(NativeLib.nSessionRemoveVariable(handle, NativeLib.utf8(name)), handle);
+        }
+    }
+
+    /** All session variables in engine serde encoding. */
+    public Map<String, Object> variables() {
+        synchronized (lock) {
+            byte[] json = NativeLib.nSessionVariablesSnapshot(requireOpen());
+            if (json == null) {
+                throw Json.failure(1, 0);
+            }
+            return Json.row(json);
+        }
+    }
+
+    /** Search the fulltext index over {@code (tag, field)}. */
+    public List<Map<String, Object>> fulltextSearch(String tag, String field, String query,
+            long limit) {
+        synchronized (lock) {
+            long handle = requireOpen();
+            byte[][] out = new byte[1][];
+            Json.check(NativeLib.nFulltextSearch(handle, NativeLib.utf8(tag),
+                    NativeLib.utf8(field), NativeLib.utf8(query), limit, out), handle);
+            return Json.rowList(out[0]);
+        }
+    }
+
+    private static byte[] encodedJsonArg(Object value) {
+        if (value == null) {
+            return NativeLib.utf8("[]");
+        }
+        if (value instanceof String text) {
+            return NativeLib.utf8(text);
+        }
+        return Json.encode(value);
+    }
+
+    /** Fused fulltext + vector search over {@code (tag, field)}. */
+    public List<Map<String, Object>> hybridSearch(String tag, String field, String strategy,
+            float alpha, int rrfK, long perBranchLimit, long fusedLimit, Object yieldFields,
+            String queryText, Object vector) {
+        byte[] yieldJson = encodedJsonArg(yieldFields);
+        byte[] vectorJson = encodedJsonArg(vector);
+        synchronized (lock) {
+            long handle = requireOpen();
+            byte[][] out = new byte[1][];
+            Json.check(NativeLib.nHybridSearch(handle, NativeLib.utf8(tag),
+                    NativeLib.utf8(field), NativeLib.utf8(strategy), alpha, rrfK,
+                    perBranchLimit, fusedLimit, yieldJson, NativeLib.utf8(queryText),
+                    vectorJson, out), handle);
+            return Json.rowList(out[0]);
+        }
+    }
+
+    /** Create a vector index over {@code (tag, field)}; returns its collection name. */
+    public String vectorCreateIndex(String tag, String field, long vectorSize,
+            String distance) {
+        synchronized (lock) {
+            long handle = requireOpen();
+            byte[][] out = new byte[1][];
+            Json.check(NativeLib.nVectorCreateIndex(handle, NativeLib.utf8(tag),
+                    NativeLib.utf8(field), vectorSize, NativeLib.utf8(distance), out), handle);
+            return out[0] == null ? null : new String(out[0], StandardCharsets.UTF_8);
+        }
+    }
+
+    /** Drop the vector index over {@code (tag, field)}. */
+    public void vectorDropIndex(String tag, String field) {
+        synchronized (lock) {
+            long handle = requireOpen();
+            Json.check(NativeLib.nVectorDropIndex(handle, NativeLib.utf8(tag),
+                    NativeLib.utf8(field)), handle);
+        }
+    }
+
+    /** Search the vector index over {@code (tag, field)}. */
+    public List<Map<String, Object>> vectorSearch(String tag, String field, Object vector,
+            long limit, float threshold) {
+        byte[] vectorJson = encodedJsonArg(vector);
+        synchronized (lock) {
+            long handle = requireOpen();
+            byte[][] out = new byte[1][];
+            Json.check(NativeLib.nVectorSearch(handle, NativeLib.utf8(tag),
+                    NativeLib.utf8(field), vectorJson, limit, threshold, out), handle);
+            return Json.rowList(out[0]);
+        }
+    }
 }

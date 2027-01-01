@@ -1,8 +1,10 @@
 export {
+  Batch,
   Config,
   Database,
   Result,
   Session,
+  Statement,
   Transaction,
 } from "./database.js";
 export {

@@ -18,6 +18,8 @@ final class Json {
     };
     private static final TypeReference<Map<String, Object>> ROW = new TypeReference<>() {
     };
+    private static final TypeReference<Object> VALUE = new TypeReference<>() {
+    };
 
     private Json() {
     }
@@ -62,6 +64,10 @@ final class Json {
 
     static Map<String, Object> row(byte[] json) {
         return parse(json, ROW);
+    }
+
+    static Object value(byte[] json) {
+        return parse(json, VALUE);
     }
 
     private static <T> T parse(byte[] json, TypeReference<T> type) {

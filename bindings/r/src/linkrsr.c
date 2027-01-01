@@ -28,12 +28,16 @@ typedef struct linkrs_config_t config_t;
 typedef struct linkrs_session_t session_t;
 typedef struct linkrs_result_t result_t;
 typedef struct linkrs_txn_t txn_t;
+typedef struct linkrs_batch_t batch_t;
+typedef struct linkrs_stmt_t stmt_t;
 
 static SEXP tag_db = NULL;
 static SEXP tag_config = NULL;
 static SEXP tag_session = NULL;
 static SEXP tag_result = NULL;
 static SEXP tag_txn = NULL;
+static SEXP tag_batch = NULL;
+static SEXP tag_stmt = NULL;
 
 /* Called once from R_init_linkrs (see init.c). Symbols are permanent. */
 void linkrs_init_tags(void) {
@@ -42,6 +46,8 @@ void linkrs_init_tags(void) {
     tag_session = install("linkrs_session");
     tag_result = install("linkrs_result");
     tag_txn = install("linkrs_txn");
+    tag_batch = install("linkrs_batch");
+    tag_stmt = install("linkrs_stmt");
 }
 
 static void free_db(SEXP ext) {
@@ -80,6 +86,22 @@ static void free_txn(SEXP ext) {
     txn_t *t = (txn_t *)R_ExternalPtrAddr(ext);
     if (t != NULL) {
         linkrs_txn_free(t);
+        R_ClearExternalPtr(ext);
+    }
+}
+
+static void free_batch(SEXP ext) {
+    batch_t *batch = (batch_t *)R_ExternalPtrAddr(ext);
+    if (batch != NULL) {
+        linkrs_batch_free(batch);
+        R_ClearExternalPtr(ext);
+    }
+}
+
+static void free_stmt(SEXP ext) {
+    stmt_t *stmt = (stmt_t *)R_ExternalPtrAddr(ext);
+    if (stmt != NULL) {
+        linkrs_stmt_free(stmt);
         R_ClearExternalPtr(ext);
     }
 }
@@ -1498,4 +1520,641 @@ SEXP C_linkrs_rows_scanned(SEXP r_res) {
         FAIL(code);
     }
     RETURN3(0, ScalarReal((double)rows), NULL);
+}
+
+/* -- batch inserters -- */
+
+static int pack_one(SEXP r_value, linkrs_value_t **values_out, char ***owned_out) {
+    SEXP holder = PROTECT(allocVector(VECSXP, 1));
+    SET_VECTOR_ELT(holder, 0, r_value);
+    int pack = pack_values(holder, values_out, owned_out);
+    UNPROTECT(1);
+    return pack;
+}
+
+SEXP C_linkrs_batch_create(SEXP r_sess, SEXP r_size) {
+    NEED_HANDLE(s, session_t, r_sess, tag_session);
+    batch_t *batch = NULL;
+    int code = linkrs_batch_inserter_create(s, asInteger(r_size), &batch);
+    if (code != 0) {
+        FAIL(code);
+    }
+    RETURN3(0, make_ptr(batch, tag_batch, free_batch), NULL);
+}
+
+SEXP C_linkrs_batch_free(SEXP r_batch) {
+    batch_t *batch = (batch_t *)checked_ptr(r_batch, tag_batch);
+    if (batch == NULL) {
+        RETURN3(0, R_NilValue, NULL);
+    }
+    int code = linkrs_batch_free(batch);
+    if (code != 0) {
+        FAIL(code);
+    }
+    R_ClearExternalPtr(r_batch);
+    RETURN3(0, R_NilValue, NULL);
+}
+
+SEXP C_linkrs_batch_add_vertex(SEXP r_batch, SEXP r_vid, SEXP r_tag) {
+    NEED_HANDLE(batch, batch_t, r_batch, tag_batch);
+    NEED_STR(tag, r_tag);
+    if (tag == NULL) {
+        RETURN3(20, R_NilValue, "tag must be a non-missing single string");
+    }
+    linkrs_value_t *values = NULL;
+    char **owned = NULL;
+    int pack = pack_one(r_vid, &values, &owned);
+    if (pack != 0) {
+        if (pack == 7) {
+            RETURN3(7, R_NilValue, "out of memory packing parameters");
+        }
+        RETURN3(20, R_NilValue,
+                "value must be NULL, logical, integer, double or a single string");
+    }
+    int code = linkrs_batch_add_vertex(batch, values, tag);
+    drop_values(values, owned, 1);
+    if (code != 0) {
+        FAIL(code);
+    }
+    RETURN3(0, R_NilValue, NULL);
+}
+
+SEXP C_linkrs_batch_add_vertices(SEXP r_batch, SEXP r_vids, SEXP r_tag) {
+    NEED_HANDLE(batch, batch_t, r_batch, tag_batch);
+    NEED_STR(tag, r_tag);
+    if (TYPEOF(r_vids) != VECSXP) {
+        RETURN3(20, R_NilValue, "vids must be a list of scalars");
+    }
+    if (tag == NULL) {
+        RETURN3(20, R_NilValue, "tag must be a non-missing single string");
+    }
+    linkrs_value_t *values = NULL;
+    char **owned = NULL;
+    int pack = pack_values(r_vids, &values, &owned);
+    if (pack != 0) {
+        if (pack == 7) {
+            RETURN3(7, R_NilValue, "out of memory packing parameters");
+        }
+        RETURN3(20, R_NilValue,
+                "vids must contain NULL, logical, integer, double or single strings");
+    }
+    R_xlen_t n = XLENGTH(r_vids);
+    int code = linkrs_batch_add_vertices(batch, values, (uintptr_t)n, tag);
+    drop_values(values, owned, n);
+    if (code != 0) {
+        FAIL(code);
+    }
+    RETURN3(0, R_NilValue, NULL);
+}
+
+SEXP C_linkrs_batch_add_edge(SEXP r_batch, SEXP r_src, SEXP r_dst, SEXP r_type) {
+    NEED_HANDLE(batch, batch_t, r_batch, tag_batch);
+    NEED_STR(edge_type, r_type);
+    if (edge_type == NULL) {
+        RETURN3(20, R_NilValue, "edge_type must be a non-missing single string");
+    }
+    linkrs_value_t *src_values = NULL;
+    char **src_owned = NULL;
+    int pack = pack_one(r_src, &src_values, &src_owned);
+    if (pack != 0) {
+        if (pack == 7) {
+            RETURN3(7, R_NilValue, "out of memory packing parameters");
+        }
+        RETURN3(20, R_NilValue,
+                "source vid must be NULL, logical, integer, double or a single string");
+    }
+    linkrs_value_t *dst_values = NULL;
+    char **dst_owned = NULL;
+    pack = pack_one(r_dst, &dst_values, &dst_owned);
+    if (pack != 0) {
+        drop_values(src_values, src_owned, 1);
+        if (pack == 7) {
+            RETURN3(7, R_NilValue, "out of memory packing parameters");
+        }
+        RETURN3(20, R_NilValue,
+                "destination vid must be NULL, logical, integer, double or a single string");
+    }
+    int code = linkrs_batch_add_edge(batch, src_values, dst_values, edge_type);
+    drop_values(src_values, src_owned, 1);
+    drop_values(dst_values, dst_owned, 1);
+    if (code != 0) {
+        FAIL(code);
+    }
+    RETURN3(0, R_NilValue, NULL);
+}
+
+SEXP C_linkrs_batch_add_edges(SEXP r_batch, SEXP r_srcs, SEXP r_dsts, SEXP r_type) {
+    NEED_HANDLE(batch, batch_t, r_batch, tag_batch);
+    NEED_STR(edge_type, r_type);
+    if (TYPEOF(r_srcs) != VECSXP || TYPEOF(r_dsts) != VECSXP) {
+        RETURN3(20, R_NilValue, "srcs and dsts must be lists of scalars");
+    }
+    if (edge_type == NULL) {
+        RETURN3(20, R_NilValue, "edge_type must be a non-missing single string");
+    }
+    R_xlen_t src_n = XLENGTH(r_srcs);
+    R_xlen_t dst_n = XLENGTH(r_dsts);
+    if (src_n != dst_n) {
+        RETURN3(20, R_NilValue, "srcs and dsts must have the same length");
+    }
+    linkrs_value_t *src_values = NULL;
+    char **src_owned = NULL;
+    int pack = pack_values(r_srcs, &src_values, &src_owned);
+    if (pack != 0) {
+        if (pack == 7) {
+            RETURN3(7, R_NilValue, "out of memory packing parameters");
+        }
+        RETURN3(20, R_NilValue,
+                "srcs must contain NULL, logical, integer, double or single strings");
+    }
+    linkrs_value_t *dst_values = NULL;
+    char **dst_owned = NULL;
+    pack = pack_values(r_dsts, &dst_values, &dst_owned);
+    if (pack != 0) {
+        drop_values(src_values, src_owned, src_n);
+        if (pack == 7) {
+            RETURN3(7, R_NilValue, "out of memory packing parameters");
+        }
+        RETURN3(20, R_NilValue,
+                "dsts must contain NULL, logical, integer, double or single strings");
+    }
+    int code = linkrs_batch_add_edges(batch, src_values, dst_values, (uintptr_t)src_n,
+            edge_type);
+    drop_values(src_values, src_owned, src_n);
+    drop_values(dst_values, dst_owned, dst_n);
+    if (code != 0) {
+        FAIL(code);
+    }
+    RETURN3(0, R_NilValue, NULL);
+}
+
+SEXP C_linkrs_batch_execute(SEXP r_batch) {
+    NEED_HANDLE(batch, batch_t, r_batch, tag_batch);
+    int code = linkrs_batch_execute(batch);
+    if (code != 0) {
+        FAIL(code);
+    }
+    RETURN3(0, R_NilValue, NULL);
+}
+
+SEXP C_linkrs_batch_vertices_inserted(SEXP r_batch) {
+    NEED_HANDLE(batch, batch_t, r_batch, tag_batch);
+    int count = 0;
+    int code = linkrs_batch_vertices_inserted(batch, &count);
+    if (code != 0) {
+        FAIL(code);
+    }
+    RETURN3(0, ScalarInteger(count), NULL);
+}
+
+SEXP C_linkrs_batch_edges_inserted(SEXP r_batch) {
+    NEED_HANDLE(batch, batch_t, r_batch, tag_batch);
+    int count = 0;
+    int code = linkrs_batch_edges_inserted(batch, &count);
+    if (code != 0) {
+        FAIL(code);
+    }
+    RETURN3(0, ScalarInteger(count), NULL);
+}
+
+SEXP C_linkrs_batch_buffered_vertices(SEXP r_batch) {
+    NEED_HANDLE(batch, batch_t, r_batch, tag_batch);
+    int count = linkrs_batch_buffered_vertices(batch);
+    if (count < 0) {
+        FAIL(1);
+    }
+    RETURN3(0, ScalarInteger(count), NULL);
+}
+
+SEXP C_linkrs_batch_buffered_edges(SEXP r_batch) {
+    NEED_HANDLE(batch, batch_t, r_batch, tag_batch);
+    int count = linkrs_batch_buffered_edges(batch);
+    if (count < 0) {
+        FAIL(1);
+    }
+    RETURN3(0, ScalarInteger(count), NULL);
+}
+
+SEXP C_linkrs_batch_result_json(SEXP r_batch) {
+    NEED_HANDLE(batch, batch_t, r_batch, tag_batch);
+    char *text = NULL;
+    int code = linkrs_batch_result_json(batch, &text);
+    if (code != 0) {
+        if (text != NULL) {
+            linkrs_free_string(text);
+        }
+        FAIL(code);
+    }
+    RETURN3(0, json_payload(text), NULL);
+}
+
+/* -- prepared statements -- */
+
+SEXP C_linkrs_prepare(SEXP r_sess, SEXP r_sql) {
+    NEED_HANDLE(s, session_t, r_sess, tag_session);
+    NEED_STR(sql, r_sql);
+    if (sql == NULL) {
+        RETURN3(20, R_NilValue, "sql must be a non-missing single string");
+    }
+    stmt_t *stmt = NULL;
+    int code = linkrs_prepare(s, sql, &stmt);
+    if (code != 0) {
+        FAIL(code);
+    }
+    RETURN3(0, make_ptr(stmt, tag_stmt, free_stmt), NULL);
+}
+
+SEXP C_linkrs_stmt_bind(SEXP r_stmt, SEXP r_name, SEXP r_value) {
+    NEED_HANDLE(stmt, stmt_t, r_stmt, tag_stmt);
+    NEED_STR(name, r_name);
+    if (name == NULL) {
+        RETURN3(20, R_NilValue, "name must be a non-missing single string");
+    }
+    linkrs_value_t *values = NULL;
+    char **owned = NULL;
+    int pack = pack_one(r_value, &values, &owned);
+    if (pack != 0) {
+        if (pack == 7) {
+            RETURN3(7, R_NilValue, "out of memory packing parameters");
+        }
+        RETURN3(20, R_NilValue,
+                "value must be NULL, logical, integer, double or a single string");
+    }
+    int code = linkrs_stmt_bind(stmt, name, values);
+    drop_values(values, owned, 1);
+    if (code != 0) {
+        FAIL(code);
+    }
+    RETURN3(0, R_NilValue, NULL);
+}
+
+SEXP C_linkrs_stmt_bind_many(SEXP r_stmt, SEXP r_params) {
+    NEED_HANDLE(stmt, stmt_t, r_stmt, tag_stmt);
+    linkrs_value_t *values = NULL;
+    char **owned = NULL;
+    char **names = NULL;
+    R_xlen_t count = 0;
+    int pack = pack_named(r_params, &values, &owned, &names, &count);
+    if (pack != 0) {
+        if (pack == 7) {
+            RETURN3(7, R_NilValue, "out of memory packing parameters");
+        }
+        RETURN3(20, R_NilValue, "params must be a named list of scalars");
+    }
+    int code = linkrs_stmt_bind_many(stmt, (const char *const *)names, values,
+            (uintptr_t)count);
+    drop_named(values, owned, names, count);
+    if (code != 0) {
+        FAIL(code);
+    }
+    RETURN3(0, R_NilValue, NULL);
+}
+
+SEXP C_linkrs_stmt_clear_bindings(SEXP r_stmt) {
+    NEED_HANDLE(stmt, stmt_t, r_stmt, tag_stmt);
+    int code = linkrs_stmt_clear_bindings(stmt);
+    if (code != 0) {
+        FAIL(code);
+    }
+    RETURN3(0, R_NilValue, NULL);
+}
+
+SEXP C_linkrs_stmt_reset(SEXP r_stmt) {
+    NEED_HANDLE(stmt, stmt_t, r_stmt, tag_stmt);
+    int code = linkrs_stmt_reset(stmt);
+    if (code != 0) {
+        FAIL(code);
+    }
+    RETURN3(0, R_NilValue, NULL);
+}
+
+SEXP C_linkrs_stmt_execute(SEXP r_stmt) {
+    NEED_HANDLE(stmt, stmt_t, r_stmt, tag_stmt);
+    result_t *result = NULL;
+    int code = linkrs_stmt_execute(stmt, &result);
+    if (code != 0) {
+        FAIL(code);
+    }
+    RETURN3(0, make_ptr(result, tag_result, free_result), NULL);
+}
+
+SEXP C_linkrs_stmt_execute_update(SEXP r_stmt) {
+    NEED_HANDLE(stmt, stmt_t, r_stmt, tag_stmt);
+    uint64_t changes = 0;
+    int code = linkrs_stmt_execute_update(stmt, &changes);
+    if (code != 0) {
+        FAIL(code);
+    }
+    RETURN3(0, ScalarReal((double)changes), NULL);
+}
+
+SEXP C_linkrs_stmt_param_count(SEXP r_stmt) {
+    NEED_HANDLE(stmt, stmt_t, r_stmt, tag_stmt);
+    int count = 0;
+    int code = linkrs_stmt_param_count(stmt, &count);
+    if (code != 0) {
+        FAIL(code);
+    }
+    RETURN3(0, ScalarInteger(count), NULL);
+}
+
+SEXP C_linkrs_stmt_param_name(SEXP r_stmt, SEXP r_index) {
+    NEED_HANDLE(stmt, stmt_t, r_stmt, tag_stmt);
+    char *text = linkrs_stmt_param_name(stmt, asInteger(r_index));
+    if (text == NULL) {
+        RETURN3(0, R_NilValue, NULL);
+    }
+    RETURN3(0, json_payload(text), NULL);
+}
+
+SEXP C_linkrs_stmt_param_names(SEXP r_stmt) {
+    NEED_HANDLE(stmt, stmt_t, r_stmt, tag_stmt);
+    int count = 0;
+    int code = linkrs_stmt_param_count(stmt, &count);
+    if (code != 0) {
+        FAIL(code);
+    }
+    SEXP names = PROTECT(allocVector(STRSXP, count));
+    for (int i = 0; i < count; i++) {
+        char *text = linkrs_stmt_param_name(stmt, i);
+        if (text == NULL) {
+            SET_STRING_ELT(names, i, NA_STRING);
+        } else {
+            SET_STRING_ELT(names, i, mkCharCE(text, CE_UTF8));
+            linkrs_free_string(text);
+        }
+    }
+    UNPROTECT(1);
+    RETURN3(0, names, NULL);
+}
+
+SEXP C_linkrs_stmt_execute_repeated(SEXP r_stmt, SEXP r_batches) {
+    NEED_HANDLE(stmt, stmt_t, r_stmt, tag_stmt);
+    NEED_STR(batches, r_batches);
+    if (batches == NULL) {
+        RETURN3(20, R_NilValue, "batches must be a JSON string");
+    }
+    uint64_t total = 0;
+    int code = linkrs_stmt_execute_repeated(stmt, batches, &total);
+    if (code != 0) {
+        FAIL(code);
+    }
+    RETURN3(0, ScalarReal((double)total), NULL);
+}
+
+SEXP C_linkrs_stmt_query(SEXP r_stmt) {
+    NEED_HANDLE(stmt, stmt_t, r_stmt, tag_stmt);
+    char *text = linkrs_stmt_query(stmt);
+    if (text == NULL) {
+        RETURN3(0, R_NilValue, NULL);
+    }
+    RETURN3(0, json_payload(text), NULL);
+}
+
+SEXP C_linkrs_stmt_free(SEXP r_stmt) {
+    stmt_t *stmt = (stmt_t *)checked_ptr(r_stmt, tag_stmt);
+    if (stmt == NULL) {
+        RETURN3(0, R_NilValue, NULL);
+    }
+    linkrs_stmt_free(stmt);
+    R_ClearExternalPtr(r_stmt);
+    RETURN3(0, R_NilValue, NULL);
+}
+
+/* -- session variables -- */
+
+SEXP C_linkrs_set_variable(SEXP r_sess, SEXP r_name, SEXP r_value) {
+    NEED_HANDLE(s, session_t, r_sess, tag_session);
+    NEED_STR(name, r_name);
+    if (name == NULL) {
+        RETURN3(20, R_NilValue, "name must be a non-missing single string");
+    }
+    linkrs_value_t *values = NULL;
+    char **owned = NULL;
+    int pack = pack_one(r_value, &values, &owned);
+    if (pack != 0) {
+        if (pack == 7) {
+            RETURN3(7, R_NilValue, "out of memory packing parameters");
+        }
+        RETURN3(20, R_NilValue,
+                "value must be NULL, logical, integer, double or a single string");
+    }
+    int code = linkrs_session_set_variable(s, name, values);
+    drop_values(values, owned, 1);
+    if (code != 0) {
+        FAIL(code);
+    }
+    RETURN3(0, R_NilValue, NULL);
+}
+
+SEXP C_linkrs_remove_variable(SEXP r_sess, SEXP r_name) {
+    NEED_HANDLE(s, session_t, r_sess, tag_session);
+    NEED_STR(name, r_name);
+    if (name == NULL) {
+        RETURN3(20, R_NilValue, "name must be a non-missing single string");
+    }
+    int code = linkrs_session_remove_variable(s, name);
+    if (code != 0) {
+        FAIL(code);
+    }
+    RETURN3(0, R_NilValue, NULL);
+}
+
+SEXP C_linkrs_get_variable(SEXP r_sess, SEXP r_name) {
+    NEED_HANDLE(s, session_t, r_sess, tag_session);
+    NEED_STR(name, r_name);
+    if (name == NULL) {
+        RETURN3(20, R_NilValue, "name must be a non-missing single string");
+    }
+    char *text = NULL;
+    int code = linkrs_session_get_variable(s, name, &text);
+    if (code != 0) {
+        if (text != NULL) {
+            linkrs_free_string(text);
+        }
+        FAIL(code);
+    }
+    RETURN3(0, json_payload(text), NULL);
+}
+
+SEXP C_linkrs_variables_snapshot(SEXP r_sess) {
+    NEED_HANDLE(s, session_t, r_sess, tag_session);
+    char *text = linkrs_session_variables_snapshot(s);
+    if (text == NULL) {
+        FAIL(1);
+    }
+    RETURN3(0, json_payload(text), NULL);
+}
+
+/* -- fulltext, hybrid and vector search -- */
+
+SEXP C_linkrs_fulltext_search(SEXP r_sess, SEXP r_tag, SEXP r_field, SEXP r_query,
+        SEXP r_limit) {
+    NEED_HANDLE(s, session_t, r_sess, tag_session);
+    NEED_STR(tag, r_tag);
+    NEED_STR(field, r_field);
+    NEED_STR(query, r_query);
+    if (tag == NULL || field == NULL || query == NULL) {
+        RETURN3(20, R_NilValue, "tag, field and query must be non-missing strings");
+    }
+    char *text = NULL;
+    int code = linkrs_fulltext_search(s, tag, field, query, (uint64_t)asReal(r_limit), &text);
+    if (code != 0) {
+        if (text != NULL) {
+            linkrs_free_string(text);
+        }
+        FAIL(code);
+    }
+    RETURN3(0, json_payload(text), NULL);
+}
+
+SEXP C_linkrs_hybrid_search(SEXP r_sess, SEXP r_tag, SEXP r_field, SEXP r_strategy,
+        SEXP r_alpha, SEXP r_rrf_k, SEXP r_per_branch, SEXP r_fused, SEXP r_yield,
+        SEXP r_query_text, SEXP r_vector) {
+    NEED_HANDLE(s, session_t, r_sess, tag_session);
+    NEED_STR(tag, r_tag);
+    NEED_STR(field, r_field);
+    NEED_STR(strategy, r_strategy);
+    NEED_STR(yield, r_yield);
+    NEED_STR(query_text, r_query_text);
+    NEED_STR(vector, r_vector);
+    if (tag == NULL || field == NULL || strategy == NULL || yield == NULL ||
+            query_text == NULL || vector == NULL) {
+        RETURN3(20, R_NilValue, "string arguments must be non-missing single strings");
+    }
+    char *text = NULL;
+    int code = linkrs_hybrid_search(s, tag, field, strategy, (float)asReal(r_alpha),
+            (uint32_t)asInteger(r_rrf_k), (uint64_t)asReal(r_per_branch),
+            (uint64_t)asReal(r_fused), yield, query_text, vector, &text);
+    if (code != 0) {
+        if (text != NULL) {
+            linkrs_free_string(text);
+        }
+        FAIL(code);
+    }
+    RETURN3(0, json_payload(text), NULL);
+}
+
+SEXP C_linkrs_vector_create_index(SEXP r_sess, SEXP r_tag, SEXP r_field, SEXP r_size,
+        SEXP r_distance) {
+    NEED_HANDLE(s, session_t, r_sess, tag_session);
+    NEED_STR(tag, r_tag);
+    NEED_STR(field, r_field);
+    NEED_STR(distance, r_distance);
+    if (tag == NULL || field == NULL || distance == NULL) {
+        RETURN3(20, R_NilValue, "tag, field and distance must be non-missing strings");
+    }
+    char *collection = NULL;
+    int code = linkrs_vector_create_index(s, tag, field, (uint64_t)asReal(r_size),
+            distance, &collection);
+    if (code != 0) {
+        if (collection != NULL) {
+            linkrs_free_string(collection);
+        }
+        FAIL(code);
+    }
+    if (collection == NULL) {
+        RETURN3(0, R_NilValue, NULL);
+    }
+    RETURN3(0, json_payload(collection), NULL);
+}
+
+SEXP C_linkrs_vector_drop_index(SEXP r_sess, SEXP r_tag, SEXP r_field) {
+    NEED_HANDLE(s, session_t, r_sess, tag_session);
+    NEED_STR(tag, r_tag);
+    NEED_STR(field, r_field);
+    if (tag == NULL || field == NULL) {
+        RETURN3(20, R_NilValue, "tag and field must be non-missing strings");
+    }
+    int code = linkrs_vector_drop_index(s, tag, field);
+    if (code != 0) {
+        FAIL(code);
+    }
+    RETURN3(0, R_NilValue, NULL);
+}
+
+SEXP C_linkrs_vector_search(SEXP r_sess, SEXP r_tag, SEXP r_field, SEXP r_vector,
+        SEXP r_limit, SEXP r_threshold) {
+    NEED_HANDLE(s, session_t, r_sess, tag_session);
+    NEED_STR(tag, r_tag);
+    NEED_STR(field, r_field);
+    NEED_STR(vector, r_vector);
+    if (tag == NULL || field == NULL || vector == NULL) {
+        RETURN3(20, R_NilValue, "tag, field and vector must be non-missing strings");
+    }
+    char *text = NULL;
+    int code = linkrs_vector_search(s, tag, field, vector, (uint64_t)asReal(r_limit),
+            (float)asReal(r_threshold), &text);
+    if (code != 0) {
+        if (text != NULL) {
+            linkrs_free_string(text);
+        }
+        FAIL(code);
+    }
+    RETURN3(0, json_payload(text), NULL);
+}
+
+/* -- migrations -- */
+
+SEXP C_linkrs_migration_plan_json(SEXP r_db, SEXP r_space, SEXP r_label, SEXP r_is_edge,
+        SEXP r_from, SEXP r_to, SEXP r_expand) {
+    NEED_HANDLE(db, db_t, r_db, tag_db);
+    NEED_STR(space, r_space);
+    NEED_STR(label, r_label);
+    if (space == NULL || label == NULL) {
+        RETURN3(20, R_NilValue, "space and label must be non-missing strings");
+    }
+    char *text = linkrs_migration_plan_json(db, space, label, asInteger(r_is_edge),
+            (uint64_t)asReal(r_from), (uint64_t)asReal(r_to), asInteger(r_expand));
+    if (text == NULL) {
+        FAIL(1);
+    }
+    RETURN3(0, json_payload(text), NULL);
+}
+
+static SEXP make_migration_report(struct linkrs_migration_report_t *report) {
+    const char *errors = report->errors_json != NULL ? report->errors_json : "[]";
+    SEXP out = PROTECT(allocVector(VECSXP, 4));
+    SEXP names = PROTECT(allocVector(STRSXP, 4));
+    SET_STRING_ELT(names, 0, mkChar("success"));
+    SET_STRING_ELT(names, 1, mkChar("steps_completed"));
+    SET_STRING_ELT(names, 2, mkChar("rows_migrated"));
+    SET_STRING_ELT(names, 3, mkChar("errors_json"));
+    setAttrib(out, R_NamesSymbol, names);
+    SET_VECTOR_ELT(out, 0, ScalarLogical(report->success != 0));
+    SET_VECTOR_ELT(out, 1, ScalarReal((double)report->steps_completed));
+    SET_VECTOR_ELT(out, 2, ScalarReal((double)report->rows_migrated));
+    SET_VECTOR_ELT(out, 3, ScalarString(mkCharCE(errors, CE_UTF8)));
+    UNPROTECT(2);
+    return out;
+}
+
+SEXP C_linkrs_migration_execute(SEXP r_db, SEXP r_plan) {
+    NEED_HANDLE(db, db_t, r_db, tag_db);
+    NEED_STR(plan, r_plan);
+    if (plan == NULL) {
+        RETURN3(20, R_NilValue, "plan must be a JSON string");
+    }
+    struct linkrs_migration_report_t *report = linkrs_migration_execute(db, plan);
+    if (report == NULL) {
+        FAIL(1);
+    }
+    SEXP payload = make_migration_report(report);
+    linkrs_migration_report_free(report);
+    RETURN3(0, payload, NULL);
+}
+
+SEXP C_linkrs_migration_rollback(SEXP r_db, SEXP r_plan) {
+    NEED_HANDLE(db, db_t, r_db, tag_db);
+    NEED_STR(plan, r_plan);
+    if (plan == NULL) {
+        RETURN3(20, R_NilValue, "plan must be a JSON string");
+    }
+    struct linkrs_migration_report_t *report = linkrs_migration_rollback(db, plan);
+    if (report == NULL) {
+        FAIL(1);
+    }
+    SEXP payload = make_migration_report(report);
+    linkrs_migration_report_free(report);
+    RETURN3(0, payload, NULL);
 }

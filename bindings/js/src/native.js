@@ -179,6 +179,105 @@ const DEFINITIONS = {
     arguments: ["pointer", "string", "string"],
     return: "pointer",
   },
+  linkrs_batch_inserter_create: {
+    arguments: ["pointer", "int32", "pointer"],
+    return: "int32",
+  },
+  linkrs_batch_free: { arguments: ["pointer"], return: "int32" },
+  linkrs_batch_add_vertex: {
+    arguments: ["pointer", "pointer", "string"],
+    return: "int32",
+  },
+  linkrs_batch_add_edge: {
+    arguments: ["pointer", "pointer", "pointer", "string"],
+    return: "int32",
+  },
+  linkrs_batch_execute: { arguments: ["pointer"], return: "int32" },
+  linkrs_batch_vertices_inserted: { arguments: ["pointer", "pointer"], return: "int32" },
+  linkrs_batch_edges_inserted: { arguments: ["pointer", "pointer"], return: "int32" },
+  linkrs_batch_buffered_vertices: { arguments: ["pointer"], return: "int32" },
+  linkrs_batch_buffered_edges: { arguments: ["pointer"], return: "int32" },
+  linkrs_batch_add_vertices: {
+    arguments: ["pointer", "pointer", "uint64", "string"],
+    return: "int32",
+  },
+  linkrs_batch_add_edges: {
+    arguments: ["pointer", "pointer", "pointer", "uint64", "string"],
+    return: "int32",
+  },
+  linkrs_batch_result_json: { arguments: ["pointer", "pointer"], return: "int32" },
+  linkrs_prepare: { arguments: ["pointer", "string", "pointer"], return: "int32" },
+  linkrs_stmt_bind: {
+    arguments: ["pointer", "string", "pointer"],
+    return: "int32",
+  },
+  linkrs_stmt_clear_bindings: { arguments: ["pointer"], return: "int32" },
+  linkrs_stmt_reset: { arguments: ["pointer"], return: "int32" },
+  linkrs_stmt_execute: { arguments: ["pointer", "pointer"], return: "int32" },
+  linkrs_stmt_execute_update: { arguments: ["pointer", "pointer"], return: "int32" },
+  linkrs_stmt_param_count: { arguments: ["pointer", "pointer"], return: "int32" },
+  linkrs_stmt_param_name: { arguments: ["pointer", "int32"], return: "pointer" },
+  linkrs_stmt_execute_repeated: {
+    arguments: ["pointer", "string", "pointer"],
+    return: "int32",
+  },
+  linkrs_stmt_bind_many: {
+    arguments: ["pointer", "pointer", "pointer", "uint64"],
+    return: "int32",
+  },
+  linkrs_stmt_query: { arguments: ["pointer"], return: "pointer" },
+  linkrs_stmt_free: { arguments: ["pointer"], return: "void" },
+  linkrs_session_set_variable: {
+    arguments: ["pointer", "string", "pointer"],
+    return: "int32",
+  },
+  linkrs_session_remove_variable: {
+    arguments: ["pointer", "string"],
+    return: "int32",
+  },
+  linkrs_session_get_variable: {
+    arguments: ["pointer", "string", "pointer"],
+    return: "int32",
+  },
+  linkrs_session_variables_snapshot: { arguments: ["pointer"], return: "pointer" },
+  linkrs_fulltext_search: {
+    arguments: ["pointer", "string", "string", "string", "uint64", "pointer"],
+    return: "int32",
+  },
+  linkrs_hybrid_search: {
+    arguments: [
+      "pointer", "string", "string", "string", "float", "uint32",
+      "uint64", "uint64", "string", "string", "string", "pointer",
+    ],
+    return: "int32",
+  },
+  linkrs_vector_create_index: {
+    arguments: ["pointer", "string", "string", "uint64", "string", "pointer"],
+    return: "int32",
+  },
+  linkrs_vector_drop_index: {
+    arguments: ["pointer", "string", "string"],
+    return: "int32",
+  },
+  linkrs_vector_search: {
+    arguments: [
+      "pointer", "string", "string", "string", "uint64", "float", "pointer",
+    ],
+    return: "int32",
+  },
+  linkrs_migration_plan_json: {
+    arguments: ["pointer", "string", "string", "int32", "uint64", "uint64", "int32"],
+    return: "pointer",
+  },
+  linkrs_migration_execute: {
+    arguments: ["pointer", "string"],
+    return: "pointer",
+  },
+  linkrs_migration_rollback: {
+    arguments: ["pointer", "string"],
+    return: "pointer",
+  },
+  linkrs_migration_report_free: { arguments: ["pointer"], return: "void" },
 };
 
 function loadLibrary() {

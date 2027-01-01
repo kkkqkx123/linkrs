@@ -1,5 +1,5 @@
 import { ffi, functions } from "./native.js";
-import { LINKRS_MISUSE, LINKRS_OK, MisuseError, raiseForCode } from "./errors.js";
+import { LinkrsError, LINKRS_MISUSE, LINKRS_OK, MisuseError, raiseForCode } from "./errors.js";
 
 function encodeJson(value) {
   if (value === undefined || value === null) {
@@ -32,6 +32,55 @@ function takeJson(ptr) {
     return null;
   }
   return JSON.parse(text);
+}
+
+function peekString(ptr) {
+  if (ptr === 0n || ptr === null || ptr === undefined) {
+    return "";
+  }
+  return ffi.toString(ptr) ?? "";
+}
+
+function jsonArg(value, fallback = []) {
+  if (value === undefined || value === null) {
+    return JSON.stringify(fallback);
+  }
+  if (typeof value === "string") {
+    return value;
+  }
+  return JSON.stringify(value);
+}
+
+function readRawBytes(ptr, length) {
+  if (typeof ffi.readBytes === "function") {
+    return Buffer.from(ffi.readBytes(ptr, length));
+  }
+  if (typeof ffi.readBuffer === "function") {
+    return Buffer.from(ffi.readBuffer(ptr, length));
+  }
+  throw new LinkrsError(
+    "node:ffi runtime cannot read raw memory; migration report fields are unavailable",
+    0,
+  );
+}
+
+function takeMigrationReport(ptr) {
+  if (ptr === 0n || ptr === null || ptr === undefined) {
+    raiseForCode(1, lastMessage());
+  }
+  try {
+    const raw = readRawBytes(ptr, 32);
+    const errorPtr = raw.readBigUInt64LE(24);
+    const errors = errorPtr === 0n ? [] : JSON.parse(peekString(errorPtr));
+    return {
+      success: raw.readUInt8(0) !== 0,
+      stepsCompleted: raw.readBigUInt64LE(8),
+      rowsMigrated: raw.readBigUInt64LE(16),
+      errors,
+    };
+  } finally {
+    functions.linkrs_migration_report_free(ptr);
+  }
 }
 
 function lastMessage() {
@@ -485,6 +534,258 @@ export class Transaction {
   }
 }
 
+export class Batch {
+  constructor(handle, session) {
+    this._handle = handle;
+    this._session = session;
+    this._closed = false;
+  }
+
+  get closed() {
+    return this._closed;
+  }
+
+  _requireOpen() {
+    if (this._closed || this._handle === null) {
+      throw new MisuseError("batch is closed", LINKRS_MISUSE);
+    }
+    return this._handle;
+  }
+
+  close() {
+    if (this._closed || this._handle === null) {
+      return;
+    }
+    functions.linkrs_batch_free(this._handle);
+    this._handle = null;
+    this._closed = true;
+  }
+
+  [Symbol.dispose]() {
+    this.close();
+  }
+
+  addVertex(vid, tag) {
+    const packed = packValues([vid]);
+    try {
+      this._session._check(
+        functions.linkrs_batch_add_vertex(
+          this._requireOpen(), packed.buf, String(tag),
+        ),
+      );
+    } finally {
+      void packed.keepalive;
+    }
+  }
+
+  addVertices(vids, tag) {
+    const items = [...vids];
+    const packed = packValues(items);
+    try {
+      this._session._check(
+        functions.linkrs_batch_add_vertices(
+          this._requireOpen(), packed.buf, BigInt(items.length), String(tag),
+        ),
+      );
+    } finally {
+      void packed.keepalive;
+    }
+  }
+
+  addEdge(srcVid, dstVid, edgeType) {
+    const src = packValues([srcVid]);
+    const dst = packValues([dstVid]);
+    try {
+      this._session._check(
+        functions.linkrs_batch_add_edge(
+          this._requireOpen(), src.buf, dst.buf, String(edgeType),
+        ),
+      );
+    } finally {
+      void src.keepalive;
+      void dst.keepalive;
+    }
+  }
+
+  addEdges(edges, edgeType) {
+    const pairs = [...edges];
+    const src = packValues(pairs.map((pair) => pair[0]));
+    const dst = packValues(pairs.map((pair) => pair[1]));
+    try {
+      this._session._check(
+        functions.linkrs_batch_add_edges(
+          this._requireOpen(), src.buf, dst.buf, BigInt(pairs.length), String(edgeType),
+        ),
+      );
+    } finally {
+      void src.keepalive;
+      void dst.keepalive;
+    }
+  }
+
+  execute() {
+    this._session._check(functions.linkrs_batch_execute(this._requireOpen()));
+  }
+
+  verticesInserted() {
+    const out = Buffer.alloc(4);
+    this._session._check(
+      functions.linkrs_batch_vertices_inserted(this._requireOpen(), out),
+    );
+    return out.readInt32LE(0);
+  }
+
+  edgesInserted() {
+    const out = Buffer.alloc(4);
+    this._session._check(
+      functions.linkrs_batch_edges_inserted(this._requireOpen(), out),
+    );
+    return out.readInt32LE(0);
+  }
+
+  bufferedVertices() {
+    const count = functions.linkrs_batch_buffered_vertices(this._requireOpen());
+    if (count < 0) {
+      raiseForCode(1, lastMessage());
+    }
+    return count;
+  }
+
+  bufferedEdges() {
+    const count = functions.linkrs_batch_buffered_edges(this._requireOpen());
+    if (count < 0) {
+      raiseForCode(1, lastMessage());
+    }
+    return count;
+  }
+
+  result() {
+    const out = outPointer();
+    this._session._check(functions.linkrs_batch_result_json(this._requireOpen(), out));
+    return takeJson(readPointer(out));
+  }
+}
+
+export class Statement {
+  constructor(handle, session) {
+    this._handle = handle;
+    this._session = session;
+    this._closed = false;
+  }
+
+  get closed() {
+    return this._closed;
+  }
+
+  _requireOpen() {
+    if (this._closed || this._handle === null) {
+      throw new MisuseError("statement is closed", LINKRS_MISUSE);
+    }
+    return this._handle;
+  }
+
+  close() {
+    if (this._closed || this._handle === null) {
+      return;
+    }
+    functions.linkrs_stmt_free(this._handle);
+    this._handle = null;
+    this._closed = true;
+  }
+
+  [Symbol.dispose]() {
+    this.close();
+  }
+
+  bind(name, value) {
+    const packed = packValues([value]);
+    try {
+      this._session._check(
+        functions.linkrs_stmt_bind(this._requireOpen(), String(name), packed.buf),
+      );
+    } finally {
+      void packed.keepalive;
+    }
+  }
+
+  bindMany(params) {
+    const packed = packNamed(params);
+    if (packed.count === 0n) {
+      return;
+    }
+    try {
+      this._session._check(
+        functions.linkrs_stmt_bind_many(
+          this._requireOpen(), packed.names, packed.values, packed.count,
+        ),
+      );
+    } finally {
+      void packed.keepalive;
+    }
+  }
+
+  clearBindings() {
+    this._session._check(functions.linkrs_stmt_clear_bindings(this._requireOpen()));
+  }
+
+  reset() {
+    this._session._check(functions.linkrs_stmt_reset(this._requireOpen()));
+  }
+
+  execute() {
+    const out = outPointer();
+    this._session._check(functions.linkrs_stmt_execute(this._requireOpen(), out));
+    return new Result(readPointer(out), this._session);
+  }
+
+  executeUpdate() {
+    const out = Buffer.alloc(8);
+    this._session._check(functions.linkrs_stmt_execute_update(this._requireOpen(), out));
+    return out.readBigUInt64LE(0);
+  }
+
+  paramCount() {
+    const out = Buffer.alloc(4);
+    this._session._check(functions.linkrs_stmt_param_count(this._requireOpen(), out));
+    return out.readInt32LE(0);
+  }
+
+  paramName(index) {
+    const ptr = functions.linkrs_stmt_param_name(this._requireOpen(), Number(index));
+    if (ptr === 0n || ptr === null || ptr === undefined) {
+      return null;
+    }
+    return takeString(ptr);
+  }
+
+  paramNames() {
+    const names = [];
+    const count = this.paramCount();
+    for (let i = 0; i < count; i += 1) {
+      names.push(this.paramName(i));
+    }
+    return names;
+  }
+
+  executeRepeated(batches) {
+    const out = Buffer.alloc(8);
+    this._session._check(
+      functions.linkrs_stmt_execute_repeated(
+        this._requireOpen(), encodeJsonText(batches), out,
+      ),
+    );
+    return out.readBigUInt64LE(0);
+  }
+
+  query() {
+    const ptr = functions.linkrs_stmt_query(this._requireOpen());
+    if (ptr === 0n || ptr === null || ptr === undefined) {
+      raiseForCode(1, lastMessage());
+    }
+    return takeString(ptr);
+  }
+}
+
 export class Session {
   constructor(handle, database) {
     this._handle = handle;
@@ -692,6 +993,121 @@ export class Session {
       ),
     );
     return new Result(readPointer(out), this);
+  }
+
+  batch(batchSize = 100) {
+    const out = outPointer();
+    this._check(functions.linkrs_batch_inserter_create(this._requireOpen(), Number(batchSize), out));
+    return new Batch(readPointer(out), this);
+  }
+
+  prepare(sql) {
+    const out = outPointer();
+    this._check(functions.linkrs_prepare(this._requireOpen(), String(sql), out));
+    return new Statement(readPointer(out), this);
+  }
+
+  setVariable(name, value) {
+    const packed = packValues([value]);
+    try {
+      this._check(
+        functions.linkrs_session_set_variable(
+          this._requireOpen(), String(name), packed.buf,
+        ),
+      );
+    } finally {
+      void packed.keepalive;
+    }
+  }
+
+  getVariable(name) {
+    const out = outPointer();
+    this._check(
+      functions.linkrs_session_get_variable(this._requireOpen(), String(name), out),
+    );
+    return takeJson(readPointer(out));
+  }
+
+  removeVariable(name) {
+    this._check(
+      functions.linkrs_session_remove_variable(this._requireOpen(), String(name)),
+    );
+  }
+
+  variables() {
+    const ptr = functions.linkrs_session_variables_snapshot(this._requireOpen());
+    if (ptr === 0n) {
+      raiseForCode(1, lastMessage());
+    }
+    return takeJson(ptr);
+  }
+
+  fulltextSearch(tag, field, query, limit = 10) {
+    const out = outPointer();
+    this._check(
+      functions.linkrs_fulltext_search(
+        this._requireOpen(), String(tag), String(field), String(query),
+        BigInt(limit), out,
+      ),
+    );
+    return takeJson(readPointer(out));
+  }
+
+  hybridSearch(
+    tag,
+    field,
+    strategy = "rrf",
+    alpha = 0.5,
+    rrfK = 0,
+    perBranchLimit = 10,
+    fusedLimit = 10,
+    yieldFields = null,
+    queryText = "",
+    vector = null,
+  ) {
+    const out = outPointer();
+    this._check(
+      functions.linkrs_hybrid_search(
+        this._requireOpen(), String(tag), String(field), String(strategy),
+        Number(alpha), Number(rrfK), BigInt(perBranchLimit), BigInt(fusedLimit),
+        jsonArg(yieldFields, []), String(queryText), jsonArg(vector, []), out,
+      ),
+    );
+    return takeJson(readPointer(out));
+  }
+
+  vectorCreateIndex(tag, field, vectorSize, distance = "cosine") {
+    const out = outPointer();
+    this._check(
+      functions.linkrs_vector_create_index(
+        this._requireOpen(), String(tag), String(field), BigInt(vectorSize),
+        String(distance), out,
+      ),
+    );
+    const collection = readPointer(out);
+    if (collection === 0n) {
+      return null;
+    }
+    return takeString(collection);
+  }
+
+  vectorDropIndex(tag, field) {
+    this._check(
+      functions.linkrs_vector_drop_index(
+        this._requireOpen(), String(tag), String(field),
+      ),
+    );
+  }
+
+  vectorSearch(tag, field, vector, limit = 10, threshold = -1.0) {
+    const out = outPointer();
+    this._check(
+      functions.linkrs_vector_search(
+        this._requireOpen(), String(tag), String(field), jsonArg(vector, []),
+        BigInt(limit), Number(threshold), out,
+      ),
+    );
+    return takeJson(readPointer(out));
   }
 
   exportResultToFile(result, path, format = 0) {
@@ -977,5 +1393,37 @@ export class Database {
       raiseForCode(1, lastMessage());
     }
     return takeJson(ptr);
+  }
+
+  migrationPlan(
+    space,
+    label,
+    isEdge = false,
+    fromVersion = 0,
+    toVersion = 0,
+    expandContract = false,
+  ) {
+    const ptr = functions.linkrs_migration_plan_json(
+      this._requireOpen(), encodeStr(space), encodeStr(label), isEdge ? 1 : 0,
+      BigInt(fromVersion), BigInt(toVersion), expandContract ? 1 : 0,
+    );
+    if (ptr === 0n) {
+      raiseForCode(1, lastMessage());
+    }
+    return takeJson(ptr);
+  }
+
+  migrationExecute(plan) {
+    const ptr = functions.linkrs_migration_execute(
+      this._requireOpen(), encodeJsonText(plan),
+    );
+    return takeMigrationReport(ptr);
+  }
+
+  migrationRollback(plan) {
+    const ptr = functions.linkrs_migration_rollback(
+      this._requireOpen(), encodeJsonText(plan),
+    );
+    return takeMigrationReport(ptr);
   }
 }

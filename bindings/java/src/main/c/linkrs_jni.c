@@ -14,6 +14,7 @@
  */
 #include <jni.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -24,6 +25,8 @@ typedef struct linkrs_session_t session_t;
 typedef struct linkrs_txn_t txn_t;
 typedef struct linkrs_result_t result_t;
 typedef struct linkrs_config_t config_t;
+typedef struct linkrs_batch_t batch_t;
+typedef struct linkrs_stmt_t stmt_t;
 
 static const char *acquire_utf8(JNIEnv *env, jbyteArray arr, char **owned) {
     *owned = NULL;
@@ -1255,4 +1258,533 @@ JNIEXPORT jbyteArray JNICALL Java_io_linkrs_NativeLib_nGetEdgeType(JNIEnv *env, 
     RELEASE(cspace);
     RELEASE(cname);
     return return_bytes(env, out);
+}
+
+/* -- batch inserters -- */
+
+JNIEXPORT jint JNICALL Java_io_linkrs_NativeLib_nBatchCreate(JNIEnv *env, jclass cls,
+        jlong session, jint batchSize, jlongArray handleOut) {
+    (void)env;
+    (void)cls;
+    batch_t *batch = NULL;
+    jint code = (jint)linkrs_batch_inserter_create((session_t *)(intptr_t)session,
+            (int)batchSize, &batch);
+    if (code == 0) {
+        emit_long(env, handleOut, (int64_t)(intptr_t)batch);
+    }
+    return code;
+}
+
+JNIEXPORT jint JNICALL Java_io_linkrs_NativeLib_nBatchFree(JNIEnv *env, jclass cls, jlong batch) {
+    (void)env;
+    (void)cls;
+    return (jint)linkrs_batch_free((batch_t *)(intptr_t)batch);
+}
+
+JNIEXPORT jint JNICALL Java_io_linkrs_NativeLib_nBatchAddVertex(JNIEnv *env, jclass cls,
+        jlong batch, jbyteArray tag, jintArray types, jlongArray longs, jdoubleArray doubles,
+        jobjectArray strings) {
+    (void)cls;
+    ACQUIRE(ctag, tag);
+    jsize count = (*env)->GetArrayLength(env, types);
+    int oom = 0;
+    linkrs_value_t *values = build_values(env, types, longs, doubles, strings, count, &oom);
+    if (oom) {
+        RELEASE(ctag);
+        return 7;
+    }
+    jint code = (jint)linkrs_batch_add_vertex((batch_t *)(intptr_t)batch, values, ctag);
+    free_values(values, types, env, count);
+    RELEASE(ctag);
+    return code;
+}
+
+JNIEXPORT jint JNICALL Java_io_linkrs_NativeLib_nBatchAddVertices(JNIEnv *env, jclass cls,
+        jlong batch, jbyteArray tag, jintArray types, jlongArray longs, jdoubleArray doubles,
+        jobjectArray strings) {
+    (void)cls;
+    ACQUIRE(ctag, tag);
+    jsize count = (*env)->GetArrayLength(env, types);
+    int oom = 0;
+    linkrs_value_t *values = build_values(env, types, longs, doubles, strings, count, &oom);
+    if (oom) {
+        RELEASE(ctag);
+        return 7;
+    }
+    jint code = (jint)linkrs_batch_add_vertices((batch_t *)(intptr_t)batch, values,
+            (uintptr_t)count, ctag);
+    free_values(values, types, env, count);
+    RELEASE(ctag);
+    return code;
+}
+
+JNIEXPORT jint JNICALL Java_io_linkrs_NativeLib_nBatchAddEdge(JNIEnv *env, jclass cls,
+        jlong batch, jbyteArray edgeType, jintArray srcTypes, jlongArray srcLongs,
+        jdoubleArray srcDoubles, jobjectArray srcStrings, jintArray dstTypes,
+        jlongArray dstLongs, jdoubleArray dstDoubles, jobjectArray dstStrings) {
+    (void)cls;
+    ACQUIRE(ctype, edgeType);
+    jsize srcCount = (*env)->GetArrayLength(env, srcTypes);
+    jsize dstCount = (*env)->GetArrayLength(env, dstTypes);
+    int oom = 0;
+    linkrs_value_t *srcValues = build_values(env, srcTypes, srcLongs, srcDoubles,
+            srcStrings, srcCount, &oom);
+    linkrs_value_t *dstValues = build_values(env, dstTypes, dstLongs, dstDoubles,
+            dstStrings, dstCount, &oom);
+    if (oom) {
+        free_values(srcValues, srcTypes, env, srcCount);
+        free_values(dstValues, dstTypes, env, dstCount);
+        RELEASE(ctype);
+        return 7;
+    }
+    jint code = (jint)linkrs_batch_add_edge((batch_t *)(intptr_t)batch, srcValues,
+            dstValues, ctype);
+    free_values(srcValues, srcTypes, env, srcCount);
+    free_values(dstValues, dstTypes, env, dstCount);
+    RELEASE(ctype);
+    return code;
+}
+
+JNIEXPORT jint JNICALL Java_io_linkrs_NativeLib_nBatchAddEdges(JNIEnv *env, jclass cls,
+        jlong batch, jbyteArray edgeType, jintArray srcTypes, jlongArray srcLongs,
+        jdoubleArray srcDoubles, jobjectArray srcStrings, jintArray dstTypes,
+        jlongArray dstLongs, jdoubleArray dstDoubles, jobjectArray dstStrings) {
+    (void)cls;
+    ACQUIRE(ctype, edgeType);
+    jsize srcCount = (*env)->GetArrayLength(env, srcTypes);
+    jsize dstCount = (*env)->GetArrayLength(env, dstTypes);
+    int oom = 0;
+    linkrs_value_t *srcValues = build_values(env, srcTypes, srcLongs, srcDoubles,
+            srcStrings, srcCount, &oom);
+    linkrs_value_t *dstValues = build_values(env, dstTypes, dstLongs, dstDoubles,
+            dstStrings, dstCount, &oom);
+    if (oom) {
+        free_values(srcValues, srcTypes, env, srcCount);
+        free_values(dstValues, dstTypes, env, dstCount);
+        RELEASE(ctype);
+        return 7;
+    }
+    jint code = (jint)linkrs_batch_add_edges((batch_t *)(intptr_t)batch, srcValues,
+            dstValues, (uintptr_t)srcCount, ctype);
+    free_values(srcValues, srcTypes, env, srcCount);
+    free_values(dstValues, dstTypes, env, dstCount);
+    RELEASE(ctype);
+    return code;
+}
+
+JNIEXPORT jint JNICALL Java_io_linkrs_NativeLib_nBatchExecute(JNIEnv *env, jclass cls,
+        jlong batch) {
+    (void)env;
+    (void)cls;
+    return (jint)linkrs_batch_execute((batch_t *)(intptr_t)batch);
+}
+
+JNIEXPORT jint JNICALL Java_io_linkrs_NativeLib_nBatchVerticesInserted(JNIEnv *env, jclass cls,
+        jlong batch, jintArray out) {
+    (void)cls;
+    int count = 0;
+    jint code = (jint)linkrs_batch_vertices_inserted((batch_t *)(intptr_t)batch, &count);
+    if (code == 0) {
+        emit_int(env, out, count);
+    }
+    return code;
+}
+
+JNIEXPORT jint JNICALL Java_io_linkrs_NativeLib_nBatchEdgesInserted(JNIEnv *env, jclass cls,
+        jlong batch, jintArray out) {
+    (void)cls;
+    int count = 0;
+    jint code = (jint)linkrs_batch_edges_inserted((batch_t *)(intptr_t)batch, &count);
+    if (code == 0) {
+        emit_int(env, out, count);
+    }
+    return code;
+}
+
+JNIEXPORT jint JNICALL Java_io_linkrs_NativeLib_nBatchBufferedVertices(JNIEnv *env, jclass cls,
+        jlong batch) {
+    (void)env;
+    (void)cls;
+    return (jint)linkrs_batch_buffered_vertices((batch_t *)(intptr_t)batch);
+}
+
+JNIEXPORT jint JNICALL Java_io_linkrs_NativeLib_nBatchBufferedEdges(JNIEnv *env, jclass cls,
+        jlong batch) {
+    (void)env;
+    (void)cls;
+    return (jint)linkrs_batch_buffered_edges((batch_t *)(intptr_t)batch);
+}
+
+JNIEXPORT jint JNICALL Java_io_linkrs_NativeLib_nBatchResultJson(JNIEnv *env, jclass cls,
+        jlong batch, jobjectArray out) {
+    (void)cls;
+    char *text = NULL;
+    jint code = (jint)linkrs_batch_result_json((batch_t *)(intptr_t)batch, &text);
+    if (code == 0) {
+        emit_bytes(env, out, text);
+    } else if (text != NULL) {
+        linkrs_free_string(text);
+    }
+    return code;
+}
+
+/* -- prepared statements -- */
+
+JNIEXPORT jint JNICALL Java_io_linkrs_NativeLib_nPrepare(JNIEnv *env, jclass cls,
+        jlong session, jbyteArray sql, jlongArray handleOut) {
+    (void)cls;
+    ACQUIRE(csql, sql);
+    stmt_t *stmt = NULL;
+    jint code = (jint)linkrs_prepare((session_t *)(intptr_t)session, csql, &stmt);
+    RELEASE(csql);
+    if (code == 0) {
+        emit_long(env, handleOut, (int64_t)(intptr_t)stmt);
+    }
+    return code;
+}
+
+JNIEXPORT jint JNICALL Java_io_linkrs_NativeLib_nStmtBind(JNIEnv *env, jclass cls,
+        jlong stmt, jbyteArray name, jintArray types, jlongArray longs, jdoubleArray doubles,
+        jobjectArray strings) {
+    (void)cls;
+    ACQUIRE(cname, name);
+    jsize count = (*env)->GetArrayLength(env, types);
+    int oom = 0;
+    linkrs_value_t *values = build_values(env, types, longs, doubles, strings, count, &oom);
+    if (oom) {
+        RELEASE(cname);
+        return 7;
+    }
+    jint code = (jint)linkrs_stmt_bind((stmt_t *)(intptr_t)stmt, cname, values);
+    free_values(values, types, env, count);
+    RELEASE(cname);
+    return code;
+}
+
+JNIEXPORT jint JNICALL Java_io_linkrs_NativeLib_nStmtBindMany(JNIEnv *env, jclass cls,
+        jlong stmt, jobjectArray names, jintArray types, jlongArray longs, jdoubleArray doubles,
+        jobjectArray strings) {
+    (void)cls;
+    jsize count = (*env)->GetArrayLength(env, types);
+    int oom = 0;
+    linkrs_value_t *values = build_values(env, types, longs, doubles, strings, count, &oom);
+    char **cnames = build_names(env, names, count, &oom);
+    if (oom) {
+        free_names(cnames, count);
+        free_values(values, types, env, count);
+        return 7;
+    }
+    jint code = (jint)linkrs_stmt_bind_many((stmt_t *)(intptr_t)stmt,
+            (const char *const *)cnames, values, (uintptr_t)count);
+    free_names(cnames, count);
+    free_values(values, types, env, count);
+    return code;
+}
+
+JNIEXPORT jint JNICALL Java_io_linkrs_NativeLib_nStmtClearBindings(JNIEnv *env, jclass cls,
+        jlong stmt) {
+    (void)env;
+    (void)cls;
+    return (jint)linkrs_stmt_clear_bindings((stmt_t *)(intptr_t)stmt);
+}
+
+JNIEXPORT jint JNICALL Java_io_linkrs_NativeLib_nStmtReset(JNIEnv *env, jclass cls,
+        jlong stmt) {
+    (void)env;
+    (void)cls;
+    return (jint)linkrs_stmt_reset((stmt_t *)(intptr_t)stmt);
+}
+
+JNIEXPORT jint JNICALL Java_io_linkrs_NativeLib_nStmtExecute(JNIEnv *env, jclass cls,
+        jlong stmt, jlongArray handleOut) {
+    (void)cls;
+    result_t *result = NULL;
+    jint code = (jint)linkrs_stmt_execute((stmt_t *)(intptr_t)stmt, &result);
+    if (code == 0) {
+        emit_long(env, handleOut, (int64_t)(intptr_t)result);
+    }
+    return code;
+}
+
+JNIEXPORT jint JNICALL Java_io_linkrs_NativeLib_nStmtExecuteUpdate(JNIEnv *env, jclass cls,
+        jlong stmt, jlongArray out) {
+    (void)cls;
+    uint64_t changes = 0;
+    jint code = (jint)linkrs_stmt_execute_update((stmt_t *)(intptr_t)stmt, &changes);
+    if (code == 0) {
+        emit_long(env, out, (int64_t)changes);
+    }
+    return code;
+}
+
+JNIEXPORT jint JNICALL Java_io_linkrs_NativeLib_nStmtParamCount(JNIEnv *env, jclass cls,
+        jlong stmt, jintArray out) {
+    (void)cls;
+    int count = 0;
+    jint code = (jint)linkrs_stmt_param_count((stmt_t *)(intptr_t)stmt, &count);
+    if (code == 0) {
+        emit_int(env, out, count);
+    }
+    return code;
+}
+
+JNIEXPORT jbyteArray JNICALL Java_io_linkrs_NativeLib_nStmtParamName(JNIEnv *env, jclass cls,
+        jlong stmt, jint index) {
+    (void)cls;
+    return return_bytes(env, linkrs_stmt_param_name((stmt_t *)(intptr_t)stmt, (int)index));
+}
+
+JNIEXPORT jint JNICALL Java_io_linkrs_NativeLib_nStmtExecuteRepeated(JNIEnv *env, jclass cls,
+        jlong stmt, jbyteArray batchesJson, jlongArray out) {
+    (void)cls;
+    ACQUIRE(cbatches, batchesJson);
+    uint64_t total = 0;
+    jint code = (jint)linkrs_stmt_execute_repeated((stmt_t *)(intptr_t)stmt, cbatches, &total);
+    RELEASE(cbatches);
+    if (code == 0) {
+        emit_long(env, out, (int64_t)total);
+    }
+    return code;
+}
+
+JNIEXPORT jbyteArray JNICALL Java_io_linkrs_NativeLib_nStmtQuery(JNIEnv *env, jclass cls,
+        jlong stmt) {
+    (void)cls;
+    return return_bytes(env, linkrs_stmt_query((stmt_t *)(intptr_t)stmt));
+}
+
+JNIEXPORT void JNICALL Java_io_linkrs_NativeLib_nStmtFree(JNIEnv *env, jclass cls, jlong stmt) {
+    (void)env;
+    (void)cls;
+    linkrs_stmt_free((stmt_t *)(intptr_t)stmt);
+}
+
+/* -- session variables -- */
+
+JNIEXPORT jint JNICALL Java_io_linkrs_NativeLib_nSessionSetVariable(JNIEnv *env, jclass cls,
+        jlong session, jbyteArray name, jintArray types, jlongArray longs, jdoubleArray doubles,
+        jobjectArray strings) {
+    (void)cls;
+    ACQUIRE(cname, name);
+    jsize count = (*env)->GetArrayLength(env, types);
+    int oom = 0;
+    linkrs_value_t *values = build_values(env, types, longs, doubles, strings, count, &oom);
+    if (oom) {
+        RELEASE(cname);
+        return 7;
+    }
+    jint code = (jint)linkrs_session_set_variable((session_t *)(intptr_t)session, cname, values);
+    free_values(values, types, env, count);
+    RELEASE(cname);
+    return code;
+}
+
+JNIEXPORT jint JNICALL Java_io_linkrs_NativeLib_nSessionRemoveVariable(JNIEnv *env, jclass cls,
+        jlong session, jbyteArray name) {
+    (void)cls;
+    ACQUIRE(cname, name);
+    jint code = (jint)linkrs_session_remove_variable((session_t *)(intptr_t)session, cname);
+    RELEASE(cname);
+    return code;
+}
+
+JNIEXPORT jint JNICALL Java_io_linkrs_NativeLib_nSessionGetVariable(JNIEnv *env, jclass cls,
+        jlong session, jbyteArray name, jobjectArray out) {
+    (void)cls;
+    ACQUIRE(cname, name);
+    char *text = NULL;
+    jint code = (jint)linkrs_session_get_variable((session_t *)(intptr_t)session, cname, &text);
+    if (code == 0) {
+        emit_bytes(env, out, text);
+    } else if (text != NULL) {
+        linkrs_free_string(text);
+    }
+    RELEASE(cname);
+    return code;
+}
+
+JNIEXPORT jbyteArray JNICALL Java_io_linkrs_NativeLib_nSessionVariablesSnapshot(JNIEnv *env,
+        jclass cls, jlong session) {
+    (void)cls;
+    return return_bytes(env, linkrs_session_variables_snapshot((session_t *)(intptr_t)session));
+}
+
+/* -- fulltext, hybrid and vector search -- */
+
+JNIEXPORT jint JNICALL Java_io_linkrs_NativeLib_nFulltextSearch(JNIEnv *env, jclass cls,
+        jlong session, jbyteArray tag, jbyteArray field, jbyteArray query, jlong limit,
+        jobjectArray out) {
+    (void)cls;
+    ACQUIRE(ctag, tag);
+    ACQUIRE(cfield, field);
+    ACQUIRE(cquery, query);
+    char *text = NULL;
+    jint code = (jint)linkrs_fulltext_search((session_t *)(intptr_t)session, ctag, cfield,
+            cquery, (uint64_t)limit, &text);
+    if (code == 0) {
+        emit_bytes(env, out, text);
+    } else if (text != NULL) {
+        linkrs_free_string(text);
+    }
+    RELEASE(ctag);
+    RELEASE(cfield);
+    RELEASE(cquery);
+    return code;
+}
+
+JNIEXPORT jint JNICALL Java_io_linkrs_NativeLib_nHybridSearch(JNIEnv *env, jclass cls,
+        jlong session, jbyteArray tag, jbyteArray field, jbyteArray strategy, jfloat alpha,
+        jint rrfK, jlong perBranchLimit, jlong fusedLimit, jbyteArray yieldFieldsJson,
+        jbyteArray queryText, jbyteArray vectorJson, jobjectArray out) {
+    (void)cls;
+    ACQUIRE(ctag, tag);
+    ACQUIRE(cfield, field);
+    ACQUIRE(cstrategy, strategy);
+    ACQUIRE(cyield, yieldFieldsJson);
+    ACQUIRE(cquerytext, queryText);
+    ACQUIRE(cvector, vectorJson);
+    char *text = NULL;
+    jint code = (jint)linkrs_hybrid_search((session_t *)(intptr_t)session, ctag, cfield,
+            cstrategy, (float)alpha, (uint32_t)rrfK, (uint64_t)perBranchLimit,
+            (uint64_t)fusedLimit, cyield, cquerytext, cvector, &text);
+    if (code == 0) {
+        emit_bytes(env, out, text);
+    } else if (text != NULL) {
+        linkrs_free_string(text);
+    }
+    RELEASE(ctag);
+    RELEASE(cfield);
+    RELEASE(cstrategy);
+    RELEASE(cyield);
+    RELEASE(cquerytext);
+    RELEASE(cvector);
+    return code;
+}
+
+JNIEXPORT jint JNICALL Java_io_linkrs_NativeLib_nVectorCreateIndex(JNIEnv *env, jclass cls,
+        jlong session, jbyteArray tag, jbyteArray field, jlong vectorSize, jbyteArray distance,
+        jobjectArray outCollection) {
+    (void)cls;
+    ACQUIRE(ctag, tag);
+    ACQUIRE(cfield, field);
+    ACQUIRE(cdistance, distance);
+    char *collection = NULL;
+    jint code = (jint)linkrs_vector_create_index((session_t *)(intptr_t)session, ctag, cfield,
+            (uint64_t)vectorSize, cdistance, &collection);
+    if (code == 0) {
+        emit_bytes(env, outCollection, collection);
+    } else if (collection != NULL) {
+        linkrs_free_string(collection);
+    }
+    RELEASE(ctag);
+    RELEASE(cfield);
+    RELEASE(cdistance);
+    return code;
+}
+
+JNIEXPORT jint JNICALL Java_io_linkrs_NativeLib_nVectorDropIndex(JNIEnv *env, jclass cls,
+        jlong session, jbyteArray tag, jbyteArray field) {
+    (void)cls;
+    ACQUIRE(ctag, tag);
+    ACQUIRE(cfield, field);
+    jint code = (jint)linkrs_vector_drop_index((session_t *)(intptr_t)session, ctag, cfield);
+    RELEASE(ctag);
+    RELEASE(cfield);
+    return code;
+}
+
+JNIEXPORT jint JNICALL Java_io_linkrs_NativeLib_nVectorSearch(JNIEnv *env, jclass cls,
+        jlong session, jbyteArray tag, jbyteArray field, jbyteArray vectorJson, jlong limit,
+        jfloat threshold, jobjectArray out) {
+    (void)cls;
+    ACQUIRE(ctag, tag);
+    ACQUIRE(cfield, field);
+    ACQUIRE(cvector, vectorJson);
+    char *text = NULL;
+    jint code = (jint)linkrs_vector_search((session_t *)(intptr_t)session, ctag, cfield,
+            cvector, (uint64_t)limit, (float)threshold, &text);
+    if (code == 0) {
+        emit_bytes(env, out, text);
+    } else if (text != NULL) {
+        linkrs_free_string(text);
+    }
+    RELEASE(ctag);
+    RELEASE(cfield);
+    RELEASE(cvector);
+    return code;
+}
+
+/* -- migrations -- */
+
+static void emit_owned_bytes(JNIEnv *env, jobjectArray out, char *buf) {
+    if (out == NULL) {
+        free(buf);
+        return;
+    }
+    if (buf == NULL) {
+        (*env)->SetObjectArrayElement(env, out, 0, NULL);
+        return;
+    }
+    size_t len = strlen(buf);
+    jbyteArray bytes = (*env)->NewByteArray(env, (jsize)len);
+    if (bytes != NULL) {
+        (*env)->SetByteArrayRegion(env, bytes, 0, (jsize)len, (const jbyte *)buf);
+        (*env)->SetObjectArrayElement(env, out, 0, bytes);
+    }
+    free(buf);
+}
+
+static jint emit_migration_report(JNIEnv *env, jobjectArray out,
+        struct linkrs_migration_report_t *report) {
+    if (report == NULL) {
+        return 1;
+    }
+    const char *errors = report->errors_json != NULL ? report->errors_json : "[]";
+    size_t need = strlen(errors) + 160;
+    char *buf = (char *)malloc(need);
+    if (buf == NULL) {
+        linkrs_migration_report_free(report);
+        return 7;
+    }
+    snprintf(buf, need,
+            "{\"success\":%s,\"steps_completed\":%llu,\"rows_migrated\":%llu,\"errors\":%s}",
+            report->success != 0 ? "true" : "false",
+            (unsigned long long)report->steps_completed,
+            (unsigned long long)report->rows_migrated, errors);
+    linkrs_migration_report_free(report);
+    emit_owned_bytes(env, out, buf);
+    return 0;
+}
+
+JNIEXPORT jbyteArray JNICALL Java_io_linkrs_NativeLib_nMigrationPlanJson(JNIEnv *env,
+        jclass cls, jlong db, jbyteArray space, jbyteArray label, jint isEdge,
+        jlong fromVersion, jlong toVersion, jint expandContract) {
+    (void)cls;
+    ACQUIRE_PTR(cspace, space);
+    ACQUIRE_PTR(clabel, label);
+    char *text = linkrs_migration_plan_json((db_t *)(intptr_t)db, cspace, clabel, (int)isEdge,
+            (uint64_t)fromVersion, (uint64_t)toVersion, (int)expandContract);
+    RELEASE(cspace);
+    RELEASE(clabel);
+    return return_bytes(env, text);
+}
+
+JNIEXPORT jint JNICALL Java_io_linkrs_NativeLib_nMigrationExecute(JNIEnv *env, jclass cls,
+        jlong db, jbyteArray planJson, jobjectArray out) {
+    (void)cls;
+    ACQUIRE(cplan, planJson);
+    struct linkrs_migration_report_t *report =
+            linkrs_migration_execute((db_t *)(intptr_t)db, cplan);
+    RELEASE(cplan);
+    return emit_migration_report(env, out, report);
+}
+
+JNIEXPORT jint JNICALL Java_io_linkrs_NativeLib_nMigrationRollback(JNIEnv *env, jclass cls,
+        jlong db, jbyteArray planJson, jobjectArray out) {
+    (void)cls;
+    ACQUIRE(cplan, planJson);
+    struct linkrs_migration_report_t *report =
+            linkrs_migration_rollback((db_t *)(intptr_t)db, cplan);
+    RELEASE(cplan);
+    return emit_migration_report(env, out, report);
 }

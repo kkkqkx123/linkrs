@@ -350,4 +350,45 @@ public final class Database implements AutoCloseable {
             return Json.longList(json);
         }
     }
+
+    /** Generate a migration plan for a label. */
+    public Map<String, Object> migrationPlan(String space, String label, boolean isEdge,
+            long fromVersion, long toVersion, boolean expandContract) {
+        synchronized (lock) {
+            byte[] json = NativeLib.nMigrationPlanJson(requireOpen(), NativeLib.utf8(space),
+                    NativeLib.utf8(label), isEdge ? 1 : 0, fromVersion, toVersion,
+                    expandContract ? 1 : 0);
+            if (json == null) {
+                throw Json.failure(1, 0);
+            }
+            return Json.row(json);
+        }
+    }
+
+    private static byte[] encodedPlan(Object plan) {
+        if (plan instanceof String text) {
+            return NativeLib.utf8(text);
+        }
+        return Json.encode(plan);
+    }
+
+    /** Execute a migration plan (JSON string or serializable value). */
+    public MigrationReport migrationExecute(Object plan) {
+        byte[] encoded = encodedPlan(plan);
+        synchronized (lock) {
+            byte[][] out = new byte[1][];
+            Json.check(NativeLib.nMigrationExecute(requireOpen(), encoded, out), 0);
+            return MigrationReport.fromJson(out[0]);
+        }
+    }
+
+    /** Roll back a migration plan (JSON string or serializable value). */
+    public MigrationReport migrationRollback(Object plan) {
+        byte[] encoded = encodedPlan(plan);
+        synchronized (lock) {
+            byte[][] out = new byte[1][];
+            Json.check(NativeLib.nMigrationRollback(requireOpen(), encoded, out), 0);
+            return MigrationReport.fromJson(out[0]);
+        }
+    }
 }

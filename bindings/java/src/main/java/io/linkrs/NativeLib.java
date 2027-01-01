@@ -302,4 +302,91 @@ final class NativeLib {
     static native byte[] nListEdgeTypes(long db, byte[] space);
 
     static native byte[] nGetEdgeType(long db, byte[] space, byte[] name);
+
+    static native int nBatchCreate(long session, int batchSize, long[] handleOut);
+
+    static native int nBatchFree(long batch);
+
+    static native int nBatchAddVertex(long batch, byte[] tag, int[] types, long[] longs,
+            double[] doubles, byte[][] strings);
+
+    static native int nBatchAddVertices(long batch, byte[] tag, int[] types, long[] longs,
+            double[] doubles, byte[][] strings);
+
+    static native int nBatchAddEdge(long batch, byte[] edgeType,
+            int[] srcTypes, long[] srcLongs, double[] srcDoubles, byte[][] srcStrings,
+            int[] dstTypes, long[] dstLongs, double[] dstDoubles, byte[][] dstStrings);
+
+    static native int nBatchAddEdges(long batch, byte[] edgeType,
+            int[] srcTypes, long[] srcLongs, double[] srcDoubles, byte[][] srcStrings,
+            int[] dstTypes, long[] dstLongs, double[] dstDoubles, byte[][] dstStrings);
+
+    static native int nBatchExecute(long batch);
+
+    static native int nBatchVerticesInserted(long batch, int[] out);
+
+    static native int nBatchEdgesInserted(long batch, int[] out);
+
+    static native int nBatchBufferedVertices(long batch);
+
+    static native int nBatchBufferedEdges(long batch);
+
+    static native int nBatchResultJson(long batch, byte[][] out);
+
+    static native int nPrepare(long session, byte[] sql, long[] handleOut);
+
+    static native int nStmtBind(long stmt, byte[] name, int[] types, long[] longs,
+            double[] doubles, byte[][] strings);
+
+    static native int nStmtClearBindings(long stmt);
+
+    static native int nStmtReset(long stmt);
+
+    static native int nStmtExecute(long stmt, long[] handleOut);
+
+    static native int nStmtExecuteUpdate(long stmt, long[] out);
+
+    static native int nStmtParamCount(long stmt, int[] out);
+
+    static native byte[] nStmtParamName(long stmt, int index);
+
+    static native int nStmtExecuteRepeated(long stmt, byte[] batchesJson, long[] out);
+
+    static native int nStmtBindMany(long stmt, byte[][] names, int[] types, long[] longs,
+            double[] doubles, byte[][] strings);
+
+    static native byte[] nStmtQuery(long stmt);
+
+    static native void nStmtFree(long stmt);
+
+    static native int nSessionSetVariable(long session, byte[] name, int[] types, long[] longs,
+            double[] doubles, byte[][] strings);
+
+    static native int nSessionRemoveVariable(long session, byte[] name);
+
+    static native int nSessionGetVariable(long session, byte[] name, byte[][] out);
+
+    static native byte[] nSessionVariablesSnapshot(long session);
+
+    static native int nFulltextSearch(long session, byte[] tag, byte[] field, byte[] query,
+            long limit, byte[][] out);
+
+    static native int nHybridSearch(long session, byte[] tag, byte[] field, byte[] strategy,
+            float alpha, int rrfK, long perBranchLimit, long fusedLimit,
+            byte[] yieldFieldsJson, byte[] queryText, byte[] vectorJson, byte[][] out);
+
+    static native int nVectorCreateIndex(long session, byte[] tag, byte[] field,
+            long vectorSize, byte[] distance, byte[][] outCollection);
+
+    static native int nVectorDropIndex(long session, byte[] tag, byte[] field);
+
+    static native int nVectorSearch(long session, byte[] tag, byte[] field, byte[] vectorJson,
+            long limit, float threshold, byte[][] out);
+
+    static native byte[] nMigrationPlanJson(long db, byte[] space, byte[] label, int isEdge,
+            long fromVersion, long toVersion, int expandContract);
+
+    static native int nMigrationExecute(long db, byte[] planJson, byte[][] out);
+
+    static native int nMigrationRollback(long db, byte[] planJson, byte[][] out);
 }

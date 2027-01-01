@@ -40,6 +40,20 @@ _session_p = ctypes.c_void_p
 _txn_p = ctypes.c_void_p
 _result_p = ctypes.c_void_p
 _config_p = ctypes.c_void_p
+_batch_p = ctypes.c_void_p
+_stmt_p = ctypes.c_void_p
+
+
+class LinkrsMigrationReport(ctypes.Structure):
+    _fields_ = [
+        ("success", ctypes.c_uint8),
+        ("steps_completed", ctypes.c_uint64),
+        ("rows_migrated", ctypes.c_uint64),
+        ("errors_json", ctypes.c_void_p),
+    ]
+
+
+_report_p = ctypes.POINTER(LinkrsMigrationReport)
 
 
 class LinkrsString(ctypes.Structure):
@@ -240,6 +254,147 @@ _sig("linkrs_create_edge_type", [_db_p, _c_str, _c_str, _c_str], ctypes.c_int)
 _sig("linkrs_drop_edge_type", [_db_p, _c_str, _c_str], ctypes.c_int)
 _sig("linkrs_list_edge_types", [_db_p, _c_str], ctypes.c_void_p)
 _sig("linkrs_get_edge_type", [_db_p, _c_str, _c_str], ctypes.c_void_p)
+
+_sig(
+    "linkrs_batch_inserter_create",
+    [_session_p, ctypes.c_int, ctypes.POINTER(_batch_p)],
+    ctypes.c_int,
+)
+_sig("linkrs_batch_free", [_batch_p], ctypes.c_int)
+_sig(
+    "linkrs_batch_add_vertex",
+    [_batch_p, ctypes.POINTER(LinkrsValue), _c_str],
+    ctypes.c_int,
+)
+_sig(
+    "linkrs_batch_add_edge",
+    [_batch_p, ctypes.POINTER(LinkrsValue), ctypes.POINTER(LinkrsValue), _c_str],
+    ctypes.c_int,
+)
+_sig("linkrs_batch_execute", [_batch_p], ctypes.c_int)
+_sig(
+    "linkrs_batch_vertices_inserted",
+    [_batch_p, ctypes.POINTER(ctypes.c_int)],
+    ctypes.c_int,
+)
+_sig(
+    "linkrs_batch_edges_inserted",
+    [_batch_p, ctypes.POINTER(ctypes.c_int)],
+    ctypes.c_int,
+)
+_sig("linkrs_batch_buffered_vertices", [_batch_p], ctypes.c_int)
+_sig("linkrs_batch_buffered_edges", [_batch_p], ctypes.c_int)
+_sig(
+    "linkrs_batch_add_vertices",
+    [_batch_p, ctypes.POINTER(LinkrsValue), ctypes.c_size_t, _c_str],
+    ctypes.c_int,
+)
+_sig(
+    "linkrs_batch_add_edges",
+    [
+        _batch_p, ctypes.POINTER(LinkrsValue), ctypes.POINTER(LinkrsValue),
+        ctypes.c_size_t, _c_str,
+    ],
+    ctypes.c_int,
+)
+_sig("linkrs_batch_result_json", [_batch_p, _c_out_str], ctypes.c_int)
+
+_sig("linkrs_prepare", [_session_p, _c_str, ctypes.POINTER(_stmt_p)], ctypes.c_int)
+_sig(
+    "linkrs_stmt_bind",
+    [_stmt_p, _c_str, ctypes.POINTER(LinkrsValue)],
+    ctypes.c_int,
+)
+_sig("linkrs_stmt_clear_bindings", [_stmt_p], ctypes.c_int)
+_sig("linkrs_stmt_reset", [_stmt_p], ctypes.c_int)
+_sig(
+    "linkrs_stmt_execute",
+    [_stmt_p, ctypes.POINTER(_result_p)],
+    ctypes.c_int,
+)
+_sig(
+    "linkrs_stmt_execute_update",
+    [_stmt_p, ctypes.POINTER(ctypes.c_uint64)],
+    ctypes.c_int,
+)
+_sig(
+    "linkrs_stmt_param_count",
+    [_stmt_p, ctypes.POINTER(ctypes.c_int)],
+    ctypes.c_int,
+)
+_sig("linkrs_stmt_param_name", [_stmt_p, ctypes.c_int], ctypes.c_void_p)
+_sig(
+    "linkrs_stmt_execute_repeated",
+    [_stmt_p, _c_str, ctypes.POINTER(ctypes.c_uint64)],
+    ctypes.c_int,
+)
+_sig(
+    "linkrs_stmt_bind_many",
+    [
+        _stmt_p, ctypes.POINTER(ctypes.c_char_p), ctypes.POINTER(LinkrsValue),
+        ctypes.c_size_t,
+    ],
+    ctypes.c_int,
+)
+_sig("linkrs_stmt_query", [_stmt_p], ctypes.c_void_p)
+_sig("linkrs_stmt_free", [_stmt_p], None)
+
+_sig(
+    "linkrs_session_set_variable",
+    [_session_p, _c_str, ctypes.POINTER(LinkrsValue)],
+    ctypes.c_int,
+)
+_sig("linkrs_session_remove_variable", [_session_p, _c_str], ctypes.c_int)
+_sig(
+    "linkrs_session_get_variable",
+    [_session_p, _c_str, _c_out_str],
+    ctypes.c_int,
+)
+_sig("linkrs_session_variables_snapshot", [_session_p], ctypes.c_void_p)
+
+_sig(
+    "linkrs_fulltext_search",
+    [_session_p, _c_str, _c_str, _c_str, ctypes.c_uint64, _c_out_str],
+    ctypes.c_int,
+)
+_sig(
+    "linkrs_hybrid_search",
+    [
+        _session_p, _c_str, _c_str, _c_str, ctypes.c_float, ctypes.c_uint32,
+        ctypes.c_uint64, ctypes.c_uint64, _c_str, _c_str, _c_str, _c_out_str,
+    ],
+    ctypes.c_int,
+)
+_sig(
+    "linkrs_vector_create_index",
+    [_session_p, _c_str, _c_str, ctypes.c_uint64, _c_str, _c_out_str],
+    ctypes.c_int,
+)
+_sig(
+    "linkrs_vector_drop_index",
+    [_session_p, _c_str, _c_str],
+    ctypes.c_int,
+)
+_sig(
+    "linkrs_vector_search",
+    [
+        _session_p, _c_str, _c_str, _c_str, ctypes.c_uint64, ctypes.c_float,
+        _c_out_str,
+    ],
+    ctypes.c_int,
+)
+
+_sig(
+    "linkrs_migration_plan_json",
+    [
+        _db_p, _c_str, _c_str, ctypes.c_int, ctypes.c_uint64, ctypes.c_uint64,
+        ctypes.c_int,
+    ],
+    ctypes.c_void_p,
+)
+_sig("linkrs_migration_execute", [_db_p, _c_str], _report_p)
+_sig("linkrs_migration_rollback", [_db_p, _c_str], _report_p)
+_sig("linkrs_migration_report_free", [_report_p], None)
 
 
 def lib():

@@ -24,6 +24,14 @@ type Statistics struct {
 	LastInsertEdgeID   uint64 `json:"last_insert_edge_id"`
 }
 
+// MigrationReport mirrors linkrs_migration_report_t in decoded form.
+type MigrationReport struct {
+	Success        bool   `json:"success"`
+	StepsCompleted uint64 `json:"steps_completed"`
+	RowsMigrated   uint64 `json:"rows_migrated"`
+	Errors         []any  `json:"errors"`
+}
+
 // lastMessage drains the thread-local error text into a Go string.
 func lastMessage() string {
 	buf := make([]byte, 4096)
@@ -111,6 +119,22 @@ func packValues(params []any) ([]C.struct_linkrs_value_t, []func(), error) {
 		}
 	}
 	return values, []func(){done}, nil
+}
+
+// packOne builds a one-element scalar value array.
+func packOne(value any) ([]C.struct_linkrs_value_t, func(), error) {
+	values, dones, err := packValues([]any{value})
+	if err != nil {
+		return nil, nil, err
+	}
+	return values, dones[0], nil
+}
+
+func jsonArrayArg(value any) (string, error) {
+	if value == nil {
+		return "[]", nil
+	}
+	return jsonText(value)
 }
 
 func valueParts(values []C.struct_linkrs_value_t) (*C.struct_linkrs_value_t, C.size_t) {
@@ -938,6 +962,83 @@ func (db *Database) AppliedVersions(space, label string, isEdge bool) ([]uint64,
 	return versions, nil
 }
 
+// MigrationPlan generates a migration plan for a label.
+func (db *Database) MigrationPlan(space, label string, isEdge bool, fromVersion, toVersion uint64, expandContract bool) (map[string]any, error) {
+	db.mu.RLock()
+	defer db.mu.RUnlock()
+	if db.closed || db.handle == nil {
+		return nil, newError(CodeMisuse, ExtendedNone, -1, "database is closed")
+	}
+	cSpace := cString(space)
+	defer C.free(unsafe.Pointer(cSpace))
+	cLabel := cString(label)
+	defer C.free(unsafe.Pointer(cLabel))
+	out := C.linkrs_migration_plan_json(db.handle, cSpace, cLabel, flagCode(isEdge),
+		C.uint64_t(fromVersion), C.uint64_t(toVersion), flagCode(expandContract))
+	if out == nil {
+		return nil, newError(CodeError, ExtendedNone, -1, lastMessage())
+	}
+	var plan map[string]any
+	if err := decodeText(out, &plan); err != nil {
+		return nil, err
+	}
+	return plan, nil
+}
+
+func (db *Database) migrate(plan any, rollback bool) (*MigrationReport, error) {
+	text, err := jsonText(plan)
+	if err != nil {
+		return nil, err
+	}
+	db.mu.RLock()
+	defer db.mu.RUnlock()
+	if db.closed || db.handle == nil {
+		return nil, newError(CodeMisuse, ExtendedNone, -1, "database is closed")
+	}
+	cPlan := cString(text)
+	defer C.free(unsafe.Pointer(cPlan))
+	var report *C.struct_linkrs_migration_report_t
+	if rollback {
+		report = C.linkrs_migration_rollback(db.handle, cPlan)
+	} else {
+		report = C.linkrs_migration_execute(db.handle, cPlan)
+	}
+	if report == nil {
+		return nil, newError(CodeError, ExtendedNone, -1, lastMessage())
+	}
+	success := report.success != 0
+	steps := uint64(report.steps_completed)
+	rows := uint64(report.rows_migrated)
+	errorsText := "[]"
+	if report.errors_json != nil {
+		errorsText = C.GoString(report.errors_json)
+	}
+	C.linkrs_migration_report_free(report)
+	var errorsList []any
+	if err := json.Unmarshal([]byte(errorsText), &errorsList); err != nil {
+		return nil, newError(CodeInternal, ExtendedNone, -1, "failed to decode migration report errors")
+	}
+	if errorsList == nil {
+		errorsList = []any{}
+	}
+	return &MigrationReport{
+		Success:        success,
+		StepsCompleted: steps,
+		RowsMigrated:   rows,
+		Errors:         errorsList,
+	}, nil
+}
+
+// MigrationExecute runs a migration plan (JSON string or Go value).
+func (db *Database) MigrationExecute(plan any) (*MigrationReport, error) {
+	return db.migrate(plan, false)
+}
+
+// MigrationRollback rolls back a migration plan (JSON string or Go value).
+func (db *Database) MigrationRollback(plan any) (*MigrationReport, error) {
+	return db.migrate(plan, true)
+}
+
 // Session owns one native session handle and keeps its database alive.
 type Session struct {
 	mu     sync.RWMutex
@@ -1380,6 +1481,246 @@ func (s *Session) ExecuteWithVariables(query string, params, variables map[strin
 		return nil, err
 	}
 	return newResult(out, s), nil
+}
+
+// NewBatch creates a batch inserter bound to this session.
+func (s *Session) NewBatch(batchSize int) (*Batch, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed || s.handle == nil {
+		return nil, newError(CodeMisuse, ExtendedNone, -1, "session is closed")
+	}
+	var out *C.struct_linkrs_batch_t
+	if err := s.fail(C.linkrs_batch_inserter_create(s.handle, C.int(batchSize), &out)); err != nil {
+		return nil, err
+	}
+	return newBatch(out, s), nil
+}
+
+// Prepare creates a statement for repeated execution with @name bindings.
+func (s *Session) Prepare(sql string) (*Statement, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed || s.handle == nil {
+		return nil, newError(CodeMisuse, ExtendedNone, -1, "session is closed")
+	}
+	cSQL := cString(sql)
+	defer C.free(unsafe.Pointer(cSQL))
+	var out *C.struct_linkrs_stmt_t
+	if err := s.fail(C.linkrs_prepare(s.handle, cSQL, &out)); err != nil {
+		return nil, err
+	}
+	return newStatement(out, s), nil
+}
+
+// SetVariable assigns a $name session variable.
+func (s *Session) SetVariable(name string, value any) error {
+	values, cleanup, err := packOne(value)
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+	data, _ := valueParts(values)
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed || s.handle == nil {
+		return newError(CodeMisuse, ExtendedNone, -1, "session is closed")
+	}
+	cName := cString(name)
+	defer C.free(unsafe.Pointer(cName))
+	return s.fail(C.linkrs_session_set_variable(s.handle, cName, data))
+}
+
+// GetVariable reads one session variable in engine serde encoding.
+func (s *Session) GetVariable(name string) (any, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed || s.handle == nil {
+		return nil, newError(CodeMisuse, ExtendedNone, -1, "session is closed")
+	}
+	cName := cString(name)
+	defer C.free(unsafe.Pointer(cName))
+	var out *C.char
+	if err := s.fail(C.linkrs_session_get_variable(s.handle, cName, &out)); err != nil {
+		return nil, err
+	}
+	var value any
+	if err := decodeText(out, &value); err != nil {
+		return nil, err
+	}
+	return value, nil
+}
+
+// RemoveVariable removes a session variable; reports not-found when absent.
+func (s *Session) RemoveVariable(name string) error {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed || s.handle == nil {
+		return newError(CodeMisuse, ExtendedNone, -1, "session is closed")
+	}
+	cName := cString(name)
+	defer C.free(unsafe.Pointer(cName))
+	return s.fail(C.linkrs_session_remove_variable(s.handle, cName))
+}
+
+// Variables returns all session variables in engine serde encoding.
+func (s *Session) Variables() (map[string]any, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed || s.handle == nil {
+		return nil, newError(CodeMisuse, ExtendedNone, -1, "session is closed")
+	}
+	out := C.linkrs_session_variables_snapshot(s.handle)
+	if out == nil {
+		return nil, newError(CodeError, ExtendedNone, -1, lastMessage())
+	}
+	var snapshot map[string]any
+	if err := decodeText(out, &snapshot); err != nil {
+		return nil, err
+	}
+	return snapshot, nil
+}
+
+// FulltextSearch searches the fulltext index over (tag, field).
+func (s *Session) FulltextSearch(tag, field, query string, limit uint64) ([]map[string]any, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed || s.handle == nil {
+		return nil, newError(CodeMisuse, ExtendedNone, -1, "session is closed")
+	}
+	cTag := cString(tag)
+	defer C.free(unsafe.Pointer(cTag))
+	cField := cString(field)
+	defer C.free(unsafe.Pointer(cField))
+	cQuery := cString(query)
+	defer C.free(unsafe.Pointer(cQuery))
+	var out *C.char
+	if err := s.fail(C.linkrs_fulltext_search(s.handle, cTag, cField, cQuery, C.uint64_t(limit), &out)); err != nil {
+		return nil, err
+	}
+	var hits []map[string]any
+	if err := decodeText(out, &hits); err != nil {
+		return nil, err
+	}
+	if hits == nil {
+		hits = []map[string]any{}
+	}
+	return hits, nil
+}
+
+// HybridSearch runs a fused fulltext + vector search over (tag, field).
+func (s *Session) HybridSearch(tag, field, strategy string, alpha float32, rrfK uint32,
+	perBranchLimit, fusedLimit uint64, yieldFields any, queryText string, vector any) ([]map[string]any, error) {
+	yieldText, err := jsonArrayArg(yieldFields)
+	if err != nil {
+		return nil, err
+	}
+	vectorText, err := jsonArrayArg(vector)
+	if err != nil {
+		return nil, err
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed || s.handle == nil {
+		return nil, newError(CodeMisuse, ExtendedNone, -1, "session is closed")
+	}
+	cTag := cString(tag)
+	defer C.free(unsafe.Pointer(cTag))
+	cField := cString(field)
+	defer C.free(unsafe.Pointer(cField))
+	cStrategy := cString(strategy)
+	defer C.free(unsafe.Pointer(cStrategy))
+	cYield := cString(yieldText)
+	defer C.free(unsafe.Pointer(cYield))
+	cQueryText := cString(queryText)
+	defer C.free(unsafe.Pointer(cQueryText))
+	cVector := cString(vectorText)
+	defer C.free(unsafe.Pointer(cVector))
+	var out *C.char
+	if err := s.fail(C.linkrs_hybrid_search(s.handle, cTag, cField, cStrategy, C.float(alpha),
+		C.uint32_t(rrfK), C.uint64_t(perBranchLimit), C.uint64_t(fusedLimit),
+		cYield, cQueryText, cVector, &out)); err != nil {
+		return nil, err
+	}
+	var hits []map[string]any
+	if err := decodeText(out, &hits); err != nil {
+		return nil, err
+	}
+	if hits == nil {
+		hits = []map[string]any{}
+	}
+	return hits, nil
+}
+
+// VectorCreateIndex creates a vector index over (tag, field) and returns
+// its collection name, or nil when the engine did not report one.
+func (s *Session) VectorCreateIndex(tag, field string, vectorSize uint64, distance string) (*string, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed || s.handle == nil {
+		return nil, newError(CodeMisuse, ExtendedNone, -1, "session is closed")
+	}
+	cTag := cString(tag)
+	defer C.free(unsafe.Pointer(cTag))
+	cField := cString(field)
+	defer C.free(unsafe.Pointer(cField))
+	cDistance := cString(distance)
+	defer C.free(unsafe.Pointer(cDistance))
+	var collection *C.char
+	if err := s.fail(C.linkrs_vector_create_index(s.handle, cTag, cField,
+		C.uint64_t(vectorSize), cDistance, &collection)); err != nil {
+		return nil, err
+	}
+	if collection == nil {
+		return nil, nil
+	}
+	return strPtr(takeString(collection)), nil
+}
+
+// VectorDropIndex drops the vector index over (tag, field).
+func (s *Session) VectorDropIndex(tag, field string) error {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed || s.handle == nil {
+		return newError(CodeMisuse, ExtendedNone, -1, "session is closed")
+	}
+	cTag := cString(tag)
+	defer C.free(unsafe.Pointer(cTag))
+	cField := cString(field)
+	defer C.free(unsafe.Pointer(cField))
+	return s.fail(C.linkrs_vector_drop_index(s.handle, cTag, cField))
+}
+
+// VectorSearch searches the vector index over (tag, field).
+func (s *Session) VectorSearch(tag, field string, vector any, limit uint64, threshold float32) ([]map[string]any, error) {
+	vectorText, err := jsonArrayArg(vector)
+	if err != nil {
+		return nil, err
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed || s.handle == nil {
+		return nil, newError(CodeMisuse, ExtendedNone, -1, "session is closed")
+	}
+	cTag := cString(tag)
+	defer C.free(unsafe.Pointer(cTag))
+	cField := cString(field)
+	defer C.free(unsafe.Pointer(cField))
+	cVector := cString(vectorText)
+	defer C.free(unsafe.Pointer(cVector))
+	var out *C.char
+	if err := s.fail(C.linkrs_vector_search(s.handle, cTag, cField, cVector,
+		C.uint64_t(limit), C.float(threshold), &out)); err != nil {
+		return nil, err
+	}
+	var hits []map[string]any
+	if err := decodeText(out, &hits); err != nil {
+		return nil, err
+	}
+	if hits == nil {
+		hits = []map[string]any{}
+	}
+	return hits, nil
 }
 
 // ExportResultToFile writes an executed result to CSV (0) or JSONL (1),
@@ -1861,4 +2202,420 @@ func (t *Transaction) FindSavepoint(name string) (int64, error) {
 	cName := cString(name)
 	defer C.free(unsafe.Pointer(cName))
 	return int64(C.linkrs_txn_find_savepoint(t.handle, cName)), nil
+}
+
+// Batch owns one native batch inserter handle and keeps its session alive.
+type Batch struct {
+	mu      sync.RWMutex
+	handle  *C.struct_linkrs_batch_t
+	session *Session
+	closed  bool
+}
+
+func newBatch(handle *C.struct_linkrs_batch_t, session *Session) *Batch {
+	batch := &Batch{handle: handle, session: session}
+	runtime.SetFinalizer(batch, func(target *Batch) { _ = target.Close() })
+	return batch
+}
+
+// Close releases the batch handle. Safe to call more than once.
+func (b *Batch) Close() error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed {
+		return nil
+	}
+	b.closed = true
+	handle := b.handle
+	b.handle = nil
+	if handle != nil {
+		if code := C.linkrs_batch_free(handle); code != C.int(CodeOK) {
+			return newError(int(code), ExtendedNone, -1, lastMessage())
+		}
+	}
+	return nil
+}
+
+// Closed reports whether the batch has been closed.
+func (b *Batch) Closed() bool {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return b.closed
+}
+
+// AddVertex buffers one vertex id under a single tag.
+func (b *Batch) AddVertex(vid any, tag string) error {
+	values, cleanup, err := packOne(vid)
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+	data, _ := valueParts(values)
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	if b.closed || b.handle == nil {
+		return newError(CodeMisuse, ExtendedNone, -1, "batch is closed")
+	}
+	cTag := cString(tag)
+	defer C.free(unsafe.Pointer(cTag))
+	return b.session.fail(C.linkrs_batch_add_vertex(b.handle, data, cTag))
+}
+
+// AddVertices buffers many vertex ids under one tag, in order.
+func (b *Batch) AddVertices(vids []any, tag string) error {
+	values, cleanup, err := packValues(vids)
+	if err != nil {
+		return err
+	}
+	defer cleanup[0]()
+	data, size := valueParts(values)
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	if b.closed || b.handle == nil {
+		return newError(CodeMisuse, ExtendedNone, -1, "batch is closed")
+	}
+	cTag := cString(tag)
+	defer C.free(unsafe.Pointer(cTag))
+	return b.session.fail(C.linkrs_batch_add_vertices(b.handle, data, size, cTag))
+}
+
+// AddEdge buffers one edge between two vertex ids.
+func (b *Batch) AddEdge(srcVid, dstVid any, edgeType string) error {
+	srcValues, srcCleanup, err := packOne(srcVid)
+	if err != nil {
+		return err
+	}
+	defer srcCleanup()
+	dstValues, dstCleanup, err := packOne(dstVid)
+	if err != nil {
+		return err
+	}
+	defer dstCleanup()
+	srcData, _ := valueParts(srcValues)
+	dstData, _ := valueParts(dstValues)
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	if b.closed || b.handle == nil {
+		return newError(CodeMisuse, ExtendedNone, -1, "batch is closed")
+	}
+	cType := cString(edgeType)
+	defer C.free(unsafe.Pointer(cType))
+	return b.session.fail(C.linkrs_batch_add_edge(b.handle, srcData, dstData, cType))
+}
+
+// AddEdges buffers edges from parallel source and destination slices.
+func (b *Batch) AddEdges(srcVids, dstVids []any, edgeType string) error {
+	if len(srcVids) != len(dstVids) {
+		return newError(CodeMisuse, ExtendedNone, -1, "source and destination counts differ")
+	}
+	srcValues, srcCleanup, err := packValues(srcVids)
+	if err != nil {
+		return err
+	}
+	defer srcCleanup[0]()
+	dstValues, dstCleanup, err := packValues(dstVids)
+	if err != nil {
+		return err
+	}
+	defer dstCleanup[0]()
+	srcData, size := valueParts(srcValues)
+	dstData, _ := valueParts(dstValues)
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	if b.closed || b.handle == nil {
+		return newError(CodeMisuse, ExtendedNone, -1, "batch is closed")
+	}
+	cType := cString(edgeType)
+	defer C.free(unsafe.Pointer(cType))
+	return b.session.fail(C.linkrs_batch_add_edges(b.handle, srcData, dstData, size, cType))
+}
+
+// Execute flushes all buffered vertices and edges.
+func (b *Batch) Execute() error {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	if b.closed || b.handle == nil {
+		return newError(CodeMisuse, ExtendedNone, -1, "batch is closed")
+	}
+	return b.session.fail(C.linkrs_batch_execute(b.handle))
+}
+
+// VerticesInserted reports how many vertices have been inserted.
+func (b *Batch) VerticesInserted() (int, error) {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	if b.closed || b.handle == nil {
+		return 0, newError(CodeMisuse, ExtendedNone, -1, "batch is closed")
+	}
+	var count C.int
+	if err := b.session.fail(C.linkrs_batch_vertices_inserted(b.handle, &count)); err != nil {
+		return 0, err
+	}
+	return int(count), nil
+}
+
+// EdgesInserted reports how many edges have been inserted.
+func (b *Batch) EdgesInserted() (int, error) {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	if b.closed || b.handle == nil {
+		return 0, newError(CodeMisuse, ExtendedNone, -1, "batch is closed")
+	}
+	var count C.int
+	if err := b.session.fail(C.linkrs_batch_edges_inserted(b.handle, &count)); err != nil {
+		return 0, err
+	}
+	return int(count), nil
+}
+
+// BufferedVertices reports how many vertices are waiting to be flushed.
+func (b *Batch) BufferedVertices() (int, error) {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	if b.closed || b.handle == nil {
+		return 0, newError(CodeMisuse, ExtendedNone, -1, "batch is closed")
+	}
+	count := int(C.linkrs_batch_buffered_vertices(b.handle))
+	if count < 0 {
+		return 0, newError(CodeError, ExtendedNone, -1, lastMessage())
+	}
+	return count, nil
+}
+
+// BufferedEdges reports how many edges are waiting to be flushed.
+func (b *Batch) BufferedEdges() (int, error) {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	if b.closed || b.handle == nil {
+		return 0, newError(CodeMisuse, ExtendedNone, -1, "batch is closed")
+	}
+	count := int(C.linkrs_batch_buffered_edges(b.handle))
+	if count < 0 {
+		return 0, newError(CodeError, ExtendedNone, -1, lastMessage())
+	}
+	return count, nil
+}
+
+// Result returns the batch counters and recorded errors.
+func (b *Batch) Result() (map[string]any, error) {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	if b.closed || b.handle == nil {
+		return nil, newError(CodeMisuse, ExtendedNone, -1, "batch is closed")
+	}
+	var out *C.char
+	if err := b.session.fail(C.linkrs_batch_result_json(b.handle, &out)); err != nil {
+		return nil, err
+	}
+	var result map[string]any
+	if err := decodeText(out, &result); err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+// Statement owns one native prepared statement handle and keeps its session
+// alive. Statements must be closed before their session.
+type Statement struct {
+	mu      sync.RWMutex
+	handle  *C.struct_linkrs_stmt_t
+	session *Session
+	closed  bool
+}
+
+func newStatement(handle *C.struct_linkrs_stmt_t, session *Session) *Statement {
+	stmt := &Statement{handle: handle, session: session}
+	runtime.SetFinalizer(stmt, func(target *Statement) { _ = target.Close() })
+	return stmt
+}
+
+// Close releases the statement handle. Safe to call more than once.
+func (s *Statement) Close() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil
+	}
+	s.closed = true
+	handle := s.handle
+	s.handle = nil
+	if handle != nil {
+		C.linkrs_stmt_free(handle)
+	}
+	return nil
+}
+
+// Closed reports whether the statement has been closed.
+func (s *Statement) Closed() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.closed
+}
+
+// Bind binds one @name parameter; rebinding replaces the previous value.
+func (s *Statement) Bind(name string, value any) error {
+	values, cleanup, err := packOne(value)
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+	data, _ := valueParts(values)
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed || s.handle == nil {
+		return newError(CodeMisuse, ExtendedNone, -1, "statement is closed")
+	}
+	cName := cString(name)
+	defer C.free(unsafe.Pointer(cName))
+	return s.session.fail(C.linkrs_stmt_bind(s.handle, cName, data))
+}
+
+// BindMany merges a map of @name bindings into the statement.
+func (s *Statement) BindMany(params map[string]any) error {
+	if len(params) == 0 {
+		return nil
+	}
+	names, values, cleanup, err := packNamed(params)
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+	data, size := valueParts(values)
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed || s.handle == nil {
+		return newError(CodeMisuse, ExtendedNone, -1, "statement is closed")
+	}
+	return s.session.fail(C.linkrs_stmt_bind_many(s.handle, namesPtr(names), data, size))
+}
+
+// ClearBindings removes every bound parameter.
+func (s *Statement) ClearBindings() error {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed || s.handle == nil {
+		return newError(CodeMisuse, ExtendedNone, -1, "statement is closed")
+	}
+	return s.session.fail(C.linkrs_stmt_clear_bindings(s.handle))
+}
+
+// Reset clears all bindings for re-execution.
+func (s *Statement) Reset() error {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed || s.handle == nil {
+		return newError(CodeMisuse, ExtendedNone, -1, "statement is closed")
+	}
+	return s.session.fail(C.linkrs_stmt_reset(s.handle))
+}
+
+// Execute runs the statement with its current bindings.
+func (s *Statement) Execute() (*Result, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed || s.handle == nil {
+		return nil, newError(CodeMisuse, ExtendedNone, -1, "statement is closed")
+	}
+	var out *C.struct_linkrs_result_t
+	if err := s.session.fail(C.linkrs_stmt_execute(s.handle, &out)); err != nil {
+		return nil, err
+	}
+	return newResult(out, s.session), nil
+}
+
+// ExecuteUpdate runs the statement and returns the number of rows returned.
+func (s *Statement) ExecuteUpdate() (uint64, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed || s.handle == nil {
+		return 0, newError(CodeMisuse, ExtendedNone, -1, "statement is closed")
+	}
+	var changes C.uint64_t
+	if err := s.session.fail(C.linkrs_stmt_execute_update(s.handle, &changes)); err != nil {
+		return 0, err
+	}
+	return uint64(changes), nil
+}
+
+// ParamCount returns the number of distinct @name parameters.
+func (s *Statement) ParamCount() (int, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed || s.handle == nil {
+		return 0, newError(CodeMisuse, ExtendedNone, -1, "statement is closed")
+	}
+	var count C.int
+	if err := s.session.fail(C.linkrs_stmt_param_count(s.handle, &count)); err != nil {
+		return 0, err
+	}
+	return int(count), nil
+}
+
+// ParamName returns the parameter name at a zero-based index, or nil when
+// the index is out of range.
+func (s *Statement) ParamName(index int) (*string, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed || s.handle == nil {
+		return nil, newError(CodeMisuse, ExtendedNone, -1, "statement is closed")
+	}
+	out := C.linkrs_stmt_param_name(s.handle, C.int(index))
+	if out == nil {
+		return nil, nil
+	}
+	return strPtr(takeString(out)), nil
+}
+
+// ParamNames returns every parameter name in prepare-text order.
+func (s *Statement) ParamNames() ([]string, error) {
+	count, err := s.ParamCount()
+	if err != nil {
+		return nil, err
+	}
+	names := make([]string, 0, count)
+	for i := 0; i < count; i++ {
+		name, err := s.ParamName(i)
+		if err != nil {
+			return nil, err
+		}
+		if name != nil {
+			names = append(names, *name)
+		}
+	}
+	return names, nil
+}
+
+// ExecuteRepeated executes once per parameter object in batches, returning
+// the total rows returned by the successful passes.
+func (s *Statement) ExecuteRepeated(batches any) (uint64, error) {
+	text, err := jsonText(batches)
+	if err != nil {
+		return 0, err
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed || s.handle == nil {
+		return 0, newError(CodeMisuse, ExtendedNone, -1, "statement is closed")
+	}
+	cBatches := cString(text)
+	defer C.free(unsafe.Pointer(cBatches))
+	var total C.uint64_t
+	if err := s.session.fail(C.linkrs_stmt_execute_repeated(s.handle, cBatches, &total)); err != nil {
+		return 0, err
+	}
+	return uint64(total), nil
+}
+
+// Query returns the SQL text the statement was prepared from.
+func (s *Statement) Query() (*string, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed || s.handle == nil {
+		return nil, newError(CodeMisuse, ExtendedNone, -1, "statement is closed")
+	}
+	out := C.linkrs_stmt_query(s.handle)
+	if out == nil {
+		return nil, nil
+	}
+	return strPtr(takeString(out)), nil
 }
