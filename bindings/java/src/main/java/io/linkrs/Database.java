@@ -235,4 +235,119 @@ public final class Database implements AutoCloseable {
             return json == null ? null : Json.row(json);
         }
     }
+
+    /** Runtime section.key configuration value, or null when unknown. */
+    public String getConfigValue(String section, String key) {
+        synchronized (lock) {
+            return Json.text(NativeLib.nConfigGetValue(requireOpen(), NativeLib.utf8(section),
+                    NativeLib.utf8(key)));
+        }
+    }
+
+    /** Write one runtime section.key configuration value. */
+    public void updateConfigValue(String section, String key, String value) {
+        synchronized (lock) {
+            Json.check(NativeLib.nConfigUpdateValue(requireOpen(), NativeLib.utf8(section),
+                    NativeLib.utf8(key), NativeLib.utf8(value)), 0);
+        }
+    }
+
+    /** Reset one runtime section.key configuration value to its default. */
+    public void resetConfigValue(String section, String key) {
+        synchronized (lock) {
+            Json.check(NativeLib.nConfigResetValue(requireOpen(), NativeLib.utf8(section),
+                    NativeLib.utf8(key)), 0);
+        }
+    }
+
+    /** Apply a JSON object or value of "section.key" -> value strings. */
+    public void bulkUpdateConfig(Object updates) {
+        byte[] encoded = updates instanceof String text ? NativeLib.utf8(text)
+                : Json.encode(updates);
+        synchronized (lock) {
+            Json.check(NativeLib.nConfigBulkUpdate(requireOpen(), encoded), 0);
+        }
+    }
+
+    /** Database overview document. */
+    public Map<String, Object> overview() {
+        synchronized (lock) {
+            byte[] json = NativeLib.nDatabaseOverview(requireOpen());
+            if (json == null) {
+                throw Json.failure(1, 0);
+            }
+            return Json.row(json);
+        }
+    }
+
+    /** Run query and write CSV (0) or JSONL (1); returns rows written. */
+    public long exportToFile(String query, String path, int format) {
+        synchronized (lock) {
+            long[] rows = new long[1];
+            Json.check(NativeLib.nExportToFile(requireOpen(), NativeLib.utf8(query),
+                    NativeLib.utf8(path), format, rows), 0);
+            return rows[0];
+        }
+    }
+
+    /** Terminate another transaction by id. */
+    public void killTransaction(long txnId) {
+        synchronized (lock) {
+            Json.check(NativeLib.nKillTransaction(requireOpen(), txnId), 0);
+        }
+    }
+
+    /** Number of active transactions. */
+    public int transactionCount() {
+        synchronized (lock) {
+            int count = NativeLib.nTransactionCount(requireOpen());
+            if (count < 0) {
+                throw Json.failure(1, 0);
+            }
+            return count;
+        }
+    }
+
+    /** Active transactions as JSON-decoded maps. */
+    public List<Map<String, Object>> transactionList() {
+        synchronized (lock) {
+            byte[] json = NativeLib.nTransactionList(requireOpen());
+            if (json == null) {
+                throw Json.failure(1, 0);
+            }
+            return Json.rowList(json);
+        }
+    }
+
+    /** Transaction metrics document. */
+    public Map<String, Object> transactionMetrics() {
+        synchronized (lock) {
+            byte[] json = NativeLib.nTransactionMetrics(requireOpen());
+            if (json == null) {
+                throw Json.failure(1, 0);
+            }
+            return Json.row(json);
+        }
+    }
+
+    /** Label version history, or null when unknown. */
+    public Map<String, Object> labelVersionHistory(String space, String label, boolean isEdge) {
+        synchronized (lock) {
+            byte[] json = NativeLib.nLabelVersionHistory(requireOpen(), NativeLib.utf8(space),
+                    NativeLib.utf8(label), isEdge ? 1 : 0);
+            return json == null ? null : Json.row(json);
+        }
+    }
+
+    /** Schema versions applied to a label. */
+    public List<Long> appliedVersions(String space, String label, boolean isEdge) {
+        synchronized (lock) {
+            byte[] json = NativeLib.nAppliedVersions(requireOpen(), NativeLib.utf8(space),
+                    NativeLib.utf8(label), isEdge ? 1 : 0);
+            if (json == null) {
+                throw Json.failure(1, 0);
+            }
+            return Json.longList(json);
+        }
+    }
 }

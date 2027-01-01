@@ -90,11 +90,46 @@ _sig("linkrs_config_new", [], _config_p)
 _sig("linkrs_config_file", [_c_str], _config_p)
 _sig("linkrs_config_memory", [], _config_p)
 _sig("linkrs_config_free", [_config_p], ctypes.c_int)
+_sig("linkrs_config_set_cache_size", [_config_p, ctypes.c_int], ctypes.c_int)
+_sig("linkrs_config_set_timeout", [_config_p, ctypes.c_int], ctypes.c_int)
+_sig("linkrs_config_set_read_only", [_config_p, ctypes.c_int], ctypes.c_int)
+_sig("linkrs_config_set_create_if_missing", [_config_p, ctypes.c_int], ctypes.c_int)
+_sig("linkrs_config_set_enable_wal", [_config_p, ctypes.c_int], ctypes.c_int)
+_sig("linkrs_config_set_checkpoint_on_close", [_config_p, ctypes.c_int], ctypes.c_int)
+_sig("linkrs_config_set_sync_mode", [_config_p, ctypes.c_int], ctypes.c_int)
+_sig("linkrs_config_set_vector_enabled", [_config_p, ctypes.c_int], ctypes.c_int)
+_sig("linkrs_config_set_vector_local_dir", [_config_p, _c_str], ctypes.c_int)
+_sig("linkrs_config_set_vector_qdrant", [_config_p, _c_str], ctypes.c_int)
+_sig("linkrs_config_is_memory", [_config_p], ctypes.c_int)
+_sig("linkrs_config_get_path", [_config_p], ctypes.c_void_p)
+_sig("linkrs_config_get_value", [_db_p, _c_str, _c_str], ctypes.c_void_p)
+_sig("linkrs_config_update_value", [_db_p, _c_str, _c_str, _c_str], ctypes.c_int)
+_sig("linkrs_config_reset_value", [_db_p, _c_str, _c_str], ctypes.c_int)
+_sig("linkrs_config_bulk_update", [_db_p, _c_str], ctypes.c_int)
 
 _sig("linkrs_session_create", [_db_p, ctypes.POINTER(_session_p)], ctypes.c_int)
 _sig("linkrs_session_close", [_session_p], ctypes.c_int)
 _sig("linkrs_session_use_space", [_session_p, _c_str], ctypes.c_int)
 _sig("linkrs_session_current_space", [_session_p], ctypes.c_void_p)
+_sig("linkrs_session_set_autocommit", [_session_p, ctypes.c_bool], ctypes.c_int)
+_sig("linkrs_session_get_autocommit", [_session_p], ctypes.c_bool)
+_sig("linkrs_busy_timeout", [_session_p, ctypes.c_int], ctypes.c_int)
+_sig("linkrs_busy_timeout_get", [_session_p], ctypes.c_int)
+_sig("linkrs_connection_interrupt", [_session_p], ctypes.c_int)
+_sig("linkrs_connection_clear_interrupt", [_session_p], ctypes.c_int)
+_sig("linkrs_connection_is_interrupted", [_session_p], ctypes.c_int)
+_sig("linkrs_session_changes", [_session_p], ctypes.c_uint64)
+_sig("linkrs_session_total_changes", [_session_p], ctypes.c_uint64)
+_sig(
+    "linkrs_session_last_insert_vertex_id",
+    [_session_p, ctypes.POINTER(ctypes.c_uint64)],
+    ctypes.c_int,
+)
+_sig(
+    "linkrs_session_last_insert_edge_id",
+    [_session_p, ctypes.POINTER(ctypes.c_uint64)],
+    ctypes.c_int,
+)
 _sig(
     "linkrs_session_get_statistics",
     [_session_p, ctypes.POINTER(LinkrsSessionStatistics)],
@@ -110,6 +145,26 @@ _sig(
      ctypes.POINTER(_result_p)],
     ctypes.c_int,
 )
+_sig(
+    "linkrs_execute_with_variables",
+    [
+        _session_p, _c_str,
+        ctypes.POINTER(ctypes.c_char_p), ctypes.POINTER(LinkrsValue), ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_char_p), ctypes.POINTER(LinkrsValue), ctypes.c_size_t,
+        ctypes.POINTER(_result_p),
+    ],
+    ctypes.c_int,
+)
+_sig(
+    "linkrs_execute_named_params",
+    [
+        _session_p, _c_str, ctypes.POINTER(ctypes.c_char_p),
+        ctypes.POINTER(LinkrsValue), ctypes.c_size_t, ctypes.POINTER(_result_p),
+    ],
+    ctypes.c_int,
+)
+_sig("linkrs_export_to_file", [_db_p, _c_str, _c_str, ctypes.c_int, ctypes.POINTER(ctypes.c_uint64)], ctypes.c_int)
+_sig("linkrs_export_result_to_file", [_session_p, _result_p, _c_str, ctypes.c_int, ctypes.POINTER(ctypes.c_uint64)], ctypes.c_int)
 _sig("linkrs_validate_query", [_session_p, _c_str], ctypes.c_int)
 _sig("linkrs_explain_query", [_session_p, _c_str, ctypes.POINTER(_result_p)], ctypes.c_int)
 
@@ -117,16 +172,38 @@ _sig("linkrs_result_free", [_result_p], ctypes.c_int)
 _sig("linkrs_column_count", [_result_p], ctypes.c_int)
 _sig("linkrs_row_count", [_result_p], ctypes.c_int)
 _sig("linkrs_column_name", [_result_p, ctypes.c_int], ctypes.c_void_p)
+_sig("linkrs_column_type", [_result_p, ctypes.c_int], ctypes.c_int)
+_sig("linkrs_result_execution_time_ms", [_result_p, ctypes.POINTER(ctypes.c_uint64)], ctypes.c_int)
+_sig("linkrs_result_rows_scanned", [_result_p, ctypes.POINTER(ctypes.c_uint64)], ctypes.c_int)
 _sig("linkrs_row_to_json", [_result_p, ctypes.c_int, _c_out_str], ctypes.c_int)
 _sig("linkrs_result_to_json", [_result_p, _c_out_str], ctypes.c_int)
 
 _sig("linkrs_txn_begin", [_session_p, ctypes.POINTER(_txn_p)], ctypes.c_int)
 _sig("linkrs_txn_begin_readonly", [_session_p, ctypes.POINTER(_txn_p)], ctypes.c_int)
+_sig("linkrs_txn_begin_with_config", [_session_p, _c_str, ctypes.POINTER(_txn_p)], ctypes.c_int)
 _sig("linkrs_txn_execute", [_txn_p, _c_str, ctypes.POINTER(_result_p)], ctypes.c_int)
 _sig(
     "linkrs_txn_execute_params",
     [_txn_p, _c_str, ctypes.POINTER(LinkrsValue), ctypes.c_size_t,
      ctypes.POINTER(_result_p)],
+    ctypes.c_int,
+)
+_sig(
+    "linkrs_txn_execute_named_params",
+    [
+        _txn_p, _c_str, ctypes.POINTER(ctypes.c_char_p),
+        ctypes.POINTER(LinkrsValue), ctypes.c_size_t, ctypes.POINTER(_result_p),
+    ],
+    ctypes.c_int,
+)
+_sig(
+    "linkrs_txn_execute_with_variables",
+    [
+        _txn_p, _c_str,
+        ctypes.POINTER(ctypes.c_char_p), ctypes.POINTER(LinkrsValue), ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_char_p), ctypes.POINTER(LinkrsValue), ctypes.c_size_t,
+        ctypes.POINTER(_result_p),
+    ],
     ctypes.c_int,
 )
 _sig("linkrs_txn_commit", [_txn_p], ctypes.c_int)
@@ -135,6 +212,17 @@ _sig("linkrs_txn_free", [_txn_p], None)
 _sig("linkrs_txn_savepoint", [_txn_p, _c_str], ctypes.c_int64)
 _sig("linkrs_txn_release_savepoint", [_txn_p, ctypes.c_int64], ctypes.c_int)
 _sig("linkrs_txn_rollback_to_savepoint", [_txn_p, ctypes.c_int64], ctypes.c_int)
+_sig("linkrs_txn_info", [_txn_p, _c_out_str], ctypes.c_int)
+_sig("linkrs_txn_list_savepoints", [_txn_p, _c_out_str], ctypes.c_int)
+_sig("linkrs_txn_find_savepoint", [_txn_p, _c_str], ctypes.c_int64)
+
+_sig("linkrs_database_overview", [_db_p], ctypes.c_void_p)
+_sig("linkrs_kill_transaction", [_db_p, ctypes.c_uint64], ctypes.c_int)
+_sig("linkrs_transaction_list", [_db_p], ctypes.c_void_p)
+_sig("linkrs_transaction_count", [_db_p], ctypes.c_int)
+_sig("linkrs_transaction_metrics", [_db_p], ctypes.c_void_p)
+_sig("linkrs_label_version_history", [_db_p, _c_str, _c_str, ctypes.c_int], ctypes.c_void_p)
+_sig("linkrs_applied_versions", [_db_p, _c_str, _c_str, ctypes.c_int], ctypes.c_void_p)
 
 _sig(
     "linkrs_create_space",

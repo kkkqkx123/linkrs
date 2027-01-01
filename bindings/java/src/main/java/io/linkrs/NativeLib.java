@@ -118,6 +118,58 @@ final class NativeLib {
 
     static native int nConfigFree(long config);
 
+    static native int nConfigSetCacheSize(long config, int sizeMb);
+
+    static native int nConfigSetTimeout(long config, int timeoutMs);
+
+    static native int nConfigSetReadOnly(long config, int readOnly);
+
+    static native int nConfigSetCreateIfMissing(long config, int create);
+
+    static native int nConfigSetEnableWal(long config, int enable);
+
+    static native int nConfigSetCheckpointOnClose(long config, int enable);
+
+    static native int nConfigSetSyncMode(long config, int mode);
+
+    static native int nConfigSetVectorEnabled(long config, int enable);
+
+    static native int nConfigSetVectorLocalDir(long config, byte[] dirUtf8);
+
+    static native int nConfigSetVectorQdrant(long config, byte[] clientJson);
+
+    static native int nConfigIsMemory(long config);
+
+    static native byte[] nConfigGetPath(long config);
+
+    static native byte[] nConfigGetValue(long db, byte[] section, byte[] key);
+
+    static native int nConfigUpdateValue(long db, byte[] section, byte[] key, byte[] value);
+
+    static native int nConfigResetValue(long db, byte[] section, byte[] key);
+
+    static native int nConfigBulkUpdate(long db, byte[] updatesJson);
+
+    static native byte[] nDatabaseOverview(long db);
+
+    static native int nExportToFile(long db, byte[] query, byte[] path, int format,
+            long[] rowsOut);
+
+    static native int nExportResultToFile(long session, long result, byte[] path, int format,
+            long[] rowsOut);
+
+    static native int nKillTransaction(long db, long txnId);
+
+    static native int nTransactionCount(long db);
+
+    static native byte[] nTransactionList(long db);
+
+    static native byte[] nTransactionMetrics(long db);
+
+    static native byte[] nLabelVersionHistory(long db, byte[] space, byte[] label, int isEdge);
+
+    static native byte[] nAppliedVersions(long db, byte[] space, byte[] label, int isEdge);
+
     static native int nSessionCreate(long db, long[] handleOut);
 
     static native int nSessionClose(long session);
@@ -125,6 +177,28 @@ final class NativeLib {
     static native int nUseSpace(long session, byte[] space);
 
     static native byte[] nCurrentSpace(long session);
+
+    static native int nSessionSetAutocommit(long session, int autocommit);
+
+    static native int nSessionGetAutocommit(long session);
+
+    static native int nBusyTimeout(long session, int timeoutMs);
+
+    static native int nBusyTimeoutGet(long session);
+
+    static native int nConnectionInterrupt(long session);
+
+    static native int nConnectionClearInterrupt(long session);
+
+    static native int nConnectionIsInterrupted(long session);
+
+    static native long nSessionChanges(long session);
+
+    static native long nSessionTotalChanges(long session);
+
+    static native int nSessionLastInsertVertexId(long session, long[] idOut);
+
+    static native int nSessionLastInsertEdgeId(long session, long[] idOut);
 
     static native int nSessionStatistics(long session, long[] out4);
 
@@ -136,6 +210,14 @@ final class NativeLib {
 
     static native int nExecuteParamsHandle(long session, byte[] query, int[] types, long[] longs,
             double[] doubles, byte[][] strings, long[] handleOut);
+
+    static native int nExecuteNamedParamsHandle(long session, byte[] query, byte[][] names,
+            int[] types, long[] longs, double[] doubles, byte[][] strings, long[] handleOut);
+
+    static native int nExecuteWithVariablesHandle(long session, byte[] query,
+            byte[][] paramNames, int[] paramTypes, long[] paramLongs, double[] paramDoubles,
+            byte[][] paramStrings, byte[][] varNames, int[] varTypes, long[] varLongs,
+            double[] varDoubles, byte[][] varStrings, long[] handleOut);
 
     static native int nValidateQuery(long session, byte[] query);
 
@@ -149,6 +231,12 @@ final class NativeLib {
 
     static native byte[] nColumnName(long result, int index);
 
+    static native int nColumnType(long result, int index);
+
+    static native int nResultExecutionTimeMs(long result, long[] out);
+
+    static native int nResultRowsScanned(long result, long[] out);
+
     static native int nRowToJson(long result, int row, byte[][] out);
 
     static native int nResultToJson(long result, byte[][] out);
@@ -157,10 +245,20 @@ final class NativeLib {
 
     static native int nTxnBeginReadonly(long session, long[] handleOut);
 
+    static native int nTxnBeginWithConfig(long session, byte[] configJson, long[] handleOut);
+
     static native int nTxnExecuteHandle(long txn, byte[] query, long[] handleOut);
 
     static native int nTxnExecuteParamsHandle(long txn, byte[] query, int[] types, long[] longs,
             double[] doubles, byte[][] strings, long[] handleOut);
+
+    static native int nTxnExecuteNamedParamsHandle(long txn, byte[] query, byte[][] names,
+            int[] types, long[] longs, double[] doubles, byte[][] strings, long[] handleOut);
+
+    static native int nTxnExecuteWithVariablesHandle(long txn, byte[] query,
+            byte[][] paramNames, int[] paramTypes, long[] paramLongs, double[] paramDoubles,
+            byte[][] paramStrings, byte[][] varNames, int[] varTypes, long[] varLongs,
+            double[] varDoubles, byte[][] varStrings, long[] handleOut);
 
     static native int nTxnCommit(long txn);
 
@@ -173,6 +271,12 @@ final class NativeLib {
     static native int nTxnReleaseSavepoint(long txn, long id);
 
     static native int nTxnRollbackToSavepoint(long txn, long id);
+
+    static native int nTxnInfo(long txn, byte[][] out);
+
+    static native int nTxnListSavepoints(long txn, byte[][] out);
+
+    static native long nTxnFindSavepoint(long txn, byte[] name);
 
     static native int nCreateSpace(long db, byte[] name, int partitions, int replicas,
             byte[] vidType, byte[] comment);

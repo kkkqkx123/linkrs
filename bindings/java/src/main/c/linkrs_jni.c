@@ -213,6 +213,221 @@ JNIEXPORT jint JNICALL Java_io_linkrs_NativeLib_nConfigFree(JNIEnv *env, jclass 
     return (jint)linkrs_config_free((config_t *)(intptr_t)cfg);
 }
 
+JNIEXPORT jint JNICALL Java_io_linkrs_NativeLib_nConfigSetCacheSize(JNIEnv *env, jclass cls,
+        jlong cfg, jint sizeMb) {
+    (void)env;
+    (void)cls;
+    return (jint)linkrs_config_set_cache_size((config_t *)(intptr_t)cfg, (int)sizeMb);
+}
+
+JNIEXPORT jint JNICALL Java_io_linkrs_NativeLib_nConfigSetTimeout(JNIEnv *env, jclass cls,
+        jlong cfg, jint timeoutMs) {
+    (void)env;
+    (void)cls;
+    return (jint)linkrs_config_set_timeout((config_t *)(intptr_t)cfg, (int)timeoutMs);
+}
+
+JNIEXPORT jint JNICALL Java_io_linkrs_NativeLib_nConfigSetReadOnly(JNIEnv *env, jclass cls,
+        jlong cfg, jint readOnly) {
+    (void)env;
+    (void)cls;
+    return (jint)linkrs_config_set_read_only((config_t *)(intptr_t)cfg, (int)readOnly);
+}
+
+JNIEXPORT jint JNICALL Java_io_linkrs_NativeLib_nConfigSetCreateIfMissing(JNIEnv *env, jclass cls,
+        jlong cfg, jint create) {
+    (void)env;
+    (void)cls;
+    return (jint)linkrs_config_set_create_if_missing((config_t *)(intptr_t)cfg, (int)create);
+}
+
+JNIEXPORT jint JNICALL Java_io_linkrs_NativeLib_nConfigSetEnableWal(JNIEnv *env, jclass cls,
+        jlong cfg, jint enable) {
+    (void)env;
+    (void)cls;
+    return (jint)linkrs_config_set_enable_wal((config_t *)(intptr_t)cfg, (int)enable);
+}
+
+JNIEXPORT jint JNICALL Java_io_linkrs_NativeLib_nConfigSetCheckpointOnClose(JNIEnv *env,
+        jclass cls, jlong cfg, jint enable) {
+    (void)env;
+    (void)cls;
+    return (jint)linkrs_config_set_checkpoint_on_close((config_t *)(intptr_t)cfg, (int)enable);
+}
+
+JNIEXPORT jint JNICALL Java_io_linkrs_NativeLib_nConfigSetSyncMode(JNIEnv *env, jclass cls,
+        jlong cfg, jint mode) {
+    (void)env;
+    (void)cls;
+    return (jint)linkrs_config_set_sync_mode((config_t *)(intptr_t)cfg, (int)mode);
+}
+
+JNIEXPORT jint JNICALL Java_io_linkrs_NativeLib_nConfigSetVectorEnabled(JNIEnv *env, jclass cls,
+        jlong cfg, jint enable) {
+    (void)env;
+    (void)cls;
+    return (jint)linkrs_config_set_vector_enabled((config_t *)(intptr_t)cfg, (int)enable);
+}
+
+JNIEXPORT jint JNICALL Java_io_linkrs_NativeLib_nConfigSetVectorLocalDir(JNIEnv *env, jclass cls,
+        jlong cfg, jbyteArray dirUtf8) {
+    (void)cls;
+    ACQUIRE(cdir, dirUtf8);
+    jint code = (jint)linkrs_config_set_vector_local_dir((config_t *)(intptr_t)cfg, cdir);
+    RELEASE(cdir);
+    return code;
+}
+
+JNIEXPORT jint JNICALL Java_io_linkrs_NativeLib_nConfigSetVectorQdrant(JNIEnv *env, jclass cls,
+        jlong cfg, jbyteArray clientJson) {
+    (void)cls;
+    ACQUIRE(cclient, clientJson);
+    jint code = (jint)linkrs_config_set_vector_qdrant((config_t *)(intptr_t)cfg, cclient);
+    RELEASE(cclient);
+    return code;
+}
+
+JNIEXPORT jint JNICALL Java_io_linkrs_NativeLib_nConfigIsMemory(JNIEnv *env, jclass cls,
+        jlong cfg) {
+    (void)env;
+    (void)cls;
+    return (jint)linkrs_config_is_memory((config_t *)(intptr_t)cfg);
+}
+
+JNIEXPORT jbyteArray JNICALL Java_io_linkrs_NativeLib_nConfigGetPath(JNIEnv *env, jclass cls,
+        jlong cfg) {
+    (void)cls;
+    return return_bytes(env, linkrs_config_get_path((config_t *)(intptr_t)cfg));
+}
+
+JNIEXPORT jbyteArray JNICALL Java_io_linkrs_NativeLib_nConfigGetValue(JNIEnv *env, jclass cls,
+        jlong db, jbyteArray section, jbyteArray key) {
+    (void)cls;
+    ACQUIRE_PTR(csection, section);
+    ACQUIRE_PTR(ckey, key);
+    char *out = linkrs_config_get_value((db_t *)(intptr_t)db, csection, ckey);
+    RELEASE(csection);
+    RELEASE(ckey);
+    return return_bytes(env, out);
+}
+
+JNIEXPORT jint JNICALL Java_io_linkrs_NativeLib_nConfigUpdateValue(JNIEnv *env, jclass cls,
+        jlong db, jbyteArray section, jbyteArray key, jbyteArray value) {
+    (void)cls;
+    ACQUIRE(csection, section);
+    ACQUIRE(ckey, key);
+    ACQUIRE(cvalue, value);
+    jint code = (jint)linkrs_config_update_value((db_t *)(intptr_t)db, csection, ckey, cvalue);
+    RELEASE(csection);
+    RELEASE(ckey);
+    RELEASE(cvalue);
+    return code;
+}
+
+JNIEXPORT jint JNICALL Java_io_linkrs_NativeLib_nConfigResetValue(JNIEnv *env, jclass cls,
+        jlong db, jbyteArray section, jbyteArray key) {
+    (void)cls;
+    ACQUIRE(csection, section);
+    ACQUIRE(ckey, key);
+    jint code = (jint)linkrs_config_reset_value((db_t *)(intptr_t)db, csection, ckey);
+    RELEASE(csection);
+    RELEASE(ckey);
+    return code;
+}
+
+JNIEXPORT jint JNICALL Java_io_linkrs_NativeLib_nConfigBulkUpdate(JNIEnv *env, jclass cls,
+        jlong db, jbyteArray updatesJson) {
+    (void)cls;
+    ACQUIRE(cupdates, updatesJson);
+    jint code = (jint)linkrs_config_bulk_update((db_t *)(intptr_t)db, cupdates);
+    RELEASE(cupdates);
+    return code;
+}
+
+JNIEXPORT jbyteArray JNICALL Java_io_linkrs_NativeLib_nDatabaseOverview(JNIEnv *env, jclass cls,
+        jlong db) {
+    (void)cls;
+    return return_bytes(env, linkrs_database_overview((db_t *)(intptr_t)db));
+}
+
+JNIEXPORT jint JNICALL Java_io_linkrs_NativeLib_nExportToFile(JNIEnv *env, jclass cls, jlong db,
+        jbyteArray query, jbyteArray path, jint format, jlongArray rowsOut) {
+    (void)cls;
+    ACQUIRE(cquery, query);
+    ACQUIRE(cpath, path);
+    uint64_t rows = 0;
+    jint code = (jint)linkrs_export_to_file((db_t *)(intptr_t)db, cquery, cpath, (int)format,
+            &rows);
+    RELEASE(cquery);
+    RELEASE(cpath);
+    if (code == 0) {
+        emit_long(env, rowsOut, (int64_t)rows);
+    }
+    return code;
+}
+
+JNIEXPORT jint JNICALL Java_io_linkrs_NativeLib_nExportResultToFile(JNIEnv *env, jclass cls,
+        jlong session, jlong result, jbyteArray path, jint format, jlongArray rowsOut) {
+    (void)cls;
+    ACQUIRE(cpath, path);
+    uint64_t rows = 0;
+    jint code = (jint)linkrs_export_result_to_file((session_t *)(intptr_t)session,
+            (result_t *)(intptr_t)result, cpath, (int)format, &rows);
+    RELEASE(cpath);
+    if (code == 0) {
+        emit_long(env, rowsOut, (int64_t)rows);
+    }
+    return code;
+}
+
+JNIEXPORT jint JNICALL Java_io_linkrs_NativeLib_nKillTransaction(JNIEnv *env, jclass cls,
+        jlong db, jlong txnId) {
+    (void)env;
+    (void)cls;
+    return (jint)linkrs_kill_transaction((db_t *)(intptr_t)db, (uint64_t)txnId);
+}
+
+JNIEXPORT jint JNICALL Java_io_linkrs_NativeLib_nTransactionCount(JNIEnv *env, jclass cls,
+        jlong db) {
+    (void)env;
+    (void)cls;
+    return (jint)linkrs_transaction_count((db_t *)(intptr_t)db);
+}
+
+JNIEXPORT jbyteArray JNICALL Java_io_linkrs_NativeLib_nTransactionList(JNIEnv *env, jclass cls,
+        jlong db) {
+    (void)cls;
+    return return_bytes(env, linkrs_transaction_list((db_t *)(intptr_t)db));
+}
+
+JNIEXPORT jbyteArray JNICALL Java_io_linkrs_NativeLib_nTransactionMetrics(JNIEnv *env, jclass cls,
+        jlong db) {
+    (void)cls;
+    return return_bytes(env, linkrs_transaction_metrics((db_t *)(intptr_t)db));
+}
+
+JNIEXPORT jbyteArray JNICALL Java_io_linkrs_NativeLib_nLabelVersionHistory(JNIEnv *env,
+        jclass cls, jlong db, jbyteArray space, jbyteArray label, jint isEdge) {
+    (void)cls;
+    ACQUIRE_PTR(cspace, space);
+    ACQUIRE_PTR(clabel, label);
+    char *out = linkrs_label_version_history((db_t *)(intptr_t)db, cspace, clabel, (int)isEdge);
+    RELEASE(cspace);
+    RELEASE(clabel);
+    return return_bytes(env, out);
+}
+
+JNIEXPORT jbyteArray JNICALL Java_io_linkrs_NativeLib_nAppliedVersions(JNIEnv *env, jclass cls,
+        jlong db, jbyteArray space, jbyteArray label, jint isEdge) {
+    (void)cls;
+    ACQUIRE_PTR(cspace, space);
+    ACQUIRE_PTR(clabel, label);
+    char *out = linkrs_applied_versions((db_t *)(intptr_t)db, cspace, clabel, (int)isEdge);
+    RELEASE(cspace);
+    RELEASE(clabel);
+    return return_bytes(env, out);
+}
+
 /* -- sessions -- */
 
 JNIEXPORT jint JNICALL Java_io_linkrs_NativeLib_nSessionCreate(JNIEnv *env, jclass cls,
@@ -276,6 +491,92 @@ JNIEXPORT jint JNICALL Java_io_linkrs_NativeLib_nExtendedErrcode(JNIEnv *env, jc
     (void)env;
     (void)cls;
     return (jint)linkrs_extended_errcode((session_t *)(intptr_t)session);
+}
+
+JNIEXPORT jint JNICALL Java_io_linkrs_NativeLib_nSessionSetAutocommit(JNIEnv *env, jclass cls,
+        jlong session, jint autocommit) {
+    (void)env;
+    (void)cls;
+    return (jint)linkrs_session_set_autocommit((session_t *)(intptr_t)session,
+            autocommit != 0);
+}
+
+JNIEXPORT jint JNICALL Java_io_linkrs_NativeLib_nSessionGetAutocommit(JNIEnv *env, jclass cls,
+        jlong session) {
+    (void)env;
+    (void)cls;
+    return linkrs_session_get_autocommit((session_t *)(intptr_t)session) ? 1 : 0;
+}
+
+JNIEXPORT jint JNICALL Java_io_linkrs_NativeLib_nBusyTimeout(JNIEnv *env, jclass cls,
+        jlong session, jint timeoutMs) {
+    (void)env;
+    (void)cls;
+    return (jint)linkrs_busy_timeout((session_t *)(intptr_t)session, (int)timeoutMs);
+}
+
+JNIEXPORT jint JNICALL Java_io_linkrs_NativeLib_nBusyTimeoutGet(JNIEnv *env, jclass cls,
+        jlong session) {
+    (void)env;
+    (void)cls;
+    return (jint)linkrs_busy_timeout_get((session_t *)(intptr_t)session);
+}
+
+JNIEXPORT jint JNICALL Java_io_linkrs_NativeLib_nConnectionInterrupt(JNIEnv *env, jclass cls,
+        jlong session) {
+    (void)env;
+    (void)cls;
+    return (jint)linkrs_connection_interrupt((session_t *)(intptr_t)session);
+}
+
+JNIEXPORT jint JNICALL Java_io_linkrs_NativeLib_nConnectionClearInterrupt(JNIEnv *env, jclass cls,
+        jlong session) {
+    (void)env;
+    (void)cls;
+    return (jint)linkrs_connection_clear_interrupt((session_t *)(intptr_t)session);
+}
+
+JNIEXPORT jint JNICALL Java_io_linkrs_NativeLib_nConnectionIsInterrupted(JNIEnv *env, jclass cls,
+        jlong session) {
+    (void)env;
+    (void)cls;
+    return (jint)linkrs_connection_is_interrupted((session_t *)(intptr_t)session);
+}
+
+JNIEXPORT jlong JNICALL Java_io_linkrs_NativeLib_nSessionChanges(JNIEnv *env, jclass cls,
+        jlong session) {
+    (void)env;
+    (void)cls;
+    return (jlong)linkrs_session_changes((session_t *)(intptr_t)session);
+}
+
+JNIEXPORT jlong JNICALL Java_io_linkrs_NativeLib_nSessionTotalChanges(JNIEnv *env, jclass cls,
+        jlong session) {
+    (void)env;
+    (void)cls;
+    return (jlong)linkrs_session_total_changes((session_t *)(intptr_t)session);
+}
+
+JNIEXPORT jint JNICALL Java_io_linkrs_NativeLib_nSessionLastInsertVertexId(JNIEnv *env,
+        jclass cls, jlong session, jlongArray idOut) {
+    (void)cls;
+    uint64_t id = 0;
+    jint code = (jint)linkrs_session_last_insert_vertex_id((session_t *)(intptr_t)session, &id);
+    if (code == 0) {
+        emit_long(env, idOut, (int64_t)id);
+    }
+    return code;
+}
+
+JNIEXPORT jint JNICALL Java_io_linkrs_NativeLib_nSessionLastInsertEdgeId(JNIEnv *env, jclass cls,
+        jlong session, jlongArray idOut) {
+    (void)cls;
+    uint64_t id = 0;
+    jint code = (jint)linkrs_session_last_insert_edge_id((session_t *)(intptr_t)session, &id);
+    if (code == 0) {
+        emit_long(env, idOut, (int64_t)id);
+    }
+    return code;
 }
 
 /* -- query parameters shared by session and transaction execution -- */
@@ -357,6 +658,51 @@ static void free_values(linkrs_value_t *values, jintArray types, JNIEnv *env, js
     free(values);
 }
 
+static char **build_names(JNIEnv *env, jobjectArray names, jsize count, int *oom) {
+    *oom = 0;
+    if (count == 0) {
+        return NULL;
+    }
+    if (names == NULL) {
+        *oom = 1;
+        return NULL;
+    }
+    char **out = (char **)calloc((size_t)count, sizeof(char *));
+    if (out == NULL) {
+        *oom = 1;
+        return NULL;
+    }
+    for (jsize i = 0; i < count; i++) {
+        jbyteArray arr = (jbyteArray)(*env)->GetObjectArrayElement(env, names, i);
+        if (arr == NULL) {
+            *oom = 1;
+            break;
+        }
+        jsize len = (*env)->GetArrayLength(env, arr);
+        char *copy = (char *)malloc((size_t)len + 1);
+        if (copy == NULL) {
+            *oom = 1;
+            break;
+        }
+        if (len > 0) {
+            (*env)->GetByteArrayRegion(env, arr, 0, len, (jbyte *)copy);
+        }
+        copy[len] = '\0';
+        out[i] = copy;
+    }
+    return out;
+}
+
+static void free_names(char **names, jsize count) {
+    if (names == NULL) {
+        return;
+    }
+    for (jsize i = 0; i < count; i++) {
+        free(names[i]);
+    }
+    free(names);
+}
+
 /* -- queries -- */
 
 JNIEXPORT jint JNICALL Java_io_linkrs_NativeLib_nExecuteHandle(JNIEnv *env, jclass cls,
@@ -388,6 +734,73 @@ JNIEXPORT jint JNICALL Java_io_linkrs_NativeLib_nExecuteParamsHandle(JNIEnv *env
     jint code = (jint)linkrs_execute_params((session_t *)(intptr_t)session, cquery, values,
             (size_t)count, &result);
     free_values(values, types, env, count);
+    RELEASE(cquery);
+    if (code == 0) {
+        emit_long(env, handleOut, (int64_t)(intptr_t)result);
+    }
+    return code;
+}
+
+JNIEXPORT jint JNICALL Java_io_linkrs_NativeLib_nExecuteNamedParamsHandle(JNIEnv *env, jclass cls,
+        jlong session, jbyteArray query, jobjectArray names, jintArray types, jlongArray longs,
+        jdoubleArray doubles, jobjectArray strings, jlongArray handleOut) {
+    (void)cls;
+    ACQUIRE(cquery, query);
+    jsize count = (*env)->GetArrayLength(env, types);
+    int oom = 0;
+    linkrs_value_t *values = build_values(env, types, longs, doubles, strings, count, &oom);
+    char **cnames = build_names(env, names, count, &oom);
+    if (oom) {
+        free_names(cnames, count);
+        free_values(values, types, env, count);
+        RELEASE(cquery);
+        return 7;
+    }
+    result_t *result = NULL;
+    jint code = (jint)linkrs_execute_named_params((session_t *)(intptr_t)session, cquery,
+            (const char *const *)cnames, values, (uintptr_t)count, &result);
+    free_names(cnames, count);
+    free_values(values, types, env, count);
+    RELEASE(cquery);
+    if (code == 0) {
+        emit_long(env, handleOut, (int64_t)(intptr_t)result);
+    }
+    return code;
+}
+
+JNIEXPORT jint JNICALL Java_io_linkrs_NativeLib_nExecuteWithVariablesHandle(JNIEnv *env,
+        jclass cls, jlong session, jbyteArray query, jobjectArray paramNames, jintArray paramTypes,
+        jlongArray paramLongs, jdoubleArray paramDoubles, jobjectArray paramStrings,
+        jobjectArray varNames, jintArray varTypes, jlongArray varLongs, jdoubleArray varDoubles,
+        jobjectArray varStrings, jlongArray handleOut) {
+    (void)cls;
+    ACQUIRE(cquery, query);
+    jsize pCount = (*env)->GetArrayLength(env, paramTypes);
+    jsize vCount = (*env)->GetArrayLength(env, varTypes);
+    int oom = 0;
+    linkrs_value_t *pValues = build_values(env, paramTypes, paramLongs, paramDoubles,
+            paramStrings, pCount, &oom);
+    char **pNames = build_names(env, paramNames, pCount, &oom);
+    linkrs_value_t *vValues = build_values(env, varTypes, varLongs, varDoubles, varStrings,
+            vCount, &oom);
+    char **vNames = build_names(env, varNames, vCount, &oom);
+    if (oom) {
+        free_names(pNames, pCount);
+        free_names(vNames, vCount);
+        free_values(pValues, paramTypes, env, pCount);
+        free_values(vValues, varTypes, env, vCount);
+        RELEASE(cquery);
+        return 7;
+    }
+    result_t *result = NULL;
+    jint code = (jint)linkrs_execute_with_variables(
+            (session_t *)(intptr_t)session, cquery,
+            (const char *const *)pNames, pValues, (uintptr_t)pCount,
+            (const char *const *)vNames, vValues, (uintptr_t)vCount, &result);
+    free_names(pNames, pCount);
+    free_names(vNames, vCount);
+    free_values(pValues, paramTypes, env, pCount);
+    free_values(vValues, varTypes, env, vCount);
     RELEASE(cquery);
     if (code == 0) {
         emit_long(env, handleOut, (int64_t)(intptr_t)result);
@@ -441,6 +854,35 @@ JNIEXPORT jbyteArray JNICALL Java_io_linkrs_NativeLib_nColumnName(JNIEnv *env, j
         jlong result, jint index) {
     (void)cls;
     return return_bytes(env, linkrs_column_name((result_t *)(intptr_t)result, (int)index));
+}
+
+JNIEXPORT jint JNICALL Java_io_linkrs_NativeLib_nColumnType(JNIEnv *env, jclass cls, jlong result,
+        jint index) {
+    (void)env;
+    (void)cls;
+    return (jint)linkrs_column_type((result_t *)(intptr_t)result, (int)index);
+}
+
+JNIEXPORT jint JNICALL Java_io_linkrs_NativeLib_nResultExecutionTimeMs(JNIEnv *env, jclass cls,
+        jlong result, jlongArray out) {
+    (void)cls;
+    uint64_t ms = 0;
+    jint code = (jint)linkrs_result_execution_time_ms((result_t *)(intptr_t)result, &ms);
+    if (code == 0) {
+        emit_long(env, out, (int64_t)ms);
+    }
+    return code;
+}
+
+JNIEXPORT jint JNICALL Java_io_linkrs_NativeLib_nResultRowsScanned(JNIEnv *env, jclass cls,
+        jlong result, jlongArray out) {
+    (void)cls;
+    uint64_t rows = 0;
+    jint code = (jint)linkrs_result_rows_scanned((result_t *)(intptr_t)result, &rows);
+    if (code == 0) {
+        emit_long(env, out, (int64_t)rows);
+    }
+    return code;
 }
 
 JNIEXPORT jint JNICALL Java_io_linkrs_NativeLib_nRowToJson(JNIEnv *env, jclass cls,
@@ -568,6 +1010,121 @@ JNIEXPORT jint JNICALL Java_io_linkrs_NativeLib_nTxnRollbackToSavepoint(JNIEnv *
     (void)env;
     (void)cls;
     return (jint)linkrs_txn_rollback_to_savepoint((txn_t *)(intptr_t)txn, (int64_t)id);
+}
+
+JNIEXPORT jint JNICALL Java_io_linkrs_NativeLib_nTxnBeginWithConfig(JNIEnv *env, jclass cls,
+        jlong session, jbyteArray configJson, jlongArray handleOut) {
+    (void)cls;
+    ACQUIRE(cconfig, configJson);
+    txn_t *txn = NULL;
+    jint code = (jint)linkrs_txn_begin_with_config((session_t *)(intptr_t)session, cconfig, &txn);
+    RELEASE(cconfig);
+    if (code == 0) {
+        emit_long(env, handleOut, (int64_t)(intptr_t)txn);
+    }
+    return code;
+}
+
+JNIEXPORT jint JNICALL Java_io_linkrs_NativeLib_nTxnExecuteNamedParamsHandle(JNIEnv *env,
+        jclass cls, jlong txn, jbyteArray query, jobjectArray names, jintArray types,
+        jlongArray longs, jdoubleArray doubles, jobjectArray strings, jlongArray handleOut) {
+    (void)cls;
+    ACQUIRE(cquery, query);
+    jsize count = (*env)->GetArrayLength(env, types);
+    int oom = 0;
+    linkrs_value_t *values = build_values(env, types, longs, doubles, strings, count, &oom);
+    char **cnames = build_names(env, names, count, &oom);
+    if (oom) {
+        free_names(cnames, count);
+        free_values(values, types, env, count);
+        RELEASE(cquery);
+        return 7;
+    }
+    result_t *result = NULL;
+    jint code = (jint)linkrs_txn_execute_named_params((txn_t *)(intptr_t)txn, cquery,
+            (const char *const *)cnames, values, (uintptr_t)count, &result);
+    free_names(cnames, count);
+    free_values(values, types, env, count);
+    RELEASE(cquery);
+    if (code == 0) {
+        emit_long(env, handleOut, (int64_t)(intptr_t)result);
+    }
+    return code;
+}
+
+JNIEXPORT jint JNICALL Java_io_linkrs_NativeLib_nTxnExecuteWithVariablesHandle(JNIEnv *env,
+        jclass cls, jlong txn, jbyteArray query, jobjectArray paramNames, jintArray paramTypes,
+        jlongArray paramLongs, jdoubleArray paramDoubles, jobjectArray paramStrings,
+        jobjectArray varNames, jintArray varTypes, jlongArray varLongs, jdoubleArray varDoubles,
+        jobjectArray varStrings, jlongArray handleOut) {
+    (void)cls;
+    ACQUIRE(cquery, query);
+    jsize pCount = (*env)->GetArrayLength(env, paramTypes);
+    jsize vCount = (*env)->GetArrayLength(env, varTypes);
+    int oom = 0;
+    linkrs_value_t *pValues = build_values(env, paramTypes, paramLongs, paramDoubles,
+            paramStrings, pCount, &oom);
+    char **pNames = build_names(env, paramNames, pCount, &oom);
+    linkrs_value_t *vValues = build_values(env, varTypes, varLongs, varDoubles, varStrings,
+            vCount, &oom);
+    char **vNames = build_names(env, varNames, vCount, &oom);
+    if (oom) {
+        free_names(pNames, pCount);
+        free_names(vNames, vCount);
+        free_values(pValues, paramTypes, env, pCount);
+        free_values(vValues, varTypes, env, vCount);
+        RELEASE(cquery);
+        return 7;
+    }
+    result_t *result = NULL;
+    jint code = (jint)linkrs_txn_execute_with_variables(
+            (txn_t *)(intptr_t)txn, cquery,
+            (const char *const *)pNames, pValues, (uintptr_t)pCount,
+            (const char *const *)vNames, vValues, (uintptr_t)vCount, &result);
+    free_names(pNames, pCount);
+    free_names(vNames, vCount);
+    free_values(pValues, paramTypes, env, pCount);
+    free_values(vValues, varTypes, env, vCount);
+    RELEASE(cquery);
+    if (code == 0) {
+        emit_long(env, handleOut, (int64_t)(intptr_t)result);
+    }
+    return code;
+}
+
+JNIEXPORT jint JNICALL Java_io_linkrs_NativeLib_nTxnInfo(JNIEnv *env, jclass cls, jlong txn,
+        jobjectArray out) {
+    (void)cls;
+    char *text = NULL;
+    jint code = (jint)linkrs_txn_info((txn_t *)(intptr_t)txn, &text);
+    if (code == 0) {
+        emit_bytes(env, out, text);
+    } else if (text != NULL) {
+        linkrs_free_string(text);
+    }
+    return code;
+}
+
+JNIEXPORT jint JNICALL Java_io_linkrs_NativeLib_nTxnListSavepoints(JNIEnv *env, jclass cls,
+        jlong txn, jobjectArray out) {
+    (void)cls;
+    char *text = NULL;
+    jint code = (jint)linkrs_txn_list_savepoints((txn_t *)(intptr_t)txn, &text);
+    if (code == 0) {
+        emit_bytes(env, out, text);
+    } else if (text != NULL) {
+        linkrs_free_string(text);
+    }
+    return code;
+}
+
+JNIEXPORT jlong JNICALL Java_io_linkrs_NativeLib_nTxnFindSavepoint(JNIEnv *env, jclass cls,
+        jlong txn, jbyteArray name) {
+    (void)cls;
+    ACQUIRE(cname, name);
+    int64_t id = linkrs_txn_find_savepoint((txn_t *)(intptr_t)txn, cname);
+    RELEASE(cname);
+    return (jlong)id;
 }
 
 /* -- schema: status-returning writes -- */

@@ -15,6 +15,23 @@ to_json_or_null <- function(x) {
   as.character(jsonlite::toJSON(x, auto_unbox = TRUE, null = "null", digits = NA))
 }
 
+to_flag <- function(x, what) {
+  if (!is.logical(x) || length(x) != 1L || is.na(x)) {
+    stop_linkrs(20L, sprintf("%s must be a non-missing single logical", what))
+  }
+  as.integer(x)
+}
+
+to_json_text <- function(x, what) {
+  if (is.null(x)) {
+    stop_linkrs(20L, sprintf("%s must not be NULL", what))
+  }
+  if (is.character(x) && length(x) == 1L && !is.na(x)) {
+    return(as.character(x))
+  }
+  to_json_or_null(x)
+}
+
 from_json <- function(text) {
   jsonlite::fromJSON(text, simplifyVector = FALSE, simplifyDataFrame = FALSE,
     simplifyMatrix = FALSE)
@@ -534,4 +551,479 @@ linkrs_get_edge_type <- function(db, space, name) {
     return(NULL)
   }
   from_json(payload)
+}
+
+#' Set the configuration cache size in megabytes.
+#' @export
+linkrs_config_set_cache_size <- function(config, size_mb) {
+  check_config(config)
+  res <- .Call(C_linkrs_config_set_cache_size, config$ptr, as.integer(size_mb))
+  raise_if_failed(res)
+  invisible(TRUE)
+}
+
+#' Set the configuration default timeout in milliseconds.
+#' @export
+linkrs_config_set_timeout <- function(config, timeout_ms) {
+  check_config(config)
+  res <- .Call(C_linkrs_config_set_timeout, config$ptr, as.integer(timeout_ms))
+  raise_if_failed(res)
+  invisible(TRUE)
+}
+
+#' Open the database read-only.
+#' @export
+linkrs_config_set_read_only <- function(config, read_only) {
+  check_config(config)
+  res <- .Call(C_linkrs_config_set_read_only, config$ptr, to_flag(read_only, "read_only"))
+  raise_if_failed(res)
+  invisible(TRUE)
+}
+
+#' Create the database when the path is absent.
+#' @export
+linkrs_config_set_create_if_missing <- function(config, create) {
+  check_config(config)
+  res <- .Call(C_linkrs_config_set_create_if_missing, config$ptr,
+    to_flag(create, "create"))
+  raise_if_failed(res)
+  invisible(TRUE)
+}
+
+#' Enable write-ahead logging.
+#' @export
+linkrs_config_set_enable_wal <- function(config, enable) {
+  check_config(config)
+  res <- .Call(C_linkrs_config_set_enable_wal, config$ptr, to_flag(enable, "enable"))
+  raise_if_failed(res)
+  invisible(TRUE)
+}
+
+#' Request a final checkpoint when the database closes.
+#' @export
+linkrs_config_set_checkpoint_on_close <- function(config, enable) {
+  check_config(config)
+  res <- .Call(C_linkrs_config_set_checkpoint_on_close, config$ptr,
+    to_flag(enable, "enable"))
+  raise_if_failed(res)
+  invisible(TRUE)
+}
+
+#' Select the sync mode: 0 = Full, 1 = Normal, 2 = Off.
+#' @export
+linkrs_config_set_sync_mode <- function(config, mode) {
+  check_config(config)
+  res <- .Call(C_linkrs_config_set_sync_mode, config$ptr, as.integer(mode))
+  raise_if_failed(res)
+  invisible(TRUE)
+}
+
+#' Enable the vector subsystem.
+#' @export
+linkrs_config_set_vector_enabled <- function(config, enable) {
+  check_config(config)
+  res <- .Call(C_linkrs_config_set_vector_enabled, config$ptr,
+    to_flag(enable, "enable"))
+  raise_if_failed(res)
+  invisible(TRUE)
+}
+
+#' Select the local vector engine data directory.
+#' @export
+linkrs_config_set_vector_local_dir <- function(config, dir) {
+  check_config(config)
+  res <- .Call(C_linkrs_config_set_vector_local_dir, config$ptr,
+    tostring(dir, "dir"))
+  raise_if_failed(res)
+  invisible(TRUE)
+}
+
+#' Configure the remote Qdrant engine from a list or JSON string.
+#' @export
+linkrs_config_set_vector_qdrant <- function(config, client) {
+  check_config(config)
+  res <- .Call(C_linkrs_config_set_vector_qdrant, config$ptr,
+    to_json_text(client, "client"))
+  raise_if_failed(res)
+  invisible(TRUE)
+}
+
+#' Whether the configuration targets an in-memory database.
+#' @export
+linkrs_config_is_memory <- function(config) {
+  check_config(config)
+  res <- .Call(C_linkrs_config_is_memory, config$ptr)
+  payload_or_raise(res)
+}
+
+#' Configured database path, or NULL for in-memory configurations.
+#' @export
+linkrs_config_get_path <- function(config) {
+  check_config(config)
+  res <- .Call(C_linkrs_config_get_path, config$ptr)
+  payload_or_raise(res)
+}
+
+#' Read one runtime section.key configuration value, or NULL when unknown.
+#' @export
+linkrs_get_config_value <- function(db, section, key) {
+  check_db(db)
+  res <- .Call(C_linkrs_get_config_value, db$ptr, tostring(section, "section"),
+    tostring(key, "key"))
+  payload_or_raise(res)
+}
+
+#' Write one runtime section.key configuration value.
+#' @export
+linkrs_update_config_value <- function(db, section, key, value) {
+  check_db(db)
+  res <- .Call(C_linkrs_update_config_value, db$ptr, tostring(section, "section"),
+    tostring(key, "key"), tostring(value, "value"))
+  raise_if_failed(res)
+  invisible(TRUE)
+}
+
+#' Reset one runtime section.key configuration value to its default.
+#' @export
+linkrs_reset_config_value <- function(db, section, key) {
+  check_db(db)
+  res <- .Call(C_linkrs_reset_config_value, db$ptr, tostring(section, "section"),
+    tostring(key, "key"))
+  raise_if_failed(res)
+  invisible(TRUE)
+}
+
+#' Apply a section.key -> value map or JSON object at runtime.
+#' @export
+linkrs_bulk_update_config <- function(db, updates) {
+  check_db(db)
+  res <- .Call(C_linkrs_bulk_update_config, db$ptr,
+    to_json_text(updates, "updates"))
+  raise_if_failed(res)
+  invisible(TRUE)
+}
+
+#' Database overview as a parsed list.
+#' @export
+linkrs_overview <- function(db) {
+  check_db(db)
+  res <- .Call(C_linkrs_overview, db$ptr)
+  from_json(payload_or_raise(res))
+}
+
+#' Run a query and write CSV (0) or JSONL (1) to path; returns rows written.
+#' @export
+linkrs_export_to_file <- function(db, query, path, format = 0L) {
+  check_db(db)
+  res <- .Call(C_linkrs_export_to_file, db$ptr, tostring(query, "query"),
+    tostring(path, "path"), as.integer(format))
+  payload_or_raise(res)
+}
+
+#' Terminate another transaction by id.
+#' @export
+linkrs_kill_transaction <- function(db, id) {
+  check_db(db)
+  res <- .Call(C_linkrs_kill_transaction, db$ptr, as.numeric(id))
+  raise_if_failed(res)
+  invisible(TRUE)
+}
+
+#' Number of active transactions.
+#' @export
+linkrs_transaction_count <- function(db) {
+  check_db(db)
+  res <- .Call(C_linkrs_transaction_count, db$ptr)
+  as.integer(payload_or_raise(res))
+}
+
+#' Active transactions as a parsed list.
+#' @export
+linkrs_transaction_list <- function(db) {
+  check_db(db)
+  res <- .Call(C_linkrs_transaction_list, db$ptr)
+  from_json(payload_or_raise(res))
+}
+
+#' Transaction metrics as a parsed list.
+#' @export
+linkrs_transaction_metrics <- function(db) {
+  check_db(db)
+  res <- .Call(C_linkrs_transaction_metrics, db$ptr)
+  from_json(payload_or_raise(res))
+}
+
+#' Label version history as a parsed list, or NULL when unknown.
+#' @export
+linkrs_label_version_history <- function(db, space, label, is_edge = FALSE) {
+  check_db(db)
+  res <- .Call(C_linkrs_label_version_history, db$ptr, tostring(space, "space"),
+    tostring(label, "label"), to_flag(is_edge, "is_edge"))
+  payload <- payload_or_raise(res)
+  if (is.null(payload)) {
+    return(NULL)
+  }
+  from_json(payload)
+}
+
+#' Schema versions applied to a label, as a numeric vector.
+#' @export
+linkrs_applied_versions <- function(db, space, label, is_edge = FALSE) {
+  check_db(db)
+  res <- .Call(C_linkrs_applied_versions, db$ptr, tostring(space, "space"),
+    tostring(label, "label"), to_flag(is_edge, "is_edge"))
+  as.numeric(unlist(from_json(payload_or_raise(res))))
+}
+
+#' Write an executed result to CSV (0) or JSONL (1); returns rows written.
+#' @export
+linkrs_export_result_to_file <- function(session, result, path, format = 0L) {
+  check_session(session)
+  check_result(result)
+  res <- .Call(C_linkrs_export_result_to_file, session$ptr, result$ptr,
+    tostring(path, "path"), as.integer(format))
+  payload_or_raise(res, session)
+}
+
+#' Toggle automatic commit mode for the session.
+#' @export
+linkrs_set_autocommit <- function(session, enabled) {
+  check_session(session)
+  res <- .Call(C_linkrs_set_autocommit, session$ptr, to_flag(enabled, "enabled"))
+  raise_if_failed(res, session)
+  invisible(TRUE)
+}
+
+#' Whether automatic commit mode is enabled.
+#' @export
+linkrs_get_autocommit <- function(session) {
+  check_session(session)
+  res <- .Call(C_linkrs_get_autocommit, session$ptr)
+  payload_or_raise(res, session)
+}
+
+#' Store the advisory lock wait timeout in milliseconds.
+#' @export
+linkrs_busy_timeout <- function(session, timeout_ms) {
+  check_session(session)
+  res <- .Call(C_linkrs_busy_timeout, session$ptr, as.integer(timeout_ms))
+  raise_if_failed(res, session)
+  invisible(TRUE)
+}
+
+#' Read back the advisory busy timeout in milliseconds.
+#' @export
+linkrs_busy_timeout_get <- function(session) {
+  check_session(session)
+  res <- .Call(C_linkrs_busy_timeout_get, session$ptr)
+  as.integer(payload_or_raise(res, session))
+}
+
+#' Request cooperative cancellation of the running query.
+#' @export
+linkrs_interrupt <- function(session) {
+  check_session(session)
+  res <- .Call(C_linkrs_interrupt, session$ptr)
+  raise_if_failed(res, session)
+  invisible(TRUE)
+}
+
+#' Clear a previously requested interrupt.
+#' @export
+linkrs_clear_interrupt <- function(session) {
+  check_session(session)
+  res <- .Call(C_linkrs_clear_interrupt, session$ptr)
+  raise_if_failed(res, session)
+  invisible(TRUE)
+}
+
+#' Whether an interrupt is pending on the session.
+#' @export
+linkrs_is_interrupted <- function(session) {
+  check_session(session)
+  res <- .Call(C_linkrs_is_interrupted, session$ptr)
+  payload_or_raise(res, session)
+}
+
+#' Rows affected by the most recent operation.
+#' @export
+linkrs_changes <- function(session) {
+  check_session(session)
+  res <- .Call(C_linkrs_changes, session$ptr)
+  payload_or_raise(res, session)
+}
+
+#' Cumulative rows affected by the session.
+#' @export
+linkrs_total_changes <- function(session) {
+  check_session(session)
+  res <- .Call(C_linkrs_total_changes, session$ptr)
+  payload_or_raise(res, session)
+}
+
+#' Most recently inserted vertex id; raises not-found when none.
+#' @export
+linkrs_last_insert_vertex_id <- function(session) {
+  check_session(session)
+  res <- .Call(C_linkrs_last_insert_vertex_id, session$ptr)
+  payload_or_raise(res, session)
+}
+
+#' Most recently inserted edge id; raises not-found when none.
+#' @export
+linkrs_last_insert_edge_id <- function(session) {
+  check_session(session)
+  res <- .Call(C_linkrs_last_insert_edge_id, session$ptr)
+  payload_or_raise(res, session)
+}
+
+#' Execute a query with @name parameters from a named list.
+#' @export
+linkrs_execute_named_params <- function(session, query, params = list()) {
+  check_session(session)
+  if (!is.list(params)) {
+    stop_linkrs(20L, "params must be a named list of scalars")
+  }
+  res <- .Call(C_linkrs_execute_named_params, session$ptr,
+    tostring(query, "query"), params)
+  result <- new_handle("linkrs_result", payload_or_raise(res, session), parent = session)
+  reg.finalizer(result,
+    function(e) tryCatch(linkrs_result_free(e), error = function(unused) NULL),
+    onexit = TRUE)
+  result
+}
+
+#' Execute a query with @name parameters and $name variable bindings.
+#' @export
+linkrs_execute_with_variables <- function(session, query, params = list(),
+                                          variables = list()) {
+  check_session(session)
+  if (!is.list(params)) {
+    stop_linkrs(20L, "params must be a named list of scalars")
+  }
+  if (!is.list(variables)) {
+    stop_linkrs(20L, "variables must be a named list of scalars")
+  }
+  res <- .Call(C_linkrs_execute_with_variables, session$ptr,
+    tostring(query, "query"), params, variables)
+  result <- new_handle("linkrs_result", payload_or_raise(res, session), parent = session)
+  reg.finalizer(result,
+    function(e) tryCatch(linkrs_result_free(e), error = function(unused) NULL),
+    onexit = TRUE)
+  result
+}
+
+#' Begin a transaction from a config list, JSON string, or NULL for defaults.
+#' @export
+linkrs_begin_with_config <- function(session, config = NULL) {
+  check_session(session)
+  if (!is.null(config)) {
+    if (is.character(config) && length(config) == 1L && !is.na(config)) {
+      config <- as.character(config)
+    } else if (is.list(config)) {
+      config <- if (length(config) == 0L) NULL else to_json_or_null(config)
+    } else {
+      stop_linkrs(20L, "config must be a list, JSON string or NULL")
+    }
+  }
+  res <- .Call(C_linkrs_txn_begin_with_config, session$ptr, config)
+  txn <- new_handle("linkrs_txn", payload_or_raise(res, session), parent = session)
+  reg.finalizer(txn,
+    function(e) tryCatch(linkrs_txn_free(e), error = function(unused) NULL),
+    onexit = TRUE)
+  txn
+}
+
+#' Execute a query with @name parameters inside a transaction.
+#' @export
+linkrs_txn_execute_named_params <- function(txn, query, params = list()) {
+  check_txn(txn)
+  if (!is.list(params)) {
+    stop_linkrs(20L, "params must be a named list of scalars")
+  }
+  res <- .Call(C_linkrs_txn_execute_named_params, txn$ptr,
+    tostring(query, "query"), params)
+  session <- txn$parent
+  result <- new_handle("linkrs_result", payload_or_raise(res, session), parent = session)
+  reg.finalizer(result,
+    function(e) tryCatch(linkrs_result_free(e), error = function(unused) NULL),
+    onexit = TRUE)
+  result
+}
+
+#' Execute a query with @name parameters and $name variable bindings in a transaction.
+#' @export
+linkrs_txn_execute_with_variables <- function(txn, query, params = list(),
+                                              variables = list()) {
+  check_txn(txn)
+  if (!is.list(params)) {
+    stop_linkrs(20L, "params must be a named list of scalars")
+  }
+  if (!is.list(variables)) {
+    stop_linkrs(20L, "variables must be a named list of scalars")
+  }
+  res <- .Call(C_linkrs_txn_execute_with_variables, txn$ptr,
+    tostring(query, "query"), params, variables)
+  session <- txn$parent
+  result <- new_handle("linkrs_result", payload_or_raise(res, session), parent = session)
+  reg.finalizer(result,
+    function(e) tryCatch(linkrs_result_free(e), error = function(unused) NULL),
+    onexit = TRUE)
+  result
+}
+
+#' Transaction description as a parsed list.
+#' @export
+linkrs_txn_info <- function(txn) {
+  check_txn(txn)
+  res <- .Call(C_linkrs_txn_info, txn$ptr)
+  from_json(payload_or_raise(res, txn$parent))
+}
+
+#' Active savepoints as a parsed list.
+#' @export
+linkrs_txn_list_savepoints <- function(txn) {
+  check_txn(txn)
+  res <- .Call(C_linkrs_txn_list_savepoints, txn$ptr)
+  from_json(payload_or_raise(res, txn$parent))
+}
+
+#' Savepoint id for name, or -1 when absent.
+#' @export
+linkrs_txn_find_savepoint <- function(txn, name) {
+  check_txn(txn)
+  res <- .Call(C_linkrs_txn_find_savepoint, txn$ptr, tostring(name, "name"))
+  payload_or_raise(res, txn$parent)
+}
+
+#' linkrs_value_type_t tag of a column (1-based index).
+#' @export
+linkrs_column_type <- function(result, index) {
+  check_result(result)
+  res <- .Call(C_linkrs_column_type, result$ptr, as.integer(index) - 1L)
+  as.integer(payload_or_raise(res))
+}
+
+#' linkrs_value_type_t tags of every column.
+#' @export
+linkrs_column_types <- function(result) {
+  check_result(result)
+  res <- .Call(C_linkrs_column_types, result$ptr)
+  payload_or_raise(res)
+}
+
+#' Query execution time in milliseconds.
+#' @export
+linkrs_execution_time_ms <- function(result) {
+  check_result(result)
+  res <- .Call(C_linkrs_execution_time_ms, result$ptr)
+  payload_or_raise(res)
+}
+
+#' Rows scanned while producing the result.
+#' @export
+linkrs_rows_scanned <- function(result) {
+  check_result(result)
+  res <- .Call(C_linkrs_rows_scanned, result$ptr)
+  payload_or_raise(res)
 }

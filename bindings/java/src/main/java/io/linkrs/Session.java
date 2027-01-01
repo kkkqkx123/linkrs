@@ -3,6 +3,7 @@ package io.linkrs;
 import java.lang.ref.Cleaner;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
+import java.util.Map;
 
 /**
  * Owner of one native session handle; keeps its database alive.
@@ -164,6 +165,162 @@ public final class Session implements AutoCloseable {
             long[] out = new long[1];
             Json.check(NativeLib.nTxnBeginReadonly(handle, out), handle);
             return new Transaction(out[0], this);
+        }
+    }
+
+    /** Begin a transaction from a config object, JSON string, or null. */
+    public Transaction beginWithConfig(Object config) {
+        byte[] encoded = config == null ? null
+                : (config instanceof String text ? NativeLib.utf8(text) : Json.encode(config));
+        synchronized (lock) {
+            long handle = requireOpen();
+            long[] out = new long[1];
+            Json.check(NativeLib.nTxnBeginWithConfig(handle, encoded, out), handle);
+            return new Transaction(out[0], this);
+        }
+    }
+
+    /** Toggle automatic commit mode. */
+    public void setAutocommit(boolean autocommit) {
+        synchronized (lock) {
+            long handle = requireOpen();
+            Json.check(NativeLib.nSessionSetAutocommit(handle, autocommit ? 1 : 0), handle);
+        }
+    }
+
+    /** Whether automatic commit mode is enabled. */
+    public boolean getAutocommit() {
+        synchronized (lock) {
+            return NativeLib.nSessionGetAutocommit(requireOpen()) != 0;
+        }
+    }
+
+    /** Store the advisory lock wait timeout in milliseconds. */
+    public void busyTimeout(int timeoutMs) {
+        synchronized (lock) {
+            long handle = requireOpen();
+            Json.check(NativeLib.nBusyTimeout(handle, timeoutMs), handle);
+        }
+    }
+
+    /** Read back the advisory busy timeout in milliseconds. */
+    public int busyTimeoutGet() {
+        synchronized (lock) {
+            int value = NativeLib.nBusyTimeoutGet(requireOpen());
+            if (value < 0) {
+                throw Json.failure(1, 0);
+            }
+            return value;
+        }
+    }
+
+    /** Request cooperative cancellation of the running query. */
+    public void interrupt() {
+        synchronized (lock) {
+            long handle = requireOpen();
+            Json.check(NativeLib.nConnectionInterrupt(handle), handle);
+        }
+    }
+
+    /** Clear a previously requested interrupt. */
+    public void clearInterrupt() {
+        synchronized (lock) {
+            long handle = requireOpen();
+            Json.check(NativeLib.nConnectionClearInterrupt(handle), handle);
+        }
+    }
+
+    /** Whether an interrupt is pending on this session. */
+    public boolean isInterrupted() {
+        synchronized (lock) {
+            int flag = NativeLib.nConnectionIsInterrupted(requireOpen());
+            if (flag < 0) {
+                throw Json.failure(1, 0);
+            }
+            return flag != 0;
+        }
+    }
+
+    /** Rows affected by the most recent operation. */
+    public long changes() {
+        synchronized (lock) {
+            return NativeLib.nSessionChanges(requireOpen());
+        }
+    }
+
+    /** Cumulative rows affected by the session. */
+    public long totalChanges() {
+        synchronized (lock) {
+            return NativeLib.nSessionTotalChanges(requireOpen());
+        }
+    }
+
+    /** Most recently inserted vertex id; raises not-found when none. */
+    public long lastInsertVertexId() {
+        synchronized (lock) {
+            long handle = requireOpen();
+            long[] out = new long[1];
+            Json.check(NativeLib.nSessionLastInsertVertexId(handle, out), handle);
+            return out[0];
+        }
+    }
+
+    /** Most recently inserted edge id; raises not-found when none. */
+    public long lastInsertEdgeId() {
+        synchronized (lock) {
+            long handle = requireOpen();
+            long[] out = new long[1];
+            Json.check(NativeLib.nSessionLastInsertEdgeId(handle, out), handle);
+            return out[0];
+        }
+    }
+
+    /** Execute a query with @name parameters. */
+    public Result executeNamedParams(String query, Map<String, Object> params) {
+        if (params == null || params.isEmpty()) {
+            return execute(query);
+        }
+        Transaction.NamedArrays packed = Transaction.NamedArrays.pack(params);
+        synchronized (lock) {
+            long handle = requireOpen();
+            long[] out = new long[1];
+            Json.check(NativeLib.nExecuteNamedParamsHandle(handle, NativeLib.utf8(query),
+                    packed.names, packed.values.types, packed.values.longs,
+                    packed.values.doubles, packed.values.strings, out), handle);
+            return new Result(out[0], this);
+        }
+    }
+
+    /** Execute a query with @name parameters and $name variable bindings. */
+    public Result executeWithVariables(String query, Map<String, Object> params,
+            Map<String, Object> variables) {
+        Map<String, Object> p = params == null ? Map.of() : params;
+        Map<String, Object> v = variables == null ? Map.of() : variables;
+        if (p.isEmpty() && v.isEmpty()) {
+            return execute(query);
+        }
+        Transaction.NamedArrays packedParams = Transaction.NamedArrays.pack(p);
+        Transaction.NamedArrays packedVars = Transaction.NamedArrays.pack(v);
+        synchronized (lock) {
+            long handle = requireOpen();
+            long[] out = new long[1];
+            Json.check(NativeLib.nExecuteWithVariablesHandle(handle, NativeLib.utf8(query),
+                    packedParams.names, packedParams.values.types, packedParams.values.longs,
+                    packedParams.values.doubles, packedParams.values.strings, packedVars.names,
+                    packedVars.values.types, packedVars.values.longs, packedVars.values.doubles,
+                    packedVars.values.strings, out), handle);
+            return new Result(out[0], this);
+        }
+    }
+
+    /** Write an executed result to CSV (0) or JSONL (1); returns rows written. */
+    public long exportResultToFile(Result result, String path, int format) {
+        synchronized (lock) {
+            long handle = requireOpen();
+            long[] rows = new long[1];
+            Json.check(NativeLib.nExportResultToFile(handle, result.requireOpen(),
+                    NativeLib.utf8(path), format, rows), handle);
+            return rows[0];
         }
     }
 }

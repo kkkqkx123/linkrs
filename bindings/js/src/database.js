@@ -88,6 +88,34 @@ function packValues(params) {
   return { buf, keepalive };
 }
 
+function encodeJsonText(value) {
+  if (typeof value === "string") {
+    return value;
+  }
+  return JSON.stringify(value);
+}
+
+function packNamed(params) {
+  let entries;
+  if (params instanceof Map) {
+    entries = [...params.entries()];
+  } else if (params !== null && typeof params === "object" && !Array.isArray(params)) {
+    entries = Object.entries(params);
+  } else {
+    throw new MisuseError("named parameters must be an object or Map", LINKRS_MISUSE);
+  }
+  const names = Buffer.alloc(8 * entries.length);
+  const keepalive = [];
+  entries.forEach(([name, _value], i) => {
+    const raw = Buffer.from(`${String(name)}\0`, "utf8");
+    keepalive.push(raw);
+    names.writeBigUInt64LE(ffi.getRawPointer(raw), i * 8);
+  });
+  const packed = packValues(entries.map(([, value]) => value));
+  keepalive.push(...packed.keepalive);
+  return { names, values: packed.buf, keepalive, count: BigInt(entries.length) };
+}
+
 export class Config {
   constructor(handle) {
     this._handle = handle;
@@ -120,6 +148,85 @@ export class Config {
 
   get closed() {
     return this._closed;
+  }
+
+  _requireOpen() {
+    if (this._closed || this._handle === null) {
+      throw new MisuseError("config is closed", LINKRS_MISUSE);
+    }
+    return this._handle;
+  }
+
+  _check(code) {
+    raiseForCode(code, lastMessage());
+  }
+
+  setCacheSize(sizeMb) {
+    this._check(functions.linkrs_config_set_cache_size(this._requireOpen(), Number(sizeMb)));
+  }
+
+  setTimeout(timeoutMs) {
+    this._check(functions.linkrs_config_set_timeout(this._requireOpen(), Number(timeoutMs)));
+  }
+
+  setReadOnly(readOnly) {
+    this._check(
+      functions.linkrs_config_set_read_only(this._requireOpen(), readOnly ? 1 : 0),
+    );
+  }
+
+  setCreateIfMissing(create) {
+    this._check(
+      functions.linkrs_config_set_create_if_missing(this._requireOpen(), create ? 1 : 0),
+    );
+  }
+
+  setEnableWal(enable) {
+    this._check(functions.linkrs_config_set_enable_wal(this._requireOpen(), enable ? 1 : 0));
+  }
+
+  setCheckpointOnClose(enable) {
+    this._check(
+      functions.linkrs_config_set_checkpoint_on_close(this._requireOpen(), enable ? 1 : 0),
+    );
+  }
+
+  setSyncMode(mode) {
+    this._check(functions.linkrs_config_set_sync_mode(this._requireOpen(), Number(mode)));
+  }
+
+  setVectorEnabled(enable) {
+    this._check(
+      functions.linkrs_config_set_vector_enabled(this._requireOpen(), enable ? 1 : 0),
+    );
+  }
+
+  setVectorLocalDir(directory) {
+    this._check(
+      functions.linkrs_config_set_vector_local_dir(this._requireOpen(), String(directory)),
+    );
+  }
+
+  setVectorQdrant(client) {
+    this._check(
+      functions.linkrs_config_set_vector_qdrant(this._requireOpen(), encodeJsonText(client)),
+    );
+  }
+
+  isMemory() {
+    const flag = functions.linkrs_config_is_memory(this._requireOpen());
+    if (flag < 0) {
+      raiseForCode(20, lastMessage());
+    }
+    return flag !== 0;
+  }
+
+  getPath() {
+    const ptr = functions.linkrs_config_get_path(this._requireOpen());
+    if (ptr === 0n) {
+      return null;
+    }
+    return takeString(ptr);
   }
 
   close() {
@@ -194,6 +301,37 @@ export class Result {
       names.push(takeString(ptr));
     }
     return names;
+  }
+
+  columnType(index) {
+    return functions.linkrs_column_type(this._requireOpen(), Number(index));
+  }
+
+  columnTypes() {
+    const handle = this._requireOpen();
+    const count = functions.linkrs_column_count(handle);
+    if (count < 0) {
+      raiseForCode(1, lastMessage());
+    }
+    const types = [];
+    for (let i = 0; i < count; i += 1) {
+      types.push(functions.linkrs_column_type(handle, i));
+    }
+    return types;
+  }
+
+  executionTimeMs() {
+    const out = Buffer.alloc(8);
+    this._session._check(
+      functions.linkrs_result_execution_time_ms(this._requireOpen(), out),
+    );
+    return out.readBigUInt64LE(0);
+  }
+
+  rowsScanned() {
+    const out = Buffer.alloc(8);
+    this._session._check(functions.linkrs_result_rows_scanned(this._requireOpen(), out));
+    return out.readBigUInt64LE(0);
   }
 
   rows() {
@@ -272,6 +410,38 @@ export class Transaction {
     return new Result(readPointer(out), this._session);
   }
 
+  executeNamedParams(query, params = {}) {
+    const packed = packNamed(params);
+    if (packed.count === 0n) {
+      return this.execute(query);
+    }
+    const out = outPointer();
+    this._session._check(
+      functions.linkrs_txn_execute_named_params(
+        this._requireOpen(), String(query), packed.names, packed.values, packed.count, out,
+      ),
+    );
+    return new Result(readPointer(out), this._session);
+  }
+
+  executeWithVariables(query, params = {}, variables = {}) {
+    const packedParams = packNamed(params ?? {});
+    const packedVars = packNamed(variables ?? {});
+    if (packedParams.count === 0n && packedVars.count === 0n) {
+      return this.execute(query);
+    }
+    const out = outPointer();
+    this._session._check(
+      functions.linkrs_txn_execute_with_variables(
+        this._requireOpen(), String(query),
+        packedParams.names, packedParams.values, packedParams.count,
+        packedVars.names, packedVars.values, packedVars.count,
+        out,
+      ),
+    );
+    return new Result(readPointer(out), this._session);
+  }
+
   commit() {
     this._session._check(functions.linkrs_txn_commit(this._requireOpen()));
   }
@@ -296,6 +466,22 @@ export class Transaction {
     this._session._check(
       functions.linkrs_txn_rollback_to_savepoint(this._requireOpen(), BigInt(id)),
     );
+  }
+
+  info() {
+    const out = outPointer();
+    this._session._check(functions.linkrs_txn_info(this._requireOpen(), out));
+    return takeJson(readPointer(out));
+  }
+
+  listSavepoints() {
+    const out = outPointer();
+    this._session._check(functions.linkrs_txn_list_savepoints(this._requireOpen(), out));
+    return takeJson(readPointer(out));
+  }
+
+  findSavepoint(name) {
+    return functions.linkrs_txn_find_savepoint(this._requireOpen(), String(name));
   }
 }
 
@@ -408,6 +594,114 @@ export class Session {
     const out = outPointer();
     this._check(functions.linkrs_txn_begin_readonly(this._requireOpen(), out));
     return new Transaction(readPointer(out), this);
+  }
+
+  beginWithConfig(config = null) {
+    const text = config === null || config === undefined ? null : encodeJsonText(config);
+    const out = outPointer();
+    this._check(functions.linkrs_txn_begin_with_config(this._requireOpen(), text, out));
+    return new Transaction(readPointer(out), this);
+  }
+
+  setAutocommit(enabled) {
+    this._check(
+      functions.linkrs_session_set_autocommit(this._requireOpen(), enabled ? 1 : 0),
+    );
+  }
+
+  getAutocommit() {
+    const raw = functions.linkrs_session_get_autocommit(this._requireOpen());
+    return (raw & 1) !== 0;
+  }
+
+  busyTimeout(timeoutMs) {
+    this._check(functions.linkrs_busy_timeout(this._requireOpen(), Number(timeoutMs)));
+  }
+
+  busyTimeoutGet() {
+    const value = functions.linkrs_busy_timeout_get(this._requireOpen());
+    if (value < 0) {
+      raiseForCode(1, lastMessage());
+    }
+    return value;
+  }
+
+  interrupt() {
+    this._check(functions.linkrs_connection_interrupt(this._requireOpen()));
+  }
+
+  clearInterrupt() {
+    this._check(functions.linkrs_connection_clear_interrupt(this._requireOpen()));
+  }
+
+  isInterrupted() {
+    const flag = functions.linkrs_connection_is_interrupted(this._requireOpen());
+    if (flag < 0) {
+      raiseForCode(1, lastMessage());
+    }
+    return flag !== 0;
+  }
+
+  changes() {
+    return functions.linkrs_session_changes(this._requireOpen());
+  }
+
+  totalChanges() {
+    return functions.linkrs_session_total_changes(this._requireOpen());
+  }
+
+  lastInsertVertexId() {
+    const out = Buffer.alloc(8);
+    this._check(functions.linkrs_session_last_insert_vertex_id(this._requireOpen(), out));
+    return out.readBigUInt64LE(0);
+  }
+
+  lastInsertEdgeId() {
+    const out = Buffer.alloc(8);
+    this._check(functions.linkrs_session_last_insert_edge_id(this._requireOpen(), out));
+    return out.readBigUInt64LE(0);
+  }
+
+  executeNamedParams(query, params = {}) {
+    const packed = packNamed(params);
+    if (packed.count === 0n) {
+      return this.execute(query);
+    }
+    const out = outPointer();
+    this._check(
+      functions.linkrs_execute_named_params(
+        this._requireOpen(), String(query), packed.names, packed.values, packed.count, out,
+      ),
+    );
+    return new Result(readPointer(out), this);
+  }
+
+  executeWithVariables(query, params = {}, variables = {}) {
+    const packedParams = packNamed(params ?? {});
+    const packedVars = packNamed(variables ?? {});
+    if (packedParams.count === 0n && packedVars.count === 0n) {
+      return this.execute(query);
+    }
+    const out = outPointer();
+    this._check(
+      functions.linkrs_execute_with_variables(
+        this._requireOpen(), String(query),
+        packedParams.names, packedParams.values, packedParams.count,
+        packedVars.names, packedVars.values, packedVars.count,
+        out,
+      ),
+    );
+    return new Result(readPointer(out), this);
+  }
+
+  exportResultToFile(result, path, format = 0) {
+    const out = Buffer.alloc(8);
+    this._check(
+      functions.linkrs_export_result_to_file(
+        this._requireOpen(), result._requireOpen(), String(path), Number(format), out,
+      ),
+    );
+    return out.readBigUInt64LE(0);
   }
 }
 
@@ -581,6 +875,106 @@ export class Database {
     );
     if (ptr === 0n) {
       return null;
+    }
+    return takeJson(ptr);
+  }
+
+  getConfigValue(section, key) {
+    const ptr = functions.linkrs_config_get_value(
+      this._requireOpen(), encodeStr(section), encodeStr(key),
+    );
+    if (ptr === 0n) {
+      return null;
+    }
+    return takeString(ptr);
+  }
+
+  updateConfigValue(section, key, value) {
+    this._check(
+      functions.linkrs_config_update_value(
+        this._requireOpen(), encodeStr(section), encodeStr(key), encodeStr(value),
+      ),
+    );
+  }
+
+  resetConfigValue(section, key) {
+    this._check(
+      functions.linkrs_config_reset_value(
+        this._requireOpen(), encodeStr(section), encodeStr(key),
+      ),
+    );
+  }
+
+  bulkUpdateConfig(updates) {
+    this._check(
+      functions.linkrs_config_bulk_update(this._requireOpen(), encodeJsonText(updates)),
+    );
+  }
+
+  overview() {
+    const ptr = functions.linkrs_database_overview(this._requireOpen());
+    if (ptr === 0n) {
+      raiseForCode(1, lastMessage());
+    }
+    return takeJson(ptr);
+  }
+
+  exportToFile(query, path, format = 0) {
+    const out = Buffer.alloc(8);
+    this._check(
+      functions.linkrs_export_to_file(
+        this._requireOpen(), String(query), String(path), Number(format), out,
+      ),
+    );
+    return out.readBigUInt64LE(0);
+  }
+
+  killTransaction(txnId) {
+    this._check(
+      functions.linkrs_kill_transaction(this._requireOpen(), BigInt(txnId)),
+    );
+  }
+
+  transactionCount() {
+    const count = functions.linkrs_transaction_count(this._requireOpen());
+    if (count < 0) {
+      raiseForCode(1, lastMessage());
+    }
+    return count;
+  }
+
+  transactionList() {
+    const ptr = functions.linkrs_transaction_list(this._requireOpen());
+    if (ptr === 0n) {
+      raiseForCode(1, lastMessage());
+    }
+    return takeJson(ptr);
+  }
+
+  transactionMetrics() {
+    const ptr = functions.linkrs_transaction_metrics(this._requireOpen());
+    if (ptr === 0n) {
+      raiseForCode(1, lastMessage());
+    }
+    return takeJson(ptr);
+  }
+
+  labelVersionHistory(space, label, isEdge = false) {
+    const ptr = functions.linkrs_label_version_history(
+      this._requireOpen(), encodeStr(space), encodeStr(label), isEdge ? 1 : 0,
+    );
+    if (ptr === 0n) {
+      return null;
+    }
+    return takeJson(ptr);
+  }
+
+  appliedVersions(space, label, isEdge = false) {
+    const ptr = functions.linkrs_applied_versions(
+      this._requireOpen(), encodeStr(space), encodeStr(label), isEdge ? 1 : 0,
+    );
+    if (ptr === 0n) {
+      raiseForCode(1, lastMessage());
     }
     return takeJson(ptr);
   }

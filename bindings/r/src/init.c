@@ -52,6 +52,54 @@ SEXP C_linkrs_create_edge_type(SEXP r_db, SEXP r_space, SEXP r_name, SEXP r_prop
 SEXP C_linkrs_drop_edge_type(SEXP r_db, SEXP r_space, SEXP r_name);
 SEXP C_linkrs_list_edge_types(SEXP r_db, SEXP r_space);
 SEXP C_linkrs_get_edge_type(SEXP r_db, SEXP r_space, SEXP r_name);
+SEXP C_linkrs_config_set_cache_size(SEXP r_cfg, SEXP r_size);
+SEXP C_linkrs_config_set_timeout(SEXP r_cfg, SEXP r_timeout);
+SEXP C_linkrs_config_set_read_only(SEXP r_cfg, SEXP r_flag);
+SEXP C_linkrs_config_set_create_if_missing(SEXP r_cfg, SEXP r_flag);
+SEXP C_linkrs_config_set_enable_wal(SEXP r_cfg, SEXP r_flag);
+SEXP C_linkrs_config_set_checkpoint_on_close(SEXP r_cfg, SEXP r_flag);
+SEXP C_linkrs_config_set_sync_mode(SEXP r_cfg, SEXP r_mode);
+SEXP C_linkrs_config_set_vector_enabled(SEXP r_cfg, SEXP r_flag);
+SEXP C_linkrs_config_set_vector_local_dir(SEXP r_cfg, SEXP r_dir);
+SEXP C_linkrs_config_set_vector_qdrant(SEXP r_cfg, SEXP r_client);
+SEXP C_linkrs_config_is_memory(SEXP r_cfg);
+SEXP C_linkrs_config_get_path(SEXP r_cfg);
+SEXP C_linkrs_get_config_value(SEXP r_db, SEXP r_section, SEXP r_key);
+SEXP C_linkrs_update_config_value(SEXP r_db, SEXP r_section, SEXP r_key, SEXP r_value);
+SEXP C_linkrs_reset_config_value(SEXP r_db, SEXP r_section, SEXP r_key);
+SEXP C_linkrs_bulk_update_config(SEXP r_db, SEXP r_updates);
+SEXP C_linkrs_overview(SEXP r_db);
+SEXP C_linkrs_export_to_file(SEXP r_db, SEXP r_query, SEXP r_path, SEXP r_format);
+SEXP C_linkrs_export_result_to_file(SEXP r_sess, SEXP r_res, SEXP r_path, SEXP r_format);
+SEXP C_linkrs_kill_transaction(SEXP r_db, SEXP r_id);
+SEXP C_linkrs_transaction_count(SEXP r_db);
+SEXP C_linkrs_transaction_list(SEXP r_db);
+SEXP C_linkrs_transaction_metrics(SEXP r_db);
+SEXP C_linkrs_label_version_history(SEXP r_db, SEXP r_space, SEXP r_label, SEXP r_is_edge);
+SEXP C_linkrs_applied_versions(SEXP r_db, SEXP r_space, SEXP r_label, SEXP r_is_edge);
+SEXP C_linkrs_set_autocommit(SEXP r_sess, SEXP r_flag);
+SEXP C_linkrs_get_autocommit(SEXP r_sess);
+SEXP C_linkrs_busy_timeout(SEXP r_sess, SEXP r_ms);
+SEXP C_linkrs_busy_timeout_get(SEXP r_sess);
+SEXP C_linkrs_interrupt(SEXP r_sess);
+SEXP C_linkrs_clear_interrupt(SEXP r_sess);
+SEXP C_linkrs_is_interrupted(SEXP r_sess);
+SEXP C_linkrs_changes(SEXP r_sess);
+SEXP C_linkrs_total_changes(SEXP r_sess);
+SEXP C_linkrs_last_insert_vertex_id(SEXP r_sess);
+SEXP C_linkrs_last_insert_edge_id(SEXP r_sess);
+SEXP C_linkrs_execute_named_params(SEXP r_sess, SEXP r_query, SEXP r_params);
+SEXP C_linkrs_execute_with_variables(SEXP r_sess, SEXP r_query, SEXP r_params, SEXP r_vars);
+SEXP C_linkrs_txn_begin_with_config(SEXP r_sess, SEXP r_config);
+SEXP C_linkrs_txn_execute_named_params(SEXP r_txn, SEXP r_query, SEXP r_params);
+SEXP C_linkrs_txn_execute_with_variables(SEXP r_txn, SEXP r_query, SEXP r_params, SEXP r_vars);
+SEXP C_linkrs_txn_info(SEXP r_txn);
+SEXP C_linkrs_txn_list_savepoints(SEXP r_txn);
+SEXP C_linkrs_txn_find_savepoint(SEXP r_txn, SEXP r_name);
+SEXP C_linkrs_column_type(SEXP r_res, SEXP r_index);
+SEXP C_linkrs_column_types(SEXP r_res);
+SEXP C_linkrs_execution_time_ms(SEXP r_res);
+SEXP C_linkrs_rows_scanned(SEXP r_res);
 
 static const R_CallMethodDef call_methods[] = {
     {"C_linkrs_open", (DL_FUNC) &C_linkrs_open, 1},
@@ -91,7 +139,7 @@ static const R_CallMethodDef call_methods[] = {
     {"C_linkrs_txn_savepoint", (DL_FUNC) &C_linkrs_txn_savepoint, 2},
     {"C_linkrs_txn_release_savepoint", (DL_FUNC) &C_linkrs_txn_release_savepoint, 2},
     {"C_linkrs_txn_rollback_to_savepoint", (DL_FUNC) &C_linkrs_txn_rollback_to_savepoint, 2},
-    {"C_linkrs_create_space", (DL_FUNC) &C_linkrs_create_space, 5},
+    {"C_linkrs_create_space", (DL_FUNC) &C_linkrs_create_space, 6},
     {"C_linkrs_drop_space", (DL_FUNC) &C_linkrs_drop_space, 2},
     {"C_linkrs_list_spaces", (DL_FUNC) &C_linkrs_list_spaces, 1},
     {"C_linkrs_get_space", (DL_FUNC) &C_linkrs_get_space, 2},
@@ -103,6 +151,54 @@ static const R_CallMethodDef call_methods[] = {
     {"C_linkrs_drop_edge_type", (DL_FUNC) &C_linkrs_drop_edge_type, 3},
     {"C_linkrs_list_edge_types", (DL_FUNC) &C_linkrs_list_edge_types, 2},
     {"C_linkrs_get_edge_type", (DL_FUNC) &C_linkrs_get_edge_type, 3},
+    {"C_linkrs_config_set_cache_size", (DL_FUNC) &C_linkrs_config_set_cache_size, 2},
+    {"C_linkrs_config_set_timeout", (DL_FUNC) &C_linkrs_config_set_timeout, 2},
+    {"C_linkrs_config_set_read_only", (DL_FUNC) &C_linkrs_config_set_read_only, 2},
+    {"C_linkrs_config_set_create_if_missing", (DL_FUNC) &C_linkrs_config_set_create_if_missing, 2},
+    {"C_linkrs_config_set_enable_wal", (DL_FUNC) &C_linkrs_config_set_enable_wal, 2},
+    {"C_linkrs_config_set_checkpoint_on_close", (DL_FUNC) &C_linkrs_config_set_checkpoint_on_close, 2},
+    {"C_linkrs_config_set_sync_mode", (DL_FUNC) &C_linkrs_config_set_sync_mode, 2},
+    {"C_linkrs_config_set_vector_enabled", (DL_FUNC) &C_linkrs_config_set_vector_enabled, 2},
+    {"C_linkrs_config_set_vector_local_dir", (DL_FUNC) &C_linkrs_config_set_vector_local_dir, 2},
+    {"C_linkrs_config_set_vector_qdrant", (DL_FUNC) &C_linkrs_config_set_vector_qdrant, 2},
+    {"C_linkrs_config_is_memory", (DL_FUNC) &C_linkrs_config_is_memory, 1},
+    {"C_linkrs_config_get_path", (DL_FUNC) &C_linkrs_config_get_path, 1},
+    {"C_linkrs_get_config_value", (DL_FUNC) &C_linkrs_get_config_value, 3},
+    {"C_linkrs_update_config_value", (DL_FUNC) &C_linkrs_update_config_value, 4},
+    {"C_linkrs_reset_config_value", (DL_FUNC) &C_linkrs_reset_config_value, 3},
+    {"C_linkrs_bulk_update_config", (DL_FUNC) &C_linkrs_bulk_update_config, 2},
+    {"C_linkrs_overview", (DL_FUNC) &C_linkrs_overview, 1},
+    {"C_linkrs_export_to_file", (DL_FUNC) &C_linkrs_export_to_file, 4},
+    {"C_linkrs_export_result_to_file", (DL_FUNC) &C_linkrs_export_result_to_file, 4},
+    {"C_linkrs_kill_transaction", (DL_FUNC) &C_linkrs_kill_transaction, 2},
+    {"C_linkrs_transaction_count", (DL_FUNC) &C_linkrs_transaction_count, 1},
+    {"C_linkrs_transaction_list", (DL_FUNC) &C_linkrs_transaction_list, 1},
+    {"C_linkrs_transaction_metrics", (DL_FUNC) &C_linkrs_transaction_metrics, 1},
+    {"C_linkrs_label_version_history", (DL_FUNC) &C_linkrs_label_version_history, 4},
+    {"C_linkrs_applied_versions", (DL_FUNC) &C_linkrs_applied_versions, 4},
+    {"C_linkrs_set_autocommit", (DL_FUNC) &C_linkrs_set_autocommit, 2},
+    {"C_linkrs_get_autocommit", (DL_FUNC) &C_linkrs_get_autocommit, 1},
+    {"C_linkrs_busy_timeout", (DL_FUNC) &C_linkrs_busy_timeout, 2},
+    {"C_linkrs_busy_timeout_get", (DL_FUNC) &C_linkrs_busy_timeout_get, 1},
+    {"C_linkrs_interrupt", (DL_FUNC) &C_linkrs_interrupt, 1},
+    {"C_linkrs_clear_interrupt", (DL_FUNC) &C_linkrs_clear_interrupt, 1},
+    {"C_linkrs_is_interrupted", (DL_FUNC) &C_linkrs_is_interrupted, 1},
+    {"C_linkrs_changes", (DL_FUNC) &C_linkrs_changes, 1},
+    {"C_linkrs_total_changes", (DL_FUNC) &C_linkrs_total_changes, 1},
+    {"C_linkrs_last_insert_vertex_id", (DL_FUNC) &C_linkrs_last_insert_vertex_id, 1},
+    {"C_linkrs_last_insert_edge_id", (DL_FUNC) &C_linkrs_last_insert_edge_id, 1},
+    {"C_linkrs_execute_named_params", (DL_FUNC) &C_linkrs_execute_named_params, 3},
+    {"C_linkrs_execute_with_variables", (DL_FUNC) &C_linkrs_execute_with_variables, 4},
+    {"C_linkrs_txn_begin_with_config", (DL_FUNC) &C_linkrs_txn_begin_with_config, 2},
+    {"C_linkrs_txn_execute_named_params", (DL_FUNC) &C_linkrs_txn_execute_named_params, 3},
+    {"C_linkrs_txn_execute_with_variables", (DL_FUNC) &C_linkrs_txn_execute_with_variables, 4},
+    {"C_linkrs_txn_info", (DL_FUNC) &C_linkrs_txn_info, 1},
+    {"C_linkrs_txn_list_savepoints", (DL_FUNC) &C_linkrs_txn_list_savepoints, 1},
+    {"C_linkrs_txn_find_savepoint", (DL_FUNC) &C_linkrs_txn_find_savepoint, 2},
+    {"C_linkrs_column_type", (DL_FUNC) &C_linkrs_column_type, 2},
+    {"C_linkrs_column_types", (DL_FUNC) &C_linkrs_column_types, 1},
+    {"C_linkrs_execution_time_ms", (DL_FUNC) &C_linkrs_execution_time_ms, 1},
+    {"C_linkrs_rows_scanned", (DL_FUNC) &C_linkrs_rows_scanned, 1},
     {NULL, NULL, 0}
 };
 

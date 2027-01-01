@@ -134,4 +134,46 @@ public final class Result implements AutoCloseable {
             return Json.row(out[0]);
         }
     }
+
+    /** linkrs_value_type_t tag of a column. */
+    public int columnType(int index) {
+        synchronized (lock) {
+            return NativeLib.nColumnType(requireOpen(), index);
+        }
+    }
+
+    /** linkrs_value_type_t tags of every column. */
+    public int[] columnTypes() {
+        synchronized (lock) {
+            long handle = requireOpen();
+            int count = NativeLib.nColumnCount(handle);
+            if (count < 0) {
+                throw Json.failure(1, 0);
+            }
+            int[] types = new int[count];
+            for (int i = 0; i < count; i++) {
+                types[i] = NativeLib.nColumnType(handle, i);
+            }
+            return types;
+        }
+    }
+
+    /** Query execution time in milliseconds. */
+    public long executionTimeMs() {
+        synchronized (lock) {
+            long[] out = new long[1];
+            Json.check(NativeLib.nResultExecutionTimeMs(requireOpen(), out),
+                    session.nativeHandle());
+            return out[0];
+        }
+    }
+
+    /** Rows scanned while producing the result. */
+    public long rowsScanned() {
+        synchronized (lock) {
+            long[] out = new long[1];
+            Json.check(NativeLib.nResultRowsScanned(requireOpen(), out), session.nativeHandle());
+            return out[0];
+        }
+    }
 }

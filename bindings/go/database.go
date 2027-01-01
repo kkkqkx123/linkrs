@@ -11,6 +11,7 @@ import "C"
 import (
 	"encoding/json"
 	"runtime"
+	"sort"
 	"sync"
 	"unsafe"
 )
@@ -119,6 +120,64 @@ func valueParts(values []C.struct_linkrs_value_t) (*C.struct_linkrs_value_t, C.s
 	return &values[0], C.size_t(len(values))
 }
 
+func namesPtr(names []*C.char) **C.char {
+	if len(names) == 0 {
+		return nil
+	}
+	return &names[0]
+}
+
+// packNamed builds sorted name pointers and their scalar values. The returned
+// cleanup releases every CString copy.
+func packNamed(params map[string]any) ([]*C.char, []C.struct_linkrs_value_t, func(), error) {
+	keys := make([]string, 0, len(params))
+	for key := range params {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	ordered := make([]any, len(keys))
+	for i, key := range keys {
+		ordered[i] = params[key]
+	}
+	values, dones, err := packValues(ordered)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	frees := make([]func(), 0, len(keys)+len(dones))
+	frees = append(frees, dones...)
+	names := make([]*C.char, len(keys))
+	for i, key := range keys {
+		cKey := C.CString(key)
+		names[i] = cKey
+		keyCopy := cKey
+		frees = append(frees, func() { C.free(unsafe.Pointer(keyCopy)) })
+	}
+	cleanup := func() {
+		for _, free := range frees {
+			free()
+		}
+	}
+	return names, values, cleanup, nil
+}
+
+func jsonText(value any) (string, error) {
+	if text, ok := value.(string); ok {
+		return text, nil
+	}
+	raw, err := json.Marshal(value)
+	if err != nil {
+		return "", newError(CodeMisuse, ExtendedNone, -1, "value is not JSON serializable")
+	}
+	return string(raw), nil
+}
+
+func flagCode(flag bool) C.int {
+	if flag {
+		return 1
+	}
+	return 0
+}
+
 // Config owns one native configuration handle.
 type Config struct {
 	mu     sync.RWMutex
@@ -175,6 +234,149 @@ func (c *Config) Closed() bool {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return c.closed
+}
+
+func (c *Config) fail(code C.int) error {
+	if code == C.int(CodeOK) {
+		return nil
+	}
+	return newError(int(code), ExtendedNone, -1, lastMessage())
+}
+
+// SetCacheSize sets the cache size in megabytes.
+func (c *Config) SetCacheSize(sizeMb int) error {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.closed || c.handle == nil {
+		return newError(CodeMisuse, ExtendedNone, -1, "config is closed")
+	}
+	return c.fail(C.linkrs_config_set_cache_size(c.handle, C.int(sizeMb)))
+}
+
+// SetTimeout sets the default timeout in milliseconds.
+func (c *Config) SetTimeout(timeoutMs int) error {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.closed || c.handle == nil {
+		return newError(CodeMisuse, ExtendedNone, -1, "config is closed")
+	}
+	return c.fail(C.linkrs_config_set_timeout(c.handle, C.int(timeoutMs)))
+}
+
+// SetReadOnly toggles read-only opening.
+func (c *Config) SetReadOnly(readOnly bool) error {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.closed || c.handle == nil {
+		return newError(CodeMisuse, ExtendedNone, -1, "config is closed")
+	}
+	return c.fail(C.linkrs_config_set_read_only(c.handle, flagCode(readOnly)))
+}
+
+// SetCreateIfMissing toggles creating the database when the path is absent.
+func (c *Config) SetCreateIfMissing(create bool) error {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.closed || c.handle == nil {
+		return newError(CodeMisuse, ExtendedNone, -1, "config is closed")
+	}
+	return c.fail(C.linkrs_config_set_create_if_missing(c.handle, flagCode(create)))
+}
+
+// SetEnableWAL toggles write-ahead logging.
+func (c *Config) SetEnableWAL(enable bool) error {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.closed || c.handle == nil {
+		return newError(CodeMisuse, ExtendedNone, -1, "config is closed")
+	}
+	return c.fail(C.linkrs_config_set_enable_wal(c.handle, flagCode(enable)))
+}
+
+// SetCheckpointOnClose toggles a final checkpoint on close.
+func (c *Config) SetCheckpointOnClose(enable bool) error {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.closed || c.handle == nil {
+		return newError(CodeMisuse, ExtendedNone, -1, "config is closed")
+	}
+	return c.fail(C.linkrs_config_set_checkpoint_on_close(c.handle, flagCode(enable)))
+}
+
+// SetSyncMode selects 0=Full, 1=Normal, 2=Off.
+func (c *Config) SetSyncMode(mode int) error {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.closed || c.handle == nil {
+		return newError(CodeMisuse, ExtendedNone, -1, "config is closed")
+	}
+	return c.fail(C.linkrs_config_set_sync_mode(c.handle, C.int(mode)))
+}
+
+// SetVectorEnabled toggles the vector subsystem.
+func (c *Config) SetVectorEnabled(enable bool) error {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.closed || c.handle == nil {
+		return newError(CodeMisuse, ExtendedNone, -1, "config is closed")
+	}
+	return c.fail(C.linkrs_config_set_vector_enabled(c.handle, flagCode(enable)))
+}
+
+// SetVectorLocalDir selects the local vector engine directory.
+func (c *Config) SetVectorLocalDir(directory string) error {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.closed || c.handle == nil {
+		return newError(CodeMisuse, ExtendedNone, -1, "config is closed")
+	}
+	cDir := cString(directory)
+	defer C.free(unsafe.Pointer(cDir))
+	return c.fail(C.linkrs_config_set_vector_local_dir(c.handle, cDir))
+}
+
+// SetVectorQdrant configures the remote Qdrant engine from a JSON document.
+func (c *Config) SetVectorQdrant(client any) error {
+	text, err := jsonText(client)
+	if err != nil {
+		return err
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.closed || c.handle == nil {
+		return newError(CodeMisuse, ExtendedNone, -1, "config is closed")
+	}
+	cClient := cString(text)
+	defer C.free(unsafe.Pointer(cClient))
+	return c.fail(C.linkrs_config_set_vector_qdrant(c.handle, cClient))
+}
+
+// IsMemory reports whether the configuration targets an in-memory database.
+func (c *Config) IsMemory() (bool, error) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.closed || c.handle == nil {
+		return false, newError(CodeMisuse, ExtendedNone, -1, "config is closed")
+	}
+	flag := int(C.linkrs_config_is_memory(c.handle))
+	if flag < 0 {
+		return false, newError(CodeMisuse, ExtendedNone, -1, lastMessage())
+	}
+	return flag != 0, nil
+}
+
+// GetPath returns the configured database path, or nil for memory configs.
+func (c *Config) GetPath() (*string, error) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.closed || c.handle == nil {
+		return nil, newError(CodeMisuse, ExtendedNone, -1, "config is closed")
+	}
+	out := C.linkrs_config_get_path(c.handle)
+	if out == nil {
+		return nil, nil
+	}
+	return strPtr(takeString(out)), nil
 }
 
 // Database owns one native database handle.
@@ -524,6 +726,218 @@ func (db *Database) tagOrEdgeType(isTag bool, space, name string, properties any
 	return db.fail(C.linkrs_create_edge_type(db.handle, cSpace, cName, cProps))
 }
 
+// GetConfigValue reads one runtime section.key value, or nil when unknown.
+func (db *Database) GetConfigValue(section, key string) (*string, error) {
+	db.mu.RLock()
+	defer db.mu.RUnlock()
+	if db.closed || db.handle == nil {
+		return nil, newError(CodeMisuse, ExtendedNone, -1, "database is closed")
+	}
+	cSection := cString(section)
+	defer C.free(unsafe.Pointer(cSection))
+	cKey := cString(key)
+	defer C.free(unsafe.Pointer(cKey))
+	out := C.linkrs_config_get_value(db.handle, cSection, cKey)
+	if out == nil {
+		return nil, nil
+	}
+	return strPtr(takeString(out)), nil
+}
+
+// UpdateConfigValue writes one runtime section.key value.
+func (db *Database) UpdateConfigValue(section, key, value string) error {
+	db.mu.RLock()
+	defer db.mu.RUnlock()
+	if db.closed || db.handle == nil {
+		return newError(CodeMisuse, ExtendedNone, -1, "database is closed")
+	}
+	cSection := cString(section)
+	defer C.free(unsafe.Pointer(cSection))
+	cKey := cString(key)
+	defer C.free(unsafe.Pointer(cKey))
+	cValue := cString(value)
+	defer C.free(unsafe.Pointer(cValue))
+	return db.fail(C.linkrs_config_update_value(db.handle, cSection, cKey, cValue))
+}
+
+// ResetConfigValue resets one runtime section.key to its compiled default.
+func (db *Database) ResetConfigValue(section, key string) error {
+	db.mu.RLock()
+	defer db.mu.RUnlock()
+	if db.closed || db.handle == nil {
+		return newError(CodeMisuse, ExtendedNone, -1, "database is closed")
+	}
+	cSection := cString(section)
+	defer C.free(unsafe.Pointer(cSection))
+	cKey := cString(key)
+	defer C.free(unsafe.Pointer(cKey))
+	return db.fail(C.linkrs_config_reset_value(db.handle, cSection, cKey))
+}
+
+// BulkUpdateConfig applies a JSON object or Go value mapping
+// "section.key" to its value string.
+func (db *Database) BulkUpdateConfig(updates any) error {
+	text, err := jsonText(updates)
+	if err != nil {
+		return err
+	}
+	db.mu.RLock()
+	defer db.mu.RUnlock()
+	if db.closed || db.handle == nil {
+		return newError(CodeMisuse, ExtendedNone, -1, "database is closed")
+	}
+	cUpdates := cString(text)
+	defer C.free(unsafe.Pointer(cUpdates))
+	return db.fail(C.linkrs_config_bulk_update(db.handle, cUpdates))
+}
+
+// Overview returns the database overview document.
+func (db *Database) Overview() (map[string]any, error) {
+	db.mu.RLock()
+	defer db.mu.RUnlock()
+	if db.closed || db.handle == nil {
+		return nil, newError(CodeMisuse, ExtendedNone, -1, "database is closed")
+	}
+	out := C.linkrs_database_overview(db.handle)
+	if out == nil {
+		return nil, newError(CodeError, ExtendedNone, -1, lastMessage())
+	}
+	var overview map[string]any
+	if err := decodeText(out, &overview); err != nil {
+		return nil, err
+	}
+	return overview, nil
+}
+
+// ExportToFile runs query and writes CSV (0) or JSONL (1) to path,
+// returning the number of rows written.
+func (db *Database) ExportToFile(query, path string, format int) (uint64, error) {
+	db.mu.RLock()
+	defer db.mu.RUnlock()
+	if db.closed || db.handle == nil {
+		return 0, newError(CodeMisuse, ExtendedNone, -1, "database is closed")
+	}
+	cQuery := cString(query)
+	defer C.free(unsafe.Pointer(cQuery))
+	cPath := cString(path)
+	defer C.free(unsafe.Pointer(cPath))
+	var rows C.uint64_t
+	if err := db.fail(C.linkrs_export_to_file(db.handle, cQuery, cPath, C.int(format), &rows)); err != nil {
+		return 0, err
+	}
+	return uint64(rows), nil
+}
+
+// KillTransaction terminates another transaction by id.
+func (db *Database) KillTransaction(id uint64) error {
+	db.mu.RLock()
+	defer db.mu.RUnlock()
+	if db.closed || db.handle == nil {
+		return newError(CodeMisuse, ExtendedNone, -1, "database is closed")
+	}
+	return db.fail(C.linkrs_kill_transaction(db.handle, C.uint64_t(id)))
+}
+
+// TransactionCount returns the number of active transactions.
+func (db *Database) TransactionCount() (int, error) {
+	db.mu.RLock()
+	defer db.mu.RUnlock()
+	if db.closed || db.handle == nil {
+		return 0, newError(CodeMisuse, ExtendedNone, -1, "database is closed")
+	}
+	count := int(C.linkrs_transaction_count(db.handle))
+	if count < 0 {
+		return 0, newError(CodeError, ExtendedNone, -1, lastMessage())
+	}
+	return count, nil
+}
+
+// TransactionList returns the active transactions.
+func (db *Database) TransactionList() ([]map[string]any, error) {
+	db.mu.RLock()
+	defer db.mu.RUnlock()
+	if db.closed || db.handle == nil {
+		return nil, newError(CodeMisuse, ExtendedNone, -1, "database is closed")
+	}
+	out := C.linkrs_transaction_list(db.handle)
+	if out == nil {
+		return nil, newError(CodeError, ExtendedNone, -1, lastMessage())
+	}
+	var list []map[string]any
+	if err := decodeText(out, &list); err != nil {
+		return nil, err
+	}
+	if list == nil {
+		list = []map[string]any{}
+	}
+	return list, nil
+}
+
+// TransactionMetrics returns the transaction metrics document.
+func (db *Database) TransactionMetrics() (map[string]any, error) {
+	db.mu.RLock()
+	defer db.mu.RUnlock()
+	if db.closed || db.handle == nil {
+		return nil, newError(CodeMisuse, ExtendedNone, -1, "database is closed")
+	}
+	out := C.linkrs_transaction_metrics(db.handle)
+	if out == nil {
+		return nil, newError(CodeError, ExtendedNone, -1, lastMessage())
+	}
+	var metrics map[string]any
+	if err := decodeText(out, &metrics); err != nil {
+		return nil, err
+	}
+	return metrics, nil
+}
+
+// LabelVersionHistory returns the label version history, or nil when unknown.
+func (db *Database) LabelVersionHistory(space, label string, isEdge bool) (map[string]any, error) {
+	db.mu.RLock()
+	defer db.mu.RUnlock()
+	if db.closed || db.handle == nil {
+		return nil, newError(CodeMisuse, ExtendedNone, -1, "database is closed")
+	}
+	cSpace := cString(space)
+	defer C.free(unsafe.Pointer(cSpace))
+	cLabel := cString(label)
+	defer C.free(unsafe.Pointer(cLabel))
+	out := C.linkrs_label_version_history(db.handle, cSpace, cLabel, flagCode(isEdge))
+	if out == nil {
+		return nil, nil
+	}
+	var history map[string]any
+	if err := decodeText(out, &history); err != nil {
+		return nil, err
+	}
+	return history, nil
+}
+
+// AppliedVersions returns the schema versions applied to a label.
+func (db *Database) AppliedVersions(space, label string, isEdge bool) ([]uint64, error) {
+	db.mu.RLock()
+	defer db.mu.RUnlock()
+	if db.closed || db.handle == nil {
+		return nil, newError(CodeMisuse, ExtendedNone, -1, "database is closed")
+	}
+	cSpace := cString(space)
+	defer C.free(unsafe.Pointer(cSpace))
+	cLabel := cString(label)
+	defer C.free(unsafe.Pointer(cLabel))
+	out := C.linkrs_applied_versions(db.handle, cSpace, cLabel, flagCode(isEdge))
+	if out == nil {
+		return nil, newError(CodeError, ExtendedNone, -1, lastMessage())
+	}
+	var versions []uint64
+	if err := decodeText(out, &versions); err != nil {
+		return nil, err
+	}
+	if versions == nil {
+		versions = []uint64{}
+	}
+	return versions, nil
+}
+
 // Session owns one native session handle and keeps its database alive.
 type Session struct {
 	mu     sync.RWMutex
@@ -721,6 +1135,277 @@ func (s *Session) begin(readonly bool) (*Transaction, error) {
 	return txn, nil
 }
 
+// BeginWithConfig starts a transaction from a JSON config object, string, or
+// nil for defaults. Recognized keys: read_only, timeout_ms,
+// query_timeout_ms, statement_timeout_ms, idle_timeout_ms, durability,
+// isolation.
+func (s *Session) BeginWithConfig(config any) (*Transaction, error) {
+	var text string
+	var hasText bool
+	switch v := config.(type) {
+	case nil:
+		hasText = false
+	case string:
+		text, hasText = v, true
+	default:
+		body, err := json.Marshal(v)
+		if err != nil {
+			return nil, newError(CodeMisuse, ExtendedNone, -1, "transaction config is not JSON serializable")
+		}
+		text, hasText = string(body), true
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed || s.handle == nil {
+		return nil, newError(CodeMisuse, ExtendedNone, -1, "session is closed")
+	}
+	var cConfig *C.char
+	if hasText {
+		cConfig = cString(text)
+		defer C.free(unsafe.Pointer(cConfig))
+	}
+	var out *C.struct_linkrs_txn_t
+	if err := s.fail(C.linkrs_txn_begin_with_config(s.handle, cConfig, &out)); err != nil {
+		return nil, err
+	}
+	txn := &Transaction{handle: out, session: s}
+	runtime.SetFinalizer(txn, func(target *Transaction) { _ = target.Close() })
+	return txn, nil
+}
+
+// SetAutocommit toggles automatic commit mode for the session.
+func (s *Session) SetAutocommit(autocommit bool) error {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed || s.handle == nil {
+		return newError(CodeMisuse, ExtendedNone, -1, "session is closed")
+	}
+	return s.fail(C.linkrs_session_set_autocommit(s.handle, C.bool(autocommit)))
+}
+
+// GetAutocommit reports whether automatic commit mode is enabled.
+func (s *Session) GetAutocommit() (bool, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed || s.handle == nil {
+		return false, newError(CodeMisuse, ExtendedNone, -1, "session is closed")
+	}
+	return bool(C.linkrs_session_get_autocommit(s.handle)), nil
+}
+
+// BusyTimeout stores the advisory lock wait timeout in milliseconds.
+func (s *Session) BusyTimeout(timeoutMs int) error {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed || s.handle == nil {
+		return newError(CodeMisuse, ExtendedNone, -1, "session is closed")
+	}
+	return s.fail(C.linkrs_busy_timeout(s.handle, C.int(timeoutMs)))
+}
+
+// BusyTimeoutGet reads back the advisory busy timeout in milliseconds.
+func (s *Session) BusyTimeoutGet() (int, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed || s.handle == nil {
+		return 0, newError(CodeMisuse, ExtendedNone, -1, "session is closed")
+	}
+	value := int(C.linkrs_busy_timeout_get(s.handle))
+	if value < 0 {
+		return 0, newError(CodeError, ExtendedNone, -1, lastMessage())
+	}
+	return value, nil
+}
+
+// Interrupt requests cooperative cancellation of the running query.
+func (s *Session) Interrupt() error {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed || s.handle == nil {
+		return newError(CodeMisuse, ExtendedNone, -1, "session is closed")
+	}
+	return s.fail(C.linkrs_connection_interrupt(s.handle))
+}
+
+// ClearInterrupt clears a previously requested interrupt.
+func (s *Session) ClearInterrupt() error {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed || s.handle == nil {
+		return newError(CodeMisuse, ExtendedNone, -1, "session is closed")
+	}
+	return s.fail(C.linkrs_connection_clear_interrupt(s.handle))
+}
+
+// IsInterrupted reports whether an interrupt is pending on the session.
+func (s *Session) IsInterrupted() (bool, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed || s.handle == nil {
+		return false, newError(CodeMisuse, ExtendedNone, -1, "session is closed")
+	}
+	flag := int(C.linkrs_connection_is_interrupted(s.handle))
+	if flag < 0 {
+		return false, newError(CodeError, ExtendedNone, -1, lastMessage())
+	}
+	return flag != 0, nil
+}
+
+// Changes returns the rows affected by the most recent operation.
+func (s *Session) Changes() (uint64, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed || s.handle == nil {
+		return 0, newError(CodeMisuse, ExtendedNone, -1, "session is closed")
+	}
+	return uint64(C.linkrs_session_changes(s.handle)), nil
+}
+
+// TotalChanges returns the cumulative rows affected by the session.
+func (s *Session) TotalChanges() (uint64, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed || s.handle == nil {
+		return 0, newError(CodeMisuse, ExtendedNone, -1, "session is closed")
+	}
+	return uint64(C.linkrs_session_total_changes(s.handle)), nil
+}
+
+// LastInsertVertexID returns the most recently inserted vertex id; when no
+// vertex was inserted the C API reports not-found and the error is returned.
+func (s *Session) LastInsertVertexID() (uint64, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed || s.handle == nil {
+		return 0, newError(CodeMisuse, ExtendedNone, -1, "session is closed")
+	}
+	var id C.uint64_t
+	if err := s.fail(C.linkrs_session_last_insert_vertex_id(s.handle, &id)); err != nil {
+		return 0, err
+	}
+	return uint64(id), nil
+}
+
+// LastInsertEdgeID returns the most recently inserted edge id; when no edge
+// was inserted the C API reports not-found and the error is returned.
+func (s *Session) LastInsertEdgeID() (uint64, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed || s.handle == nil {
+		return 0, newError(CodeMisuse, ExtendedNone, -1, "session is closed")
+	}
+	var id C.uint64_t
+	if err := s.fail(C.linkrs_session_last_insert_edge_id(s.handle, &id)); err != nil {
+		return 0, err
+	}
+	return uint64(id), nil
+}
+
+// ExecuteNamedParams runs a query with @name parameters.
+func (s *Session) ExecuteNamedParams(query string, params map[string]any) (*Result, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed || s.handle == nil {
+		return nil, newError(CodeMisuse, ExtendedNone, -1, "session is closed")
+	}
+	if len(params) == 0 {
+		cQuery := cString(query)
+		defer C.free(unsafe.Pointer(cQuery))
+		var out *C.struct_linkrs_result_t
+		if err := s.fail(C.linkrs_execute(s.handle, cQuery, &out)); err != nil {
+			return nil, err
+		}
+		return newResult(out, s), nil
+	}
+	names, values, cleanup, err := packNamed(params)
+	if err != nil {
+		return nil, err
+	}
+	defer cleanup()
+	data, size := valueParts(values)
+	cQuery := cString(query)
+	defer C.free(unsafe.Pointer(cQuery))
+	var out *C.struct_linkrs_result_t
+	if err := s.fail(C.linkrs_execute_named_params(s.handle, cQuery, namesPtr(names), data, size, &out)); err != nil {
+		return nil, err
+	}
+	return newResult(out, s), nil
+}
+
+// ExecuteWithVariables runs a query with @name parameters and $name session
+// variable bindings.
+func (s *Session) ExecuteWithVariables(query string, params, variables map[string]any) (*Result, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed || s.handle == nil {
+		return nil, newError(CodeMisuse, ExtendedNone, -1, "session is closed")
+	}
+	if len(params) == 0 && len(variables) == 0 {
+		cQuery := cString(query)
+		defer C.free(unsafe.Pointer(cQuery))
+		var out *C.struct_linkrs_result_t
+		if err := s.fail(C.linkrs_execute(s.handle, cQuery, &out)); err != nil {
+			return nil, err
+		}
+		return newResult(out, s), nil
+	}
+	var pNames []*C.char
+	var pValues []C.struct_linkrs_value_t
+	var pCleanup = func() {}
+	if len(params) > 0 {
+		var err error
+		pNames, pValues, pCleanup, err = packNamed(params)
+		if err != nil {
+			return nil, err
+		}
+		defer pCleanup()
+	}
+	var vNames []*C.char
+	var vValues []C.struct_linkrs_value_t
+	var vCleanup = func() {}
+	if len(variables) > 0 {
+		var err error
+		vNames, vValues, vCleanup, err = packNamed(variables)
+		if err != nil {
+			return nil, err
+		}
+		defer vCleanup()
+	}
+	pData, pSize := valueParts(pValues)
+	vData, vSize := valueParts(vValues)
+	cQuery := cString(query)
+	defer C.free(unsafe.Pointer(cQuery))
+	var out *C.struct_linkrs_result_t
+	if err := s.fail(C.linkrs_execute_with_variables(s.handle, cQuery, namesPtr(pNames), pData, pSize, namesPtr(vNames), vData, vSize, &out)); err != nil {
+		return nil, err
+	}
+	return newResult(out, s), nil
+}
+
+// ExportResultToFile writes an executed result to CSV (0) or JSONL (1),
+// returning the number of rows written.
+func (s *Session) ExportResultToFile(result *Result, path string, format int) (uint64, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed || s.handle == nil {
+		return 0, newError(CodeMisuse, ExtendedNone, -1, "session is closed")
+	}
+	result.mu.RLock()
+	if result.closed || result.handle == nil {
+		result.mu.RUnlock()
+		return 0, newError(CodeMisuse, ExtendedNone, -1, "result is closed")
+	}
+	resultHandle := result.handle
+	result.mu.RUnlock()
+	cPath := cString(path)
+	defer C.free(unsafe.Pointer(cPath))
+	var rows C.uint64_t
+	if err := s.fail(C.linkrs_export_result_to_file(s.handle, resultHandle, cPath, C.int(format), &rows)); err != nil {
+		return 0, err
+	}
+	return uint64(rows), nil
+}
+
 // Result owns one native result handle and keeps its session alive.
 type Result struct {
 	mu      sync.RWMutex
@@ -852,6 +1537,62 @@ func (r *Result) Row(index int) (map[string]any, error) {
 		return nil, err
 	}
 	return row, nil
+}
+
+// ColumnType returns the linkrs_value_type_t tag of a column.
+func (r *Result) ColumnType(index int) (int, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if r.closed || r.handle == nil {
+		return 0, newError(CodeMisuse, ExtendedNone, -1, "result is closed")
+	}
+	return int(C.linkrs_column_type(r.handle, C.int(index))), nil
+}
+
+// ColumnTypes returns the linkrs_value_type_t tags of every column.
+func (r *Result) ColumnTypes() ([]int, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if r.closed || r.handle == nil {
+		return nil, newError(CodeMisuse, ExtendedNone, -1, "result is closed")
+	}
+	count := int(C.linkrs_column_count(r.handle))
+	if count < 0 {
+		return nil, newError(CodeError, ExtendedNone, -1, lastMessage())
+	}
+	types := make([]int, 0, count)
+	for i := 0; i < count; i++ {
+		types = append(types, int(C.linkrs_column_type(r.handle, C.int(i))))
+	}
+	return types, nil
+}
+
+// ExecutionTimeMs returns the query execution time in milliseconds.
+func (r *Result) ExecutionTimeMs() (uint64, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if r.closed || r.handle == nil {
+		return 0, newError(CodeMisuse, ExtendedNone, -1, "result is closed")
+	}
+	var out C.uint64_t
+	if err := r.session.fail(C.linkrs_result_execution_time_ms(r.handle, &out)); err != nil {
+		return 0, err
+	}
+	return uint64(out), nil
+}
+
+// RowsScanned returns the number of rows scanned while producing the result.
+func (r *Result) RowsScanned() (uint64, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if r.closed || r.handle == nil {
+		return 0, newError(CodeMisuse, ExtendedNone, -1, "result is closed")
+	}
+	var out C.uint64_t
+	if err := r.session.fail(C.linkrs_result_rows_scanned(r.handle, &out)); err != nil {
+		return 0, err
+	}
+	return uint64(out), nil
 }
 
 // Transaction owns one native transaction handle and keeps its session alive.
@@ -988,4 +1729,136 @@ func (t *Transaction) RollbackToSavepoint(id int64) error {
 		return newError(CodeMisuse, ExtendedNone, -1, "transaction is closed")
 	}
 	return t.session.fail(C.linkrs_txn_rollback_to_savepoint(t.handle, C.int64_t(id)))
+}
+
+// ExecuteNamedParams runs a query with @name parameters inside the transaction.
+func (t *Transaction) ExecuteNamedParams(query string, params map[string]any) (*Result, error) {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	if t.closed || t.handle == nil {
+		return nil, newError(CodeMisuse, ExtendedNone, -1, "transaction is closed")
+	}
+	if len(params) == 0 {
+		cQuery := cString(query)
+		defer C.free(unsafe.Pointer(cQuery))
+		var out *C.struct_linkrs_result_t
+		if err := t.session.fail(C.linkrs_txn_execute(t.handle, cQuery, &out)); err != nil {
+			return nil, err
+		}
+		return newResult(out, t.session), nil
+	}
+	names, values, cleanup, err := packNamed(params)
+	if err != nil {
+		return nil, err
+	}
+	defer cleanup()
+	data, size := valueParts(values)
+	cQuery := cString(query)
+	defer C.free(unsafe.Pointer(cQuery))
+	var out *C.struct_linkrs_result_t
+	if err := t.session.fail(C.linkrs_txn_execute_named_params(t.handle, cQuery, namesPtr(names), data, size, &out)); err != nil {
+		return nil, err
+	}
+	return newResult(out, t.session), nil
+}
+
+// ExecuteWithVariables runs a query with @name parameters and $name session
+// variable bindings inside the transaction.
+func (t *Transaction) ExecuteWithVariables(query string, params, variables map[string]any) (*Result, error) {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	if t.closed || t.handle == nil {
+		return nil, newError(CodeMisuse, ExtendedNone, -1, "transaction is closed")
+	}
+	if len(params) == 0 && len(variables) == 0 {
+		cQuery := cString(query)
+		defer C.free(unsafe.Pointer(cQuery))
+		var out *C.struct_linkrs_result_t
+		if err := t.session.fail(C.linkrs_txn_execute(t.handle, cQuery, &out)); err != nil {
+			return nil, err
+		}
+		return newResult(out, t.session), nil
+	}
+	var pNames []*C.char
+	var pValues []C.struct_linkrs_value_t
+	if len(params) > 0 {
+		var err error
+		var cleanup func()
+		pNames, pValues, cleanup, err = packNamed(params)
+		if err != nil {
+			return nil, err
+		}
+		defer cleanup()
+	}
+	var vNames []*C.char
+	var vValues []C.struct_linkrs_value_t
+	if len(variables) > 0 {
+		var err error
+		var cleanup func()
+		vNames, vValues, cleanup, err = packNamed(variables)
+		if err != nil {
+			return nil, err
+		}
+		defer cleanup()
+	}
+	pData, pSize := valueParts(pValues)
+	vData, vSize := valueParts(vValues)
+	cQuery := cString(query)
+	defer C.free(unsafe.Pointer(cQuery))
+	var out *C.struct_linkrs_result_t
+	if err := t.session.fail(C.linkrs_txn_execute_with_variables(t.handle, cQuery, namesPtr(pNames), pData, pSize, namesPtr(vNames), vData, vSize, &out)); err != nil {
+		return nil, err
+	}
+	return newResult(out, t.session), nil
+}
+
+// Info returns the transaction description.
+func (t *Transaction) Info() (map[string]any, error) {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	if t.closed || t.handle == nil {
+		return nil, newError(CodeMisuse, ExtendedNone, -1, "transaction is closed")
+	}
+	var out *C.char
+	if err := t.session.fail(C.linkrs_txn_info(t.handle, &out)); err != nil {
+		return nil, err
+	}
+	var info map[string]any
+	if err := decodeText(out, &info); err != nil {
+		return nil, err
+	}
+	return info, nil
+}
+
+// ListSavepoints returns the active savepoints of the transaction.
+func (t *Transaction) ListSavepoints() ([]map[string]any, error) {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	if t.closed || t.handle == nil {
+		return nil, newError(CodeMisuse, ExtendedNone, -1, "transaction is closed")
+	}
+	var out *C.char
+	if err := t.session.fail(C.linkrs_txn_list_savepoints(t.handle, &out)); err != nil {
+		return nil, err
+	}
+	var savepoints []map[string]any
+	if err := decodeText(out, &savepoints); err != nil {
+		return nil, err
+	}
+	if savepoints == nil {
+		savepoints = []map[string]any{}
+	}
+	return savepoints, nil
+}
+
+// FindSavepoint returns the id for name, or -1 when absent.
+func (t *Transaction) FindSavepoint(name string) (int64, error) {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	if t.closed || t.handle == nil {
+		return -1, newError(CodeMisuse, ExtendedNone, -1, "transaction is closed")
+	}
+	cName := cString(name)
+	defer C.free(unsafe.Pointer(cName))
+	return int64(C.linkrs_txn_find_savepoint(t.handle, cName)), nil
 }

@@ -4,6 +4,7 @@ import java.lang.ref.Cleaner;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 
 /**
  * Owner of one native transaction handle; keeps its session alive.
@@ -138,6 +139,92 @@ public final class Transaction implements AutoCloseable {
         synchronized (lock) {
             Json.check(NativeLib.nTxnRollbackToSavepoint(requireOpen(), id),
                     session.nativeHandle());
+        }
+    }
+
+    /** Name array and parallel value arrays for @name bindings. */
+    static final class NamedArrays {
+        final byte[][] names;
+        final ParamArrays values;
+
+        NamedArrays(byte[][] names, ParamArrays values) {
+            this.names = names;
+            this.values = values;
+        }
+
+        static NamedArrays pack(Map<String, Object> params) {
+            int count = params.size();
+            byte[][] names = new byte[count][];
+            List<Object> values = new ArrayList<>(count);
+            int i = 0;
+            for (Map.Entry<String, Object> entry : params.entrySet()) {
+                names[i++] = NativeLib.utf8(entry.getKey());
+                values.add(entry.getValue());
+            }
+            return new NamedArrays(names, ParamArrays.pack(values));
+        }
+    }
+
+    /** Execute a query with @name parameters inside the transaction. */
+    public Result executeNamedParams(String query, Map<String, Object> params) {
+        if (params == null || params.isEmpty()) {
+            return execute(query);
+        }
+        NamedArrays packed = NamedArrays.pack(params);
+        synchronized (lock) {
+            long[] out = new long[1];
+            Json.check(NativeLib.nTxnExecuteNamedParamsHandle(requireOpen(),
+                    NativeLib.utf8(query), packed.names, packed.values.types,
+                    packed.values.longs, packed.values.doubles, packed.values.strings, out),
+                    session.nativeHandle());
+            return new Result(out[0], session);
+        }
+    }
+
+    /** Execute a query with @name parameters and $name variable bindings. */
+    public Result executeWithVariables(String query, Map<String, Object> params,
+            Map<String, Object> variables) {
+        Map<String, Object> p = params == null ? Map.of() : params;
+        Map<String, Object> v = variables == null ? Map.of() : variables;
+        if (p.isEmpty() && v.isEmpty()) {
+            return execute(query);
+        }
+        NamedArrays packedParams = NamedArrays.pack(p);
+        NamedArrays packedVars = NamedArrays.pack(v);
+        synchronized (lock) {
+            long[] out = new long[1];
+            Json.check(NativeLib.nTxnExecuteWithVariablesHandle(requireOpen(),
+                    NativeLib.utf8(query), packedParams.names, packedParams.values.types,
+                    packedParams.values.longs, packedParams.values.doubles,
+                    packedParams.values.strings, packedVars.names, packedVars.values.types,
+                    packedVars.values.longs, packedVars.values.doubles,
+                    packedVars.values.strings, out), session.nativeHandle());
+            return new Result(out[0], session);
+        }
+    }
+
+    /** Transaction description as a map. */
+    public Map<String, Object> info() {
+        synchronized (lock) {
+            byte[][] out = new byte[1][];
+            Json.check(NativeLib.nTxnInfo(requireOpen(), out), session.nativeHandle());
+            return Json.row(out[0]);
+        }
+    }
+
+    /** Active savepoints as a list of maps. */
+    public List<Map<String, Object>> listSavepoints() {
+        synchronized (lock) {
+            byte[][] out = new byte[1][];
+            Json.check(NativeLib.nTxnListSavepoints(requireOpen(), out), session.nativeHandle());
+            return Json.rowList(out[0]);
+        }
+    }
+
+    /** Savepoint id for name, or -1 when absent. */
+    public long findSavepoint(String name) {
+        synchronized (lock) {
+            return NativeLib.nTxnFindSavepoint(requireOpen(), NativeLib.utf8(name));
         }
     }
 

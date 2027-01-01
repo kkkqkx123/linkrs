@@ -12,6 +12,8 @@ final class Json {
     private static final ObjectMapper MAPPER = new ObjectMapper();
     private static final TypeReference<List<String>> STRING_LIST = new TypeReference<>() {
     };
+    private static final TypeReference<List<Long>> LONG_LIST = new TypeReference<>() {
+    };
     private static final TypeReference<List<Map<String, Object>>> ROW_LIST = new TypeReference<>() {
     };
     private static final TypeReference<Map<String, Object>> ROW = new TypeReference<>() {
@@ -33,6 +35,10 @@ final class Json {
 
     static List<String> stringList(byte[] json) {
         return parse(json, STRING_LIST);
+    }
+
+    static List<Long> longList(byte[] json) {
+        return parse(json, LONG_LIST);
     }
 
     static List<Map<String, Object>> rowList(byte[] json) {

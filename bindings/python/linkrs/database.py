@@ -88,6 +88,31 @@ def _pack_values(params):
     return values, keepalive
 
 
+def _encode_json_text(value):
+    """Host JSON document for C entry points taking a JSON string."""
+    if isinstance(value, str):
+        return value.encode("utf-8")
+    return json.dumps(value).encode("utf-8")
+
+
+def _pack_named(params):
+    """Build parallel name and value arrays from a name->scalar mapping."""
+    if not hasattr(params, "items"):
+        raise errors.MisuseError(
+            "named parameters must be a mapping", code=errors.LINKRS_MISUSE
+        )
+    items = list(params.items())
+    names = (ctypes.c_char_p * len(items))()
+    keepalive = []
+    for i, (name, _value) in enumerate(items):
+        raw = str(name).encode("utf-8")
+        keepalive.append(raw)
+        names[i] = raw
+    values, value_keepalive = _pack_values([value for _name, value in items])
+    keepalive.extend(value_keepalive)
+    return names, values, keepalive
+
+
 class Config:
     """Owner of one linkrs_config_t handle."""
 
@@ -114,6 +139,77 @@ class Config:
         if not handle:
             raise errors.LinkrsError(_last_message(), code=errors.LINKRS_NOMEM)
         return cls(handle)
+
+    def _check_open(self):
+        if self._handle is None:
+            raise errors.MisuseError("config is closed", code=errors.LINKRS_MISUSE)
+
+    def _check(self, code):
+        errors.raise_for_code(code, _last_message())
+
+    def set_cache_size(self, size_mb):
+        self._check_open()
+        self._check(_lib.linkrs_config_set_cache_size(self._handle, int(size_mb)))
+
+    def set_timeout(self, timeout_ms):
+        self._check_open()
+        self._check(_lib.linkrs_config_set_timeout(self._handle, int(timeout_ms)))
+
+    def set_read_only(self, read_only):
+        self._check_open()
+        self._check(_lib.linkrs_config_set_read_only(self._handle, int(bool(read_only))))
+
+    def set_create_if_missing(self, create):
+        self._check_open()
+        self._check(
+            _lib.linkrs_config_set_create_if_missing(self._handle, int(bool(create)))
+        )
+
+    def set_enable_wal(self, enable):
+        self._check_open()
+        self._check(_lib.linkrs_config_set_enable_wal(self._handle, int(bool(enable))))
+
+    def set_checkpoint_on_close(self, enable):
+        self._check_open()
+        self._check(
+            _lib.linkrs_config_set_checkpoint_on_close(self._handle, int(bool(enable)))
+        )
+
+    def set_sync_mode(self, mode):
+        self._check_open()
+        self._check(_lib.linkrs_config_set_sync_mode(self._handle, int(mode)))
+
+    def set_vector_enabled(self, enable):
+        self._check_open()
+        self._check(
+            _lib.linkrs_config_set_vector_enabled(self._handle, int(bool(enable)))
+        )
+
+    def set_vector_local_dir(self, directory):
+        self._check_open()
+        self._check(
+            _lib.linkrs_config_set_vector_local_dir(self._handle, _encode_str(str(directory)))
+        )
+
+    def set_vector_qdrant(self, client):
+        self._check_open()
+        self._check(
+            _lib.linkrs_config_set_vector_qdrant(self._handle, _encode_json_text(client))
+        )
+
+    def is_memory(self):
+        self._check_open()
+        flag = _lib.linkrs_config_is_memory(self._handle)
+        if flag < 0:
+            raise errors.LinkrsError(_last_message(), code=errors.LINKRS_MISUSE)
+        return bool(flag)
+
+    def get_path(self):
+        self._check_open()
+        addr = _lib.linkrs_config_get_path(self._handle)
+        if not addr:
+            return None
+        return _take_string(addr)
 
     def close(self):
         if self._handle is not None:
@@ -184,6 +280,31 @@ class Result:
                 raise errors.LinkrsError(_last_message())
             names.append(_take_string(addr))
         return names
+
+    def column_type(self, index):
+        """Column value type tag from ``linkrs_value_type_t``."""
+        self._check_open()
+        return _lib.linkrs_column_type(self._handle, int(index))
+
+    def column_types(self):
+        self._check_open()
+        return [self.column_type(i) for i in range(self.column_count())]
+
+    def execution_time_ms(self):
+        self._check_open()
+        out = ctypes.c_uint64()
+        self._session._check(
+            _lib.linkrs_result_execution_time_ms(self._handle, ctypes.byref(out))
+        )
+        return out.value
+
+    def rows_scanned(self):
+        self._check_open()
+        out = ctypes.c_uint64()
+        self._session._check(
+            _lib.linkrs_result_rows_scanned(self._handle, ctypes.byref(out))
+        )
+        return out.value
 
     def rows(self):
         """All rows as a list of dicts via the JSON shortcut.
@@ -274,6 +395,51 @@ class Transaction:
         keepalive.clear()
         return Result(out.value, self._session)
 
+    def execute_named_params(self, query, params):
+        """Execute with ``@name`` bindings resolved from a mapping."""
+        self._check_open()
+        params = dict(params)
+        if not params:
+            return self.execute(query)
+        names, values, keepalive = _pack_named(params)
+        out = ctypes.c_void_p()
+        self._session._check(
+            _lib.linkrs_txn_execute_named_params(
+                self._handle, _encode_str(query), names, values, len(params),
+                ctypes.byref(out),
+            )
+        )
+        keepalive.clear()
+        return Result(out.value, self._session)
+
+    def execute_with_variables(self, query, params=None, variables=None):
+        """Execute with ``@name`` parameters and ``$name`` variable bindings."""
+        self._check_open()
+        params = dict(params or {})
+        variables = dict(variables or {})
+        if not params and not variables:
+            return self.execute(query)
+        if params:
+            p_names, p_values, p_keep = _pack_named(params)
+        else:
+            p_names, p_values, p_keep = None, None, []
+        if variables:
+            v_names, v_values, v_keep = _pack_named(variables)
+        else:
+            v_names, v_values, v_keep = None, None, []
+        out = ctypes.c_void_p()
+        self._session._check(
+            _lib.linkrs_txn_execute_with_variables(
+                self._handle, _encode_str(query),
+                p_names, p_values, len(params),
+                v_names, v_values, len(variables),
+                ctypes.byref(out),
+            )
+        )
+        p_keep.clear()
+        v_keep.clear()
+        return Result(out.value, self._session)
+
     def commit(self):
         self._check_open()
         self._session._check(_lib.linkrs_txn_commit(self._handle))
@@ -299,6 +465,27 @@ class Transaction:
     def rollback_to_savepoint(self, save_id):
         self._check_open()
         self._session._check(_lib.linkrs_txn_rollback_to_savepoint(self._handle, save_id))
+
+    def info(self):
+        """Transaction description as a parsed JSON object."""
+        self._check_open()
+        out = ctypes.c_void_p()
+        self._session._check(_lib.linkrs_txn_info(self._handle, ctypes.byref(out)))
+        return _take_json(out.value)
+
+    def list_savepoints(self):
+        """Active savepoints as a parsed JSON list."""
+        self._check_open()
+        out = ctypes.c_void_p()
+        self._session._check(
+            _lib.linkrs_txn_list_savepoints(self._handle, ctypes.byref(out))
+        )
+        return _take_json(out.value)
+
+    def find_savepoint(self, name):
+        """Savepoint id for name, or -1 when absent."""
+        self._check_open()
+        return _lib.linkrs_txn_find_savepoint(self._handle, _encode_str(name))
 
 
 class Session:
@@ -411,6 +598,149 @@ class Session:
         out = ctypes.c_void_p()
         self._check(_lib.linkrs_txn_begin_readonly(self._handle, ctypes.byref(out)))
         return Transaction(out.value, self, readonly=True)
+
+    def begin_with_config(self, config=None):
+        """Begin a transaction from a JSON config object or string."""
+        self._check_open()
+        text = None
+        readonly = False
+        if isinstance(config, str):
+            text = config
+            try:
+                parsed = json.loads(config)
+            except ValueError:
+                parsed = None
+            if isinstance(parsed, dict):
+                readonly = bool(parsed.get("read_only"))
+        elif config is not None:
+            if not hasattr(config, "items"):
+                raise errors.MisuseError(
+                    "config must be a mapping, JSON string or None",
+                    code=errors.LINKRS_MISUSE,
+                )
+            readonly = bool(config.get("read_only"))
+            text = json.dumps(config)
+        out = ctypes.c_void_p()
+        self._check(
+            _lib.linkrs_txn_begin_with_config(self._handle, _encode_str(text), ctypes.byref(out))
+        )
+        return Transaction(out.value, self, readonly=readonly)
+
+    def set_autocommit(self, enabled):
+        self._check_open()
+        self._check(_lib.linkrs_session_set_autocommit(self._handle, bool(enabled)))
+
+    def get_autocommit(self):
+        self._check_open()
+        return bool(_lib.linkrs_session_get_autocommit(self._handle))
+
+    def busy_timeout(self, timeout_ms):
+        self._check_open()
+        self._check(_lib.linkrs_busy_timeout(self._handle, int(timeout_ms)))
+
+    def busy_timeout_get(self):
+        self._check_open()
+        value = _lib.linkrs_busy_timeout_get(self._handle)
+        if value < 0:
+            raise errors.LinkrsError(_last_message())
+        return value
+
+    def interrupt(self):
+        self._check_open()
+        self._check(_lib.linkrs_connection_interrupt(self._handle))
+
+    def clear_interrupt(self):
+        self._check_open()
+        self._check(_lib.linkrs_connection_clear_interrupt(self._handle))
+
+    def is_interrupted(self):
+        self._check_open()
+        flag = _lib.linkrs_connection_is_interrupted(self._handle)
+        if flag < 0:
+            raise errors.LinkrsError(_last_message())
+        return bool(flag)
+
+    def changes(self):
+        self._check_open()
+        return _lib.linkrs_session_changes(self._handle)
+
+    def total_changes(self):
+        self._check_open()
+        return _lib.linkrs_session_total_changes(self._handle)
+
+    def last_insert_vertex_id(self):
+        self._check_open()
+        out = ctypes.c_uint64()
+        self._check(
+            _lib.linkrs_session_last_insert_vertex_id(self._handle, ctypes.byref(out))
+        )
+        return out.value
+
+    def last_insert_edge_id(self):
+        self._check_open()
+        out = ctypes.c_uint64()
+        self._check(
+            _lib.linkrs_session_last_insert_edge_id(self._handle, ctypes.byref(out))
+        )
+        return out.value
+
+    def execute_named_params(self, query, params):
+        """Execute with ``@name`` bindings resolved from a mapping."""
+        self._check_open()
+        params = dict(params)
+        if not params:
+            return self.execute(query)
+        names, values, keepalive = _pack_named(params)
+        out = ctypes.c_void_p()
+        self._check(
+            _lib.linkrs_execute_named_params(
+                self._handle, _encode_str(query), names, values, len(params),
+                ctypes.byref(out),
+            )
+        )
+        keepalive.clear()
+        return Result(out.value, self)
+
+    def execute_with_variables(self, query, params=None, variables=None):
+        """Execute with ``@name`` parameters and ``$name`` variable bindings."""
+        self._check_open()
+        params = dict(params or {})
+        variables = dict(variables or {})
+        if not params and not variables:
+            return self.execute(query)
+        if params:
+            p_names, p_values, p_keep = _pack_named(params)
+        else:
+            p_names, p_values, p_keep = None, None, []
+        if variables:
+            v_names, v_values, v_keep = _pack_named(variables)
+        else:
+            v_names, v_values, v_keep = None, None, []
+        out = ctypes.c_void_p()
+        self._check(
+            _lib.linkrs_execute_with_variables(
+                self._handle, _encode_str(query),
+                p_names, p_values, len(params),
+                v_names, v_values, len(variables),
+                ctypes.byref(out),
+            )
+        )
+        p_keep.clear()
+        v_keep.clear()
+        return Result(out.value, self)
+
+    def export_result_to_file(self, result, path, format=0):
+        """Write an executed result to CSV (0) or JSONL (1); returns row count."""
+        self._check_open()
+        result._check_open()
+        out = ctypes.c_uint64()
+        self._check(
+            _lib.linkrs_export_result_to_file(
+                self._handle, result._handle, _encode_str(str(path)), int(format),
+                ctypes.byref(out),
+            )
+        )
+        return out.value
 
 
 class Database:
@@ -578,4 +908,105 @@ class Database:
         )
         if not addr:
             return None
+        return _take_json(addr)
+
+    def get_config_value(self, section, key):
+        """Runtime ``section.key`` configuration value, or None when unknown."""
+        self._check_open()
+        addr = _lib.linkrs_config_get_value(
+            self._handle, _encode_str(section), _encode_str(key)
+        )
+        if not addr:
+            return None
+        return _take_string(addr)
+
+    def update_config_value(self, section, key, value):
+        self._check_open()
+        self._check(
+            _lib.linkrs_config_update_value(
+                self._handle, _encode_str(section), _encode_str(key),
+                _encode_str(str(value)),
+            )
+        )
+
+    def reset_config_value(self, section, key):
+        self._check_open()
+        self._check(
+            _lib.linkrs_config_reset_value(
+                self._handle, _encode_str(section), _encode_str(key)
+            )
+        )
+
+    def bulk_update_config(self, updates):
+        """Apply a mapping or JSON object of ``"section.key" -> value``."""
+        self._check_open()
+        self._check(
+            _lib.linkrs_config_bulk_update(self._handle, _encode_json_text(updates))
+        )
+
+    def overview(self):
+        """Database overview as a parsed JSON object."""
+        self._check_open()
+        addr = _lib.linkrs_database_overview(self._handle)
+        if not addr:
+            self._check(errors.LINKRS_ERROR)
+        return _take_json(addr)
+
+    def export_to_file(self, query, path, format=0):
+        """Run a query and write CSV (0) or JSONL (1); returns row count."""
+        self._check_open()
+        out = ctypes.c_uint64()
+        self._check(
+            _lib.linkrs_export_to_file(
+                self._handle, _encode_str(query), _encode_str(str(path)), int(format),
+                ctypes.byref(out),
+            )
+        )
+        return out.value
+
+    def kill_transaction(self, txn_id):
+        self._check_open()
+        self._check(_lib.linkrs_kill_transaction(self._handle, int(txn_id)))
+
+    def transaction_count(self):
+        self._check_open()
+        count = _lib.linkrs_transaction_count(self._handle)
+        if count < 0:
+            raise errors.LinkrsError(_last_message())
+        return count
+
+    def transaction_list(self):
+        """Active transactions as a parsed JSON list."""
+        self._check_open()
+        addr = _lib.linkrs_transaction_list(self._handle)
+        if not addr:
+            self._check(errors.LINKRS_ERROR)
+        return _take_json(addr)
+
+    def transaction_metrics(self):
+        """Transaction metrics as a parsed JSON object."""
+        self._check_open()
+        addr = _lib.linkrs_transaction_metrics(self._handle)
+        if not addr:
+            self._check(errors.LINKRS_ERROR)
+        return _take_json(addr)
+
+    def label_version_history(self, space, label, is_edge=False):
+        """Label version history as parsed JSON, or None when unknown."""
+        self._check_open()
+        addr = _lib.linkrs_label_version_history(
+            self._handle, _encode_str(space), _encode_str(label), 1 if is_edge else 0
+        )
+        if not addr:
+            return None
+        return _take_json(addr)
+
+    def applied_versions(self, space, label, is_edge=False):
+        """Applied versions for a label as parsed JSON."""
+        self._check_open()
+        addr = _lib.linkrs_applied_versions(
+            self._handle, _encode_str(space), _encode_str(label), 1 if is_edge else 0
+        )
+        if not addr:
+            self._check(errors.LINKRS_ERROR)
         return _take_json(addr)
