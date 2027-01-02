@@ -44,6 +44,9 @@ pub struct LinkrsSessionHandle {
     pub(crate) update_hook: linkrs_update_hook_callback,
     /// Update the user data for the hook.
     pub(crate) update_hook_user_data: *mut c_void,
+    /// Names of custom functions registered through this session, removed on
+    /// session close. Stored upper-cased to match registry keys.
+    pub(crate) registered_functions: Vec<String>,
 }
 
 // The Send and Sync functions need to be implemented manually, because the type *mut c_void is not thread-safe.
@@ -72,7 +75,22 @@ impl LinkrsSessionHandle {
             rollback_hook_user_data: ptr::null_mut(),
             update_hook: None,
             update_hook_user_data: ptr::null_mut(),
+            registered_functions: Vec::new(),
         }
+    }
+
+    /// Track a custom function name registered by this session.
+    pub(crate) fn track_function(&mut self, name: &str) {
+        let upper = name.to_uppercase();
+        if !self.registered_functions.iter().any(|item| item == &upper) {
+            self.registered_functions.push(upper);
+        }
+    }
+
+    /// Stop tracking a custom function name after explicit deletion.
+    pub(crate) fn untrack_function(&mut self, name: &str) {
+        let upper = name.to_uppercase();
+        self.registered_functions.retain(|item| item != &upper);
     }
 
     /// Whether an update hook is installed.
@@ -223,6 +241,9 @@ pub unsafe extern "C" fn linkrs_session_close(session: *mut linkrs_session_t) ->
     // never be invoked by a later commit on the shared manager.
     if let Some(id) = handle.commit_veto_id {
         handle.inner.txn_manager().unregister_commit_veto(id);
+    }
+    for name in &handle.registered_functions {
+        handle.inner.unregister_custom_function(name);
     }
     drop(handle);
 

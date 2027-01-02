@@ -69,10 +69,13 @@ static void free_config(SEXP ext) {
     }
 }
 
+static void hook_entries_release_session(session_t *session);
+
 static void free_session(SEXP ext) {
     session_t *s = (session_t *)R_ExternalPtrAddr(ext);
     if (s != NULL) {
         linkrs_session_close(s);
+        hook_entries_release_session(s);
         R_ClearExternalPtr(ext);
     }
 }
@@ -345,6 +348,7 @@ SEXP C_linkrs_session_close(SEXP r_sess) {
     if (code != 0) {
         FAIL(code);
     }
+    hook_entries_release_session(s);
     R_ClearExternalPtr(r_sess);
     RETURN3(0, R_NilValue, NULL);
 }
@@ -2616,4 +2620,507 @@ SEXP C_linkrs_busy_handler_reset(SEXP r_handler) {
         FAIL(code);
     }
     RETURN3(0, R_NilValue, NULL);
+}
+
+/* -- callbacks and hooks (same-thread synchronous only) -- */
+
+typedef struct RCallback {
+    SEXP fn;
+    SEXP final_fn;
+    SEXP destroy;
+    int kind;
+} RCallback;
+
+typedef struct RHookEntry {
+    session_t *session;
+    int kind;
+    RCallback *callback;
+    struct RHookEntry *next;
+} RHookEntry;
+
+enum {
+    R_CALLBACK_SCALAR = 1,
+    R_CALLBACK_AGGREGATE = 2,
+    R_CALLBACK_TRACE = 3,
+    R_CALLBACK_COMMIT = 4,
+    R_CALLBACK_ROLLBACK = 5,
+    R_CALLBACK_UPDATE = 6
+};
+
+static RHookEntry *hook_entries = NULL;
+
+static RCallback *r_callback_new(SEXP fn, SEXP destroy, int kind) {
+    if (fn == NULL || !Rf_isFunction(fn)) {
+        return NULL;
+    }
+    if (destroy != NULL && !Rf_isNull(destroy) && !Rf_isFunction(destroy)) {
+        return NULL;
+    }
+    RCallback *cb = (RCallback *)malloc(sizeof(RCallback));
+    if (cb == NULL) {
+        return NULL;
+    }
+    cb->fn = fn;
+    cb->final_fn = R_NilValue;
+    cb->destroy = Rf_isNull(destroy) ? R_NilValue : destroy;
+    cb->kind = kind;
+    R_PreserveObject(cb->fn);
+    if (!Rf_isNull(cb->destroy)) {
+        R_PreserveObject(cb->destroy);
+    }
+    return cb;
+}
+
+static void r_eval_no_args(SEXP fn) {
+    if (!Rf_isFunction(fn)) {
+        return;
+    }
+    SEXP call = PROTECT(Rf_lang1(fn));
+    int err = 0;
+    R_tryEval(call, R_GlobalEnv, &err);
+    UNPROTECT(1);
+}
+
+static void r_callback_release(RCallback *cb, int run_destroy) {
+    if (cb == NULL) {
+        return;
+    }
+    if (run_destroy && !Rf_isNull(cb->destroy)) {
+        r_eval_no_args(cb->destroy);
+    }
+    if (!Rf_isNull(cb->destroy)) {
+        R_ReleaseObject(cb->destroy);
+    }
+    if (!Rf_isNull(cb->final_fn)) {
+        R_ReleaseObject(cb->final_fn);
+    }
+    R_ReleaseObject(cb->fn);
+    free(cb);
+}
+
+static void r_destroy_trampoline(void *user_data) {
+    RCallback *cb = (RCallback *)user_data;
+    r_callback_release(cb, 1);
+}
+
+static SEXP r_value_from_c(const linkrs_value_t *value) {
+    if (value == NULL) {
+        return R_NilValue;
+    }
+    switch ((int)value->type_) {
+        case LINKRS_NULL:
+            return R_NilValue;
+        case LINKRS_BOOL:
+            return ScalarLogical(value->data.boolean ? 1 : 0);
+        case LINKRS_INT:
+            return ScalarReal((double)value->data.integer);
+        case LINKRS_FLOAT:
+            return ScalarReal((double)value->data.floating);
+        case LINKRS_STRING: {
+            SEXP text = PROTECT(ScalarString(
+                mkCharLenCE((const char *)value->data.string.data,
+                            (int)value->data.string.len, CE_UTF8)));
+            UNPROTECT(1);
+            return text;
+        }
+        case LINKRS_BLOB: {
+            SEXP raw = PROTECT(allocVector(RAWSXP, (R_xlen_t)value->data.blob.len));
+            if (value->data.blob.len > 0) {
+                memcpy(RAW(raw), value->data.blob.data, value->data.blob.len);
+            }
+            UNPROTECT(1);
+            return raw;
+        }
+        default:
+            return R_NilValue;
+    }
+}
+
+static int r_set_result_from_c(linkrs_context_t *ctx, SEXP value) {
+    if (Rf_isNull(value)) {
+        return linkrs_context_set_result(ctx, NULL);
+    }
+    linkrs_value_t native;
+    memset(&native, 0, sizeof(native));
+    switch (TYPEOF(value)) {
+        case LGLSXP:
+            native.type_ = LINKRS_BOOL;
+            native.data.boolean = LOGICAL(value)[0] != 0;
+            return linkrs_context_set_result(ctx, &native);
+        case INTSXP:
+            native.type_ = LINKRS_INT;
+            native.data.integer = (int64_t)INTEGER(value)[0];
+            return linkrs_context_set_result(ctx, &native);
+        case REALSXP:
+            native.type_ = LINKRS_FLOAT;
+            native.data.floating = (double)REAL(value)[0];
+            return linkrs_context_set_result(ctx, &native);
+        case STRSXP: {
+            if (XLENGTH(value) < 1) {
+                return linkrs_context_set_error(ctx, "R callback returned an empty string vector");
+            }
+            SEXP elt = STRING_ELT(value, 0);
+            if (elt == NA_STRING) {
+                return linkrs_context_set_error(ctx, "R callback returned NA");
+            }
+            const char *text = translateCharUTF8(elt);
+            native.type_ = LINKRS_STRING;
+            native.data.string.data = text;
+            native.data.string.len = strlen(text);
+            return linkrs_context_set_result(ctx, &native);
+        }
+        case RAWSXP:
+            native.type_ = LINKRS_BLOB;
+            native.data.blob.data = RAW(value);
+            native.data.blob.len = (size_t)XLENGTH(value);
+            return linkrs_context_set_result(ctx, &native);
+        default:
+            return linkrs_context_set_error(ctx, "unsupported R callback result type");
+    }
+}
+
+static SEXP r_args_from_c(linkrs_context_t *ctx) {
+    int count = linkrs_context_arg_count(ctx);
+    SEXP args = PROTECT(allocVector(VECSXP, count));
+    for (int i = 0; i < count; i++) {
+        SEXP item = PROTECT(r_value_from_c(linkrs_context_get_arg(ctx, i)));
+        SET_VECTOR_ELT(args, i, item);
+        UNPROTECT(1);
+    }
+    return args;
+}
+
+static void r_scalar_trampoline(linkrs_context_t *ctx, int argc,
+                                linkrs_value_t *argv) {
+    (void)argc;
+    (void)argv;
+    RCallback *cb = (RCallback *)linkrs_context_user_data(ctx);
+    if (cb == NULL || !Rf_isFunction(cb->fn)) {
+        linkrs_context_set_error(ctx, "R callback is not available");
+        return;
+    }
+    SEXP args = PROTECT(r_args_from_c(ctx));
+    SEXP call = PROTECT(Rf_lang2(cb->fn, args));
+    int err = 0;
+    SEXP result = R_tryEval(call, R_GlobalEnv, &err);
+    if (err) {
+        linkrs_context_set_error(ctx, "R callback raised an error");
+    } else {
+        SEXP kept = PROTECT(result);
+        r_set_result_from_c(ctx, kept);
+        UNPROTECT(1);
+    }
+    UNPROTECT(2);
+}
+
+static void r_aggregate_step_trampoline(linkrs_context_t *ctx, int argc,
+                                        linkrs_value_t *argv) {
+    (void)argc;
+    (void)argv;
+    RCallback *cb = (RCallback *)linkrs_context_user_data(ctx);
+    if (cb == NULL || !Rf_isFunction(cb->fn)) {
+        linkrs_context_set_error(ctx, "R aggregate callback is not available");
+        return;
+    }
+    SEXP args = PROTECT(r_args_from_c(ctx));
+    SEXP call = PROTECT(Rf_lang2(cb->fn, args));
+    int err = 0;
+    R_tryEval(call, R_GlobalEnv, &err);
+    if (err) {
+        linkrs_context_set_error(ctx, "R aggregate step raised an error");
+    }
+    UNPROTECT(2);
+}
+
+static void r_aggregate_final_trampoline(linkrs_context_t *ctx) {
+    RCallback *cb = (RCallback *)linkrs_context_user_data(ctx);
+    if (cb == NULL || !Rf_isFunction(cb->final_fn)) {
+        linkrs_context_set_error(ctx, "R aggregate final callback is not available");
+        return;
+    }
+    SEXP call = PROTECT(Rf_lang1(cb->final_fn));
+    int err = 0;
+    SEXP result = R_tryEval(call, R_GlobalEnv, &err);
+    if (err) {
+        linkrs_context_set_error(ctx, "R aggregate final raised an error");
+    } else {
+        SEXP kept = PROTECT(result);
+        r_set_result_from_c(ctx, kept);
+        UNPROTECT(1);
+    }
+    UNPROTECT(1);
+}
+
+static void r_trace_trampoline(const char *sql, void *user_data) {
+    RCallback *cb = (RCallback *)user_data;
+    if (cb == NULL || !Rf_isFunction(cb->fn)) {
+        return;
+    }
+    SEXP text = PROTECT(ScalarString(mkCharCE(sql == NULL ? "" : sql, CE_UTF8)));
+    SEXP call = PROTECT(Rf_lang2(cb->fn, text));
+    int err = 0;
+    R_tryEval(call, R_GlobalEnv, &err);
+    UNPROTECT(2);
+}
+
+static int r_commit_trampoline(void *user_data) {
+    RCallback *cb = (RCallback *)user_data;
+    if (cb == NULL || !Rf_isFunction(cb->fn)) {
+        return 0;
+    }
+    SEXP call = PROTECT(Rf_lang1(cb->fn));
+    int err = 0;
+    SEXP result = R_tryEval(call, R_GlobalEnv, &err);
+    int veto = 0;
+    if (!err) {
+        if (TYPEOF(result) == LGLSXP && XLENGTH(result) > 0) {
+            veto = LOGICAL(result)[0] != 0;
+        } else if (TYPEOF(result) == INTSXP && XLENGTH(result) > 0) {
+            veto = INTEGER(result)[0] != 0;
+        } else if (TYPEOF(result) == REALSXP && XLENGTH(result) > 0) {
+            veto = REAL(result)[0] != 0;
+        }
+    } else {
+        veto = 1;
+    }
+    UNPROTECT(1);
+    return veto;
+}
+
+static void r_rollback_trampoline(void *user_data) {
+    RCallback *cb = (RCallback *)user_data;
+    if (cb == NULL) {
+        return;
+    }
+    r_eval_no_args(cb->fn);
+}
+
+static void r_update_trampoline(void *user_data, int operation,
+                                const char *database, const char *table,
+                                int64_t rowid) {
+    RCallback *cb = (RCallback *)user_data;
+    if (cb == NULL || !Rf_isFunction(cb->fn)) {
+        return;
+    }
+    SEXP op = PROTECT(ScalarInteger(operation));
+    SEXP db = PROTECT(database == NULL
+        ? ScalarString(NA_STRING)
+        : ScalarString(mkCharCE(database, CE_UTF8)));
+    SEXP tb = PROTECT(table == NULL
+        ? ScalarString(NA_STRING)
+        : ScalarString(mkCharCE(table, CE_UTF8)));
+    SEXP id = PROTECT(ScalarReal((double)rowid));
+    SEXP call = PROTECT(Rf_lang5(cb->fn, op, db, tb, id));
+    int err = 0;
+    R_tryEval(call, R_GlobalEnv, &err);
+    UNPROTECT(5);
+}
+
+static int read_argc(SEXP value, int *out) {
+    if (!Rf_isNumeric(value) || XLENGTH(value) < 1) {
+        return 0;
+    }
+    double raw = Rf_asReal(value);
+    int argc = (int)raw;
+    if (argc < -1 || (double)argc != raw) {
+        return 0;
+    }
+    *out = argc;
+    return 1;
+}
+
+static void hook_entry_remove(session_t *session, int kind) {
+    RHookEntry **link = &hook_entries;
+    while (*link != NULL) {
+        RHookEntry *entry = *link;
+        if (entry->session == session && entry->kind == kind) {
+            *link = entry->next;
+            r_callback_release(entry->callback, 1);
+            free(entry);
+            return;
+        }
+        link = &entry->next;
+    }
+}
+
+static void hook_entry_put(session_t *session, int kind, RCallback *cb) {
+    hook_entry_remove(session, kind);
+    RHookEntry *entry = (RHookEntry *)malloc(sizeof(RHookEntry));
+    if (entry == NULL) {
+        r_callback_release(cb, 1);
+        return;
+    }
+    entry->session = session;
+    entry->kind = kind;
+    entry->callback = cb;
+    entry->next = hook_entries;
+    hook_entries = entry;
+}
+
+static void hook_entries_release_session(session_t *session) {
+    RHookEntry **link = &hook_entries;
+    while (*link != NULL) {
+        RHookEntry *entry = *link;
+        if (entry->session == session) {
+            *link = entry->next;
+            r_callback_release(entry->callback, 1);
+            free(entry);
+        } else {
+            link = &entry->next;
+        }
+    }
+}
+
+static RCallback *r_callback_from_pair(SEXP fn, SEXP destroy, int kind) {
+    RCallback *cb = r_callback_new(fn, destroy, kind);
+    if (cb == NULL) {
+        return NULL;
+    }
+    return cb;
+}
+
+SEXP C_linkrs_create_function(SEXP r_sess, SEXP r_name, SEXP r_argc,
+                              SEXP r_callback, SEXP r_destroy) {
+    NEED_HANDLE(s, session_t, r_sess, tag_session);
+    NEED_STR(name, r_name);
+    if (name == NULL) {
+        RETURN3(20, R_NilValue, "name must be a non-missing single string");
+    }
+    int argc = 0;
+    if (!read_argc(r_argc, &argc)) {
+        RETURN3(20, R_NilValue, "argc must be an integer >= -1");
+    }
+    if (!Rf_isFunction(r_callback)) {
+        RETURN3(20, R_NilValue, "callback must be an R function");
+    }
+    if (!Rf_isNull(r_destroy) && !Rf_isFunction(r_destroy)) {
+        RETURN3(20, R_NilValue, "destroy must be NULL or an R function");
+    }
+    RCallback *cb = r_callback_from_pair(r_callback, r_destroy, R_CALLBACK_SCALAR);
+    if (cb == NULL) {
+        RETURN3(7, R_NilValue, "failed to allocate callback state");
+    }
+    int code = linkrs_create_function(s, name, argc, cb, r_scalar_trampoline,
+                                      r_destroy_trampoline);
+    if (code != 0) {
+        r_callback_release(cb, 0);
+        FAIL(code);
+    }
+    RETURN3(0, R_NilValue, NULL);
+}
+
+SEXP C_linkrs_create_aggregate(SEXP r_sess, SEXP r_name, SEXP r_argc,
+                               SEXP r_step, SEXP r_final, SEXP r_destroy) {
+    NEED_HANDLE(s, session_t, r_sess, tag_session);
+    NEED_STR(name, r_name);
+    if (name == NULL) {
+        RETURN3(20, R_NilValue, "name must be a non-missing single string");
+    }
+    int argc = 0;
+    if (!read_argc(r_argc, &argc)) {
+        RETURN3(20, R_NilValue, "argc must be an integer >= -1");
+    }
+    if (!Rf_isFunction(r_step) || !Rf_isFunction(r_final)) {
+        RETURN3(20, R_NilValue, "step and final must be R functions");
+    }
+    if (!Rf_isNull(r_destroy) && !Rf_isFunction(r_destroy)) {
+        RETURN3(20, R_NilValue, "destroy must be NULL or an R function");
+    }
+    /* Step and final share one callback state; both R closures stay preserved. */
+    RCallback *cb = r_callback_new(r_step, r_destroy, R_CALLBACK_AGGREGATE);
+    if (cb == NULL) {
+        RETURN3(7, R_NilValue, "failed to allocate callback state");
+    }
+    cb->final_fn = r_final;
+    R_PreserveObject(cb->final_fn);
+    int code = linkrs_create_aggregate(s, name, argc, cb, r_aggregate_step_trampoline,
+                                       r_aggregate_final_trampoline,
+                                       r_destroy_trampoline);
+    if (code != 0) {
+        r_callback_release(cb, 0);
+        FAIL(code);
+    }
+    RETURN3(0, R_NilValue, NULL);
+}
+
+SEXP C_linkrs_delete_function(SEXP r_sess, SEXP r_name) {
+    NEED_HANDLE(s, session_t, r_sess, tag_session);
+    NEED_STR(name, r_name);
+    if (name == NULL) {
+        RETURN3(20, R_NilValue, "name must be a non-missing single string");
+    }
+    int code = linkrs_delete_function(s, name);
+    if (code != 0) {
+        FAIL(code);
+    }
+    RETURN3(0, R_NilValue, NULL);
+}
+
+SEXP C_linkrs_set_trace(SEXP r_sess, SEXP r_callback) {
+    NEED_HANDLE(s, session_t, r_sess, tag_session);
+    if (Rf_isNull(r_callback)) {
+        int code = linkrs_trace(s, NULL, NULL);
+        if (code != 0) {
+            FAIL(code);
+        }
+        hook_entry_remove(s, R_CALLBACK_TRACE);
+        RETURN3(0, R_NilValue, NULL);
+    }
+    if (!Rf_isFunction(r_callback)) {
+        RETURN3(20, R_NilValue, "callback must be NULL or an R function");
+    }
+    RCallback *cb = r_callback_new(r_callback, R_NilValue, R_CALLBACK_TRACE);
+    if (cb == NULL) {
+        RETURN3(7, R_NilValue, "failed to allocate callback state");
+    }
+    int code = linkrs_trace(s, r_trace_trampoline, cb);
+    if (code != 0) {
+        r_callback_release(cb, 0);
+        FAIL(code);
+    }
+    hook_entry_put(s, R_CALLBACK_TRACE, cb);
+    RETURN3(0, R_NilValue, NULL);
+}
+
+static SEXP set_hook_common(SEXP r_sess, SEXP r_callback, int kind) {
+    NEED_HANDLE(s, session_t, r_sess, tag_session);
+    if (Rf_isNull(r_callback)) {
+        if (kind == R_CALLBACK_COMMIT) {
+            linkrs_commit_hook(s, NULL, NULL);
+        } else if (kind == R_CALLBACK_ROLLBACK) {
+            linkrs_rollback_hook(s, NULL, NULL);
+        } else {
+            linkrs_update_hook(s, NULL, NULL);
+        }
+        hook_entry_remove(s, kind);
+        RETURN3(0, R_NilValue, NULL);
+    }
+    if (!Rf_isFunction(r_callback)) {
+        RETURN3(20, R_NilValue, "callback must be NULL or an R function");
+    }
+    RCallback *cb = r_callback_new(r_callback, R_NilValue, kind);
+    if (cb == NULL) {
+        RETURN3(7, R_NilValue, "failed to allocate callback state");
+    }
+    if (kind == R_CALLBACK_COMMIT) {
+        linkrs_commit_hook(s, r_commit_trampoline, cb);
+    } else if (kind == R_CALLBACK_ROLLBACK) {
+        linkrs_rollback_hook(s, r_rollback_trampoline, cb);
+    } else {
+        linkrs_update_hook(s, r_update_trampoline, cb);
+    }
+    hook_entry_put(s, kind, cb);
+    RETURN3(0, R_NilValue, NULL);
+}
+
+SEXP C_linkrs_set_commit_hook(SEXP r_sess, SEXP r_callback) {
+    return set_hook_common(r_sess, r_callback, R_CALLBACK_COMMIT);
+}
+
+SEXP C_linkrs_set_rollback_hook(SEXP r_sess, SEXP r_callback) {
+    return set_hook_common(r_sess, r_callback, R_CALLBACK_ROLLBACK);
+}
+
+SEXP C_linkrs_set_update_hook(SEXP r_sess, SEXP r_callback) {
+    return set_hook_common(r_sess, r_callback, R_CALLBACK_UPDATE);
 }

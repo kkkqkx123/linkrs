@@ -68,8 +68,7 @@ linkrs_txn_free(txn)
 ## 查询参数
 
 参数支持 `NULL`、逻辑、整数、双精度、字符串与 `raw`（BLOB，任意长度）；
-双精度即使为整数仍按浮点传递；计数以双精度返回。回调类符号（UDF/聚合/钩子/跟踪）
-暂不支持，见 `docs/plan/linkrs-bindings-design.md`。
+双精度即使为整数仍按浮点传递；计数以双精度返回。支持同线程同步回调：标量/聚合注册、删除与 `linkrs_set_trace/commit_hook/rollback_hook/update_hook`；回调通过返回值与 R 条件错误交互，聚合求值分发待引擎后续补充，详见 `docs/plan/linkrs-bindings-callbacks-and-parity.md`。
 
 ## 测试
 

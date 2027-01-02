@@ -1,4 +1,4 @@
-import { ffi, functions } from "./native.js";
+import { createNativeCallback, ffi, functions } from "./native.js";
 import {
   LinkrsError,
   LINKRS_MISMATCH,
@@ -982,11 +982,100 @@ export class BusyHandler {
   }
 }
 
+export class FunctionContext {
+  constructor(handle) {
+    this._handle = handle;
+    this._resultSet = false;
+    this._errorSet = false;
+  }
+
+  argCount() {
+    return functions.linkrs_context_arg_count(this._handle);
+  }
+
+  resultType() {
+    return functions.linkrs_context_result_type(this._handle);
+  }
+
+  userData() {
+    const ptr = functions.linkrs_context_user_data(this._handle);
+    return ptr === 0n || ptr === null || ptr === undefined ? 0n : ptr;
+  }
+
+  arg(index) {
+    const ptr = functions.linkrs_context_get_arg(this._handle, Number(index));
+    if (ptr === 0n || ptr === null || ptr === undefined) {
+      return null;
+    }
+    const raw = readRawBytes(ptr, 24);
+    const type = raw.readInt32LE(0);
+    if (type === VALUE_NULL) {
+      return null;
+    }
+    if (type === VALUE_BOOL) {
+      return raw.readUInt8(8) !== 0;
+    }
+    if (type === VALUE_INT) {
+      return raw.readBigInt64LE(8);
+    }
+    if (type === VALUE_FLOAT) {
+      return raw.readDoubleLE(8);
+    }
+    if (type === VALUE_STRING) {
+      const dataPtr = raw.readBigUInt64LE(8);
+      const length = Number(raw.readBigUInt64LE(16));
+      if (length === 0 || dataPtr === 0n) {
+        return "";
+      }
+      return readRawBytes(dataPtr, length).toString("utf8");
+    }
+    if (type === VALUE_BLOB) {
+      const dataPtr = raw.readBigUInt64LE(8);
+      const length = Number(raw.readBigUInt64LE(16));
+      if (length === 0 || dataPtr === 0n) {
+        return Buffer.alloc(0);
+      }
+      return readRawBytes(dataPtr, length);
+    }
+    throw new MisuseError(`unsupported callback argument type: ${type}`, LINKRS_MISUSE);
+  }
+
+  args() {
+    const values = [];
+    const count = this.argCount();
+    for (let i = 0; i < count; i += 1) {
+      values.push(this.arg(i));
+    }
+    return values;
+  }
+
+  setResult(value) {
+    const { buf, keepalive } = packValues([value]);
+    void keepalive;
+    const code = functions.linkrs_context_set_result(this._handle, buf);
+    if (code !== LINKRS_OK) {
+      raiseForCode(code, lastMessage());
+    }
+    this._resultSet = true;
+  }
+
+  setError(message) {
+    const code = functions.linkrs_context_set_error(this._handle, String(message));
+    if (code !== LINKRS_OK) {
+      raiseForCode(code, lastMessage());
+    }
+    this._errorSet = true;
+  }
+}
+
 export class Session {
   constructor(handle, database) {
     this._handle = handle;
     this._database = database;
     this._closed = false;
+    this._callbacks = new Map();
+    this._hookCallbacks = new Map();
+    this._callbackSeq = 1;
   }
 
   get closed() {
@@ -1007,6 +1096,215 @@ export class Session {
     functions.linkrs_session_close(this._handle);
     this._handle = null;
     this._closed = true;
+    this._callbacks.clear();
+    this._hookCallbacks.clear();
+  }
+
+  _newCallbackToken() {
+    const token = this._callbackSeq;
+    this._callbackSeq += 1;
+    return token;
+  }
+
+  _makeDestroyCallback(token) {
+    return createNativeCallback({ arguments: ["pointer"], return: "void" }, () => {
+      const entry = this._callbacks.get(token);
+      if (!entry) {
+        return;
+      }
+      this._callbacks.delete(token);
+      if (typeof entry.destroy === "function") {
+        try {
+          entry.destroy();
+        } catch {
+          // Destruction callbacks must not throw into native code.
+        }
+      }
+    });
+  }
+
+  createFunction(name, argc, callback, destroy = null) {
+    this._requireOpen();
+    if (typeof callback !== "function") {
+      throw new MisuseError("callback must be a function", LINKRS_MISUSE);
+    }
+    if (destroy !== null && typeof destroy !== "function") {
+      throw new MisuseError("destroy must be a function", LINKRS_MISUSE);
+    }
+    const token = this._newCallbackToken();
+    const scalar = createNativeCallback(
+      { arguments: ["pointer", "int32", "pointer"], return: "void" },
+      (ctx) => {
+        const context = new FunctionContext(ctx);
+        try {
+          const result = callback(context, context.args());
+          if (!context._resultSet && !context._errorSet) {
+            context.setResult(result);
+          }
+        } catch (error) {
+          context.setError(String(error?.message ?? error));
+        }
+      },
+    );
+    const destroyCb = this._makeDestroyCallback(token);
+    this._callbacks.set(token, {
+      scalar,
+      destroyCb,
+      destroy,
+    });
+    const code = functions.linkrs_create_function(
+      this._handle, String(name), Number(argc), null, scalar.pointer, destroyCb.pointer,
+    );
+    if (code !== LINKRS_OK) {
+      this._callbacks.delete(token);
+      this._check(code);
+    }
+  }
+
+  createAggregate(name, argc, step, final, destroy = null) {
+    this._requireOpen();
+    if (typeof step !== "function" || typeof final !== "function") {
+      throw new MisuseError("step and final must be functions", LINKRS_MISUSE);
+    }
+    if (destroy !== null && typeof destroy !== "function") {
+      throw new MisuseError("destroy must be a function", LINKRS_MISUSE);
+    }
+    const token = this._newCallbackToken();
+    const stepCb = createNativeCallback(
+      { arguments: ["pointer", "int32", "pointer"], return: "void" },
+      (ctx) => {
+        const context = new FunctionContext(ctx);
+        try {
+          step(context, context.args());
+        } catch (error) {
+          context.setError(String(error?.message ?? error));
+        }
+      },
+    );
+    const finalCb = createNativeCallback(
+      { arguments: ["pointer"], return: "void" },
+      (ctx) => {
+        const context = new FunctionContext(ctx);
+        try {
+          const result = final(context);
+          if (!context._resultSet && !context._errorSet) {
+            context.setResult(result);
+          }
+        } catch (error) {
+          context.setError(String(error?.message ?? error));
+        }
+      },
+    );
+    const destroyCb = this._makeDestroyCallback(token);
+    this._callbacks.set(token, {
+      stepCb,
+      finalCb,
+      destroyCb,
+      destroy,
+    });
+    const code = functions.linkrs_create_aggregate(
+      this._handle, String(name), Number(argc), null, stepCb.pointer, finalCb.pointer,
+      destroyCb.pointer,
+    );
+    if (code !== LINKRS_OK) {
+      this._callbacks.delete(token);
+      this._check(code);
+    }
+  }
+
+  deleteFunction(name) {
+    this._requireOpen();
+    this._check(functions.linkrs_delete_function(this._handle, String(name)));
+  }
+
+  setTrace(callback) {
+    this._requireOpen();
+    if (callback === null || callback === undefined) {
+      this._check(functions.linkrs_trace(this._handle, null, null));
+      this._hookCallbacks.delete("trace");
+      return;
+    }
+    const cb = createNativeCallback(
+      { arguments: ["pointer", "pointer"], return: "void" },
+      (sqlPtr) => {
+        try {
+          const sql = sqlPtr === 0n || sqlPtr === null || sqlPtr === undefined
+            ? "" : (ffi.toString(sqlPtr) ?? "");
+          callback(sql);
+        } catch {
+          // Trace callbacks must not affect query execution.
+        }
+      },
+    );
+    this._check(functions.linkrs_trace(this._handle, cb.pointer, null));
+    this._hookCallbacks.set("trace", cb);
+  }
+
+  setCommitHook(callback) {
+    this._requireOpen();
+    if (callback === null || callback === undefined) {
+      functions.linkrs_commit_hook(this._handle, null, null);
+      this._hookCallbacks.delete("commit");
+      return;
+    }
+    const cb = createNativeCallback(
+      { arguments: ["pointer"], return: "int32" },
+      () => {
+        try {
+          return callback() ? 1 : 0;
+        } catch {
+          return 1;
+        }
+      },
+    );
+    functions.linkrs_commit_hook(this._handle, cb.pointer, null);
+    this._hookCallbacks.set("commit", cb);
+  }
+
+  setRollbackHook(callback) {
+    this._requireOpen();
+    if (callback === null || callback === undefined) {
+      functions.linkrs_rollback_hook(this._handle, null, null);
+      this._hookCallbacks.delete("rollback");
+      return;
+    }
+    const cb = createNativeCallback(
+      { arguments: ["pointer"], return: "void" },
+      () => {
+        try {
+          callback();
+        } catch {
+          // Rollback hooks must not throw into native code.
+        }
+      },
+    );
+    functions.linkrs_rollback_hook(this._handle, cb.pointer, null);
+    this._hookCallbacks.set("rollback", cb);
+  }
+
+  setUpdateHook(callback) {
+    this._requireOpen();
+    if (callback === null || callback === undefined) {
+      functions.linkrs_update_hook(this._handle, null, null);
+      this._hookCallbacks.delete("update");
+      return;
+    }
+    const cb = createNativeCallback(
+      { arguments: ["pointer", "int32", "pointer", "pointer", "int64"], return: "void" },
+      (_userData, operation, databasePtr, tablePtr, rowid) => {
+        try {
+          const database = databasePtr === 0n || databasePtr === null || databasePtr === undefined
+            ? null : (ffi.toString(databasePtr) ?? null);
+          const table = tablePtr === 0n || tablePtr === null || tablePtr === undefined
+            ? null : (ffi.toString(tablePtr) ?? null);
+          callback(Number(operation), database, table, BigInt(rowid));
+        } catch {
+          // Update hooks must not throw into native code.
+        }
+      },
+    );
+    functions.linkrs_update_hook(this._handle, cb.pointer, null);
+    this._hookCallbacks.set("update", cb);
   }
 
   [Symbol.dispose]() {

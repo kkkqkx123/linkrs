@@ -2,25 +2,28 @@ use super::super::CustomFunction;
 use super::FunctionRegistry;
 
 impl FunctionRegistry {
-    /// Registering a custom function (full form)
-    pub fn register_custom_full(&mut self, function: CustomFunction) {
+    /// Registering a custom function (full form), returning any previous
+    /// definition with the same name.
+    pub fn register_custom_full(&mut self, function: CustomFunction) -> Option<CustomFunction> {
         let upper_name = function.name.to_uppercase();
-        self.custom_functions.insert(upper_name, function);
+        self.custom_functions.insert(upper_name, function)
     }
 
     /// Remove a non-dynamic custom function by name.
     ///
     /// Dynamic UDFs must go through `unload_dynamic_udf` so the library
     /// handle is dropped exactly once; builtins are never removed here.
-    /// Returns true when an entry was removed.
-    pub fn unregister_custom(&mut self, name: &str) -> bool {
+    /// Returns the removed definition so callers can release it outside the
+    /// registry write lock, which keeps C destructor callbacks from running
+    /// while the registry is locked.
+    pub fn unregister_custom(&mut self, name: &str) -> Option<CustomFunction> {
         let upper = name.to_uppercase();
         if self.dynamic_libraries.contains_key(&upper)
             || self.builtin_functions.contains_key(&upper)
         {
-            return false;
+            return None;
         }
-        self.custom_functions.remove(&upper).is_some()
+        self.custom_functions.remove(&upper)
     }
     /// Obtaining a custom function
     pub fn get_custom(&self, name: &str) -> Option<&CustomFunction> {

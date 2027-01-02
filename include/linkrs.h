@@ -1507,7 +1507,7 @@ int linkrs_create_function(struct linkrs_session_t *session,
                            int argc,
                            void *user_data,
                            linkrs_scalar_function_callback x_func,
-                           linkrs_function_destroy_callback _x_destroy);
+                           linkrs_function_destroy_callback x_destroy);
 
 /**
  * Creating custom aggregate functions
@@ -1537,7 +1537,7 @@ int linkrs_create_aggregate(struct linkrs_session_t *session,
                             void *user_data,
                             linkrs_aggregate_step_callback x_step,
                             linkrs_aggregate_final_callback x_final,
-                            linkrs_function_destroy_callback _x_destroy);
+                            linkrs_function_destroy_callback x_destroy);
 
 /**
  * Delete the custom function.
@@ -1638,6 +1638,24 @@ const struct linkrs_value_t *linkrs_context_get_arg(struct linkrs_context_t *con
  * - This function should only be called from within a registered function callback
  */
 int linkrs_context_arg_count(struct linkrs_context_t *context);
+
+/**
+ * Get the opaque `user_data` pointer supplied at function registration.
+ *
+ * # Arguments
+ * - `context`: Function execution context
+ *
+ * # Returns
+ * - The registered `user_data` pointer (NULL when none was supplied, or when
+ *   the context pointer is NULL)
+ *
+ * # Safety
+ * - `context` must be a valid function context pointer passed to the callback
+ * - This function should only be called from within a registered function callback
+ * - The returned pointer must not be dereferenced by the library; its
+ *   lifetime and meaning belong entirely to the registrant
+ */
+void *linkrs_context_user_data(struct linkrs_context_t *context);
 
 /**
  * Load a UDF dynamic library and register the exported function.

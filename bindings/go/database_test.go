@@ -310,3 +310,56 @@ func TestCellsBlobExtensionsAndBusyHandler(t *testing.T) {
 		t.Fatalf("expected misuse on closed busy handler, got %v", err)
 	}
 }
+
+func TestCallbacks(t *testing.T) {
+	db, err := OpenMemory()
+	must(t, err)
+	defer func() { must(t, db.Close()) }()
+	session, err := db.Session()
+	must(t, err)
+	defer func() { must(t, session.Close()) }()
+
+	traced := 0
+	destroyed := false
+	must(t, session.SetTrace(func(_ string) { traced++ }))
+	must(t, session.CreateFunction("go_add", 2, func(_ *FunctionContext, args []any) (any, error) {
+		return args[0].(int64) + args[1].(int64), nil
+	}, func() { destroyed = true }))
+
+	result, err := session.Execute("RETURN go_add(2, 3) AS value")
+	must(t, err)
+	value, err := result.GetInt(0, "value")
+	must(t, err)
+	if value != 5 {
+		t.Fatalf("unexpected callback result: %d", value)
+	}
+	must(t, result.Close())
+
+	must(t, session.CreateFunction("go_fail", 0, func(_ *FunctionContext, _ []any) (any, error) {
+		return nil, newError(CodeMisuse, ExtendedNone, -1, "denied by go")
+	}))
+	if _, err := session.Execute("RETURN go_fail() AS value"); err == nil {
+		t.Fatal("expected callback error")
+	}
+
+	must(t, session.DeleteFunction("go_add"))
+	if !destroyed {
+		t.Fatal("expected destroy callback")
+	}
+	if err := session.DeleteFunction("go_add"); !IsNotFound(err) {
+		t.Fatalf("expected not found after delete, got %v", err)
+	}
+	if _, err := session.Execute("RETURN go_add(1, 2) AS value"); err == nil {
+		t.Fatal("expected deleted function to fail")
+	}
+	if traced == 0 {
+		t.Fatal("expected trace callback to fire")
+	}
+	must(t, session.SetTrace(nil))
+	must(t, session.SetUpdateHook(func(_ int, _, _ string, _ int64) {}))
+	must(t, session.SetUpdateHook(nil))
+	must(t, session.SetCommitHook(func() bool { return false }))
+	must(t, session.SetCommitHook(nil))
+	must(t, session.SetRollbackHook(func() {}))
+	must(t, session.SetRollbackHook(nil))
+}

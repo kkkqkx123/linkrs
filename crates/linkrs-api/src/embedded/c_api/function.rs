@@ -76,9 +76,9 @@ pub unsafe extern "C" fn linkrs_create_function(
     argc: c_int,
     user_data: *mut c_void,
     x_func: linkrs_scalar_function_callback,
-    _x_destroy: linkrs_function_destroy_callback,
+    x_destroy: linkrs_function_destroy_callback,
 ) -> c_int {
-    if session.is_null() || name.is_null() || x_func.is_none() {
+    if session.is_null() || name.is_null() || x_func.is_none() || argc < -1 {
         return linkrs_error_code_t::LINKRS_MISUSE as c_int;
     }
 
@@ -90,26 +90,34 @@ pub unsafe extern "C" fn linkrs_create_function(
     };
 
     unsafe {
-        let handle = &*(session as *mut LinkrsSessionHandle);
+        let handle = &mut *(session as *mut LinkrsSessionHandle);
 
         // Convert the C callback to a Rust callback type.
         let callback: ScalarFunctionCallback = std::mem::transmute(x_func);
 
+        // Negative argc means variadic with no required leading arguments.
+        let arity = if argc < 0 { 0 } else { argc as usize };
+        let is_variadic = argc < 0;
+
         // Create a custom function
-        let func = CustomFunction::new_c(
+        let mut func = CustomFunction::new_c(
             name_str,
-            argc as usize,
-            argc < 0,
+            arity,
+            is_variadic,
             format!("C function: {}", name_str),
             callback,
             user_data,
         );
+        if let Some(destroy) = x_destroy {
+            func = func.with_c_destructor(destroy, user_data);
+        }
 
         // Register for the session.
         if let Err(e) = handle.inner.register_custom_function(func) {
             error!("Registration function failed: {:?}", e);
             return linkrs_error_code_t::LINKRS_ERROR as c_int;
         }
+        handle.track_function(name_str);
     }
 
     linkrs_error_code_t::LINKRS_OK as c_int
@@ -143,9 +151,14 @@ pub unsafe extern "C" fn linkrs_create_aggregate(
     user_data: *mut c_void,
     x_step: linkrs_aggregate_step_callback,
     x_final: linkrs_aggregate_final_callback,
-    _x_destroy: linkrs_function_destroy_callback,
+    x_destroy: linkrs_function_destroy_callback,
 ) -> c_int {
-    if session.is_null() || name.is_null() || x_step.is_none() || x_final.is_none() {
+    if session.is_null()
+        || name.is_null()
+        || x_step.is_none()
+        || x_final.is_none()
+        || argc < -1
+    {
         return linkrs_error_code_t::LINKRS_MISUSE as c_int;
     }
 
@@ -157,28 +170,35 @@ pub unsafe extern "C" fn linkrs_create_aggregate(
     };
 
     unsafe {
-        let handle = &*(session as *mut LinkrsSessionHandle);
+        let handle = &mut *(session as *mut LinkrsSessionHandle);
 
         // Convert the C callback to a Rust callback type.
         let step_callback: AggregateStepCallback = std::mem::transmute(x_step);
         let final_callback: AggregateFinalCallback = std::mem::transmute(x_final);
 
+        let arity = if argc < 0 { 0 } else { argc as usize };
+        let is_variadic = argc < 0;
+
         // Create an aggregate function
-        let func = CustomFunction::new_c_aggregate(
+        let mut func = CustomFunction::new_c_aggregate(
             name_str,
-            argc as usize,
-            argc < 0,
+            arity,
+            is_variadic,
             format!("C aggregate function: {}", name_str),
             step_callback,
             final_callback,
             user_data,
         );
+        if let Some(destroy) = x_destroy {
+            func = func.with_c_destructor(destroy, user_data);
+        }
 
         // Register for the session.
         if let Err(e) = handle.inner.register_custom_function(func) {
             error!("Registration of the aggregate function failed: {:?}", e);
             return linkrs_error_code_t::LINKRS_ERROR as c_int;
         }
+        handle.track_function(name_str);
     }
 
     linkrs_error_code_t::LINKRS_OK as c_int
@@ -206,9 +226,23 @@ pub unsafe extern "C" fn linkrs_delete_function(
         return linkrs_error_code_t::LINKRS_MISUSE as c_int;
     }
 
-    // The function needs to be deleted from the registry.
-    // The current return was successful (the function will automatically clean up at the end of the session).
-    linkrs_error_code_t::LINKRS_OK as c_int
+    let name_str = unsafe {
+        match CStr::from_ptr(name).to_str() {
+            Ok(s) => s,
+            Err(_) => return linkrs_error_code_t::LINKRS_MISUSE as c_int,
+        }
+    };
+
+    unsafe {
+        let handle = &mut *(session as *mut LinkrsSessionHandle);
+        if handle.inner.unregister_custom_function(name_str) {
+            handle.untrack_function(name_str);
+            linkrs_error_code_t::LINKRS_OK as c_int
+        } else {
+            set_last_error_message(format!("custom function not found: {}", name_str));
+            linkrs_error_code_t::LINKRS_NOTFOUND as c_int
+        }
+    }
 }
 
 /// Setting the return value of a function
@@ -351,6 +385,28 @@ pub unsafe extern "C" fn linkrs_context_arg_count(context: *mut linkrs_context_t
         return 0;
     }
     (*(context as *const CFunctionContext)).argc as c_int
+}
+
+/// Get the opaque `user_data` pointer supplied at function registration.
+///
+/// # Arguments
+/// - `context`: Function execution context
+///
+/// # Returns
+/// - The registered `user_data` pointer (NULL when none was supplied, or when
+///   the context pointer is NULL)
+///
+/// # Safety
+/// - `context` must be a valid function context pointer passed to the callback
+/// - This function should only be called from within a registered function callback
+/// - The returned pointer must not be dereferenced by the library; its
+///   lifetime and meaning belong entirely to the registrant
+#[no_mangle]
+pub unsafe extern "C" fn linkrs_context_user_data(context: *mut linkrs_context_t) -> *mut c_void {
+    if context.is_null() {
+        return ptr::null_mut();
+    }
+    (*(context as *const CFunctionContext)).user_data as *mut c_void
 }
 
 /// Load a UDF dynamic library and register the exported function.
@@ -660,6 +716,138 @@ mod tests {
                 linkrs_error_code_t::LINKRS_MISUSE as c_int
             );
 
+            linkrs_session_close(session);
+            linkrs_close(db);
+        }
+    }
+
+    static DESTROY_COUNT: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
+    static PANIC_DESTROY_COUNT: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
+
+    extern "C" fn test_add_callback(
+        context: *mut linkrs_context_t,
+        argc: c_int,
+        argv: *mut linkrs_value_t,
+    ) {
+        assert_eq!(argc, 2);
+        let a = unsafe { (*argv).data.integer };
+        let b = unsafe { (*argv.add(1)).data.integer };
+        let user_data = unsafe { linkrs_context_user_data(context) };
+        assert_eq!(user_data as usize, 0x1234);
+        let value = linkrs_value_t {
+            type_: linkrs_value_type_t::LINKRS_INT,
+            data: linkrs_core::types::c_api::linkrs_value_data_t { integer: a + b },
+        };
+        assert_eq!(
+            unsafe { linkrs_context_set_result(context, &value) },
+            linkrs_error_code_t::LINKRS_OK as c_int
+        );
+    }
+
+    extern "C" fn test_destroy_callback(_user_data: *mut c_void) {
+        DESTROY_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    extern "C" fn panic_callback(
+        _context: *mut linkrs_context_t,
+        _argc: c_int,
+        _argv: *mut linkrs_value_t,
+    ) {
+        panic!("callback panic");
+    }
+
+    extern "C" fn panic_destroy_callback(_user_data: *mut c_void) {
+        PANIC_DESTROY_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[test]
+    fn test_scalar_udf_delete_destroy_and_user_data() {
+        use crate::embedded::c_api::query::linkrs_execute;
+        use crate::embedded::c_api::result::{linkrs_get_int_by_index, linkrs_result_free};
+
+        unsafe {
+            let (db, session) = create_test_session();
+            DESTROY_COUNT.store(0, std::sync::atomic::Ordering::SeqCst);
+
+            let name = CString::new("test_add").expect("name");
+            assert_eq!(
+                linkrs_create_function(
+                    session,
+                    name.as_ptr(),
+                    2,
+                    0x1234usize as *mut c_void,
+                    Some(test_add_callback),
+                    Some(test_destroy_callback),
+                ),
+                linkrs_error_code_t::LINKRS_OK as c_int
+            );
+
+            let query = CString::new("RETURN test_add(2, 3) AS value").expect("query");
+            let mut result: *mut crate::embedded::c_api::types::linkrs_result_t = ptr::null_mut();
+            assert_eq!(
+                linkrs_execute(session, query.as_ptr(), &mut result),
+                linkrs_error_code_t::LINKRS_OK as c_int
+            );
+            let mut value = 0i64;
+            assert_eq!(
+                linkrs_get_int_by_index(result, 0, 0, &mut value),
+                linkrs_error_code_t::LINKRS_OK as c_int
+            );
+            assert_eq!(value, 5);
+            linkrs_result_free(result);
+
+            assert_eq!(
+                linkrs_delete_function(session, name.as_ptr()),
+                linkrs_error_code_t::LINKRS_OK as c_int
+            );
+            assert_eq!(
+                DESTROY_COUNT.load(std::sync::atomic::Ordering::SeqCst),
+                1
+            );
+            assert_eq!(
+                linkrs_delete_function(session, name.as_ptr()),
+                linkrs_error_code_t::LINKRS_NOTFOUND as c_int
+            );
+
+            let panic_name = CString::new("test_panic").expect("name");
+            assert_eq!(
+                linkrs_create_function(
+                    session,
+                    panic_name.as_ptr(),
+                    1,
+                    ptr::null_mut(),
+                    Some(panic_callback),
+                    Some(panic_destroy_callback),
+                ),
+                linkrs_error_code_t::LINKRS_OK as c_int
+            );
+            linkrs_session_close(session);
+            assert_eq!(
+                PANIC_DESTROY_COUNT.load(std::sync::atomic::Ordering::SeqCst),
+                1
+            );
+            linkrs_close(db);
+        }
+    }
+
+    #[test]
+    fn test_scalar_udf_rejects_invalid_arity() {
+        unsafe {
+            let (db, session) = create_test_session();
+            let name = CString::new("bad_add").expect("name");
+            assert_eq!(
+                linkrs_create_function(
+                    session,
+                    name.as_ptr(),
+                    -2,
+                    ptr::null_mut(),
+                    Some(test_add_callback),
+                    None,
+                ),
+                linkrs_error_code_t::LINKRS_MISUSE as c_int
+            );
             linkrs_session_close(session);
             linkrs_close(db);
         }

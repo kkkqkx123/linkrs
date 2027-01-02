@@ -1,10 +1,11 @@
 package linkrs
 
 /*
-#cgo CFLAGS: -I${SRCDIR}/../../include
+#cgo CFLAGS: -I${SRCDIR} -I${SRCDIR}/../../include
 #cgo LDFLAGS: -L${SRCDIR}/../../target/debug -L${SRCDIR}/../../target/release -llinkrs -Wl,-rpath,${SRCDIR}/../../target/debug -Wl,-rpath,${SRCDIR}/../../target/release
 #include <stdlib.h>
 #include "linkrs.h"
+#include "bridge.h"
 */
 import "C"
 
@@ -94,9 +95,48 @@ func packValues(params []any) ([]C.struct_linkrs_value_t, []func(), error) {
 		case int:
 			values[i].type_ = C.LINKRS_INT
 			*(*C.int64_t)(unsafe.Pointer(&values[i].data)) = C.int64_t(v)
+		case int8:
+			values[i].type_ = C.LINKRS_INT
+			*(*C.int64_t)(unsafe.Pointer(&values[i].data)) = C.int64_t(v)
+		case int16:
+			values[i].type_ = C.LINKRS_INT
+			*(*C.int64_t)(unsafe.Pointer(&values[i].data)) = C.int64_t(v)
+		case int32:
+			values[i].type_ = C.LINKRS_INT
+			*(*C.int64_t)(unsafe.Pointer(&values[i].data)) = C.int64_t(v)
 		case int64:
 			values[i].type_ = C.LINKRS_INT
 			*(*C.int64_t)(unsafe.Pointer(&values[i].data)) = C.int64_t(v)
+		case uint:
+			if uint64(v) > uint64(^uint64(0)>>1) {
+				for _, free := range frees {
+					free()
+				}
+				return nil, nil, newError(CodeMisuse, ExtendedNone, -1, "integer parameter exceeds int64 range")
+			}
+			values[i].type_ = C.LINKRS_INT
+			*(*C.int64_t)(unsafe.Pointer(&values[i].data)) = C.int64_t(v)
+		case uint8:
+			values[i].type_ = C.LINKRS_INT
+			*(*C.int64_t)(unsafe.Pointer(&values[i].data)) = C.int64_t(v)
+		case uint16:
+			values[i].type_ = C.LINKRS_INT
+			*(*C.int64_t)(unsafe.Pointer(&values[i].data)) = C.int64_t(v)
+		case uint32:
+			values[i].type_ = C.LINKRS_INT
+			*(*C.int64_t)(unsafe.Pointer(&values[i].data)) = C.int64_t(v)
+		case uint64:
+			if v > uint64(^uint64(0)>>1) {
+				for _, free := range frees {
+					free()
+				}
+				return nil, nil, newError(CodeMisuse, ExtendedNone, -1, "integer parameter exceeds int64 range")
+			}
+			values[i].type_ = C.LINKRS_INT
+			*(*C.int64_t)(unsafe.Pointer(&values[i].data)) = C.int64_t(v)
+		case float32:
+			values[i].type_ = C.LINKRS_FLOAT
+			*(*C.double)(unsafe.Pointer(&values[i].data)) = C.double(v)
 		case float64:
 			values[i].type_ = C.LINKRS_FLOAT
 			*(*C.double)(unsafe.Pointer(&values[i].data)) = C.double(v)
@@ -515,7 +555,11 @@ func (db *Database) Session() (*Session, error) {
 	if code := C.linkrs_session_create(db.handle, &out); code != C.int(CodeOK) {
 		return nil, newError(int(code), ExtendedNone, -1, lastMessage())
 	}
-	session := &Session{handle: out, db: db}
+	session := &Session{
+		handle:      out,
+		db:          db,
+		hookHandles: make(map[string]unsafe.Pointer),
+	}
 	runtime.SetFinalizer(session, func(target *Session) { _ = target.Close() })
 	return session, nil
 }
@@ -1049,10 +1093,11 @@ func (db *Database) MigrationRollback(plan any) (*MigrationReport, error) {
 
 // Session owns one native session handle and keeps its database alive.
 type Session struct {
-	mu     sync.RWMutex
-	handle *C.struct_linkrs_session_t
-	db     *Database
-	closed bool
+	mu          sync.RWMutex
+	handle      *C.struct_linkrs_session_t
+	db          *Database
+	closed      bool
+	hookHandles map[string]unsafe.Pointer
 }
 
 // Close releases the session handle. Safe to call more than once.
@@ -1065,12 +1110,17 @@ func (s *Session) Close() error {
 	s.closed = true
 	handle := s.handle
 	s.handle = nil
+	var closeErr error
 	if handle != nil {
 		if code := C.linkrs_session_close(handle); code != C.int(CodeOK) {
-			return newError(int(code), ExtendedNone, -1, lastMessage())
+			closeErr = newError(int(code), ExtendedNone, -1, lastMessage())
 		}
 	}
-	return nil
+	for _, ptr := range s.hookHandles {
+		releaseHookHandle(ptr)
+	}
+	s.hookHandles = make(map[string]unsafe.Pointer)
+	return closeErr
 }
 
 // Closed reports whether the session has been closed.

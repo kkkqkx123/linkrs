@@ -1,0 +1,5217 @@
+diff --git a/bindings/README.md b/bindings/README.md
+index f6992cd..f1829f3 100644
+--- a/bindings/README.md
++++ b/bindings/README.md
+@@ -16,7 +16,7 @@ WASM 不在范围内：存储引擎无法装入浏览器，见设计文档。
+ 
+ ## 能力矩阵口径
+ 
+-以 `include/linkrs.h` 与 `crates/linkrs-api/src/embedded/c_api` 对照为准，两侧一致由 `tests/c_api_header_consistency.rs` 保证。头文件共声明 172 个导出函数；五端各自覆盖 158–160 个能力符号（差异仅为 `linkrs_free`、`linkrs_errstr` 等通用辅助函数由各语言等价机制承担），剩余 12 个回调类符号（函数/聚合/执行上下文 8 个、钩子与跟踪 4 个）暂不支持，见下节。符号说明：有表示该层已封装可用，缺表示未封装。
++以 `include/linkrs.h` 与 `crates/linkrs-api/src/embedded/c_api` 对照为准，两侧一致由 `tests/c_api_header_consistency.rs` 保证。头文件共声明 173 个导出函数；五端覆盖全部业务能力与回调类符号（`linkrs_free`、`linkrs_errstr` 等通用辅助函数由各语言等价机制承担），差异仅在语言惯用形态。符号说明：有表示该层已封装可用，缺表示未封装。
+ 
+ ### 生命周期与配置
+ 
+@@ -102,9 +102,16 @@ WASM 不在范围内：存储引擎无法装入浏览器，见设计文档。
+ | 扩展列举/安装 | `list/install_extension` | 有 | 有 | 有 | 有 | 有 |
+ | 繁忙处理器 | `linkrs_busy_handler_*`（7 个） | 有 | 有 | 有 | 有 | 有 |
+ 
+-### 暂不支持（回调类，12 个符号）
++### 回调、UDF 与钩子
+ 
+-`linkrs_create_function`、`linkrs_create_aggregate`、`linkrs_delete_function`、`linkrs_context_arg_count`、`linkrs_context_get_arg`、`linkrs_context_result_type`、`linkrs_context_set_result`、`linkrs_context_set_error`（UDF/聚合/执行上下文 8 个），以及 `linkrs_trace`、`linkrs_commit_hook`、`linkrs_rollback_hook`、`linkrs_update_hook`（钩子与跟踪 4 个）。原因、线程与生命周期约束见 `docs/plan/linkrs-bindings-design.md` 第四节。
++| 能力 | C API | Python | JS | Go | Java | R |
++|---|---|---|---|---|---|---|
++| 标量 UDF 注册/删除/析构 | `linkrs_create_function/delete_function` | 有 | 有 | 有 | 有 | 有 |
++| 聚合 UDF 注册 | `linkrs_create_aggregate` | 有 | 有 | 有 | 有 | 有 |
++| 执行上下文 | `linkrs_context_*` | 有 | 有 | 有 | 有 | 通过返回值约定 |
++| SQL 跟踪与提交/回滚/更新钩子 | `linkrs_trace/commit_hook/rollback_hook/update_hook` | 有 | 有 | 有 | 有 | 有 |
++
++回调按会话注册，绑定负责保存回调引用、异常转错误文本和关闭清理。标量 UDF 与钩子已端到端可用；聚合回调完成注册、销毁与绑定 API，查询引擎的自定义聚合求值分发仍待后续补充。JavaScript 回调依赖运行时的函数指针能力，缺失时抛出明确的 `LinkrsError`；R 仅支持同线程同步回调。
+ 
+ ## 行数据形态
+ 
+diff --git a/bindings/go/README.md b/bindings/go/README.md
+index 6536af5..55e0bea 100644
+--- a/bindings/go/README.md
++++ b/bindings/go/README.md
+@@ -62,7 +62,7 @@ func main() {
+ 
+ 覆盖 C API 除回调类外的全部能力：数据库/配置/运行时配置、会话与查询（含命名参数、会话变量、自动提交、繁忙超时、中断与统计）、事务与保存点、结果集 JSON 与逐格访问器、模式、批量写入器、预处理语句、全文/混合/向量检索、迁移与版本历史、扩展管理以及繁忙处理器（`BusyHandler`）。查询参数支持空、布尔、整数、浮点、字符串以及 `[]byte`（BLOB）；复杂值走 JSON。
+ 
+-函数/聚合注册与钩子/跟踪回调共 12 个符号暂不支持，设计边界见 `docs/plan/linkrs-bindings-design.md`。
++支持标量 UDF、聚合注册、执行上下文与 trace/commit/rollback/update 钩子；聚合求值分发待引擎后续补充，详见 `docs/plan/linkrs-bindings-callbacks-and-parity.md`。
+ 
+ 错误映射与 Python、JavaScript 绑定一致：高频主码返回具名包装错误，其余降级为 `LinkrsError` 基类并保留数字码，另提供 `IsNotFound` 系列与 `CodeOf`、`ExtendedOf` 辅助判断。
+ 
+diff --git a/bindings/go/bridge.c b/bindings/go/bridge.c
+new file mode 100644
+index 0000000..1ae049d
+--- /dev/null
++++ b/bindings/go/bridge.c
+@@ -0,0 +1,170 @@
++#include "bridge.h"
++
++#include <stdlib.h>
++
++extern void goLinkrsScalarCallback(void *context);
++extern void goLinkrsAggregateStepCallback(void *context);
++extern void goLinkrsAggregateFinalCallback(void *context);
++extern void goLinkrsDestroyCallback(void *user_data);
++extern void goLinkrsTraceCallback(void *sql, void *user_data);
++extern int goLinkrsCommitCallback(void *user_data);
++extern void goLinkrsRollbackCallback(void *user_data);
++extern void goLinkrsUpdateCallback(void *user_data, int operation,
++                                   void *database, void *table, int64_t rowid);
++
++static void go_linkrs_scalar_trampoline(struct linkrs_context_t *context,
++                                        int argc, struct linkrs_value_t *argv) {
++    (void)argc;
++    (void)argv;
++    goLinkrsScalarCallback((void *)context);
++}
++
++static void go_linkrs_aggregate_step_trampoline(struct linkrs_context_t *context,
++                                                int argc,
++                                                struct linkrs_value_t *argv) {
++    (void)argc;
++    (void)argv;
++    goLinkrsAggregateStepCallback((void *)context);
++}
++
++static void go_linkrs_aggregate_final_trampoline(struct linkrs_context_t *context) {
++    goLinkrsAggregateFinalCallback((void *)context);
++}
++
++static void go_linkrs_destroy_trampoline(void *user_data) {
++    goLinkrsDestroyCallback(user_data);
++}
++
++static void go_linkrs_trace_trampoline(const char *sql, void *user_data) {
++    goLinkrsTraceCallback((void *)sql, user_data);
++}
++
++static int go_linkrs_commit_trampoline(void *user_data) {
++    return goLinkrsCommitCallback(user_data);
++}
++
++static void go_linkrs_rollback_trampoline(void *user_data) {
++    goLinkrsRollbackCallback(user_data);
++}
++
++static void go_linkrs_update_trampoline(void *user_data, int operation,
++                                        const char *database, const char *table,
++                                        int64_t rowid) {
++    goLinkrsUpdateCallback(user_data, operation, (void *)database,
++                           (void *)table, rowid);
++}
++
++void *linkrsGoHandleNew(uint64_t id) {
++    uint64_t *box = (uint64_t *)malloc(sizeof(uint64_t));
++    if (box == NULL) {
++        return NULL;
++    }
++    *box = id;
++    return (void *)box;
++}
++
++uint64_t linkrsGoHandleId(void *handle) {
++    if (handle == NULL) {
++        return 0;
++    }
++    return *(uint64_t *)handle;
++}
++
++int linkrsGoCreateFunction(struct linkrs_session_t *session, const char *name,
++                           int argc, void *user_data) {
++    return linkrs_create_function(session, name, argc, user_data,
++                                  go_linkrs_scalar_trampoline,
++                                  go_linkrs_destroy_trampoline);
++}
++
++int linkrsGoCreateAggregate(struct linkrs_session_t *session, const char *name,
++                            int argc, void *user_data) {
++    return linkrs_create_aggregate(session, name, argc, user_data,
++                                   go_linkrs_aggregate_step_trampoline,
++                                   go_linkrs_aggregate_final_trampoline,
++                                   go_linkrs_destroy_trampoline);
++}
++
++int linkrsGoSetTrace(struct linkrs_session_t *session, void *user_data) {
++    if (user_data == NULL) {
++        return linkrs_trace(session, NULL, NULL);
++    }
++    return linkrs_trace(session, go_linkrs_trace_trampoline, user_data);
++}
++
++void *linkrsGoSetCommitHook(struct linkrs_session_t *session, void *user_data) {
++    if (user_data == NULL) {
++        return linkrs_commit_hook(session, NULL, NULL);
++    }
++    return linkrs_commit_hook(session, go_linkrs_commit_trampoline, user_data);
++}
++
++void *linkrsGoSetRollbackHook(struct linkrs_session_t *session, void *user_data) {
++    if (user_data == NULL) {
++        return linkrs_rollback_hook(session, NULL, NULL);
++    }
++    return linkrs_rollback_hook(session, go_linkrs_rollback_trampoline, user_data);
++}
++
++void *linkrsGoSetUpdateHook(struct linkrs_session_t *session, void *user_data) {
++    if (user_data == NULL) {
++        return linkrs_update_hook(session, NULL, NULL);
++    }
++    return linkrs_update_hook(session, go_linkrs_update_trampoline, user_data);
++}
++
++int linkrsGoValueType(const struct linkrs_value_t *value) {
++    if (value == NULL) {
++        return 0;
++    }
++    return (int)value->type_;
++}
++
++int linkrsGoValueBool(const struct linkrs_value_t *value) {
++    if (value == NULL) {
++        return 0;
++    }
++    return value->data.boolean ? 1 : 0;
++}
++
++int64_t linkrsGoValueInt(const struct linkrs_value_t *value) {
++    if (value == NULL) {
++        return 0;
++    }
++    return (int64_t)value->data.integer;
++}
++
++double linkrsGoValueDouble(const struct linkrs_value_t *value) {
++    if (value == NULL) {
++        return 0.0;
++    }
++    return (double)value->data.floating;
++}
++
++const char *linkrsGoValueStringData(const struct linkrs_value_t *value) {
++    if (value == NULL) {
++        return NULL;
++    }
++    return value->data.string.data;
++}
++
++size_t linkrsGoValueStringLen(const struct linkrs_value_t *value) {
++    if (value == NULL) {
++        return 0;
++    }
++    return value->data.string.len;
++}
++
++const void *linkrsGoValueBlobData(const struct linkrs_value_t *value) {
++    if (value == NULL) {
++        return NULL;
++    }
++    return (const void *)value->data.blob.data;
++}
++
++size_t linkrsGoValueBlobLen(const struct linkrs_value_t *value) {
++    if (value == NULL) {
++        return 0;
++    }
++    return value->data.blob.len;
++}
+diff --git a/bindings/go/bridge.h b/bindings/go/bridge.h
+new file mode 100644
+index 0000000..b7e2a7f
+--- /dev/null
++++ b/bindings/go/bridge.h
+@@ -0,0 +1,30 @@
++#ifndef LINKRS_GO_BRIDGE_H
++#define LINKRS_GO_BRIDGE_H
++
++#include <stddef.h>
++#include <stdint.h>
++
++#include "linkrs.h"
++
++void *linkrsGoHandleNew(uint64_t id);
++uint64_t linkrsGoHandleId(void *handle);
++
++int linkrsGoCreateFunction(struct linkrs_session_t *session, const char *name,
++                           int argc, void *user_data);
++int linkrsGoCreateAggregate(struct linkrs_session_t *session, const char *name,
++                            int argc, void *user_data);
++int linkrsGoSetTrace(struct linkrs_session_t *session, void *user_data);
++void *linkrsGoSetCommitHook(struct linkrs_session_t *session, void *user_data);
++void *linkrsGoSetRollbackHook(struct linkrs_session_t *session, void *user_data);
++void *linkrsGoSetUpdateHook(struct linkrs_session_t *session, void *user_data);
++
++int linkrsGoValueType(const struct linkrs_value_t *value);
++int linkrsGoValueBool(const struct linkrs_value_t *value);
++int64_t linkrsGoValueInt(const struct linkrs_value_t *value);
++double linkrsGoValueDouble(const struct linkrs_value_t *value);
++const char *linkrsGoValueStringData(const struct linkrs_value_t *value);
++size_t linkrsGoValueStringLen(const struct linkrs_value_t *value);
++const void *linkrsGoValueBlobData(const struct linkrs_value_t *value);
++size_t linkrsGoValueBlobLen(const struct linkrs_value_t *value);
++
++#endif
+diff --git a/bindings/go/callbacks.go b/bindings/go/callbacks.go
+new file mode 100644
+index 0000000..45559f5
+--- /dev/null
++++ b/bindings/go/callbacks.go
+@@ -0,0 +1,589 @@
++package linkrs
++
++/*
++#include <stdlib.h>
++#include "bridge.h"
++*/
++import "C"
++
++import (
++	"fmt"
++	"sync"
++	"sync/atomic"
++	"unsafe"
++)
++
++// ScalarFunction computes a scalar result from callback arguments. Returning
++// an error or calling ctx.SetError surfaces the message to the query engine.
++type ScalarFunction func(ctx *FunctionContext, args []any) (any, error)
++
++// AggregateStepFunction accumulates one row for a custom aggregate.
++type AggregateStepFunction func(ctx *FunctionContext, args []any) error
++
++// AggregateFinalFunction produces the final aggregate value for a group.
++type AggregateFinalFunction func(ctx *FunctionContext) (any, error)
++
++// TraceHook receives each executed SQL statement.
++type TraceHook func(sql string)
++
++// CommitHook returns true to veto the commit, matching the non-zero C return.
++type CommitHook func() bool
++
++// RollbackHook is called when a transaction rolls back.
++type RollbackHook func()
++
++// UpdateHook receives data modification notifications.
++type UpdateHook func(operation int, database, table string, rowid int64)
++
++type callbackEntry struct {
++	kind     int
++	scalar   ScalarFunction
++	step     AggregateStepFunction
++	final    AggregateFinalFunction
++	trace    TraceHook
++	commit   CommitHook
++	rollback RollbackHook
++	update   UpdateHook
++	destroy  func()
++}
++
++const (
++	callbackKindFunction = iota + 1
++	callbackKindAggregate
++	callbackKindTrace
++	callbackKindCommit
++	callbackKindRollback
++	callbackKindUpdate
++)
++
++var (
++	callbackTable  sync.Map
++	nextCallbackID atomic.Uint64
++)
++
++func registerCallback(entry callbackEntry) (uint64, unsafe.Pointer, error) {
++	id := nextCallbackID.Add(1)
++	ptr := C.linkrsGoHandleNew(C.uint64_t(id))
++	if ptr == nil {
++		return 0, nil, newError(CodeNoMem, ExtendedNone, -1, "failed to allocate callback handle")
++	}
++	callbackTable.Store(id, entry)
++	return id, ptr, nil
++}
++
++func unregisterCallback(id uint64, ptr unsafe.Pointer) {
++	if id != 0 {
++		callbackTable.Delete(id)
++	}
++	if ptr != nil {
++		C.free(ptr)
++	}
++}
++
++func releaseHookHandle(ptr unsafe.Pointer) {
++	if ptr == nil {
++		return
++	}
++	id := uint64(C.linkrsGoHandleId(ptr))
++	unregisterCallback(id, ptr)
++}
++
++func lookupCallback(userData unsafe.Pointer) (uint64, callbackEntry, bool) {
++	if userData == nil {
++		return 0, callbackEntry{}, false
++	}
++	id := uint64(C.linkrsGoHandleId(userData))
++	raw, ok := callbackTable.Load(id)
++	if !ok {
++		return id, callbackEntry{}, false
++	}
++	return id, raw.(callbackEntry), true
++}
++
++// FunctionContext is passed to UDF callbacks and is only valid while the
++// callback is executing.
++type FunctionContext struct {
++	handle    unsafe.Pointer
++	resultSet bool
++	errorSet  bool
++}
++
++func (c *FunctionContext) ArgCount() int {
++	if c == nil || c.handle == nil {
++		return 0
++	}
++	return int(C.linkrs_context_arg_count((*C.struct_linkrs_context_t)(c.handle)))
++}
++
++func (c *FunctionContext) ResultType() int {
++	if c == nil || c.handle == nil {
++		return 0
++	}
++	return int(C.linkrs_context_result_type((*C.struct_linkrs_context_t)(c.handle)))
++}
++
++func (c *FunctionContext) Arg(index int) (any, error) {
++	if c == nil || c.handle == nil {
++		return nil, newError(CodeMisuse, ExtendedNone, -1, "function context is closed")
++	}
++	value := C.linkrs_context_get_arg((*C.struct_linkrs_context_t)(c.handle), C.int(index))
++	if value == nil {
++		return nil, nil
++	}
++	switch int(C.linkrsGoValueType(value)) {
++	case int(C.LINKRS_NULL):
++		return nil, nil
++	case int(C.LINKRS_BOOL):
++		return C.linkrsGoValueBool(value) != 0, nil
++	case int(C.LINKRS_INT):
++		return int64(C.linkrsGoValueInt(value)), nil
++	case int(C.LINKRS_FLOAT):
++		return float64(C.linkrsGoValueDouble(value)), nil
++	case int(C.LINKRS_STRING):
++		length := int(C.linkrsGoValueStringLen(value))
++		if length == 0 {
++			return "", nil
++		}
++		data := C.linkrsGoValueStringData(value)
++		return C.GoStringN(data, C.int(length)), nil
++	case int(C.LINKRS_BLOB):
++		length := int(C.linkrsGoValueBlobLen(value))
++		if length == 0 {
++			return []byte{}, nil
++		}
++		return C.GoBytes(C.linkrsGoValueBlobData(value), C.int(length)), nil
++	default:
++		return nil, newError(CodeMisuse, ExtendedNone, -1, "unsupported callback argument value type")
++	}
++}
++
++func (c *FunctionContext) Args() ([]any, error) {
++	count := c.ArgCount()
++	args := make([]any, 0, count)
++	for i := 0; i < count; i++ {
++		value, err := c.Arg(i)
++		if err != nil {
++			return nil, err
++		}
++		args = append(args, value)
++	}
++	return args, nil
++}
++
++func (c *FunctionContext) SetResult(value any) error {
++	if c == nil || c.handle == nil {
++		return newError(CodeMisuse, ExtendedNone, -1, "function context is closed")
++	}
++	values, cleanup, err := packOne(value)
++	if err != nil {
++		return err
++	}
++	defer cleanup()
++	if len(values) == 0 {
++		code := C.linkrs_context_set_result((*C.struct_linkrs_context_t)(c.handle), nil)
++		if code != C.int(CodeOK) {
++			return newError(int(code), ExtendedNone, -1, lastMessage())
++		}
++		c.resultSet = true
++		return nil
++	}
++	code := C.linkrs_context_set_result((*C.struct_linkrs_context_t)(c.handle), &values[0])
++	if code != C.int(CodeOK) {
++		return newError(int(code), ExtendedNone, -1, lastMessage())
++	}
++	c.resultSet = true
++	return nil
++}
++
++func (c *FunctionContext) SetError(message string) error {
++	if c == nil || c.handle == nil {
++		return newError(CodeMisuse, ExtendedNone, -1, "function context is closed")
++	}
++	cText := cString(message)
++	defer C.free(unsafe.Pointer(cText))
++	code := C.linkrs_context_set_error((*C.struct_linkrs_context_t)(c.handle), cText)
++	if code != C.int(CodeOK) {
++		return newError(int(code), ExtendedNone, -1, lastMessage())
++	}
++	c.errorSet = true
++	return nil
++}
++
++func contextFromUserData(ctx unsafe.Pointer) uint64 {
++	if ctx == nil {
++		return 0
++	}
++	userData := C.linkrs_context_user_data((*C.struct_linkrs_context_t)(ctx))
++	if userData == nil {
++		return 0
++	}
++	return uint64(C.linkrsGoHandleId(userData))
++}
++
++func reportContextError(ctx unsafe.Pointer, message string) {
++	if ctx == nil {
++		return
++	}
++	cText := cString(message)
++	defer C.free(unsafe.Pointer(cText))
++	C.linkrs_context_set_error((*C.struct_linkrs_context_t)(ctx), cText)
++}
++
++// CreateFunction registers a scalar UDF for the session.
++func (s *Session) CreateFunction(name string, argc int, fn ScalarFunction, destroy ...func()) error {
++	if fn == nil {
++		return newError(CodeMisuse, ExtendedNone, -1, "callback must not be nil")
++	}
++	var onDestroy func()
++	if len(destroy) > 0 {
++		onDestroy = destroy[0]
++	}
++	s.mu.RLock()
++	defer s.mu.RUnlock()
++	if s.closed || s.handle == nil {
++		return newError(CodeMisuse, ExtendedNone, -1, "session is closed")
++	}
++	id, ptr, err := registerCallback(callbackEntry{
++		kind:    callbackKindFunction,
++		scalar:  fn,
++		destroy: onDestroy,
++	})
++	if err != nil {
++		return err
++	}
++	cName := cString(name)
++	defer C.free(unsafe.Pointer(cName))
++	code := C.linkrsGoCreateFunction(s.handle, cName, C.int(argc), ptr)
++	if code != C.int(CodeOK) {
++		unregisterCallback(id, ptr)
++		return s.fail(code)
++	}
++	return nil
++}
++
++// CreateAggregate registers an aggregate UDF for the session.
++func (s *Session) CreateAggregate(name string, argc int, step AggregateStepFunction,
++	final AggregateFinalFunction, destroy ...func()) error {
++	if step == nil || final == nil {
++		return newError(CodeMisuse, ExtendedNone, -1, "step and final callbacks must not be nil")
++	}
++	var onDestroy func()
++	if len(destroy) > 0 {
++		onDestroy = destroy[0]
++	}
++	s.mu.RLock()
++	defer s.mu.RUnlock()
++	if s.closed || s.handle == nil {
++		return newError(CodeMisuse, ExtendedNone, -1, "session is closed")
++	}
++	id, ptr, err := registerCallback(callbackEntry{
++		kind:    callbackKindAggregate,
++		step:    step,
++		final:   final,
++		destroy: onDestroy,
++	})
++	if err != nil {
++		return err
++	}
++	cName := cString(name)
++	defer C.free(unsafe.Pointer(cName))
++	code := C.linkrsGoCreateAggregate(s.handle, cName, C.int(argc), ptr)
++	if code != C.int(CodeOK) {
++		unregisterCallback(id, ptr)
++		return s.fail(code)
++	}
++	return nil
++}
++
++// DeleteFunction unregisters a custom function and invokes its destroy hook.
++func (s *Session) DeleteFunction(name string) error {
++	s.mu.RLock()
++	defer s.mu.RUnlock()
++	if s.closed || s.handle == nil {
++		return newError(CodeMisuse, ExtendedNone, -1, "session is closed")
++	}
++	cName := cString(name)
++	defer C.free(unsafe.Pointer(cName))
++	return s.fail(C.linkrs_delete_function(s.handle, cName))
++}
++
++// SetTrace installs or clears (nil) the SQL trace callback.
++func (s *Session) SetTrace(hook TraceHook) error {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	if s.closed || s.handle == nil {
++		return newError(CodeMisuse, ExtendedNone, -1, "session is closed")
++	}
++	var newID uint64
++	var newPtr unsafe.Pointer
++	oldPtr := s.hookHandles["trace"]
++	if hook != nil {
++		id, ptr, err := registerCallback(callbackEntry{kind: callbackKindTrace, trace: hook})
++		if err != nil {
++			return err
++		}
++		newID, newPtr = id, ptr
++	}
++	code := C.linkrsGoSetTrace(s.handle, newPtr)
++	if code != C.int(CodeOK) {
++		unregisterCallback(newID, newPtr)
++		return s.fail(code)
++	}
++	if oldPtr != nil {
++		releaseHookHandle(oldPtr)
++	}
++	if newPtr == nil {
++		delete(s.hookHandles, "trace")
++	} else {
++		s.hookHandles["trace"] = newPtr
++	}
++	return nil
++}
++
++// SetCommitHook installs or clears (nil) the commit hook. The hook returns
++// true to veto the commit.
++func (s *Session) SetCommitHook(hook CommitHook) error {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	if s.closed || s.handle == nil {
++		return newError(CodeMisuse, ExtendedNone, -1, "session is closed")
++	}
++	var newPtr unsafe.Pointer
++	if hook != nil {
++		_, ptr, err := registerCallback(callbackEntry{kind: callbackKindCommit, commit: hook})
++		if err != nil {
++			return err
++		}
++		newPtr = ptr
++	}
++	oldPtr := C.linkrsGoSetCommitHook(s.handle, newPtr)
++	if oldPtr != nil {
++		releaseHookHandle(oldPtr)
++	}
++	if newPtr == nil {
++		delete(s.hookHandles, "commit")
++	} else {
++		s.hookHandles["commit"] = newPtr
++	}
++	return nil
++}
++
++// SetRollbackHook installs or clears (nil) the rollback hook.
++func (s *Session) SetRollbackHook(hook RollbackHook) error {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	if s.closed || s.handle == nil {
++		return newError(CodeMisuse, ExtendedNone, -1, "session is closed")
++	}
++	var newPtr unsafe.Pointer
++	if hook != nil {
++		_, ptr, err := registerCallback(callbackEntry{kind: callbackKindRollback, rollback: hook})
++		if err != nil {
++			return err
++		}
++		newPtr = ptr
++	}
++	oldPtr := C.linkrsGoSetRollbackHook(s.handle, newPtr)
++	if oldPtr != nil {
++		releaseHookHandle(oldPtr)
++	}
++	if newPtr == nil {
++		delete(s.hookHandles, "rollback")
++	} else {
++		s.hookHandles["rollback"] = newPtr
++	}
++	return nil
++}
++
++// SetUpdateHook installs or clears (nil) the update hook.
++func (s *Session) SetUpdateHook(hook UpdateHook) error {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	if s.closed || s.handle == nil {
++		return newError(CodeMisuse, ExtendedNone, -1, "session is closed")
++	}
++	var newPtr unsafe.Pointer
++	if hook != nil {
++		_, ptr, err := registerCallback(callbackEntry{kind: callbackKindUpdate, update: hook})
++		if err != nil {
++			return err
++		}
++		newPtr = ptr
++	}
++	oldPtr := C.linkrsGoSetUpdateHook(s.handle, newPtr)
++	if oldPtr != nil {
++		releaseHookHandle(oldPtr)
++	}
++	if newPtr == nil {
++		delete(s.hookHandles, "update")
++	} else {
++		s.hookHandles["update"] = newPtr
++	}
++	return nil
++}
++
++//export goLinkrsScalarCallback
++func goLinkrsScalarCallback(ctx unsafe.Pointer) {
++	defer func() {
++		if recovered := recover(); recovered != nil {
++			reportContextError(ctx, fmt.Sprintf("go callback panic: %v", recovered))
++		}
++	}()
++	id := contextFromUserData(ctx)
++	raw, ok := callbackTable.Load(id)
++	if !ok {
++		reportContextError(ctx, "callback entry not found")
++		return
++	}
++	entry := raw.(callbackEntry)
++	fc := &FunctionContext{handle: ctx}
++	args, err := fc.Args()
++	if err != nil {
++		_ = fc.SetError(err.Error())
++		return
++	}
++	result, err := entry.scalar(fc, args)
++	if err != nil {
++		_ = fc.SetError(err.Error())
++		return
++	}
++	if !fc.resultSet && !fc.errorSet {
++		if err := fc.SetResult(result); err != nil {
++			reportContextError(ctx, err.Error())
++		}
++	}
++}
++
++//export goLinkrsAggregateStepCallback
++func goLinkrsAggregateStepCallback(ctx unsafe.Pointer) {
++	defer func() {
++		if recovered := recover(); recovered != nil {
++			reportContextError(ctx, fmt.Sprintf("go aggregate step panic: %v", recovered))
++		}
++	}()
++	id := contextFromUserData(ctx)
++	raw, ok := callbackTable.Load(id)
++	if !ok {
++		reportContextError(ctx, "callback entry not found")
++		return
++	}
++	entry := raw.(callbackEntry)
++	fc := &FunctionContext{handle: ctx}
++	args, err := fc.Args()
++	if err != nil {
++		_ = fc.SetError(err.Error())
++		return
++	}
++	if err := entry.step(fc, args); err != nil {
++		_ = fc.SetError(err.Error())
++	}
++}
++
++//export goLinkrsAggregateFinalCallback
++func goLinkrsAggregateFinalCallback(ctx unsafe.Pointer) {
++	defer func() {
++		if recovered := recover(); recovered != nil {
++			reportContextError(ctx, fmt.Sprintf("go aggregate final panic: %v", recovered))
++		}
++	}()
++	id := contextFromUserData(ctx)
++	raw, ok := callbackTable.Load(id)
++	if !ok {
++		reportContextError(ctx, "callback entry not found")
++		return
++	}
++	entry := raw.(callbackEntry)
++	fc := &FunctionContext{handle: ctx}
++	result, err := entry.final(fc)
++	if err != nil {
++		_ = fc.SetError(err.Error())
++		return
++	}
++	if !fc.resultSet && !fc.errorSet {
++		if err := fc.SetResult(result); err != nil {
++			reportContextError(ctx, err.Error())
++		}
++	}
++}
++
++//export goLinkrsDestroyCallback
++func goLinkrsDestroyCallback(userData unsafe.Pointer) {
++	defer func() {
++		_ = recover()
++	}()
++	if userData == nil {
++		return
++	}
++	id := uint64(C.linkrsGoHandleId(userData))
++	if raw, ok := callbackTable.LoadAndDelete(id); ok {
++		entry := raw.(callbackEntry)
++		if entry.destroy != nil {
++			entry.destroy()
++		}
++	}
++	C.free(userData)
++}
++
++//export goLinkrsTraceCallback
++func goLinkrsTraceCallback(sql unsafe.Pointer, userData unsafe.Pointer) {
++	defer func() {
++		_ = recover()
++	}()
++	_, entry, ok := lookupCallback(userData)
++	if !ok || entry.trace == nil {
++		return
++	}
++	text := ""
++	if sql != nil {
++		text = C.GoString((*C.char)(sql))
++	}
++	entry.trace(text)
++}
++
++//export goLinkrsCommitCallback
++func goLinkrsCommitCallback(userData unsafe.Pointer) C.int {
++	defer func() {
++		_ = recover()
++	}()
++	_, entry, ok := lookupCallback(userData)
++	if !ok || entry.commit == nil {
++		return 0
++	}
++	if entry.commit() {
++		return C.int(1)
++	}
++	return C.int(0)
++}
++
++//export goLinkrsRollbackCallback
++func goLinkrsRollbackCallback(userData unsafe.Pointer) {
++	defer func() {
++		_ = recover()
++	}()
++	_, entry, ok := lookupCallback(userData)
++	if !ok || entry.rollback == nil {
++		return
++	}
++	entry.rollback()
++}
++
++//export goLinkrsUpdateCallback
++func goLinkrsUpdateCallback(userData unsafe.Pointer, operation C.int,
++	database unsafe.Pointer, table unsafe.Pointer, rowid C.int64_t) {
++	defer func() {
++		_ = recover()
++	}()
++	_, entry, ok := lookupCallback(userData)
++	if !ok || entry.update == nil {
++		return
++	}
++	databaseText := ""
++	if database != nil {
++		databaseText = C.GoString((*C.char)(database))
++	}
++	tableText := ""
++	if table != nil {
++		tableText = C.GoString((*C.char)(table))
++	}
++	entry.update(int(operation), databaseText, tableText, int64(rowid))
++}
+diff --git a/bindings/go/database.go b/bindings/go/database.go
+index 00b83bf..0159b49 100644
+--- a/bindings/go/database.go
++++ b/bindings/go/database.go
+@@ -1,10 +1,11 @@
+ package linkrs
+ 
+ /*
+-#cgo CFLAGS: -I${SRCDIR}/../../include
++#cgo CFLAGS: -I${SRCDIR} -I${SRCDIR}/../../include
+ #cgo LDFLAGS: -L${SRCDIR}/../../target/debug -L${SRCDIR}/../../target/release -llinkrs -Wl,-rpath,${SRCDIR}/../../target/debug -Wl,-rpath,${SRCDIR}/../../target/release
+ #include <stdlib.h>
+ #include "linkrs.h"
++#include "bridge.h"
+ */
+ import "C"
+ 
+@@ -94,9 +95,48 @@ func packValues(params []any) ([]C.struct_linkrs_value_t, []func(), error) {
+ 		case int:
+ 			values[i].type_ = C.LINKRS_INT
+ 			*(*C.int64_t)(unsafe.Pointer(&values[i].data)) = C.int64_t(v)
++		case int8:
++			values[i].type_ = C.LINKRS_INT
++			*(*C.int64_t)(unsafe.Pointer(&values[i].data)) = C.int64_t(v)
++		case int16:
++			values[i].type_ = C.LINKRS_INT
++			*(*C.int64_t)(unsafe.Pointer(&values[i].data)) = C.int64_t(v)
++		case int32:
++			values[i].type_ = C.LINKRS_INT
++			*(*C.int64_t)(unsafe.Pointer(&values[i].data)) = C.int64_t(v)
+ 		case int64:
+ 			values[i].type_ = C.LINKRS_INT
+ 			*(*C.int64_t)(unsafe.Pointer(&values[i].data)) = C.int64_t(v)
++		case uint:
++			if uint64(v) > uint64(^uint64(0)>>1) {
++				for _, free := range frees {
++					free()
++				}
++				return nil, nil, newError(CodeMisuse, ExtendedNone, -1, "integer parameter exceeds int64 range")
++			}
++			values[i].type_ = C.LINKRS_INT
++			*(*C.int64_t)(unsafe.Pointer(&values[i].data)) = C.int64_t(v)
++		case uint8:
++			values[i].type_ = C.LINKRS_INT
++			*(*C.int64_t)(unsafe.Pointer(&values[i].data)) = C.int64_t(v)
++		case uint16:
++			values[i].type_ = C.LINKRS_INT
++			*(*C.int64_t)(unsafe.Pointer(&values[i].data)) = C.int64_t(v)
++		case uint32:
++			values[i].type_ = C.LINKRS_INT
++			*(*C.int64_t)(unsafe.Pointer(&values[i].data)) = C.int64_t(v)
++		case uint64:
++			if v > uint64(^uint64(0)>>1) {
++				for _, free := range frees {
++					free()
++				}
++				return nil, nil, newError(CodeMisuse, ExtendedNone, -1, "integer parameter exceeds int64 range")
++			}
++			values[i].type_ = C.LINKRS_INT
++			*(*C.int64_t)(unsafe.Pointer(&values[i].data)) = C.int64_t(v)
++		case float32:
++			values[i].type_ = C.LINKRS_FLOAT
++			*(*C.double)(unsafe.Pointer(&values[i].data)) = C.double(v)
+ 		case float64:
+ 			values[i].type_ = C.LINKRS_FLOAT
+ 			*(*C.double)(unsafe.Pointer(&values[i].data)) = C.double(v)
+@@ -515,7 +555,11 @@ func (db *Database) Session() (*Session, error) {
+ 	if code := C.linkrs_session_create(db.handle, &out); code != C.int(CodeOK) {
+ 		return nil, newError(int(code), ExtendedNone, -1, lastMessage())
+ 	}
+-	session := &Session{handle: out, db: db}
++	session := &Session{
++		handle:      out,
++		db:          db,
++		hookHandles: make(map[string]unsafe.Pointer),
++	}
+ 	runtime.SetFinalizer(session, func(target *Session) { _ = target.Close() })
+ 	return session, nil
+ }
+@@ -1049,10 +1093,11 @@ func (db *Database) MigrationRollback(plan any) (*MigrationReport, error) {
+ 
+ // Session owns one native session handle and keeps its database alive.
+ type Session struct {
+-	mu     sync.RWMutex
+-	handle *C.struct_linkrs_session_t
+-	db     *Database
+-	closed bool
++	mu          sync.RWMutex
++	handle      *C.struct_linkrs_session_t
++	db          *Database
++	closed      bool
++	hookHandles map[string]unsafe.Pointer
+ }
+ 
+ // Close releases the session handle. Safe to call more than once.
+@@ -1065,12 +1110,17 @@ func (s *Session) Close() error {
+ 	s.closed = true
+ 	handle := s.handle
+ 	s.handle = nil
++	var closeErr error
+ 	if handle != nil {
+ 		if code := C.linkrs_session_close(handle); code != C.int(CodeOK) {
+-			return newError(int(code), ExtendedNone, -1, lastMessage())
++			closeErr = newError(int(code), ExtendedNone, -1, lastMessage())
+ 		}
+ 	}
+-	return nil
++	for _, ptr := range s.hookHandles {
++		releaseHookHandle(ptr)
++	}
++	s.hookHandles = make(map[string]unsafe.Pointer)
++	return closeErr
+ }
+ 
+ // Closed reports whether the session has been closed.
+diff --git a/bindings/go/database_test.go b/bindings/go/database_test.go
+index 7443cc5..2359ce1 100644
+--- a/bindings/go/database_test.go
++++ b/bindings/go/database_test.go
+@@ -310,3 +310,56 @@ func TestCellsBlobExtensionsAndBusyHandler(t *testing.T) {
+ 		t.Fatalf("expected misuse on closed busy handler, got %v", err)
+ 	}
+ }
++
++func TestCallbacks(t *testing.T) {
++	db, err := OpenMemory()
++	must(t, err)
++	defer func() { must(t, db.Close()) }()
++	session, err := db.Session()
++	must(t, err)
++	defer func() { must(t, session.Close()) }()
++
++	traced := 0
++	destroyed := false
++	must(t, session.SetTrace(func(_ string) { traced++ }))
++	must(t, session.CreateFunction("go_add", 2, func(_ *FunctionContext, args []any) (any, error) {
++		return args[0].(int64) + args[1].(int64), nil
++	}, func() { destroyed = true }))
++
++	result, err := session.Execute("RETURN go_add(2, 3) AS value")
++	must(t, err)
++	value, err := result.GetInt(0, "value")
++	must(t, err)
++	if value != 5 {
++		t.Fatalf("unexpected callback result: %d", value)
++	}
++	must(t, result.Close())
++
++	must(t, session.CreateFunction("go_fail", 0, func(_ *FunctionContext, _ []any) (any, error) {
++		return nil, newError(CodeMisuse, ExtendedNone, -1, "denied by go")
++	}))
++	if _, err := session.Execute("RETURN go_fail() AS value"); err == nil {
++		t.Fatal("expected callback error")
++	}
++
++	must(t, session.DeleteFunction("go_add"))
++	if !destroyed {
++		t.Fatal("expected destroy callback")
++	}
++	if err := session.DeleteFunction("go_add"); !IsNotFound(err) {
++		t.Fatalf("expected not found after delete, got %v", err)
++	}
++	if _, err := session.Execute("RETURN go_add(1, 2) AS value"); err == nil {
++		t.Fatal("expected deleted function to fail")
++	}
++	if traced == 0 {
++		t.Fatal("expected trace callback to fire")
++	}
++	must(t, session.SetTrace(nil))
++	must(t, session.SetUpdateHook(func(_ int, _, _ string, _ int64) {}))
++	must(t, session.SetUpdateHook(nil))
++	must(t, session.SetCommitHook(func() bool { return false }))
++	must(t, session.SetCommitHook(nil))
++	must(t, session.SetRollbackHook(func() {}))
++	must(t, session.SetRollbackHook(nil))
++}
+diff --git a/bindings/java/README.md b/bindings/java/README.md
+index 9f36030..71adebc 100644
+--- a/bindings/java/README.md
++++ b/bindings/java/README.md
+@@ -42,7 +42,7 @@ try (Database db = Database.openMemory()) {
+ 
+ 覆盖 C API 除回调类外的全部能力：数据库/配置/运行时配置、会话与查询（含命名参数、会话变量、自动提交、繁忙超时、中断与统计）、事务与保存点、结果集 JSON 与逐格访问器、模式、批量写入器、预处理语句、全文/混合/向量检索、迁移与版本历史、扩展管理以及繁忙处理器（`BusyHandler`）。查询参数支持空、布尔、整数、浮点、字符串与 `byte[]`（BLOB）；文本统一以 UTF-8 字节穿越 JNI，复杂值走 JSON。
+ 
+-函数/聚合注册与钩子/跟踪回调共 12 个符号暂不支持，设计边界见 `docs/plan/linkrs-bindings-design.md`。
++支持标量 UDF、聚合注册、执行上下文与 trace/commit/rollback/update 钩子；聚合求值分发待引擎后续补充，详见 `docs/plan/linkrs-bindings-callbacks-and-parity.md`。
+ 
+ 错误映射与其它绑定一致：高频主码抛出具名异常（`BusyError`、`ReadonlyError`、`NotFoundError`、`SchemaError`、`ConstraintError`、`TypeMismatchError`、`MisuseError`），其余降级为 `LinkrsError` 基类并保留数字码与 `getCode()` 访问，另提供 `isNotFound` 系列与 `codeOf` 辅助判断。
+ 
+diff --git a/bindings/java/src/main/c/linkrs_jni.c b/bindings/java/src/main/c/linkrs_jni.c
+index a3fb306..3a5b1cc 100644
+--- a/bindings/java/src/main/c/linkrs_jni.c
++++ b/bindings/java/src/main/c/linkrs_jni.c
+@@ -2074,3 +2074,508 @@ JNIEXPORT jint JNICALL Java_io_linkrs_NativeLib_nBusyHandlerReset(JNIEnv *env, j
+     (void)cls;
+     return (jint)linkrs_busy_handler_reset((busy_handler_t *)(intptr_t)handler);
+ }
++
++/* -- callbacks and hooks -- */
++
++static JavaVM *g_jvm = NULL;
++static jclass g_callback_registry = NULL;
++static jmethodID g_handle_scalar = NULL;
++static jmethodID g_handle_aggregate_step = NULL;
++static jmethodID g_handle_aggregate_final = NULL;
++static jmethodID g_handle_trace = NULL;
++static jmethodID g_handle_commit = NULL;
++static jmethodID g_handle_rollback = NULL;
++static jmethodID g_handle_update = NULL;
++static jclass g_boolean_cls = NULL;
++static jmethodID g_boolean_value_of = NULL;
++static jmethodID g_boolean_value = NULL;
++static jclass g_long_cls = NULL;
++static jmethodID g_long_value_of = NULL;
++static jmethodID g_number_cls_long_value = NULL;
++static jclass g_double_cls = NULL;
++static jmethodID g_double_value_of = NULL;
++static jmethodID g_number_cls_double_value = NULL;
++static jclass g_float_cls = NULL;
++static jclass g_string_cls = NULL;
++static jmethodID g_string_ctor = NULL;
++static jmethodID g_string_get_bytes = NULL;
++static jobject g_utf8_charset = NULL;
++static int g_callback_classes_ready = 0;
++
++JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
++    (void)reserved;
++    g_jvm = vm;
++    return JNI_VERSION_1_8;
++}
++
++static void clear_pending_exception(JNIEnv *env) {
++    if ((*env)->ExceptionCheck(env)) {
++        (*env)->ExceptionClear(env);
++    }
++}
++
++static int ensure_callback_classes(JNIEnv *env) {
++    if (g_callback_classes_ready) {
++        return 0;
++    }
++    jclass registry = (*env)->FindClass(env, "io/linkrs/CallbackRegistry");
++    if (registry == NULL) {
++        return -1;
++    }
++    g_callback_registry = (jclass)(*env)->NewGlobalRef(env, registry);
++    (*env)->DeleteLocalRef(env, registry);
++    if (g_callback_registry == NULL) {
++        return -1;
++    }
++    g_handle_scalar = (*env)->GetStaticMethodID(env, g_callback_registry,
++            "handleScalar", "(JJ)V");
++    g_handle_aggregate_step = (*env)->GetStaticMethodID(env, g_callback_registry,
++            "handleAggregateStep", "(JJ)V");
++    g_handle_aggregate_final = (*env)->GetStaticMethodID(env, g_callback_registry,
++            "handleAggregateFinal", "(JJ)V");
++    g_handle_trace = (*env)->GetStaticMethodID(env, g_callback_registry,
++            "handleTrace", "(J[B)V");
++    g_handle_commit = (*env)->GetStaticMethodID(env, g_callback_registry,
++            "handleCommit", "(J)Z");
++    g_handle_rollback = (*env)->GetStaticMethodID(env, g_callback_registry,
++            "handleRollback", "(J)V");
++    g_handle_update = (*env)->GetStaticMethodID(env, g_callback_registry,
++            "handleUpdate", "(JI[B[BJ)V");
++
++    jclass boolean_cls = (*env)->FindClass(env, "java/lang/Boolean");
++    jclass long_cls = (*env)->FindClass(env, "java/lang/Long");
++    jclass double_cls = (*env)->FindClass(env, "java/lang/Double");
++    jclass float_cls = (*env)->FindClass(env, "java/lang/Float");
++    jclass number_cls = (*env)->FindClass(env, "java/lang/Number");
++    jclass string_cls = (*env)->FindClass(env, "java/lang/String");
++    jclass charset_cls = (*env)->FindClass(env, "java/nio/charset/StandardCharsets");
++    if (boolean_cls == NULL || long_cls == NULL || double_cls == NULL
++            || float_cls == NULL || number_cls == NULL || string_cls == NULL
++            || charset_cls == NULL) {
++        clear_pending_exception(env);
++        return -1;
++    }
++    g_boolean_cls = (jclass)(*env)->NewGlobalRef(env, boolean_cls);
++    g_long_cls = (jclass)(*env)->NewGlobalRef(env, long_cls);
++    g_double_cls = (jclass)(*env)->NewGlobalRef(env, double_cls);
++    g_float_cls = (jclass)(*env)->NewGlobalRef(env, float_cls);
++    jclass number_global = (jclass)(*env)->NewGlobalRef(env, number_cls);
++    g_string_cls = (jclass)(*env)->NewGlobalRef(env, string_cls);
++
++    g_boolean_value_of = (*env)->GetStaticMethodID(env, g_boolean_cls,
++            "valueOf", "(Z)Ljava/lang/Boolean;");
++    g_boolean_value = (*env)->GetMethodID(env, g_boolean_cls, "booleanValue", "()Z");
++    g_long_value_of = (*env)->GetStaticMethodID(env, g_long_cls,
++            "valueOf", "(J)Ljava/lang/Long;");
++    g_double_value_of = (*env)->GetStaticMethodID(env, g_double_cls,
++            "valueOf", "(D)Ljava/lang/Double;");
++    g_number_cls_long_value = (*env)->GetMethodID(env, number_global, "longValue", "()J");
++    g_number_cls_double_value = (*env)->GetMethodID(env, number_global, "doubleValue", "()D");
++    g_string_ctor = (*env)->GetMethodID(env, g_string_cls, "<init>",
++            "([BLjava/lang/String;)V");
++    g_string_get_bytes = (*env)->GetMethodID(env, g_string_cls, "getBytes",
++            "(Ljava/nio/charset/Charset;)[B");
++
++    jfieldID utf8_field = (*env)->GetStaticFieldID(env, charset_cls,
++            "UTF_8", "Ljava/nio/charset/Charset;");
++    jobject utf8 = NULL;
++    if (utf8_field != NULL) {
++        utf8 = (*env)->GetStaticObjectField(env, charset_cls, utf8_field);
++        if (utf8 != NULL) {
++            g_utf8_charset = (*env)->NewGlobalRef(env, utf8);
++        }
++    }
++    (*env)->DeleteLocalRef(env, boolean_cls);
++    (*env)->DeleteLocalRef(env, long_cls);
++    (*env)->DeleteLocalRef(env, double_cls);
++    (*env)->DeleteLocalRef(env, float_cls);
++    (*env)->DeleteLocalRef(env, number_cls);
++    (*env)->DeleteLocalRef(env, string_cls);
++    (*env)->DeleteLocalRef(env, charset_cls);
++    if (g_handle_scalar == NULL || g_handle_aggregate_step == NULL
++            || g_handle_aggregate_final == NULL || g_handle_trace == NULL
++            || g_handle_commit == NULL || g_handle_rollback == NULL
++            || g_handle_update == NULL || g_boolean_value_of == NULL
++            || g_boolean_value == NULL || g_long_value_of == NULL
++            || g_double_value_of == NULL || g_number_cls_long_value == NULL
++            || g_number_cls_double_value == NULL || g_string_ctor == NULL
++            || g_string_get_bytes == NULL || g_utf8_charset == NULL) {
++        clear_pending_exception(env);
++        return -1;
++    }
++    g_callback_classes_ready = 1;
++    return 0;
++}
++
++static JNIEnv *callback_env(void) {
++    if (g_jvm == NULL) {
++        return NULL;
++    }
++    JNIEnv *env = NULL;
++    jint rc = (*g_jvm)->GetEnv(g_jvm, (void **)&env, JNI_VERSION_1_8);
++    if (rc == JNI_EDETACHED) {
++        if ((*g_jvm)->AttachCurrentThread(g_jvm, (void **)&env, NULL) != JNI_OK) {
++            return NULL;
++        }
++    }
++    if (rc != JNI_OK && rc != JNI_EDETACHED) {
++        return NULL;
++    }
++    return env;
++}
++
++static jbyteArray bytes_to_java(JNIEnv *env, const char *data, size_t len) {
++    jbyteArray arr = (*env)->NewByteArray(env, (jsize)len);
++    if (arr == NULL) {
++        return NULL;
++    }
++    if (len > 0 && data != NULL) {
++        (*env)->SetByteArrayRegion(env, arr, 0, (jsize)len, (const jbyte *)data);
++    }
++    return arr;
++}
++
++static jstring string_to_java(JNIEnv *env, const char *data, size_t len) {
++    jbyteArray arr = bytes_to_java(env, data, len);
++    if (arr == NULL) {
++        return NULL;
++    }
++    jstring result = (jstring)(*env)->NewObject(env, g_string_cls, g_string_ctor,
++            arr, g_utf8_charset);
++    (*env)->DeleteLocalRef(env, arr);
++    return result;
++}
++
++static jobject value_to_java(JNIEnv *env, const linkrs_value_t *value) {
++    if (value == NULL) {
++        return NULL;
++    }
++    switch ((int)value->type_) {
++        case LINKRS_NULL:
++            return NULL;
++        case LINKRS_BOOL:
++            return (*env)->CallStaticObjectMethod(env, g_boolean_cls,
++                    g_boolean_value_of,
++                    value->data.boolean ? JNI_TRUE : JNI_FALSE);
++        case LINKRS_INT:
++            return (*env)->CallStaticObjectMethod(env, g_long_cls,
++                    g_long_value_of, (jlong)value->data.integer);
++        case LINKRS_FLOAT:
++            return (*env)->CallStaticObjectMethod(env, g_double_cls,
++                    g_double_value_of, (jdouble)value->data.floating);
++        case LINKRS_STRING:
++            return string_to_java(env, value->data.string.data,
++                    value->data.string.len);
++        case LINKRS_BLOB:
++            return bytes_to_java(env, (const char *)value->data.blob.data,
++                    value->data.blob.len);
++        default:
++            return NULL;
++    }
++}
++
++static void java_scalar_trampoline(linkrs_context_t *context, int argc,
++        linkrs_value_t *argv) {
++    (void)argc;
++    (void)argv;
++    JNIEnv *env = callback_env();
++    if (env == NULL || !g_callback_classes_ready) {
++        return;
++    }
++    jlong id = (jlong)(intptr_t)linkrs_context_user_data(context);
++    (*env)->CallStaticVoidMethod(env, g_callback_registry, g_handle_scalar,
++            id, (jlong)(intptr_t)context);
++    clear_pending_exception(env);
++}
++
++static void java_aggregate_step_trampoline(linkrs_context_t *context, int argc,
++        linkrs_value_t *argv) {
++    (void)argc;
++    (void)argv;
++    JNIEnv *env = callback_env();
++    if (env == NULL || !g_callback_classes_ready) {
++        return;
++    }
++    jlong id = (jlong)(intptr_t)linkrs_context_user_data(context);
++    (*env)->CallStaticVoidMethod(env, g_callback_registry, g_handle_aggregate_step,
++            id, (jlong)(intptr_t)context);
++    clear_pending_exception(env);
++}
++
++static void java_aggregate_final_trampoline(linkrs_context_t *context) {
++    JNIEnv *env = callback_env();
++    if (env == NULL || !g_callback_classes_ready) {
++        return;
++    }
++    jlong id = (jlong)(intptr_t)linkrs_context_user_data(context);
++    (*env)->CallStaticVoidMethod(env, g_callback_registry, g_handle_aggregate_final,
++            id, (jlong)(intptr_t)context);
++    clear_pending_exception(env);
++}
++
++static void java_trace_trampoline(const char *sql, void *user_data) {
++    JNIEnv *env = callback_env();
++    if (env == NULL || !g_callback_classes_ready) {
++        return;
++    }
++    jlong id = (jlong)(intptr_t)user_data;
++    jbyteArray bytes = bytes_to_java(env, sql == NULL ? "" : sql,
++            sql == NULL ? 0 : strlen(sql));
++    (*env)->CallStaticVoidMethod(env, g_callback_registry, g_handle_trace, id, bytes);
++    clear_pending_exception(env);
++    if (bytes != NULL) {
++        (*env)->DeleteLocalRef(env, bytes);
++    }
++}
++
++static int java_commit_trampoline(void *user_data) {
++    JNIEnv *env = callback_env();
++    if (env == NULL || !g_callback_classes_ready) {
++        return 0;
++    }
++    jlong id = (jlong)(intptr_t)user_data;
++    jboolean veto = (*env)->CallStaticBooleanMethod(env, g_callback_registry,
++            g_handle_commit, id);
++    clear_pending_exception(env);
++    return veto == JNI_TRUE ? 1 : 0;
++}
++
++static void java_rollback_trampoline(void *user_data) {
++    JNIEnv *env = callback_env();
++    if (env == NULL || !g_callback_classes_ready) {
++        return;
++    }
++    jlong id = (jlong)(intptr_t)user_data;
++    (*env)->CallStaticVoidMethod(env, g_callback_registry, g_handle_rollback, id);
++    clear_pending_exception(env);
++}
++
++static void java_update_trampoline(void *user_data, int operation,
++        const char *database, const char *table, int64_t rowid) {
++    JNIEnv *env = callback_env();
++    if (env == NULL || !g_callback_classes_ready) {
++        return;
++    }
++    jlong id = (jlong)(intptr_t)user_data;
++    jbyteArray db_bytes = bytes_to_java(env, database == NULL ? "" : database,
++            database == NULL ? 0 : strlen(database));
++    jbyteArray table_bytes = bytes_to_java(env, table == NULL ? "" : table,
++            table == NULL ? 0 : strlen(table));
++    (*env)->CallStaticVoidMethod(env, g_callback_registry, g_handle_update,
++            id, (jint)operation, db_bytes, table_bytes, (jlong)rowid);
++    clear_pending_exception(env);
++    if (db_bytes != NULL) {
++        (*env)->DeleteLocalRef(env, db_bytes);
++    }
++    if (table_bytes != NULL) {
++        (*env)->DeleteLocalRef(env, table_bytes);
++    }
++}
++
++JNIEXPORT jint JNICALL Java_io_linkrs_NativeLib_nCreateFunction(JNIEnv *env, jclass cls,
++        jlong session, jbyteArray name, jint argc, jlong callback_id) {
++    (void)cls;
++    if (ensure_callback_classes(env) != 0) {
++        return 7;
++    }
++    ACQUIRE(cname, name);
++    jint code = (jint)linkrs_create_function((session_t *)(intptr_t)session, cname,
++            (int)argc, (void *)(intptr_t)callback_id, java_scalar_trampoline, NULL);
++    RELEASE(cname);
++    return code;
++}
++
++JNIEXPORT jint JNICALL Java_io_linkrs_NativeLib_nCreateAggregate(JNIEnv *env, jclass cls,
++        jlong session, jbyteArray name, jint argc, jlong callback_id) {
++    (void)cls;
++    if (ensure_callback_classes(env) != 0) {
++        return 7;
++    }
++    ACQUIRE(cname, name);
++    jint code = (jint)linkrs_create_aggregate((session_t *)(intptr_t)session, cname,
++            (int)argc, (void *)(intptr_t)callback_id,
++            java_aggregate_step_trampoline, java_aggregate_final_trampoline, NULL);
++    RELEASE(cname);
++    return code;
++}
++
++JNIEXPORT jint JNICALL Java_io_linkrs_NativeLib_nDeleteFunction(JNIEnv *env, jclass cls,
++        jlong session, jbyteArray name) {
++    (void)cls;
++    ACQUIRE(cname, name);
++    jint code = (jint)linkrs_delete_function((session_t *)(intptr_t)session, cname);
++    RELEASE(cname);
++    return code;
++}
++
++JNIEXPORT jint JNICALL Java_io_linkrs_NativeLib_nSetTrace(JNIEnv *env, jclass cls,
++        jlong session, jlong callback_id) {
++    (void)env;
++    (void)cls;
++    if (callback_id == 0) {
++        return (jint)linkrs_trace((session_t *)(intptr_t)session, NULL, NULL);
++    }
++    if (ensure_callback_classes(env) != 0) {
++        return 7;
++    }
++    return (jint)linkrs_trace((session_t *)(intptr_t)session,
++            java_trace_trampoline, (void *)(intptr_t)callback_id);
++}
++
++JNIEXPORT jlong JNICALL Java_io_linkrs_NativeLib_nSetCommitHook(JNIEnv *env, jclass cls,
++        jlong session, jlong callback_id) {
++    (void)cls;
++    if (callback_id != 0 && ensure_callback_classes(env) != 0) {
++        return 0;
++    }
++    void *old = linkrs_commit_hook((session_t *)(intptr_t)session,
++            callback_id == 0 ? NULL : java_commit_trampoline,
++            (void *)(intptr_t)callback_id);
++    return (jlong)(intptr_t)old;
++}
++
++JNIEXPORT jlong JNICALL Java_io_linkrs_NativeLib_nSetRollbackHook(JNIEnv *env, jclass cls,
++        jlong session, jlong callback_id) {
++    (void)cls;
++    if (callback_id != 0 && ensure_callback_classes(env) != 0) {
++        return 0;
++    }
++    void *old = linkrs_rollback_hook((session_t *)(intptr_t)session,
++            callback_id == 0 ? NULL : java_rollback_trampoline,
++            (void *)(intptr_t)callback_id);
++    return (jlong)(intptr_t)old;
++}
++
++JNIEXPORT jlong JNICALL Java_io_linkrs_NativeLib_nSetUpdateHook(JNIEnv *env, jclass cls,
++        jlong session, jlong callback_id) {
++    (void)cls;
++    if (callback_id != 0 && ensure_callback_classes(env) != 0) {
++        return 0;
++    }
++    void *old = linkrs_update_hook((session_t *)(intptr_t)session,
++            callback_id == 0 ? NULL : java_update_trampoline,
++            (void *)(intptr_t)callback_id);
++    return (jlong)(intptr_t)old;
++}
++
++JNIEXPORT jint JNICALL Java_io_linkrs_NativeLib_nContextArgCount(JNIEnv *env, jclass cls,
++        jlong context) {
++    (void)env;
++    (void)cls;
++    return (jint)linkrs_context_arg_count((linkrs_context_t *)(intptr_t)context);
++}
++
++JNIEXPORT jint JNICALL Java_io_linkrs_NativeLib_nContextResultType(JNIEnv *env, jclass cls,
++        jlong context) {
++    (void)env;
++    (void)cls;
++    return (jint)linkrs_context_result_type((linkrs_context_t *)(intptr_t)context);
++}
++
++JNIEXPORT jlong JNICALL Java_io_linkrs_NativeLib_nContextUserData(JNIEnv *env, jclass cls,
++        jlong context) {
++    (void)env;
++    (void)cls;
++    return (jlong)(intptr_t)linkrs_context_user_data((linkrs_context_t *)(intptr_t)context);
++}
++
++JNIEXPORT jobject JNICALL Java_io_linkrs_NativeLib_nContextGetArg(JNIEnv *env, jclass cls,
++        jlong context, jint index) {
++    (void)cls;
++    if (ensure_callback_classes(env) != 0) {
++        return NULL;
++    }
++    const linkrs_value_t *value = linkrs_context_get_arg(
++            (linkrs_context_t *)(intptr_t)context, (int)index);
++    return value_to_java(env, value);
++}
++
++JNIEXPORT jint JNICALL Java_io_linkrs_NativeLib_nContextSetResult(JNIEnv *env, jclass cls,
++        jlong context, jobject value) {
++    (void)cls;
++    if (ensure_callback_classes(env) != 0) {
++        return 7;
++    }
++    linkrs_context_t *ctx = (linkrs_context_t *)(intptr_t)context;
++    if (value == NULL) {
++        return (jint)linkrs_context_set_result(ctx, NULL);
++    }
++    linkrs_value_t native;
++    memset(&native, 0, sizeof(native));
++    if ((*env)->IsInstanceOf(env, value, g_boolean_cls)) {
++        jboolean flag = (*env)->CallBooleanMethod(env, value, g_boolean_value);
++        native.type_ = LINKRS_BOOL;
++        native.data.boolean = flag == JNI_TRUE;
++        return (jint)linkrs_context_set_result(ctx, &native);
++    }
++    if ((*env)->IsInstanceOf(env, value, g_double_cls)
++            || (*env)->IsInstanceOf(env, value, g_float_cls)) {
++        jdouble number = (*env)->CallDoubleMethod(env, value,
++                g_number_cls_double_value);
++        native.type_ = LINKRS_FLOAT;
++        native.data.floating = (double)number;
++        return (jint)linkrs_context_set_result(ctx, &native);
++    }
++    jclass number_cls = (*env)->FindClass(env, "java/lang/Number");
++    if (number_cls != NULL && (*env)->IsInstanceOf(env, value, number_cls)) {
++        jlong number = (*env)->CallLongMethod(env, value, g_number_cls_long_value);
++        (*env)->DeleteLocalRef(env, number_cls);
++        native.type_ = LINKRS_INT;
++        native.data.integer = (int64_t)number;
++        return (jint)linkrs_context_set_result(ctx, &native);
++    }
++    if (number_cls != NULL) {
++        (*env)->DeleteLocalRef(env, number_cls);
++    }
++    if ((*env)->IsInstanceOf(env, value, g_string_cls)) {
++        jbyteArray bytes = (jbyteArray)(*env)->CallObjectMethod(env, value,
++                g_string_get_bytes, g_utf8_charset);
++        if (bytes == NULL) {
++            clear_pending_exception(env);
++            return 7;
++        }
++        jsize len = (*env)->GetArrayLength(env, bytes);
++        jbyte *data = (*env)->GetByteArrayElements(env, bytes, NULL);
++        if (data == NULL) {
++            (*env)->DeleteLocalRef(env, bytes);
++            return 7;
++        }
++        native.type_ = LINKRS_STRING;
++        native.data.string.data = (const char *)data;
++        native.data.string.len = (size_t)len;
++        jint code = (jint)linkrs_context_set_result(ctx, &native);
++        (*env)->ReleaseByteArrayElements(env, bytes, data, JNI_ABORT);
++        (*env)->DeleteLocalRef(env, bytes);
++        return code;
++    }
++    jclass byte_array_cls = (*env)->FindClass(env, "[B");
++    if (byte_array_cls != NULL && (*env)->IsInstanceOf(env, value, byte_array_cls)) {
++        (*env)->DeleteLocalRef(env, byte_array_cls);
++        jbyteArray bytes = (jbyteArray)value;
++        jsize len = (*env)->GetArrayLength(env, bytes);
++        jbyte *data = (*env)->GetByteArrayElements(env, bytes, NULL);
++        if (data == NULL) {
++            return 7;
++        }
++        native.type_ = LINKRS_BLOB;
++        native.data.blob.data = (const uint8_t *)data;
++        native.data.blob.len = (size_t)len;
++        jint code = (jint)linkrs_context_set_result(ctx, &native);
++        (*env)->ReleaseByteArrayElements(env, bytes, data, JNI_ABORT);
++        return code;
++    }
++    if (byte_array_cls != NULL) {
++        (*env)->DeleteLocalRef(env, byte_array_cls);
++    }
++    return 20;
++}
++
++JNIEXPORT jint JNICALL Java_io_linkrs_NativeLib_nContextSetError(JNIEnv *env, jclass cls,
++        jlong context, jbyteArray message) {
++    (void)cls;
++    ACQUIRE(cmessage, message);
++    jint code = (jint)linkrs_context_set_error(
++            (linkrs_context_t *)(intptr_t)context, cmessage == NULL ? "" : cmessage);
++    RELEASE(cmessage);
++    return code;
++}
+diff --git a/bindings/java/src/main/java/io/linkrs/AggregateFinalFunction.java b/bindings/java/src/main/java/io/linkrs/AggregateFinalFunction.java
+new file mode 100644
+index 0000000..d55d1b0
+--- /dev/null
++++ b/bindings/java/src/main/java/io/linkrs/AggregateFinalFunction.java
+@@ -0,0 +1,7 @@
++package io.linkrs;
++
++/** Aggregate UDF final callback producing the aggregate value. */
++@FunctionalInterface
++public interface AggregateFinalFunction {
++    Object finish(FunctionContext context) throws Exception;
++}
+diff --git a/bindings/java/src/main/java/io/linkrs/AggregateStepFunction.java b/bindings/java/src/main/java/io/linkrs/AggregateStepFunction.java
+new file mode 100644
+index 0000000..f5c0cb5
+--- /dev/null
++++ b/bindings/java/src/main/java/io/linkrs/AggregateStepFunction.java
+@@ -0,0 +1,7 @@
++package io.linkrs;
++
++/** Aggregate UDF step callback invoked once per input row. */
++@FunctionalInterface
++public interface AggregateStepFunction {
++    void step(FunctionContext context) throws Exception;
++}
+diff --git a/bindings/java/src/main/java/io/linkrs/CallbackRegistry.java b/bindings/java/src/main/java/io/linkrs/CallbackRegistry.java
+new file mode 100644
+index 0000000..98c85d5
+--- /dev/null
++++ b/bindings/java/src/main/java/io/linkrs/CallbackRegistry.java
+@@ -0,0 +1,160 @@
++package io.linkrs;
++
++import java.nio.charset.StandardCharsets;
++import java.util.concurrent.ConcurrentHashMap;
++import java.util.concurrent.atomic.AtomicLong;
++
++/**
++ * Java-side callback table keyed by numeric id handed to the C API as
++ * user_data. JNI trampolines call the static handlers below.
++ */
++final class CallbackRegistry {
++    private static final AtomicLong NEXT_ID = new AtomicLong(1);
++    private static final ConcurrentHashMap<Long, Object> CALLBACKS = new ConcurrentHashMap<>();
++
++    private CallbackRegistry() {
++    }
++
++    static long register(Object callback) {
++        long id = NEXT_ID.getAndIncrement();
++        CALLBACKS.put(id, callback);
++        return id;
++    }
++
++    static void unregister(long id) {
++        if (id > 0) {
++            CALLBACKS.remove(id);
++        }
++    }
++
++    private static final class AggregateCallbacks {
++        private final AggregateStepFunction step;
++        private final AggregateFinalFunction finish;
++
++        AggregateCallbacks(AggregateStepFunction step, AggregateFinalFunction finish) {
++            this.step = step;
++            this.finish = finish;
++        }
++    }
++
++    static long registerAggregate(AggregateStepFunction step, AggregateFinalFunction finish) {
++        return register(new AggregateCallbacks(step, finish));
++    }
++
++    public static void handleScalar(long id, long contextHandle) {
++        FunctionContext context = new FunctionContext(contextHandle);
++        try {
++            Object callback = CALLBACKS.get(id);
++            if (!(callback instanceof ScalarFunction)) {
++                context.setError("scalar callback not found");
++                return;
++            }
++            Object result = ((ScalarFunction) callback).invoke(context);
++            if (!context.resultSet() && !context.errorSet()) {
++                context.setResult(result);
++            }
++        } catch (Throwable error) {
++            try {
++                if (!context.errorSet()) {
++                    context.setError(error.toString());
++                }
++            } catch (Throwable ignored) {
++                // Never propagate across JNI.
++            }
++        }
++    }
++
++    public static void handleAggregateStep(long id, long contextHandle) {
++        FunctionContext context = new FunctionContext(contextHandle);
++        try {
++            Object callback = CALLBACKS.get(id);
++            if (!(callback instanceof AggregateCallbacks)) {
++                context.setError("aggregate callback not found");
++                return;
++            }
++            ((AggregateCallbacks) callback).step.step(context);
++        } catch (Throwable error) {
++            try {
++                if (!context.errorSet()) {
++                    context.setError(error.toString());
++                }
++            } catch (Throwable ignored) {
++                // Never propagate across JNI.
++            }
++        }
++    }
++
++    public static void handleAggregateFinal(long id, long contextHandle) {
++        FunctionContext context = new FunctionContext(contextHandle);
++        try {
++            Object callback = CALLBACKS.get(id);
++            if (!(callback instanceof AggregateCallbacks)) {
++                context.setError("aggregate callback not found");
++                return;
++            }
++            Object result = ((AggregateCallbacks) callback).finish.finish(context);
++            if (!context.resultSet() && !context.errorSet()) {
++                context.setResult(result);
++            }
++        } catch (Throwable error) {
++            try {
++                if (!context.errorSet()) {
++                    context.setError(error.toString());
++                }
++            } catch (Throwable ignored) {
++                // Never propagate across JNI.
++            }
++        }
++    }
++
++    public static void handleTrace(long id, byte[] sql) {
++        try {
++            Object callback = CALLBACKS.get(id);
++            if (callback instanceof TraceHook) {
++                ((TraceHook) callback).accept(
++                        sql == null ? null : new String(sql, StandardCharsets.UTF_8));
++            }
++        } catch (Throwable ignored) {
++            // Trace hooks must not affect query execution.
++        }
++    }
++
++    public static boolean handleCommit(long id) {
++        try {
++            Object callback = CALLBACKS.get(id);
++            if (callback instanceof CommitHook) {
++                return ((CommitHook) callback).veto();
++            }
++            return false;
++        } catch (Throwable error) {
++            return true;
++        }
++    }
++
++    public static void handleRollback(long id) {
++        try {
++            Object callback = CALLBACKS.get(id);
++            if (callback instanceof RollbackHook) {
++                ((RollbackHook) callback).accept();
++            }
++        } catch (Throwable ignored) {
++            // Rollback hooks must not throw across JNI.
++        }
++    }
++
++    public static void handleUpdate(long id, int operation, byte[] database, byte[] table,
++            long rowid) {
++        try {
++            Object callback = CALLBACKS.get(id);
++            if (callback instanceof UpdateHook) {
++                String databaseName = database == null
++                        ? null : new String(database, StandardCharsets.UTF_8);
++                String tableName = table == null
++                        ? null : new String(table, StandardCharsets.UTF_8);
++                ((UpdateHook) callback).accept(operation, databaseName, tableName, rowid);
++            }
++        } catch (Throwable ignored) {
++            // Update hooks must not affect statement execution.
++        }
++    }
++}
+diff --git a/bindings/java/src/main/java/io/linkrs/CallbackScope.java b/bindings/java/src/main/java/io/linkrs/CallbackScope.java
+new file mode 100644
+index 0000000..3f91ab7
+--- /dev/null
++++ b/bindings/java/src/main/java/io/linkrs/CallbackScope.java
+@@ -0,0 +1,42 @@
++package io.linkrs;
++
++import java.util.Set;
++import java.util.concurrent.ConcurrentHashMap;
++
++/** Owns native session closure together with its Java callback registrations. */
++final class CallbackScope implements Runnable {
++    private final long handle;
++    private final Set<Long> ids = ConcurrentHashMap.newKeySet();
++
++    CallbackScope(long handle) {
++        this.handle = handle;
++    }
++
++    long register(Object callback) {
++        long id = CallbackRegistry.register(callback);
++        ids.add(id);
++        return id;
++    }
++
++    long registerAggregate(AggregateStepFunction step, AggregateFinalFunction finish) {
++        long id = CallbackRegistry.registerAggregate(step, finish);
++        ids.add(id);
++        return id;
++    }
++
++    void remove(long id) {
++        if (id > 0) {
++            ids.remove(id);
++            CallbackRegistry.unregister(id);
++        }
++    }
++
++    @Override
++    public void run() {
++        NativeLib.nSessionClose(handle);
++        for (Long id : ids) {
++            CallbackRegistry.unregister(id);
++        }
++        ids.clear();
++    }
++}
+diff --git a/bindings/java/src/main/java/io/linkrs/CommitHook.java b/bindings/java/src/main/java/io/linkrs/CommitHook.java
+new file mode 100644
+index 0000000..05e7c4a
+--- /dev/null
++++ b/bindings/java/src/main/java/io/linkrs/CommitHook.java
+@@ -0,0 +1,7 @@
++package io.linkrs;
++
++/** Commit hook; returning true vetoes the commit. */
++@FunctionalInterface
++public interface CommitHook {
++    boolean veto();
++}
+diff --git a/bindings/java/src/main/java/io/linkrs/FunctionContext.java b/bindings/java/src/main/java/io/linkrs/FunctionContext.java
+new file mode 100644
+index 0000000..e0d4969
+--- /dev/null
++++ b/bindings/java/src/main/java/io/linkrs/FunctionContext.java
+@@ -0,0 +1,67 @@
++package io.linkrs;
++
++import java.nio.charset.StandardCharsets;
++import java.util.ArrayList;
++import java.util.List;
++
++/** Execution context passed to Java UDF callbacks; only valid during the callback. */
++public final class FunctionContext {
++    private final long handle;
++    private boolean resultSet;
++    private boolean errorSet;
++
++    FunctionContext(long handle) {
++        this.handle = handle;
++    }
++
++    public int argCount() {
++        return NativeLib.nContextArgCount(handle);
++    }
++
++    public int resultType() {
++        return NativeLib.nContextResultType(handle);
++    }
++
++    public long userData() {
++        return NativeLib.nContextUserData(handle);
++    }
++
++    /** Read one argument: null, Boolean, Long, Double, String or byte[]. */
++    public Object arg(int index) {
++        return NativeLib.nContextGetArg(handle, index);
++    }
++
++    public List<Object> args() {
++        int count = argCount();
++        List<Object> values = new ArrayList<>(count);
++        for (int i = 0; i < count; i++) {
++            values.add(arg(i));
++        }
++        return values;
++    }
++
++    public void setResult(Object value) {
++        int code = NativeLib.nContextSetResult(handle, value);
++        if (code != 0) {
++            throw new MisuseError("failed to set function result", code, 0, null);
++        }
++        resultSet = true;
++    }
++
++    public void setError(String message) {
++        int code = NativeLib.nContextSetError(handle,
++                message == null ? null : message.getBytes(StandardCharsets.UTF_8));
++        if (code != 0) {
++            throw new MisuseError("failed to set function error", code, 0, null);
++        }
++        errorSet = true;
++    }
++
++    boolean resultSet() {
++        return resultSet;
++    }
++
++    boolean errorSet() {
++        return errorSet;
++    }
++}
+diff --git a/bindings/java/src/main/java/io/linkrs/NativeLib.java b/bindings/java/src/main/java/io/linkrs/NativeLib.java
+index 28de9fa..ca7b24a 100644
+--- a/bindings/java/src/main/java/io/linkrs/NativeLib.java
++++ b/bindings/java/src/main/java/io/linkrs/NativeLib.java
+@@ -435,4 +435,30 @@ final class NativeLib {
+     static native long nBusyHandlerElapsedMs(long handler);
+ 
+     static native int nBusyHandlerReset(long handler);
++
++    static native int nCreateFunction(long session, byte[] name, int argc, long callbackId);
++
++    static native int nCreateAggregate(long session, byte[] name, int argc, long callbackId);
++
++    static native int nDeleteFunction(long session, byte[] name);
++
++    static native int nSetTrace(long session, long callbackId);
++
++    static native long nSetCommitHook(long session, long callbackId);
++
++    static native long nSetRollbackHook(long session, long callbackId);
++
++    static native long nSetUpdateHook(long session, long callbackId);
++
++    static native int nContextArgCount(long context);
++
++    static native int nContextResultType(long context);
++
++    static native long nContextUserData(long context);
++
++    static native Object nContextGetArg(long context, int index);
++
++    static native int nContextSetResult(long context, Object value);
++
++    static native int nContextSetError(long context, byte[] messageUtf8);
+ }
+diff --git a/bindings/java/src/main/java/io/linkrs/RollbackHook.java b/bindings/java/src/main/java/io/linkrs/RollbackHook.java
+new file mode 100644
+index 0000000..8731a72
+--- /dev/null
++++ b/bindings/java/src/main/java/io/linkrs/RollbackHook.java
+@@ -0,0 +1,7 @@
++package io.linkrs;
++
++/** Invoked when a transaction rolls back. */
++@FunctionalInterface
++public interface RollbackHook {
++    void accept();
++}
+diff --git a/bindings/java/src/main/java/io/linkrs/ScalarFunction.java b/bindings/java/src/main/java/io/linkrs/ScalarFunction.java
+new file mode 100644
+index 0000000..3f74d32
+--- /dev/null
++++ b/bindings/java/src/main/java/io/linkrs/ScalarFunction.java
+@@ -0,0 +1,7 @@
++package io.linkrs;
++
++/** Scalar UDF callback. Return a value or set it on the context. */
++@FunctionalInterface
++public interface ScalarFunction {
++    Object invoke(FunctionContext context) throws Exception;
++}
+diff --git a/bindings/java/src/main/java/io/linkrs/Session.java b/bindings/java/src/main/java/io/linkrs/Session.java
+index a008ec7..faacb15 100644
+--- a/bindings/java/src/main/java/io/linkrs/Session.java
++++ b/bindings/java/src/main/java/io/linkrs/Session.java
+@@ -2,6 +2,7 @@ package io.linkrs;
+ 
+ import java.lang.ref.Cleaner;
+ import java.nio.charset.StandardCharsets;
++import java.util.HashMap;
+ import java.util.List;
+ import java.util.Map;
+ 
+@@ -20,24 +21,15 @@ public final class Session implements AutoCloseable {
+     private final Database database;
+     private boolean closed;
+     private final Cleaner.Cleanable cleanable;
++    private final CallbackScope callbackScope;
++    private final Map<String, Long> functionCallbacks = new HashMap<>();
++    private final Map<String, Long> hookCallbacks = new HashMap<>();
+ 
+     Session(long handle, Database database) {
+         this.handle = handle;
+         this.database = database;
+-        this.cleanable = CLEANER.register(this, new Releaser(handle));
+-    }
+-
+-    private static final class Releaser implements Runnable {
+-        private final long handle;
+-
+-        Releaser(long handle) {
+-            this.handle = handle;
+-        }
+-
+-        @Override
+-        public void run() {
+-            NativeLib.nSessionClose(handle);
+-        }
++        this.callbackScope = new CallbackScope(handle);
++        this.cleanable = CLEANER.register(this, callbackScope);
+     }
+ 
+     /** Repeating close is safe. */
+@@ -61,6 +53,124 @@ public final class Session implements AutoCloseable {
+         }
+     }
+ 
++    /** Register a scalar UDF for this session. */
++    public void createFunction(String name, int argc, ScalarFunction function) {
++        if (function == null) {
++            throw new MisuseError("callback must not be null", 20, 0, null);
++        }
++        synchronized (lock) {
++            long handle = requireOpen();
++            long callbackId = callbackScope.register(function);
++            int code = NativeLib.nCreateFunction(handle, NativeLib.utf8(name), argc, callbackId);
++            if (code != 0) {
++                callbackScope.remove(callbackId);
++                Json.check(code, handle);
++            }
++            Long previous = functionCallbacks.put(name, callbackId);
++            if (previous != null) {
++                callbackScope.remove(previous);
++            }
++        }
++    }
++
++    /** Register an aggregate UDF for this session. */
++    public void createAggregate(String name, int argc, AggregateStepFunction step,
++            AggregateFinalFunction finish) {
++        if (step == null || finish == null) {
++            throw new MisuseError("step and finish callbacks must not be null", 20, 0, null);
++        }
++        synchronized (lock) {
++            long handle = requireOpen();
++            long callbackId = callbackScope.registerAggregate(step, finish);
++            int code = NativeLib.nCreateAggregate(handle, NativeLib.utf8(name), argc, callbackId);
++            if (code != 0) {
++                callbackScope.remove(callbackId);
++                Json.check(code, handle);
++            }
++            Long previous = functionCallbacks.put(name, callbackId);
++            if (previous != null) {
++                callbackScope.remove(previous);
++            }
++        }
++    }
++
++    /** Unregister a custom function and release its Java callback. */
++    public void deleteFunction(String name) {
++        synchronized (lock) {
++            long handle = requireOpen();
++            Json.check(NativeLib.nDeleteFunction(handle, NativeLib.utf8(name)), handle);
++            Long previous = functionCallbacks.remove(name);
++            if (previous != null) {
++                callbackScope.remove(previous);
++            }
++        }
++    }
++
++    /** Install or clear (null) the SQL trace callback. */
++    public void setTrace(TraceHook hook) {
++        synchronized (lock) {
++            long handle = requireOpen();
++            long newId = hook == null ? 0 : callbackScope.register(hook);
++            int code = NativeLib.nSetTrace(handle, newId);
++            if (code != 0) {
++                if (newId != 0) {
++                    callbackScope.remove(newId);
++                }
++                Json.check(code, handle);
++            }
++            replaceHook("trace", newId);
++        }
++    }
++
++    /** Install or clear (null) the commit hook; returning true vetoes commit. */
++    public void setCommitHook(CommitHook hook) {
++        synchronized (lock) {
++            long handle = requireOpen();
++            long newId = hook == null ? 0 : callbackScope.register(hook);
++            long oldId = NativeLib.nSetCommitHook(handle, newId);
++            if (oldId != 0) {
++                callbackScope.remove(oldId);
++            }
++            replaceHook("commit", newId);
++        }
++    }
++
++    /** Install or clear (null) the rollback hook. */
++    public void setRollbackHook(RollbackHook hook) {
++        synchronized (lock) {
++            long handle = requireOpen();
++            long newId = hook == null ? 0 : callbackScope.register(hook);
++            long oldId = NativeLib.nSetRollbackHook(handle, newId);
++            if (oldId != 0) {
++                callbackScope.remove(oldId);
++            }
++            replaceHook("rollback", newId);
++        }
++    }
++
++    /** Install or clear (null) the update hook. */
++    public void setUpdateHook(UpdateHook hook) {
++        synchronized (lock) {
++            long handle = requireOpen();
++            long newId = hook == null ? 0 : callbackScope.register(hook);
++            long oldId = NativeLib.nSetUpdateHook(handle, newId);
++            if (oldId != 0) {
++                callbackScope.remove(oldId);
++            }
++            replaceHook("update", newId);
++        }
++    }
++
++    private void replaceHook(String kind, long newId) {
++        Long previous = hookCallbacks.put(kind, newId);
++        if (previous != null && previous != newId) {
++            callbackScope.remove(previous);
++        }
++        if (newId == 0) {
++            hookCallbacks.remove(kind);
++        }
++    }
++
+     long requireOpen() {
+         synchronized (lock) {
+             if (closed || handle == 0) {
+diff --git a/bindings/java/src/main/java/io/linkrs/TraceHook.java b/bindings/java/src/main/java/io/linkrs/TraceHook.java
+new file mode 100644
+index 0000000..ad8226f
+--- /dev/null
++++ b/bindings/java/src/main/java/io/linkrs/TraceHook.java
+@@ -0,0 +1,7 @@
++package io.linkrs;
++
++/** Receives each SQL statement executed by a session. */
++@FunctionalInterface
++public interface TraceHook {
++    void accept(String sql);
++}
+diff --git a/bindings/java/src/main/java/io/linkrs/UpdateHook.java b/bindings/java/src/main/java/io/linkrs/UpdateHook.java
+new file mode 100644
+index 0000000..8d92b22
+--- /dev/null
++++ b/bindings/java/src/main/java/io/linkrs/UpdateHook.java
+@@ -0,0 +1,7 @@
++package io.linkrs;
++
++/** Receives data modification notifications. */
++@FunctionalInterface
++public interface UpdateHook {
++    void accept(int operation, String database, String table, long rowid);
++}
+diff --git a/bindings/java/src/test/java/io/linkrs/DatabaseSmokeTest.java b/bindings/java/src/test/java/io/linkrs/DatabaseSmokeTest.java
+index a266796..67f7605 100644
+--- a/bindings/java/src/test/java/io/linkrs/DatabaseSmokeTest.java
++++ b/bindings/java/src/test/java/io/linkrs/DatabaseSmokeTest.java
+@@ -164,4 +164,44 @@ class DatabaseSmokeTest {
+             assertEquals(1000, syntax.getExtended());
+         }
+     }
++
++    @Test
++    void callbacks() {
++        try (Session session = db.session()) {
++            java.util.List<String> traced = new java.util.ArrayList<>();
++            java.util.concurrent.atomic.AtomicInteger updates = new java.util.concurrent.atomic.AtomicInteger();
++            session.setTrace(traced::add);
++            session.setUpdateHook((operation, database, table, rowid) -> updates.incrementAndGet());
++            session.createFunction("java_add", 2, context -> {
++                List<Object> args = context.args();
++                return ((Number) args.get(0)).longValue() + ((Number) args.get(1)).longValue();
++            });
++
++            try (Result result = session.execute("RETURN java_add(2, 3) AS value")) {
++                assertEquals(5L, result.getInt(0, "value"));
++            }
++
++            session.createFunction("java_fail", 0, context -> {
++                context.setError("denied by java");
++                return null;
++            });
++            assertThrows(LinkrsError.class,
++                    () -> session.execute("RETURN java_fail() AS value"));
++
++            session.deleteFunction("java_add");
++            assertThrows(NotFoundError.class, () -> session.deleteFunction("java_add"));
++            assertThrows(LinkrsError.class,
++                    () -> session.execute("RETURN java_add(1, 2) AS value"));
++
++            try (Transaction txn = session.begin()) {
++                try (Result ignored = txn.execute("RETURN 1 AS n")) {
++                    // result intentionally closed by try-with-resources
++                }
++                txn.commit();
++            }
++            assertFalse(traced.isEmpty());
++            session.setTrace(null);
++            session.setUpdateHook(null);
++        }
++    }
+ }
+diff --git a/bindings/js/README.md b/bindings/js/README.md
+index c79b765..67d4d1e 100644
+--- a/bindings/js/README.md
++++ b/bindings/js/README.md
+@@ -41,7 +41,7 @@ txn.commit();
+ 
+ 覆盖 C API 除回调类外的全部能力：数据库/配置/运行时配置、会话与查询（含命名参数、会话变量、自动提交、繁忙超时、中断与统计）、事务与保存点、结果集 JSON 与逐格访问器、模式、批量写入器、预处理语句、全文/混合/向量检索、迁移与版本历史、扩展管理以及繁忙处理器（`BusyHandler`）。查询参数支持空、布尔、整数、浮点、字符串、BigInt 以及 `Buffer`/`Uint8Array`（BLOB）；复杂值走 JSON。包内附 `src/index.d.ts` 类型声明。
+ 
+-函数/聚合注册与钩子/跟踪回调共 12 个符号暂不支持，设计边界见 `docs/plan/linkrs-bindings-design.md`。
++支持标量 UDF、聚合注册、执行上下文与 trace/commit/rollback/update 钩子；聚合求值分发待引擎后续补充，详见 `docs/plan/linkrs-bindings-callbacks-and-parity.md`。
+ 
+ 错误为两级：主码决定异常大类（`BusyError`、`ReadonlyError`、`NotFoundError`、`SchemaError`、`ConstraintError`、`TypeMismatchError`、`MisuseError`，其余归入 `LinkrsError`），扩展码与错误位置作为异常属性保留。
+ 
+diff --git a/bindings/js/src/database.js b/bindings/js/src/database.js
+index ccde1b4..e00d149 100644
+--- a/bindings/js/src/database.js
++++ b/bindings/js/src/database.js
+@@ -1,4 +1,4 @@
+-import { ffi, functions } from "./native.js";
++import { createNativeCallback, ffi, functions } from "./native.js";
+ import {
+   LinkrsError,
+   LINKRS_MISMATCH,
+@@ -982,11 +982,100 @@ export class BusyHandler {
+   }
+ }
+ 
++export class FunctionContext {
++  constructor(handle) {
++    this._handle = handle;
++    this._resultSet = false;
++    this._errorSet = false;
++  }
++
++  argCount() {
++    return functions.linkrs_context_arg_count(this._handle);
++  }
++
++  resultType() {
++    return functions.linkrs_context_result_type(this._handle);
++  }
++
++  userData() {
++    const ptr = functions.linkrs_context_user_data(this._handle);
++    return ptr === 0n || ptr === null || ptr === undefined ? 0n : ptr;
++  }
++
++  arg(index) {
++    const ptr = functions.linkrs_context_get_arg(this._handle, Number(index));
++    if (ptr === 0n || ptr === null || ptr === undefined) {
++      return null;
++    }
++    const raw = readRawBytes(ptr, 24);
++    const type = raw.readInt32LE(0);
++    if (type === VALUE_NULL) {
++      return null;
++    }
++    if (type === VALUE_BOOL) {
++      return raw.readUInt8(8) !== 0;
++    }
++    if (type === VALUE_INT) {
++      return raw.readBigInt64LE(8);
++    }
++    if (type === VALUE_FLOAT) {
++      return raw.readDoubleLE(8);
++    }
++    if (type === VALUE_STRING) {
++      const dataPtr = raw.readBigUInt64LE(8);
++      const length = Number(raw.readBigUInt64LE(16));
++      if (length === 0 || dataPtr === 0n) {
++        return "";
++      }
++      return readRawBytes(dataPtr, length).toString("utf8");
++    }
++    if (type === VALUE_BLOB) {
++      const dataPtr = raw.readBigUInt64LE(8);
++      const length = Number(raw.readBigUInt64LE(16));
++      if (length === 0 || dataPtr === 0n) {
++        return Buffer.alloc(0);
++      }
++      return readRawBytes(dataPtr, length);
++    }
++    throw new MisuseError(`unsupported callback argument type: ${type}`, LINKRS_MISUSE);
++  }
++
++  args() {
++    const values = [];
++    const count = this.argCount();
++    for (let i = 0; i < count; i += 1) {
++      values.push(this.arg(i));
++    }
++    return values;
++  }
++
++  setResult(value) {
++    const { buf, keepalive } = packValues([value]);
++    void keepalive;
++    const code = functions.linkrs_context_set_result(this._handle, buf);
++    if (code !== LINKRS_OK) {
++      raiseForCode(code, lastMessage());
++    }
++    this._resultSet = true;
++  }
++
++  setError(message) {
++    const code = functions.linkrs_context_set_error(this._handle, String(message));
++    if (code !== LINKRS_OK) {
++      raiseForCode(code, lastMessage());
++    }
++    this._errorSet = true;
++  }
++}
++
+ export class Session {
+   constructor(handle, database) {
+     this._handle = handle;
+     this._database = database;
+     this._closed = false;
++    this._callbacks = new Map();
++    this._hookCallbacks = new Map();
++    this._callbackSeq = 1;
+   }
+ 
+   get closed() {
+@@ -1007,6 +1096,215 @@ export class Session {
+     functions.linkrs_session_close(this._handle);
+     this._handle = null;
+     this._closed = true;
++    this._callbacks.clear();
++    this._hookCallbacks.clear();
++  }
++
++  _newCallbackToken() {
++    const token = this._callbackSeq;
++    this._callbackSeq += 1;
++    return token;
++  }
++
++  _makeDestroyCallback(token) {
++    return createNativeCallback({ arguments: ["pointer"], return: "void" }, () => {
++      const entry = this._callbacks.get(token);
++      if (!entry) {
++        return;
++      }
++      this._callbacks.delete(token);
++      if (typeof entry.destroy === "function") {
++        try {
++          entry.destroy();
++        } catch {
++          // Destruction callbacks must not throw into native code.
++        }
++      }
++    });
++  }
++
++  createFunction(name, argc, callback, destroy = null) {
++    this._requireOpen();
++    if (typeof callback !== "function") {
++      throw new MisuseError("callback must be a function", LINKRS_MISUSE);
++    }
++    if (destroy !== null && typeof destroy !== "function") {
++      throw new MisuseError("destroy must be a function", LINKRS_MISUSE);
++    }
++    const token = this._newCallbackToken();
++    const scalar = createNativeCallback(
++      { arguments: ["pointer", "int32", "pointer"], return: "void" },
++      (ctx) => {
++        const context = new FunctionContext(ctx);
++        try {
++          const result = callback(context, context.args());
++          if (!context._resultSet && !context._errorSet) {
++            context.setResult(result);
++          }
++        } catch (error) {
++          context.setError(String(error?.message ?? error));
++        }
++      },
++    );
++    const destroyCb = this._makeDestroyCallback(token);
++    this._callbacks.set(token, {
++      scalar,
++      destroyCb,
++      destroy,
++    });
++    const code = functions.linkrs_create_function(
++      this._handle, String(name), Number(argc), null, scalar.pointer, destroyCb.pointer,
++    );
++    if (code !== LINKRS_OK) {
++      this._callbacks.delete(token);
++      this._check(code);
++    }
++  }
++
++  createAggregate(name, argc, step, final, destroy = null) {
++    this._requireOpen();
++    if (typeof step !== "function" || typeof final !== "function") {
++      throw new MisuseError("step and final must be functions", LINKRS_MISUSE);
++    }
++    if (destroy !== null && typeof destroy !== "function") {
++      throw new MisuseError("destroy must be a function", LINKRS_MISUSE);
++    }
++    const token = this._newCallbackToken();
++    const stepCb = createNativeCallback(
++      { arguments: ["pointer", "int32", "pointer"], return: "void" },
++      (ctx) => {
++        const context = new FunctionContext(ctx);
++        try {
++          step(context, context.args());
++        } catch (error) {
++          context.setError(String(error?.message ?? error));
++        }
++      },
++    );
++    const finalCb = createNativeCallback(
++      { arguments: ["pointer"], return: "void" },
++      (ctx) => {
++        const context = new FunctionContext(ctx);
++        try {
++          const result = final(context);
++          if (!context._resultSet && !context._errorSet) {
++            context.setResult(result);
++          }
++        } catch (error) {
++          context.setError(String(error?.message ?? error));
++        }
++      },
++    );
++    const destroyCb = this._makeDestroyCallback(token);
++    this._callbacks.set(token, {
++      stepCb,
++      finalCb,
++      destroyCb,
++      destroy,
++    });
++    const code = functions.linkrs_create_aggregate(
++      this._handle, String(name), Number(argc), null, stepCb.pointer, finalCb.pointer,
++      destroyCb.pointer,
++    );
++    if (code !== LINKRS_OK) {
++      this._callbacks.delete(token);
++      this._check(code);
++    }
++  }
++
++  deleteFunction(name) {
++    this._requireOpen();
++    this._check(functions.linkrs_delete_function(this._handle, String(name)));
++  }
++
++  setTrace(callback) {
++    this._requireOpen();
++    if (callback === null || callback === undefined) {
++      this._check(functions.linkrs_trace(this._handle, null, null));
++      this._hookCallbacks.delete("trace");
++      return;
++    }
++    const cb = createNativeCallback(
++      { arguments: ["pointer", "pointer"], return: "void" },
++      (sqlPtr) => {
++        try {
++          const sql = sqlPtr === 0n || sqlPtr === null || sqlPtr === undefined
++            ? "" : (ffi.toString(sqlPtr) ?? "");
++          callback(sql);
++        } catch {
++          // Trace callbacks must not affect query execution.
++        }
++      },
++    );
++    this._check(functions.linkrs_trace(this._handle, cb.pointer, null));
++    this._hookCallbacks.set("trace", cb);
++  }
++
++  setCommitHook(callback) {
++    this._requireOpen();
++    if (callback === null || callback === undefined) {
++      functions.linkrs_commit_hook(this._handle, null, null);
++      this._hookCallbacks.delete("commit");
++      return;
++    }
++    const cb = createNativeCallback(
++      { arguments: ["pointer"], return: "int32" },
++      () => {
++        try {
++          return callback() ? 1 : 0;
++        } catch {
++          return 1;
++        }
++      },
++    );
++    functions.linkrs_commit_hook(this._handle, cb.pointer, null);
++    this._hookCallbacks.set("commit", cb);
++  }
++
++  setRollbackHook(callback) {
++    this._requireOpen();
++    if (callback === null || callback === undefined) {
++      functions.linkrs_rollback_hook(this._handle, null, null);
++      this._hookCallbacks.delete("rollback");
++      return;
++    }
++    const cb = createNativeCallback(
++      { arguments: ["pointer"], return: "void" },
++      () => {
++        try {
++          callback();
++        } catch {
++          // Rollback hooks must not throw into native code.
++        }
++      },
++    );
++    functions.linkrs_rollback_hook(this._handle, cb.pointer, null);
++    this._hookCallbacks.set("rollback", cb);
++  }
++
++  setUpdateHook(callback) {
++    this._requireOpen();
++    if (callback === null || callback === undefined) {
++      functions.linkrs_update_hook(this._handle, null, null);
++      this._hookCallbacks.delete("update");
++      return;
++    }
++    const cb = createNativeCallback(
++      { arguments: ["pointer", "int32", "pointer", "pointer", "int64"], return: "void" },
++      (_userData, operation, databasePtr, tablePtr, rowid) => {
++        try {
++          const database = databasePtr === 0n || databasePtr === null || databasePtr === undefined
++            ? null : (ffi.toString(databasePtr) ?? null);
++          const table = tablePtr === 0n || tablePtr === null || tablePtr === undefined
++            ? null : (ffi.toString(tablePtr) ?? null);
++          callback(Number(operation), database, table, BigInt(rowid));
++        } catch {
++          // Update hooks must not throw into native code.
++        }
++      },
++    );
++    functions.linkrs_update_hook(this._handle, cb.pointer, null);
++    this._hookCallbacks.set("update", cb);
+   }
+ 
+   [Symbol.dispose]() {
+diff --git a/bindings/js/src/index.d.ts b/bindings/js/src/index.d.ts
+index 480855b..1e018d3 100644
+--- a/bindings/js/src/index.d.ts
++++ b/bindings/js/src/index.d.ts
+@@ -172,11 +172,52 @@ export class BusyHandler {
+   reset(): void;
+ }
+ 
++export class FunctionContext {
++  argCount(): number;
++  resultType(): number;
++  userData(): bigint;
++  arg(index: number): Value;
++  args(): Value[];
++  setResult(value: Value): void;
++  setError(message: string): void;
++}
++
++export type ScalarCallback = (context: FunctionContext, args: Value[]) => Value;
++export type AggregateStepCallback = (context: FunctionContext, args: Value[]) => unknown;
++export type AggregateFinalCallback = (context: FunctionContext) => Value;
++export type TraceCallback = (sql: string) => void;
++export type CommitHook = () => boolean;
++export type RollbackHook = () => void;
++export type UpdateHook = (
++  operation: number,
++  database: string | null,
++  table: string | null,
++  rowid: bigint,
++) => void;
++
+ export class Session {
+   private constructor(handle: unknown, database: Database);
+   get closed(): boolean;
+   close(): void;
+   [Symbol.dispose](): void;
++  createFunction(
++    name: string,
++    argc: number,
++    callback: ScalarCallback,
++    destroy?: (() => void) | null,
++  ): void;
++  createAggregate(
++    name: string,
++    argc: number,
++    step: AggregateStepCallback,
++    final: AggregateFinalCallback,
++    destroy?: (() => void) | null,
++  ): void;
++  deleteFunction(name: string): void;
++  setTrace(callback: TraceCallback | null): void;
++  setCommitHook(callback: CommitHook | null): void;
++  setRollbackHook(callback: RollbackHook | null): void;
++  setUpdateHook(callback: UpdateHook | null): void;
+   useSpace(name: string): void;
+   currentSpace(): string | null;
+   execute(query: string): Result;
+diff --git a/bindings/js/src/native.js b/bindings/js/src/native.js
+index 95d3fb4..cf8d034 100644
+--- a/bindings/js/src/native.js
++++ b/bindings/js/src/native.js
+@@ -325,6 +325,25 @@ const DEFINITIONS = {
+     return: "pointer",
+   },
+   linkrs_migration_report_free: { arguments: ["pointer"], return: "void" },
++  linkrs_create_function: {
++    arguments: ["pointer", "string", "int32", "pointer", "pointer", "pointer"],
++    return: "int32",
++  },
++  linkrs_create_aggregate: {
++    arguments: ["pointer", "string", "int32", "pointer", "pointer", "pointer", "pointer"],
++    return: "int32",
++  },
++  linkrs_delete_function: { arguments: ["pointer", "string"], return: "int32" },
++  linkrs_context_set_result: { arguments: ["pointer", "pointer"], return: "int32" },
++  linkrs_context_result_type: { arguments: ["pointer"], return: "int32" },
++  linkrs_context_set_error: { arguments: ["pointer", "string"], return: "int32" },
++  linkrs_context_get_arg: { arguments: ["pointer", "int32"], return: "pointer" },
++  linkrs_context_arg_count: { arguments: ["pointer"], return: "int32" },
++  linkrs_context_user_data: { arguments: ["pointer"], return: "pointer" },
++  linkrs_trace: { arguments: ["pointer", "pointer", "pointer"], return: "int32" },
++  linkrs_commit_hook: { arguments: ["pointer", "pointer", "pointer"], return: "pointer" },
++  linkrs_rollback_hook: { arguments: ["pointer", "pointer", "pointer"], return: "pointer" },
++  linkrs_update_hook: { arguments: ["pointer", "pointer", "pointer"], return: "pointer" },
+ };
+ 
+ function loadLibrary() {
+@@ -346,3 +365,30 @@ const handle = loadLibrary();
+ export const lib = handle.lib;
+ export const functions = handle.functions;
+ export { ffi };
++
++/**
++ * Create a native function pointer for a callback.
++ *
++ * node:ffi runtimes differ in how they expose callback construction; the
++ * binding accepts either `new ffi.Callback` or `ffi.createCallback`. The
++ * returned object keeps both the callback and its raw pointer so callers can
++ * retain the callback for as long as the native side holds the pointer.
++ */
++export function createNativeCallback(signature, fn) {
++  let callback;
++  if (typeof ffi.Callback === "function") {
++    callback = new ffi.Callback(signature.return, signature.arguments, fn);
++  } else if (typeof ffi.createCallback === "function") {
++    callback = ffi.createCallback(signature.return, signature.arguments, fn);
++  } else {
++    throw new LinkrsError(
++      "node:ffi runtime does not expose callback creation; "
++        + "callbacks require a node:ffi build with Callback/createCallback support",
++      0,
++    );
++  }
++  const pointer = typeof ffi.getRawPointer === "function"
++    ? ffi.getRawPointer(callback)
++    : callback;
++  return { callback, pointer };
++}
+diff --git a/bindings/python/README.md b/bindings/python/README.md
+index 12fd1a4..3853f03 100644
+--- a/bindings/python/README.md
++++ b/bindings/python/README.md
+@@ -40,7 +40,7 @@ with Database.open_memory() as db:
+ 
+ 覆盖 C API 除回调类外的全部能力：数据库/配置/运行时配置、会话与查询（含命名参数、会话变量、自动提交、繁忙超时、中断与统计）、事务与保存点、结果集 JSON 与逐格访问器、模式、批量写入器、预处理语句、全文/混合/向量检索、迁移与版本历史、扩展管理以及繁忙处理器（`BusyHandler`）。查询参数支持空、布尔、整数、浮点、字符串以及 `bytes`/`bytearray`/`memoryview`（BLOB）；复杂值走 JSON。包内附 `py.typed` 与 `.pyi` 类型存根。
+ 
+-函数/聚合注册与钩子/跟踪回调共 12 个符号暂不支持，设计边界见 `docs/plan/linkrs-bindings-design.md`。
++支持标量 UDF、聚合注册、执行上下文与 trace/commit/rollback/update 钩子；聚合求值分发待引擎后续补充，详见 `docs/plan/linkrs-bindings-callbacks-and-parity.md`。
+ 
+ 错误为两级：主码决定异常大类（`BusyError`、`ReadonlyError`、`NotFoundError`、`SchemaError`、`ConstraintError`、`TypeMismatchError`、`MisuseError`，其余归入 `LinkrsError`），扩展码与错误位置作为异常属性保留。
+ 
+diff --git a/bindings/python/linkrs/__init__.py b/bindings/python/linkrs/__init__.py
+index 9d1e3df..1bc03c2 100644
+--- a/bindings/python/linkrs/__init__.py
++++ b/bindings/python/linkrs/__init__.py
+@@ -1,6 +1,16 @@
+ """Python binding for the Linkrs graph database (embedded, bring your own liblinkrs)."""
+ 
+-from .database import Batch, BusyHandler, Config, Database, Result, Session, Statement, Transaction
++from .database import (
++    Batch,
++    BusyHandler,
++    Config,
++    Database,
++    FunctionContext,
++    Result,
++    Session,
++    Statement,
++    Transaction,
++)
+ from .errors import (
+     BusyError,
+     ConstraintError,
+@@ -17,6 +27,7 @@ __all__ = [
+     "BusyHandler",
+     "Config",
+     "Database",
++    "FunctionContext",
+     "Result",
+     "Session",
+     "Statement",
+diff --git a/bindings/python/linkrs/__init__.pyi b/bindings/python/linkrs/__init__.pyi
+index 24dcc1e..79b8552 100644
+--- a/bindings/python/linkrs/__init__.pyi
++++ b/bindings/python/linkrs/__init__.pyi
+@@ -3,6 +3,7 @@ from .database import (
+     BusyHandler,
+     Config,
+     Database,
++    FunctionContext,
+     Result,
+     Session,
+     Statement,
+diff --git a/bindings/python/linkrs/_native.py b/bindings/python/linkrs/_native.py
+index 921a845..2d34447 100644
+--- a/bindings/python/linkrs/_native.py
++++ b/bindings/python/linkrs/_native.py
+@@ -13,9 +13,9 @@ def _candidate_paths():
+         yield Path(explicit)
+     here = Path(__file__).resolve()
+     for profile in ("debug", "release"):
+-        yield here.parents[2] / "target" / profile / "liblinkrs.so"
+-        yield here.parents[2] / "target" / profile / "liblinkrs.dylib"
+-        yield here.parents[2] / "target" / profile / "linkrs.dll"
++        yield here.parents[3] / "target" / profile / "liblinkrs.so"
++        yield here.parents[3] / "target" / profile / "liblinkrs.dylib"
++        yield here.parents[3] / "target" / profile / "linkrs.dll"
+ 
+ 
+ def load_library():
+@@ -472,6 +472,72 @@ _sig("linkrs_migration_rollback", [_db_p, _c_str], _report_p)
+ _sig("linkrs_migration_report_free", [_report_p], None)
+ 
+ 
++_scalar_callback_t = ctypes.CFUNCTYPE(
++    None, ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(LinkrsValue)
++)
++_aggregate_step_callback_t = ctypes.CFUNCTYPE(
++    None, ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(LinkrsValue)
++)
++_aggregate_final_callback_t = ctypes.CFUNCTYPE(None, ctypes.c_void_p)
++_function_destroy_callback_t = ctypes.CFUNCTYPE(None, ctypes.c_void_p)
++_trace_callback_t = ctypes.CFUNCTYPE(None, ctypes.c_char_p, ctypes.c_void_p)
++_commit_hook_callback_t = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p)
++_rollback_hook_callback_t = ctypes.CFUNCTYPE(None, ctypes.c_void_p)
++_update_hook_callback_t = ctypes.CFUNCTYPE(
++    None, ctypes.c_void_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int64
++)
++
++_sig(
++    "linkrs_create_function",
++    [
++        _session_p, _c_str, ctypes.c_int, ctypes.c_void_p, _scalar_callback_t,
++        _function_destroy_callback_t,
++    ],
++    ctypes.c_int,
++)
++_sig(
++    "linkrs_create_aggregate",
++    [
++        _session_p, _c_str, ctypes.c_int, ctypes.c_void_p,
++        _aggregate_step_callback_t, _aggregate_final_callback_t,
++        _function_destroy_callback_t,
++    ],
++    ctypes.c_int,
++)
++_sig("linkrs_delete_function", [_session_p, _c_str], ctypes.c_int)
++_sig(
++    "linkrs_context_set_result",
++    [ctypes.c_void_p, ctypes.POINTER(LinkrsValue)],
++    ctypes.c_int,
++)
++_sig("linkrs_context_result_type", [ctypes.c_void_p], ctypes.c_int)
++_sig("linkrs_context_set_error", [ctypes.c_void_p, _c_str], ctypes.c_int)
++_sig(
++    "linkrs_context_get_arg",
++    [ctypes.c_void_p, ctypes.c_int],
++    ctypes.POINTER(LinkrsValue),
++)
++_sig("linkrs_context_arg_count", [ctypes.c_void_p], ctypes.c_int)
++_sig("linkrs_context_user_data", [ctypes.c_void_p], ctypes.c_void_p)
++
++_sig("linkrs_trace", [_session_p, _trace_callback_t, ctypes.c_void_p], ctypes.c_int)
++_sig(
++    "linkrs_commit_hook",
++    [_session_p, _commit_hook_callback_t, ctypes.c_void_p],
++    ctypes.c_void_p,
++)
++_sig(
++    "linkrs_rollback_hook",
++    [_session_p, _rollback_hook_callback_t, ctypes.c_void_p],
++    ctypes.c_void_p,
++)
++_sig(
++    "linkrs_update_hook",
++    [_session_p, _update_hook_callback_t, ctypes.c_void_p],
++    ctypes.c_void_p,
++)
++
++
+ def lib():
+     """Return the configured native library handle."""
+     return _lib
+diff --git a/bindings/python/linkrs/database.py b/bindings/python/linkrs/database.py
+index 55968b1..91b6d92 100644
+--- a/bindings/python/linkrs/database.py
++++ b/bindings/python/linkrs/database.py
+@@ -157,6 +157,10 @@ class Config:
+     def __init__(self, handle):
+         self._handle = handle
+ 
++    @property
++    def closed(self):
++        return self._handle is None
++
+     @classmethod
+     def new(cls):
+         handle = _lib.linkrs_config_new()
+@@ -274,6 +278,10 @@ class Result:
+         self._handle = handle
+         self._session = session
+ 
++    @property
++    def closed(self):
++        return self._handle is None
++
+     def close(self):
+         if self._handle is not None:
+             _lib.linkrs_result_free(self._handle)
+@@ -523,6 +531,10 @@ class Transaction:
+         self._readonly = readonly
+         self._completed = False
+ 
++    @property
++    def closed(self):
++        return self._handle is None
++
+     def close(self):
+         if self._handle is not None:
+             _lib.linkrs_txn_free(self._handle)
+@@ -678,6 +690,10 @@ class Batch:
+         self._handle = handle
+         self._session = session
+ 
++    @property
++    def closed(self):
++        return self._handle is None
++
+     def close(self):
+         if self._handle is not None:
+             _lib.linkrs_batch_free(self._handle)
+@@ -813,6 +829,10 @@ class Statement:
+         self._handle = handle
+         self._session = session
+ 
++    @property
++    def closed(self):
++        return self._handle is None
++
+     def close(self):
+         if self._handle is not None:
+             _lib.linkrs_stmt_free(self._handle)
+@@ -930,6 +950,10 @@ class BusyHandler:
+             )
+         self._handle = handle
+ 
++    @property
++    def closed(self):
++        return self._handle is None
++
+     def _require_open(self):
+         if self._handle is None:
+             raise errors.MisuseError(
+@@ -985,17 +1009,103 @@ class BusyHandler:
+             )
+ 
+ 
++def _decode_c_value(value):
++    """Convert a ``linkrs_value_t`` copy into a Python scalar."""
++    kind = int(value.type_)
++    if kind == _VALUE_NULL:
++        return None
++    if kind == _VALUE_BOOL:
++        return bool(value.data.boolean)
++    if kind == _VALUE_INT:
++        return int(value.data.integer)
++    if kind == _VALUE_FLOAT:
++        return float(value.data.floating)
++    if kind == _VALUE_STRING:
++        raw = value.data.string
++        if not raw.data or raw.len == 0:
++            return ""
++        return ctypes.string_at(raw.data, raw.len).decode("utf-8", "replace")
++    if kind == _VALUE_BLOB:
++        raw = value.data.blob
++        if not raw.data or raw.len == 0:
++            return b""
++        return ctypes.string_at(raw.data, raw.len)
++    raise errors.MisuseError(
++        f"unsupported callback value type: {kind}", code=errors.LINKRS_MISUSE
++    )
++
++
++class FunctionContext:
++    """Execution context passed to Python UDF callbacks.
++
++    Only valid during the callback invocation. Arguments are copied out of the
++    native buffer on demand; ``set_result(result)`` or the callback return value
++    supplies the function result.
++    """
++
++    def __init__(self, handle):
++        self._handle = handle
++        self._result_set = False
++        self._error_set = False
++
++    def arg_count(self):
++        return int(_lib.linkrs_context_arg_count(self._handle))
++
++    def result_type(self):
++        return int(_lib.linkrs_context_result_type(self._handle))
++
++    def user_data(self):
++        return int(_lib.linkrs_context_user_data(self._handle) or 0)
++
++    def arg(self, index):
++        ptr = _lib.linkrs_context_get_arg(self._handle, int(index))
++        if not ptr:
++            return None
++        return _decode_c_value(ptr.contents)
++
++    def args(self):
++        return [self.arg(index) for index in range(self.arg_count())]
++
++    def set_result(self, value):
++        values, _keepalive = _pack_values([value])
++        code = _lib.linkrs_context_set_result(self._handle, values)
++        if code != errors.LINKRS_OK:
++            raise errors.MisuseError(
++                _last_message() or "failed to set function result", code=code
++            )
++        self._result_set = True
++
++    def set_error(self, message):
++        code = _lib.linkrs_context_set_error(
++            self._handle, _encode_str(str(message))
++        )
++        if code != errors.LINKRS_OK:
++            raise errors.MisuseError(
++                _last_message() or "failed to set function error", code=code
++            )
++        self._error_set = True
++
++
+ class Session:
+     """Owner of one linkrs_session_t handle; keeps its database alive."""
+ 
+     def __init__(self, handle, database):
+         self._handle = handle
+         self._database = database
++        self._callbacks = {}
++        self._hook_callbacks = {}
++        self._next_token = 1
++
++    @property
++    def closed(self):
++        return self._handle is None
+ 
+     def close(self):
+         if self._handle is not None:
+             _lib.linkrs_session_close(self._handle)
+             self._handle = None
++        self._callbacks.clear()
++        self._hook_callbacks.clear()
+ 
+     def __enter__(self):
+         return self
+@@ -1405,6 +1515,225 @@ class Session:
+         )
+         return _take_json(out.value)
+ 
++    def _new_callback_token(self):
++        token = self._next_token
++        self._next_token += 1
++        return token
++
++    def _make_destroy_thunk(self):
++        def thunk(user_data):
++            token = int(user_data or 0)
++            entry = self._callbacks.pop(token, None)
++            if entry is None:
++                return
++            destroy = entry.get("destroy")
++            if destroy is not None:
++                try:
++                    destroy()
++                except Exception:
++                    pass
++
++        return _native._function_destroy_callback_t(thunk)
++
++    def _make_scalar_callback(self, token, function):
++        def thunk(ctx, _argc, _argv):
++            context = FunctionContext(ctx)
++            try:
++                args = context.args()
++                result = function(context, args)
++                if not context._result_set and not context._error_set:
++                    context.set_result(result)
++            except BaseException as exc:
++                try:
++                    context.set_error(f"{type(exc).__name__}: {exc}")
++                except Exception:
++                    pass
++
++        return _native._scalar_callback_t(thunk)
++
++    def _make_aggregate_step_callback(self, token, function):
++        def thunk(ctx, _argc, _argv):
++            context = FunctionContext(ctx)
++            try:
++                args = context.args()
++                function(context, args)
++            except BaseException as exc:
++                try:
++                    context.set_error(f"{type(exc).__name__}: {exc}")
++                except Exception:
++                    pass
++
++        return _native._aggregate_step_callback_t(thunk)
++
++    def _make_aggregate_final_callback(self, function):
++        def thunk(ctx):
++            context = FunctionContext(ctx)
++            try:
++                result = function(context)
++                if not context._result_set and not context._error_set:
++                    context.set_result(result)
++            except BaseException as exc:
++                try:
++                    context.set_error(f"{type(exc).__name__}: {exc}")
++                except Exception:
++                    pass
++
++        return _native._aggregate_final_callback_t(thunk)
++
++    def create_function(self, name, argc, callback, destroy=None):
++        """Register a scalar UDF; ``callback(context, args)`` returns a value."""
++        self._check_open()
++        if not callable(callback):
++            raise errors.MisuseError(
++                "callback must be callable", code=errors.LINKRS_MISUSE
++            )
++        if destroy is not None and not callable(destroy):
++            raise errors.MisuseError(
++                "destroy must be callable", code=errors.LINKRS_MISUSE
++            )
++        token = self._new_callback_token()
++        scalar_cb = self._make_scalar_callback(token, callback)
++        destroy_cb = self._make_destroy_thunk()
++        self._callbacks[token] = {
++            "scalar": scalar_cb,
++            "destroy_cb": destroy_cb,
++            "destroy": destroy,
++        }
++        code = _lib.linkrs_create_function(
++            self._handle, _encode_str(str(name)), int(argc),
++            ctypes.c_void_p(token), scalar_cb, destroy_cb,
++        )
++        if code != errors.LINKRS_OK:
++            self._callbacks.pop(token, None)
++            self._check(code)
++
++    def create_aggregate(self, name, argc, step, final, destroy=None):
++        """Register an aggregate UDF; execution is pending engine dispatch."""
++        self._check_open()
++        if not callable(step) or not callable(final):
++            raise errors.MisuseError(
++                "step and final must be callable", code=errors.LINKRS_MISUSE
++            )
++        if destroy is not None and not callable(destroy):
++            raise errors.MisuseError(
++                "destroy must be callable", code=errors.LINKRS_MISUSE
++            )
++        token = self._new_callback_token()
++        step_cb = self._make_aggregate_step_callback(token, step)
++        final_cb = self._make_aggregate_final_callback(final)
++        destroy_cb = self._make_destroy_thunk()
++        self._callbacks[token] = {
++            "step": step_cb,
++            "final": final_cb,
++            "destroy_cb": destroy_cb,
++            "destroy": destroy,
++        }
++        code = _lib.linkrs_create_aggregate(
++            self._handle, _encode_str(str(name)), int(argc),
++            ctypes.c_void_p(token), step_cb, final_cb, destroy_cb,
++        )
++        if code != errors.LINKRS_OK:
++            self._callbacks.pop(token, None)
++            self._check(code)
++
++    def delete_function(self, name):
++        """Unregister a UDF; runs its destroy callback when present."""
++        self._check_open()
++        self._check(_lib.linkrs_delete_function(self._handle, _encode_str(str(name))))
++
++    def set_trace(self, callback):
++        """Install or clear (``None``) the SQL trace callback."""
++        self._check_open()
++        if callback is None:
++            cb = _native._trace_callback_t()
++        else:
++            def thunk(sql, _user_data, _fn=callback):
++                try:
++                    _fn(
++                        sql.decode("utf-8", "replace")
++                        if isinstance(sql, (bytes, bytearray))
++                        else (sql or "")
++                    )
++                except Exception:
++                    pass
++
++            cb = _native._trace_callback_t(thunk)
++        code = _lib.linkrs_trace(self._handle, cb, None)
++        if code != errors.LINKRS_OK:
++            self._check(code)
++        if callback is None:
++            self._hook_callbacks.pop("trace", None)
++        else:
++            self._hook_callbacks["trace"] = cb
++
++    def set_commit_hook(self, callback):
++        """Install or clear (``None``) the commit hook.
++
++        The callback returns a truthy value to veto the commit.
++        """
++        self._check_open()
++        if callback is None:
++            cb = _native._commit_hook_callback_t()
++        else:
++            def thunk(_user_data, _fn=callback):
++                try:
++                    return 1 if _fn() else 0
++                except Exception:
++                    return 1
++
++            cb = _native._commit_hook_callback_t(thunk)
++        _lib.linkrs_commit_hook(self._handle, cb, None)
++        if callback is None:
++            self._hook_callbacks.pop("commit", None)
++        else:
++            self._hook_callbacks["commit"] = cb
++
++    def set_rollback_hook(self, callback):
++        """Install or clear (``None``) the rollback hook."""
++        self._check_open()
++        if callback is None:
++            cb = _native._rollback_hook_callback_t()
++        else:
++            def thunk(_user_data, _fn=callback):
++                try:
++                    _fn()
++                except Exception:
++                    pass
++
++            cb = _native._rollback_hook_callback_t(thunk)
++        _lib.linkrs_rollback_hook(self._handle, cb, None)
++        if callback is None:
++            self._hook_callbacks.pop("rollback", None)
++        else:
++            self._hook_callbacks["rollback"] = cb
++
++    def set_update_hook(self, callback):
++        """Install or clear (``None``) the update hook.
++
++        The callback receives ``(operation, database, table, rowid)``.
++        """
++        self._check_open()
++        if callback is None:
++            cb = _native._update_hook_callback_t()
++        else:
++            def thunk(_user_data, operation, database, table, rowid, _fn=callback):
++                try:
++                    _fn(
++                        int(operation),
++                        database.decode("utf-8", "replace") if database else None,
++                        table.decode("utf-8", "replace") if table else None,
++                        int(rowid),
++                    )
++                except Exception:
++                    pass
++
++            cb = _native._update_hook_callback_t(thunk)
++        _lib.linkrs_update_hook(self._handle, cb, None)
++        if callback is None:
++            self._hook_callbacks.pop("update", None)
++        else:
++            self._hook_callbacks["update"] = cb
++
+     def export_result_to_file(self, result, path, format=0):
+         """Write an executed result to CSV (0) or JSONL (1); returns row count."""
+         self._check_open()
+@@ -1425,6 +1754,10 @@ class Database:
+     def __init__(self, handle):
+         self._handle = handle
+ 
++    @property
++    def closed(self):
++        return self._handle is None
++
+     @classmethod
+     def open(cls, path):
+         handle = ctypes.c_void_p()
+diff --git a/bindings/python/linkrs/database.pyi b/bindings/python/linkrs/database.pyi
+index 47f687b..6440492 100644
+--- a/bindings/python/linkrs/database.pyi
++++ b/bindings/python/linkrs/database.pyi
+@@ -1,4 +1,4 @@
+-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple, Union
++from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple, Union
+ 
+ Param = Union[None, bool, int, float, str, bytes, bytearray, memoryview]
+ 
+@@ -22,12 +22,16 @@ class Config:
+     def set_vector_qdrant(self, client: Any) -> None: ...
+     def is_memory(self) -> bool: ...
+     def get_path(self) -> Optional[str]: ...
++    @property
++    def closed(self) -> bool: ...
+     def close(self) -> None: ...
+     def __enter__(self) -> "Config": ...
+     def __exit__(self, *_exc: Any) -> None: ...
+ 
+ class Result:
+     def __init__(self, handle: Any, session: "Session") -> None: ...
++    @property
++    def closed(self) -> bool: ...
+     def close(self) -> None: ...
+     def __enter__(self) -> "Result": ...
+     def __exit__(self, *_exc: Any) -> None: ...
+@@ -54,6 +58,8 @@ class Result:
+ 
+ class Transaction:
+     def __init__(self, handle: Any, session: "Session", readonly: bool = ...) -> None: ...
++    @property
++    def closed(self) -> bool: ...
+     def close(self) -> None: ...
+     def __enter__(self) -> "Transaction": ...
+     def __exit__(self, exc_type: Any, _exc: Any, _tb: Any) -> None: ...
+@@ -79,6 +85,8 @@ class Transaction:
+ 
+ class Batch:
+     def __init__(self, handle: Any, session: "Session") -> None: ...
++    @property
++    def closed(self) -> bool: ...
+     def close(self) -> None: ...
+     def __enter__(self) -> "Batch": ...
+     def __exit__(self, *_exc: Any) -> None: ...
+@@ -97,6 +105,8 @@ class Batch:
+ 
+ class Statement:
+     def __init__(self, handle: Any, session: "Session") -> None: ...
++    @property
++    def closed(self) -> bool: ...
+     def close(self) -> None: ...
+     def __enter__(self) -> "Statement": ...
+     def __exit__(self, *_exc: Any) -> None: ...
+@@ -114,6 +124,8 @@ class Statement:
+ 
+ class BusyHandler:
+     def __init__(self, timeout_ms: int) -> None: ...
++    @property
++    def closed(self) -> bool: ...
+     def close(self) -> None: ...
+     def __enter__(self) -> "BusyHandler": ...
+     def __exit__(self, *_exc: Any) -> None: ...
+@@ -123,9 +135,44 @@ class BusyHandler:
+     def elapsed_ms(self) -> int: ...
+     def reset(self) -> None: ...
+ 
++class FunctionContext:
++    def arg_count(self) -> int: ...
++    def result_type(self) -> int: ...
++    def user_data(self) -> int: ...
++    def arg(self, index: int) -> Any: ...
++    def args(self) -> List[Any]: ...
++    def set_result(self, value: Param) -> None: ...
++    def set_error(self, message: str) -> None: ...
++
++
+ class Session:
+     def __init__(self, handle: Any, database: "Database") -> None: ...
++    @property
++    def closed(self) -> bool: ...
+     def close(self) -> None: ...
++    def create_function(
++        self,
++        name: str,
++        argc: int,
++        callback: Callable[["FunctionContext", List[Any]], Any],
++        destroy: Optional[Callable[[], None]] = ...,
++    ) -> None: ...
++    def create_aggregate(
++        self,
++        name: str,
++        argc: int,
++        step: Callable[["FunctionContext", List[Any]], Any],
++        final: Callable[["FunctionContext"], Any],
++        destroy: Optional[Callable[[], None]] = ...,
++    ) -> None: ...
++    def delete_function(self, name: str) -> None: ...
++    def set_trace(self, callback: Optional[Callable[[str], None]]) -> None: ...
++    def set_commit_hook(self, callback: Optional[Callable[[], bool]]) -> None: ...
++    def set_rollback_hook(self, callback: Optional[Callable[[], None]]) -> None: ...
++    def set_update_hook(
++        self,
++        callback: Optional[Callable[[int, Optional[str], Optional[str], int], None]],
++    ) -> None: ...
+     def __enter__(self) -> "Session": ...
+     def __exit__(self, *_exc: Any) -> None: ...
+     def use_space(self, name: str) -> None: ...
+@@ -211,6 +258,8 @@ class Database:
+     def open_with_config(cls, config: Config) -> "Database": ...
+     @staticmethod
+     def libversion() -> str: ...
++    @property
++    def closed(self) -> bool: ...
+     def close(self) -> None: ...
+     def __enter__(self) -> "Database": ...
+     def __exit__(self, *_exc: Any) -> None: ...
+diff --git a/bindings/python/tests/test_smoke.py b/bindings/python/tests/test_smoke.py
+index c556999..abd4eb7 100644
+--- a/bindings/python/tests/test_smoke.py
++++ b/bindings/python/tests/test_smoke.py
+@@ -156,6 +156,52 @@ class BindingSmokeTest(unittest.TestCase):
+                 with self.assertRaises(MisuseError):
+                     handler.handle()
+ 
++    def test_callbacks(self):
++        from linkrs import FunctionContext, NotFoundError
++
++        with Database.open_memory() as db:
++            with db.session() as session:
++                seen_sql = []
++                update_events = []
++                destroyed = []
++
++                session.set_trace(lambda sql: seen_sql.append(sql))
++                session.set_update_hook(
++                    lambda op, database, table, rowid: update_events.append(
++                        (op, database, table, rowid)
++                    )
++                )
++
++                def add(context: FunctionContext, args):
++                    return args[0] + args[1]
++
++                session.create_function("py_add", 2, add, destroy=lambda: destroyed.append(True))
++                with session.execute("RETURN py_add(2, 3) AS value") as result:
++                    self.assertEqual(result.get_int(0, "value"), 5)
++
++                def fail(context: FunctionContext, _args):
++                    context.set_error("denied by python")
++
++                session.create_function("py_fail", 0, fail)
++                with self.assertRaises(LinkrsError):
++                    session.execute("RETURN py_fail() AS value")
++
++                session.delete_function("py_add")
++                self.assertTrue(destroyed)
++                with self.assertRaises(NotFoundError):
++                    session.delete_function("py_add")
++                with self.assertRaises(LinkrsError):
++                    session.execute("RETURN py_add(1, 2) AS value")
++
++                with session.begin() as txn:
++                    txn.execute("RETURN 1 AS n").close()
++                    txn.commit()
++
++                self.assertTrue(seen_sql)
++                session.set_trace(None)
++                session.set_update_hook(None)
++                self.assertFalse(session.closed)
++
+ 
+ if __name__ == "__main__":
+     unittest.main()
+diff --git a/bindings/r/NAMESPACE b/bindings/r/NAMESPACE
+index b545989..f7b07b4 100644
+--- a/bindings/r/NAMESPACE
++++ b/bindings/r/NAMESPACE
+@@ -173,3 +173,10 @@ export(linkrs_busy_handler_is_timeout)
+ export(linkrs_busy_handler_retry_count)
+ export(linkrs_busy_handler_elapsed_ms)
+ export(linkrs_busy_handler_reset)
++export(linkrs_create_function)
++export(linkrs_create_aggregate)
++export(linkrs_delete_function)
++export(linkrs_set_trace)
++export(linkrs_set_commit_hook)
++export(linkrs_set_rollback_hook)
++export(linkrs_set_update_hook)
+diff --git a/bindings/r/R/linkrs.R b/bindings/r/R/linkrs.R
+index e430511..5f69738 100644
+--- a/bindings/r/R/linkrs.R
++++ b/bindings/r/R/linkrs.R
+@@ -236,6 +236,105 @@ linkrs_current_space <- function(session) {
+   payload_or_raise(res, session)
+ }
+ 
++#' Register a scalar R callback as a custom function.
++#'
++#' The callback receives a list of scalar arguments and returns one scalar
++#' (NULL, logical, numeric, single string or raw vector). Callbacks run on
++#' the calling R thread only.
++#' @export
++linkrs_create_function <- function(session, name, argc, callback, destroy = NULL) {
++  check_session(session)
++  if (!is.function(callback)) {
++    stop_linkrs(20L, "callback must be an R function")
++  }
++  if (!is.null(destroy) && !is.function(destroy)) {
++    stop_linkrs(20L, "destroy must be NULL or an R function")
++  }
++  res <- .Call(C_linkrs_create_function, session$ptr, tostring(name, "name"),
++    as.integer(argc), callback, destroy)
++  raise_if_failed(res, session)
++  invisible(NULL)
++}
++
++#' Register an aggregate R callback as a custom function.
++#'
++#' `step` receives a list of scalar arguments per row; `final` takes no
++#' arguments and returns the aggregate value. Both share their R closure
++#' environment for accumulated state.
++#' @export
++linkrs_create_aggregate <- function(session, name, argc, step, final, destroy = NULL) {
++  check_session(session)
++  if (!is.function(step) || !is.function(final)) {
++    stop_linkrs(20L, "step and final must be R functions")
++  }
++  if (!is.null(destroy) && !is.function(destroy)) {
++    stop_linkrs(20L, "destroy must be NULL or an R function")
++  }
++  res <- .Call(C_linkrs_create_aggregate, session$ptr, tostring(name, "name"),
++    as.integer(argc), step, final, destroy)
++  raise_if_failed(res, session)
++  invisible(NULL)
++}
++
++#' Unregister a custom function; runs its destroy callback when present.
++#' @export
++linkrs_delete_function <- function(session, name) {
++  check_session(session)
++  res <- .Call(C_linkrs_delete_function, session$ptr, tostring(name, "name"))
++  raise_if_failed(res, session)
++  invisible(NULL)
++}
++
++#' Install or clear (NULL) the SQL trace callback.
++#' @export
++linkrs_set_trace <- function(session, callback) {
++  check_session(session)
++  if (!is.null(callback) && !is.function(callback)) {
++    stop_linkrs(20L, "callback must be NULL or an R function")
++  }
++  res <- .Call(C_linkrs_set_trace, session$ptr, callback)
++  raise_if_failed(res, session)
++  invisible(NULL)
++}
++
++#' Install or clear (NULL) the commit hook; returning TRUE vetoes commit.
++#' @export
++linkrs_set_commit_hook <- function(session, callback) {
++  check_session(session)
++  if (!is.null(callback) && !is.function(callback)) {
++    stop_linkrs(20L, "callback must be NULL or an R function")
++  }
++  res <- .Call(C_linkrs_set_commit_hook, session$ptr, callback)
++  raise_if_failed(res, session)
++  invisible(NULL)
++}
++
++#' Install or clear (NULL) the rollback hook.
++#' @export
++linkrs_set_rollback_hook <- function(session, callback) {
++  check_session(session)
++  if (!is.null(callback) && !is.function(callback)) {
++    stop_linkrs(20L, "callback must be NULL or an R function")
++  }
++  res <- .Call(C_linkrs_set_rollback_hook, session$ptr, callback)
++  raise_if_failed(res, session)
++  invisible(NULL)
++}
++
++#' Install or clear (NULL) the update hook.
++#'
++#' Callback signature: `function(operation, database, table, rowid)`.
++#' @export
++linkrs_set_update_hook <- function(session, callback) {
++  check_session(session)
++  if (!is.null(callback) && !is.function(callback)) {
++    stop_linkrs(20L, "callback must be NULL or an R function")
++  }
++  res <- .Call(C_linkrs_set_update_hook, session$ptr, callback)
++  raise_if_failed(res, session)
++  invisible(NULL)
++}
++
+ #' Execute a query and return its result object.
+ #' @export
+ linkrs_execute <- function(session, query) {
+diff --git a/bindings/r/README.md b/bindings/r/README.md
+index e4e64ae..cdc80fc 100644
+--- a/bindings/r/README.md
++++ b/bindings/r/README.md
+@@ -44,7 +44,7 @@ linkrs_txn_free(txn)
+ 
+ 覆盖 C API 除回调类外的全部能力：数据库/配置/运行时配置、会话与查询（含命名参数、会话变量、自动提交、繁忙超时、中断与统计）、事务与保存点、结果集 JSON 与逐格访问器、模式、批量写入器、预处理语句、全文/混合/向量检索、迁移与版本历史、扩展管理以及繁忙处理器函数族。查询参数支持 `NULL`、逻辑、整数、双精度、字符串与 `raw`（BLOB）；双精度即使为整数仍按浮点传递；计数以双精度返回。逐格访问器以 1-based 行列定位，字符串为 UTF-8 字符标量，BLOB 返回 `raw` 向量。
+ 
+-函数/聚合注册与钩子/跟踪回调共 12 个符号暂不支持，设计边界见 `docs/plan/linkrs-bindings-design.md`。
++支持同线程同步回调：标量/聚合注册、删除与 trace/commit/rollback/update 钩子，回调以 R 参数列表与返回值/条件错误交互；聚合求值分发待引擎后续补充，详见 `docs/plan/linkrs-bindings-callbacks-and-parity.md`。
+ 
+ 错误映射与其它绑定一致：高频主码发出具名条件（`linkrs_busy`、`linkrs_readonly`、`linkrs_not_found`、`linkrs_schema`、`linkrs_constraint`、`linkrs_mismatch`、`linkrs_misuse`），其余降级为 `linkrs_error` 基类条件并保留数字码，另提供 `linkrs_code()`、`linkrs_extended()` 与 `is_not_found()` 系列辅助判断。
+ 
+diff --git a/bindings/r/man/linkrs.Rd b/bindings/r/man/linkrs.Rd
+index 7414180..b89bb67 100644
+--- a/bindings/r/man/linkrs.Rd
++++ b/bindings/r/man/linkrs.Rd
+@@ -171,6 +171,13 @@
+ \alias{linkrs_busy_handler_retry_count}
+ \alias{linkrs_busy_handler_elapsed_ms}
+ \alias{linkrs_busy_handler_reset}
++\alias{linkrs_create_function}
++\alias{linkrs_create_aggregate}
++\alias{linkrs_delete_function}
++\alias{linkrs_set_trace}
++\alias{linkrs_set_commit_hook}
++\alias{linkrs_set_rollback_hook}
++\alias{linkrs_set_update_hook}
+ \title{R bindings for the linkrs embedded graph database}
+ \description{
+ The linkrs R package wraps the linkrs C ABI. Handles are external pointers
+diff --git a/bindings/r/src/init.c b/bindings/r/src/init.c
+index c450bcd..ad048a7 100644
+--- a/bindings/r/src/init.c
++++ b/bindings/r/src/init.c
+@@ -170,6 +170,15 @@ SEXP C_linkrs_busy_handler_is_timeout(SEXP r_handler);
+ SEXP C_linkrs_busy_handler_retry_count(SEXP r_handler);
+ SEXP C_linkrs_busy_handler_elapsed_ms(SEXP r_handler);
+ SEXP C_linkrs_busy_handler_reset(SEXP r_handler);
++SEXP C_linkrs_create_function(SEXP r_sess, SEXP r_name, SEXP r_argc,
++                              SEXP r_callback, SEXP r_destroy);
++SEXP C_linkrs_create_aggregate(SEXP r_sess, SEXP r_name, SEXP r_argc,
++                               SEXP r_step, SEXP r_final, SEXP r_destroy);
++SEXP C_linkrs_delete_function(SEXP r_sess, SEXP r_name);
++SEXP C_linkrs_set_trace(SEXP r_sess, SEXP r_callback);
++SEXP C_linkrs_set_commit_hook(SEXP r_sess, SEXP r_callback);
++SEXP C_linkrs_set_rollback_hook(SEXP r_sess, SEXP r_callback);
++SEXP C_linkrs_set_update_hook(SEXP r_sess, SEXP r_callback);
+ 
+ static const R_CallMethodDef call_methods[] = {
+     {"C_linkrs_open", (DL_FUNC) &C_linkrs_open, 1},
+@@ -330,6 +339,13 @@ static const R_CallMethodDef call_methods[] = {
+     {"C_linkrs_busy_handler_retry_count", (DL_FUNC) &C_linkrs_busy_handler_retry_count, 1},
+     {"C_linkrs_busy_handler_elapsed_ms", (DL_FUNC) &C_linkrs_busy_handler_elapsed_ms, 1},
+     {"C_linkrs_busy_handler_reset", (DL_FUNC) &C_linkrs_busy_handler_reset, 1},
++    {"C_linkrs_create_function", (DL_FUNC) &C_linkrs_create_function, 5},
++    {"C_linkrs_create_aggregate", (DL_FUNC) &C_linkrs_create_aggregate, 6},
++    {"C_linkrs_delete_function", (DL_FUNC) &C_linkrs_delete_function, 2},
++    {"C_linkrs_set_trace", (DL_FUNC) &C_linkrs_set_trace, 2},
++    {"C_linkrs_set_commit_hook", (DL_FUNC) &C_linkrs_set_commit_hook, 2},
++    {"C_linkrs_set_rollback_hook", (DL_FUNC) &C_linkrs_set_rollback_hook, 2},
++    {"C_linkrs_set_update_hook", (DL_FUNC) &C_linkrs_set_update_hook, 2},
+     {NULL, NULL, 0}
+ };
+ 
+diff --git a/bindings/r/src/linkrsr.c b/bindings/r/src/linkrsr.c
+index c61ed9a..fc3fea8 100644
+--- a/bindings/r/src/linkrsr.c
++++ b/bindings/r/src/linkrsr.c
+@@ -69,10 +69,13 @@ static void free_config(SEXP ext) {
+     }
+ }
+ 
++static void hook_entries_release_session(session_t *session);
++
+ static void free_session(SEXP ext) {
+     session_t *s = (session_t *)R_ExternalPtrAddr(ext);
+     if (s != NULL) {
+         linkrs_session_close(s);
++        hook_entries_release_session(s);
+         R_ClearExternalPtr(ext);
+     }
+ }
+@@ -345,6 +348,7 @@ SEXP C_linkrs_session_close(SEXP r_sess) {
+     if (code != 0) {
+         FAIL(code);
+     }
++    hook_entries_release_session(s);
+     R_ClearExternalPtr(r_sess);
+     RETURN3(0, R_NilValue, NULL);
+ }
+@@ -2617,3 +2621,506 @@ SEXP C_linkrs_busy_handler_reset(SEXP r_handler) {
+     }
+     RETURN3(0, R_NilValue, NULL);
+ }
++
++/* -- callbacks and hooks (same-thread synchronous only) -- */
++
++typedef struct RCallback {
++    SEXP fn;
++    SEXP final_fn;
++    SEXP destroy;
++    int kind;
++} RCallback;
++
++typedef struct RHookEntry {
++    session_t *session;
++    int kind;
++    RCallback *callback;
++    struct RHookEntry *next;
++} RHookEntry;
++
++enum {
++    R_CALLBACK_SCALAR = 1,
++    R_CALLBACK_AGGREGATE = 2,
++    R_CALLBACK_TRACE = 3,
++    R_CALLBACK_COMMIT = 4,
++    R_CALLBACK_ROLLBACK = 5,
++    R_CALLBACK_UPDATE = 6
++};
++
++static RHookEntry *hook_entries = NULL;
++
++static RCallback *r_callback_new(SEXP fn, SEXP destroy, int kind) {
++    if (fn == NULL || !Rf_isFunction(fn)) {
++        return NULL;
++    }
++    if (destroy != NULL && !Rf_isNull(destroy) && !Rf_isFunction(destroy)) {
++        return NULL;
++    }
++    RCallback *cb = (RCallback *)malloc(sizeof(RCallback));
++    if (cb == NULL) {
++        return NULL;
++    }
++    cb->fn = fn;
++    cb->final_fn = R_NilValue;
++    cb->destroy = Rf_isNull(destroy) ? R_NilValue : destroy;
++    cb->kind = kind;
++    R_PreserveObject(cb->fn);
++    if (!Rf_isNull(cb->destroy)) {
++        R_PreserveObject(cb->destroy);
++    }
++    return cb;
++}
++
++static void r_eval_no_args(SEXP fn) {
++    if (!Rf_isFunction(fn)) {
++        return;
++    }
++    SEXP call = PROTECT(Rf_lang1(fn));
++    int err = 0;
++    R_tryEval(call, R_GlobalEnv, &err);
++    UNPROTECT(1);
++}
++
++static void r_callback_release(RCallback *cb, int run_destroy) {
++    if (cb == NULL) {
++        return;
++    }
++    if (run_destroy && !Rf_isNull(cb->destroy)) {
++        r_eval_no_args(cb->destroy);
++    }
++    if (!Rf_isNull(cb->destroy)) {
++        R_ReleaseObject(cb->destroy);
++    }
++    if (!Rf_isNull(cb->final_fn)) {
++        R_ReleaseObject(cb->final_fn);
++    }
++    R_ReleaseObject(cb->fn);
++    free(cb);
++}
++
++static void r_destroy_trampoline(void *user_data) {
++    RCallback *cb = (RCallback *)user_data;
++    r_callback_release(cb, 1);
++}
++
++static SEXP r_value_from_c(const linkrs_value_t *value) {
++    if (value == NULL) {
++        return R_NilValue;
++    }
++    switch ((int)value->type_) {
++        case LINKRS_NULL:
++            return R_NilValue;
++        case LINKRS_BOOL:
++            return ScalarLogical(value->data.boolean ? 1 : 0);
++        case LINKRS_INT:
++            return ScalarReal((double)value->data.integer);
++        case LINKRS_FLOAT:
++            return ScalarReal((double)value->data.floating);
++        case LINKRS_STRING: {
++            SEXP text = PROTECT(ScalarString(
++                mkCharLenCE((const char *)value->data.string.data,
++                            (int)value->data.string.len, CE_UTF8)));
++            UNPROTECT(1);
++            return text;
++        }
++        case LINKRS_BLOB: {
++            SEXP raw = PROTECT(allocVector(RAWSXP, (R_xlen_t)value->data.blob.len));
++            if (value->data.blob.len > 0) {
++                memcpy(RAW(raw), value->data.blob.data, value->data.blob.len);
++            }
++            UNPROTECT(1);
++            return raw;
++        }
++        default:
++            return R_NilValue;
++    }
++}
++
++static int r_set_result_from_c(linkrs_context_t *ctx, SEXP value) {
++    if (Rf_isNull(value)) {
++        return linkrs_context_set_result(ctx, NULL);
++    }
++    linkrs_value_t native;
++    memset(&native, 0, sizeof(native));
++    switch (TYPEOF(value)) {
++        case LGLSXP:
++            native.type_ = LINKRS_BOOL;
++            native.data.boolean = LOGICAL(value)[0] != 0;
++            return linkrs_context_set_result(ctx, &native);
++        case INTSXP:
++            native.type_ = LINKRS_INT;
++            native.data.integer = (int64_t)INTEGER(value)[0];
++            return linkrs_context_set_result(ctx, &native);
++        case REALSXP:
++            native.type_ = LINKRS_FLOAT;
++            native.data.floating = (double)REAL(value)[0];
++            return linkrs_context_set_result(ctx, &native);
++        case STRSXP: {
++            if (XLENGTH(value) < 1) {
++                return linkrs_context_set_error(ctx, "R callback returned an empty string vector");
++            }
++            SEXP elt = STRING_ELT(value, 0);
++            if (elt == NA_STRING) {
++                return linkrs_context_set_error(ctx, "R callback returned NA");
++            }
++            const char *text = translateCharUTF8(elt);
++            native.type_ = LINKRS_STRING;
++            native.data.string.data = text;
++            native.data.string.len = strlen(text);
++            return linkrs_context_set_result(ctx, &native);
++        }
++        case RAWSXP:
++            native.type_ = LINKRS_BLOB;
++            native.data.blob.data = RAW(value);
++            native.data.blob.len = (size_t)XLENGTH(value);
++            return linkrs_context_set_result(ctx, &native);
++        default:
++            return linkrs_context_set_error(ctx, "unsupported R callback result type");
++    }
++}
++
++static SEXP r_args_from_c(linkrs_context_t *ctx) {
++    int count = linkrs_context_arg_count(ctx);
++    SEXP args = PROTECT(allocVector(VECSXP, count));
++    for (int i = 0; i < count; i++) {
++        SEXP item = PROTECT(r_value_from_c(linkrs_context_get_arg(ctx, i)));
++        SET_VECTOR_ELT(args, i, item);
++        UNPROTECT(1);
++    }
++    return args;
++}
++
++static void r_scalar_trampoline(linkrs_context_t *ctx, int argc,
++                                linkrs_value_t *argv) {
++    (void)argc;
++    (void)argv;
++    RCallback *cb = (RCallback *)linkrs_context_user_data(ctx);
++    if (cb == NULL || !Rf_isFunction(cb->fn)) {
++        linkrs_context_set_error(ctx, "R callback is not available");
++        return;
++    }
++    SEXP args = PROTECT(r_args_from_c(ctx));
++    SEXP call = PROTECT(Rf_lang2(cb->fn, args));
++    int err = 0;
++    SEXP result = R_tryEval(call, R_GlobalEnv, &err);
++    if (err) {
++        linkrs_context_set_error(ctx, "R callback raised an error");
++    } else {
++        SEXP kept = PROTECT(result);
++        r_set_result_from_c(ctx, kept);
++        UNPROTECT(1);
++    }
++    UNPROTECT(2);
++}
++
++static void r_aggregate_step_trampoline(linkrs_context_t *ctx, int argc,
++                                        linkrs_value_t *argv) {
++    (void)argc;
++    (void)argv;
++    RCallback *cb = (RCallback *)linkrs_context_user_data(ctx);
++    if (cb == NULL || !Rf_isFunction(cb->fn)) {
++        linkrs_context_set_error(ctx, "R aggregate callback is not available");
++        return;
++    }
++    SEXP args = PROTECT(r_args_from_c(ctx));
++    SEXP call = PROTECT(Rf_lang2(cb->fn, args));
++    int err = 0;
++    R_tryEval(call, R_GlobalEnv, &err);
++    if (err) {
++        linkrs_context_set_error(ctx, "R aggregate step raised an error");
++    }
++    UNPROTECT(2);
++}
++
++static void r_aggregate_final_trampoline(linkrs_context_t *ctx) {
++    RCallback *cb = (RCallback *)linkrs_context_user_data(ctx);
++    if (cb == NULL || !Rf_isFunction(cb->final_fn)) {
++        linkrs_context_set_error(ctx, "R aggregate final callback is not available");
++        return;
++    }
++    SEXP call = PROTECT(Rf_lang1(cb->final_fn));
++    int err = 0;
++    SEXP result = R_tryEval(call, R_GlobalEnv, &err);
++    if (err) {
++        linkrs_context_set_error(ctx, "R aggregate final raised an error");
++    } else {
++        SEXP kept = PROTECT(result);
++        r_set_result_from_c(ctx, kept);
++        UNPROTECT(1);
++    }
++    UNPROTECT(1);
++}
++
++static void r_trace_trampoline(const char *sql, void *user_data) {
++    RCallback *cb = (RCallback *)user_data;
++    if (cb == NULL || !Rf_isFunction(cb->fn)) {
++        return;
++    }
++    SEXP text = PROTECT(ScalarString(mkCharCE(sql == NULL ? "" : sql, CE_UTF8)));
++    SEXP call = PROTECT(Rf_lang2(cb->fn, text));
++    int err = 0;
++    R_tryEval(call, R_GlobalEnv, &err);
++    UNPROTECT(2);
++}
++
++static int r_commit_trampoline(void *user_data) {
++    RCallback *cb = (RCallback *)user_data;
++    if (cb == NULL || !Rf_isFunction(cb->fn)) {
++        return 0;
++    }
++    SEXP call = PROTECT(Rf_lang1(cb->fn));
++    int err = 0;
++    SEXP result = R_tryEval(call, R_GlobalEnv, &err);
++    int veto = 0;
++    if (!err) {
++        if (TYPEOF(result) == LGLSXP && XLENGTH(result) > 0) {
++            veto = LOGICAL(result)[0] != 0;
++        } else if (TYPEOF(result) == INTSXP && XLENGTH(result) > 0) {
++            veto = INTEGER(result)[0] != 0;
++        } else if (TYPEOF(result) == REALSXP && XLENGTH(result) > 0) {
++            veto = REAL(result)[0] != 0;
++        }
++    } else {
++        veto = 1;
++    }
++    UNPROTECT(1);
++    return veto;
++}
++
++static void r_rollback_trampoline(void *user_data) {
++    RCallback *cb = (RCallback *)user_data;
++    if (cb == NULL) {
++        return;
++    }
++    r_eval_no_args(cb->fn);
++}
++
++static void r_update_trampoline(void *user_data, int operation,
++                                const char *database, const char *table,
++                                int64_t rowid) {
++    RCallback *cb = (RCallback *)user_data;
++    if (cb == NULL || !Rf_isFunction(cb->fn)) {
++        return;
++    }
++    SEXP op = PROTECT(ScalarInteger(operation));
++    SEXP db = PROTECT(database == NULL
++        ? ScalarString(NA_STRING)
++        : ScalarString(mkCharCE(database, CE_UTF8)));
++    SEXP tb = PROTECT(table == NULL
++        ? ScalarString(NA_STRING)
++        : ScalarString(mkCharCE(table, CE_UTF8)));
++    SEXP id = PROTECT(ScalarReal((double)rowid));
++    SEXP call = PROTECT(Rf_lang5(cb->fn, op, db, tb, id));
++    int err = 0;
++    R_tryEval(call, R_GlobalEnv, &err);
++    UNPROTECT(5);
++}
++
++static int read_argc(SEXP value, int *out) {
++    if (!Rf_isNumeric(value) || XLENGTH(value) < 1) {
++        return 0;
++    }
++    double raw = Rf_asReal(value);
++    int argc = (int)raw;
++    if (argc < -1 || (double)argc != raw) {
++        return 0;
++    }
++    *out = argc;
++    return 1;
++}
++
++static void hook_entry_remove(session_t *session, int kind) {
++    RHookEntry **link = &hook_entries;
++    while (*link != NULL) {
++        RHookEntry *entry = *link;
++        if (entry->session == session && entry->kind == kind) {
++            *link = entry->next;
++            r_callback_release(entry->callback, 1);
++            free(entry);
++            return;
++        }
++        link = &entry->next;
++    }
++}
++
++static void hook_entry_put(session_t *session, int kind, RCallback *cb) {
++    hook_entry_remove(session, kind);
++    RHookEntry *entry = (RHookEntry *)malloc(sizeof(RHookEntry));
++    if (entry == NULL) {
++        r_callback_release(cb, 1);
++        return;
++    }
++    entry->session = session;
++    entry->kind = kind;
++    entry->callback = cb;
++    entry->next = hook_entries;
++    hook_entries = entry;
++}
++
++static void hook_entries_release_session(session_t *session) {
++    RHookEntry **link = &hook_entries;
++    while (*link != NULL) {
++        RHookEntry *entry = *link;
++        if (entry->session == session) {
++            *link = entry->next;
++            r_callback_release(entry->callback, 1);
++            free(entry);
++        } else {
++            link = &entry->next;
++        }
++    }
++}
++
++static RCallback *r_callback_from_pair(SEXP fn, SEXP destroy, int kind) {
++    RCallback *cb = r_callback_new(fn, destroy, kind);
++    if (cb == NULL) {
++        return NULL;
++    }
++    return cb;
++}
++
++SEXP C_linkrs_create_function(SEXP r_sess, SEXP r_name, SEXP r_argc,
++                              SEXP r_callback, SEXP r_destroy) {
++    NEED_HANDLE(s, session_t, r_sess, tag_session);
++    NEED_STR(name, r_name);
++    if (name == NULL) {
++        RETURN3(20, R_NilValue, "name must be a non-missing single string");
++    }
++    int argc = 0;
++    if (!read_argc(r_argc, &argc)) {
++        RETURN3(20, R_NilValue, "argc must be an integer >= -1");
++    }
++    if (!Rf_isFunction(r_callback)) {
++        RETURN3(20, R_NilValue, "callback must be an R function");
++    }
++    if (!Rf_isNull(r_destroy) && !Rf_isFunction(r_destroy)) {
++        RETURN3(20, R_NilValue, "destroy must be NULL or an R function");
++    }
++    RCallback *cb = r_callback_from_pair(r_callback, r_destroy, R_CALLBACK_SCALAR);
++    if (cb == NULL) {
++        RETURN3(7, R_NilValue, "failed to allocate callback state");
++    }
++    int code = linkrs_create_function(s, name, argc, cb, r_scalar_trampoline,
++                                      r_destroy_trampoline);
++    if (code != 0) {
++        r_callback_release(cb, 0);
++        FAIL(code);
++    }
++    RETURN3(0, R_NilValue, NULL);
++}
++
++SEXP C_linkrs_create_aggregate(SEXP r_sess, SEXP r_name, SEXP r_argc,
++                               SEXP r_step, SEXP r_final, SEXP r_destroy) {
++    NEED_HANDLE(s, session_t, r_sess, tag_session);
++    NEED_STR(name, r_name);
++    if (name == NULL) {
++        RETURN3(20, R_NilValue, "name must be a non-missing single string");
++    }
++    int argc = 0;
++    if (!read_argc(r_argc, &argc)) {
++        RETURN3(20, R_NilValue, "argc must be an integer >= -1");
++    }
++    if (!Rf_isFunction(r_step) || !Rf_isFunction(r_final)) {
++        RETURN3(20, R_NilValue, "step and final must be R functions");
++    }
++    if (!Rf_isNull(r_destroy) && !Rf_isFunction(r_destroy)) {
++        RETURN3(20, R_NilValue, "destroy must be NULL or an R function");
++    }
++    /* Step and final share one callback state; both R closures stay preserved. */
++    RCallback *cb = r_callback_new(r_step, r_destroy, R_CALLBACK_AGGREGATE);
++    if (cb == NULL) {
++        RETURN3(7, R_NilValue, "failed to allocate callback state");
++    }
++    cb->final_fn = r_final;
++    R_PreserveObject(cb->final_fn);
++    int code = linkrs_create_aggregate(s, name, argc, cb, r_aggregate_step_trampoline,
++                                       r_aggregate_final_trampoline,
++                                       r_destroy_trampoline);
++    if (code != 0) {
++        r_callback_release(cb, 0);
++        FAIL(code);
++    }
++    RETURN3(0, R_NilValue, NULL);
++}
++
++SEXP C_linkrs_delete_function(SEXP r_sess, SEXP r_name) {
++    NEED_HANDLE(s, session_t, r_sess, tag_session);
++    NEED_STR(name, r_name);
++    if (name == NULL) {
++        RETURN3(20, R_NilValue, "name must be a non-missing single string");
++    }
++    int code = linkrs_delete_function(s, name);
++    if (code != 0) {
++        FAIL(code);
++    }
++    RETURN3(0, R_NilValue, NULL);
++}
++
++SEXP C_linkrs_set_trace(SEXP r_sess, SEXP r_callback) {
++    NEED_HANDLE(s, session_t, r_sess, tag_session);
++    if (Rf_isNull(r_callback)) {
++        int code = linkrs_trace(s, NULL, NULL);
++        if (code != 0) {
++            FAIL(code);
++        }
++        hook_entry_remove(s, R_CALLBACK_TRACE);
++        RETURN3(0, R_NilValue, NULL);
++    }
++    if (!Rf_isFunction(r_callback)) {
++        RETURN3(20, R_NilValue, "callback must be NULL or an R function");
++    }
++    RCallback *cb = r_callback_new(r_callback, R_NilValue, R_CALLBACK_TRACE);
++    if (cb == NULL) {
++        RETURN3(7, R_NilValue, "failed to allocate callback state");
++    }
++    int code = linkrs_trace(s, r_trace_trampoline, cb);
++    if (code != 0) {
++        r_callback_release(cb, 0);
++        FAIL(code);
++    }
++    hook_entry_put(s, R_CALLBACK_TRACE, cb);
++    RETURN3(0, R_NilValue, NULL);
++}
++
++static SEXP set_hook_common(SEXP r_sess, SEXP r_callback, int kind) {
++    NEED_HANDLE(s, session_t, r_sess, tag_session);
++    if (Rf_isNull(r_callback)) {
++        if (kind == R_CALLBACK_COMMIT) {
++            linkrs_commit_hook(s, NULL, NULL);
++        } else if (kind == R_CALLBACK_ROLLBACK) {
++            linkrs_rollback_hook(s, NULL, NULL);
++        } else {
++            linkrs_update_hook(s, NULL, NULL);
++        }
++        hook_entry_remove(s, kind);
++        RETURN3(0, R_NilValue, NULL);
++    }
++    if (!Rf_isFunction(r_callback)) {
++        RETURN3(20, R_NilValue, "callback must be NULL or an R function");
++    }
++    RCallback *cb = r_callback_new(r_callback, R_NilValue, kind);
++    if (cb == NULL) {
++        RETURN3(7, R_NilValue, "failed to allocate callback state");
++    }
++    if (kind == R_CALLBACK_COMMIT) {
++        linkrs_commit_hook(s, r_commit_trampoline, cb);
++    } else if (kind == R_CALLBACK_ROLLBACK) {
++        linkrs_rollback_hook(s, r_rollback_trampoline, cb);
++    } else {
++        linkrs_update_hook(s, r_update_trampoline, cb);
++    }
++    hook_entry_put(s, kind, cb);
++    RETURN3(0, R_NilValue, NULL);
++}
++
++SEXP C_linkrs_set_commit_hook(SEXP r_sess, SEXP r_callback) {
++    return set_hook_common(r_sess, r_callback, R_CALLBACK_COMMIT);
++}
++
++SEXP C_linkrs_set_rollback_hook(SEXP r_sess, SEXP r_callback) {
++    return set_hook_common(r_sess, r_callback, R_CALLBACK_ROLLBACK);
++}
++
++SEXP C_linkrs_set_update_hook(SEXP r_sess, SEXP r_callback) {
++    return set_hook_common(r_sess, r_callback, R_CALLBACK_UPDATE);
++}
+diff --git a/bindings/r/tests/smoke.R b/bindings/r/tests/smoke.R
+index 502ea3e..6501d6b 100644
+--- a/bindings/r/tests/smoke.R
++++ b/bindings/r/tests/smoke.R
+@@ -145,6 +145,25 @@ err <- tryCatch({ linkrs_validate_query(session, "!!! not a query !!!"); NULL },
+ expect_true(!is.null(err) && linkrs_code(err) == 1L && linkrs_extended(err) == 1000L,
+   "garbage query maps to general error with syntax extended code")
+ 
++traced <- character()
++linkrs_set_trace(session, function(sql) {
++  traced <<- c(traced, sql)
++})
++linkrs_create_function(session, "r_add", 2L, function(args) {
++  args[[1]] + args[[2]]
++}, destroy = function() NULL)
++callback_result <- linkrs_execute(session, "RETURN r_add(2, 3) AS value")
++expect_equal(linkrs_get_int(callback_result, 1, "value"), 5, "r callback result")
++linkrs_result_free(callback_result)
++linkrs_delete_function(session, "r_add")
++err <- tryCatch({ linkrs_execute(session, "RETURN r_add(1, 2) AS value"); NULL },
++  error = function(e) e)
++expect_true(!is.null(err) && is_linkrs_error(err), "deleted r callback fails")
++linkrs_set_trace(session, NULL)
++linkrs_set_update_hook(session, function(operation, database, table, rowid) NULL)
++linkrs_set_update_hook(session, NULL)
++expect_true(length(traced) > 0L, "trace captured sql")
++
+ linkrs_session_close(session)
+ linkrs_close(db)
+ 
+diff --git a/crates/linkrs-api/src/embedded/c_api/function.rs b/crates/linkrs-api/src/embedded/c_api/function.rs
+index 7b0e4cb..87658ef 100644
+--- a/crates/linkrs-api/src/embedded/c_api/function.rs
++++ b/crates/linkrs-api/src/embedded/c_api/function.rs
+@@ -76,9 +76,9 @@ pub unsafe extern "C" fn linkrs_create_function(
+     argc: c_int,
+     user_data: *mut c_void,
+     x_func: linkrs_scalar_function_callback,
+-    _x_destroy: linkrs_function_destroy_callback,
++    x_destroy: linkrs_function_destroy_callback,
+ ) -> c_int {
+-    if session.is_null() || name.is_null() || x_func.is_none() {
++    if session.is_null() || name.is_null() || x_func.is_none() || argc < -1 {
+         return linkrs_error_code_t::LINKRS_MISUSE as c_int;
+     }
+ 
+@@ -90,26 +90,34 @@ pub unsafe extern "C" fn linkrs_create_function(
+     };
+ 
+     unsafe {
+-        let handle = &*(session as *mut LinkrsSessionHandle);
++        let handle = &mut *(session as *mut LinkrsSessionHandle);
+ 
+         // Convert the C callback to a Rust callback type.
+         let callback: ScalarFunctionCallback = std::mem::transmute(x_func);
+ 
++        // Negative argc means variadic with no required leading arguments.
++        let arity = if argc < 0 { 0 } else { argc as usize };
++        let is_variadic = argc < 0;
++
+         // Create a custom function
+-        let func = CustomFunction::new_c(
++        let mut func = CustomFunction::new_c(
+             name_str,
+-            argc as usize,
+-            argc < 0,
++            arity,
++            is_variadic,
+             format!("C function: {}", name_str),
+             callback,
+             user_data,
+         );
++        if let Some(destroy) = x_destroy {
++            func = func.with_c_destructor(destroy, user_data);
++        }
+ 
+         // Register for the session.
+         if let Err(e) = handle.inner.register_custom_function(func) {
+             error!("Registration function failed: {:?}", e);
+             return linkrs_error_code_t::LINKRS_ERROR as c_int;
+         }
++        handle.track_function(name_str);
+     }
+ 
+     linkrs_error_code_t::LINKRS_OK as c_int
+@@ -143,9 +151,14 @@ pub unsafe extern "C" fn linkrs_create_aggregate(
+     user_data: *mut c_void,
+     x_step: linkrs_aggregate_step_callback,
+     x_final: linkrs_aggregate_final_callback,
+-    _x_destroy: linkrs_function_destroy_callback,
++    x_destroy: linkrs_function_destroy_callback,
+ ) -> c_int {
+-    if session.is_null() || name.is_null() || x_step.is_none() || x_final.is_none() {
++    if session.is_null()
++        || name.is_null()
++        || x_step.is_none()
++        || x_final.is_none()
++        || argc < -1
++    {
+         return linkrs_error_code_t::LINKRS_MISUSE as c_int;
+     }
+ 
+@@ -157,28 +170,35 @@ pub unsafe extern "C" fn linkrs_create_aggregate(
+     };
+ 
+     unsafe {
+-        let handle = &*(session as *mut LinkrsSessionHandle);
++        let handle = &mut *(session as *mut LinkrsSessionHandle);
+ 
+         // Convert the C callback to a Rust callback type.
+         let step_callback: AggregateStepCallback = std::mem::transmute(x_step);
+         let final_callback: AggregateFinalCallback = std::mem::transmute(x_final);
+ 
++        let arity = if argc < 0 { 0 } else { argc as usize };
++        let is_variadic = argc < 0;
++
+         // Create an aggregate function
+-        let func = CustomFunction::new_c_aggregate(
++        let mut func = CustomFunction::new_c_aggregate(
+             name_str,
+-            argc as usize,
+-            argc < 0,
++            arity,
++            is_variadic,
+             format!("C aggregate function: {}", name_str),
+             step_callback,
+             final_callback,
+             user_data,
+         );
++        if let Some(destroy) = x_destroy {
++            func = func.with_c_destructor(destroy, user_data);
++        }
+ 
+         // Register for the session.
+         if let Err(e) = handle.inner.register_custom_function(func) {
+             error!("Registration of the aggregate function failed: {:?}", e);
+             return linkrs_error_code_t::LINKRS_ERROR as c_int;
+         }
++        handle.track_function(name_str);
+     }
+ 
+     linkrs_error_code_t::LINKRS_OK as c_int
+@@ -206,9 +226,23 @@ pub unsafe extern "C" fn linkrs_delete_function(
+         return linkrs_error_code_t::LINKRS_MISUSE as c_int;
+     }
+ 
+-    // The function needs to be deleted from the registry.
+-    // The current return was successful (the function will automatically clean up at the end of the session).
+-    linkrs_error_code_t::LINKRS_OK as c_int
++    let name_str = unsafe {
++        match CStr::from_ptr(name).to_str() {
++            Ok(s) => s,
++            Err(_) => return linkrs_error_code_t::LINKRS_MISUSE as c_int,
++        }
++    };
++
++    unsafe {
++        let handle = &mut *(session as *mut LinkrsSessionHandle);
++        if handle.inner.unregister_custom_function(name_str) {
++            handle.untrack_function(name_str);
++            linkrs_error_code_t::LINKRS_OK as c_int
++        } else {
++            set_last_error_message(format!("custom function not found: {}", name_str));
++            linkrs_error_code_t::LINKRS_NOTFOUND as c_int
++        }
++    }
+ }
+ 
+ /// Setting the return value of a function
+@@ -353,6 +387,28 @@ pub unsafe extern "C" fn linkrs_context_arg_count(context: *mut linkrs_context_t
+     (*(context as *const CFunctionContext)).argc as c_int
+ }
+ 
++/// Get the opaque `user_data` pointer supplied at function registration.
++///
++/// # Arguments
++/// - `context`: Function execution context
++///
++/// # Returns
++/// - The registered `user_data` pointer (NULL when none was supplied, or when
++///   the context pointer is NULL)
++///
++/// # Safety
++/// - `context` must be a valid function context pointer passed to the callback
++/// - This function should only be called from within a registered function callback
++/// - The returned pointer must not be dereferenced by the library; its
++///   lifetime and meaning belong entirely to the registrant
++#[no_mangle]
++pub unsafe extern "C" fn linkrs_context_user_data(context: *mut linkrs_context_t) -> *mut c_void {
++    if context.is_null() {
++        return ptr::null_mut();
++    }
++    (*(context as *const CFunctionContext)).user_data as *mut c_void
++}
++
+ /// Load a UDF dynamic library and register the exported function.
+ ///
+ /// # Arguments
+@@ -664,4 +720,136 @@ mod tests {
+             linkrs_close(db);
+         }
+     }
++
++    static DESTROY_COUNT: std::sync::atomic::AtomicUsize =
++        std::sync::atomic::AtomicUsize::new(0);
++    static PANIC_DESTROY_COUNT: std::sync::atomic::AtomicUsize =
++        std::sync::atomic::AtomicUsize::new(0);
++
++    extern "C" fn test_add_callback(
++        context: *mut linkrs_context_t,
++        argc: c_int,
++        argv: *mut linkrs_value_t,
++    ) {
++        assert_eq!(argc, 2);
++        let a = unsafe { (*argv).data.integer };
++        let b = unsafe { (*argv.add(1)).data.integer };
++        let user_data = unsafe { linkrs_context_user_data(context) };
++        assert_eq!(user_data as usize, 0x1234);
++        let value = linkrs_value_t {
++            type_: linkrs_value_type_t::LINKRS_INT,
++            data: linkrs_core::types::c_api::linkrs_value_data_t { integer: a + b },
++        };
++        assert_eq!(
++            unsafe { linkrs_context_set_result(context, &value) },
++            linkrs_error_code_t::LINKRS_OK as c_int
++        );
++    }
++
++    extern "C" fn test_destroy_callback(_user_data: *mut c_void) {
++        DESTROY_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
++    }
++
++    extern "C" fn panic_callback(
++        _context: *mut linkrs_context_t,
++        _argc: c_int,
++        _argv: *mut linkrs_value_t,
++    ) {
++        panic!("callback panic");
++    }
++
++    extern "C" fn panic_destroy_callback(_user_data: *mut c_void) {
++        PANIC_DESTROY_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
++    }
++
++    #[test]
++    fn test_scalar_udf_delete_destroy_and_user_data() {
++        use crate::embedded::c_api::query::linkrs_execute;
++        use crate::embedded::c_api::result::{linkrs_get_int_by_index, linkrs_result_free};
++
++        unsafe {
++            let (db, session) = create_test_session();
++            DESTROY_COUNT.store(0, std::sync::atomic::Ordering::SeqCst);
++
++            let name = CString::new("test_add").expect("name");
++            assert_eq!(
++                linkrs_create_function(
++                    session,
++                    name.as_ptr(),
++                    2,
++                    0x1234usize as *mut c_void,
++                    Some(test_add_callback),
++                    Some(test_destroy_callback),
++                ),
++                linkrs_error_code_t::LINKRS_OK as c_int
++            );
++
++            let query = CString::new("RETURN test_add(2, 3) AS value").expect("query");
++            let mut result: *mut crate::embedded::c_api::types::linkrs_result_t = ptr::null_mut();
++            assert_eq!(
++                linkrs_execute(session, query.as_ptr(), &mut result),
++                linkrs_error_code_t::LINKRS_OK as c_int
++            );
++            let mut value = 0i64;
++            assert_eq!(
++                linkrs_get_int_by_index(result, 0, 0, &mut value),
++                linkrs_error_code_t::LINKRS_OK as c_int
++            );
++            assert_eq!(value, 5);
++            linkrs_result_free(result);
++
++            assert_eq!(
++                linkrs_delete_function(session, name.as_ptr()),
++                linkrs_error_code_t::LINKRS_OK as c_int
++            );
++            assert_eq!(
++                DESTROY_COUNT.load(std::sync::atomic::Ordering::SeqCst),
++                1
++            );
++            assert_eq!(
++                linkrs_delete_function(session, name.as_ptr()),
++                linkrs_error_code_t::LINKRS_NOTFOUND as c_int
++            );
++
++            let panic_name = CString::new("test_panic").expect("name");
++            assert_eq!(
++                linkrs_create_function(
++                    session,
++                    panic_name.as_ptr(),
++                    1,
++                    ptr::null_mut(),
++                    Some(panic_callback),
++                    Some(panic_destroy_callback),
++                ),
++                linkrs_error_code_t::LINKRS_OK as c_int
++            );
++            linkrs_session_close(session);
++            assert_eq!(
++                PANIC_DESTROY_COUNT.load(std::sync::atomic::Ordering::SeqCst),
++                1
++            );
++            linkrs_close(db);
++        }
++    }
++
++    #[test]
++    fn test_scalar_udf_rejects_invalid_arity() {
++        unsafe {
++            let (db, session) = create_test_session();
++            let name = CString::new("bad_add").expect("name");
++            assert_eq!(
++                linkrs_create_function(
++                    session,
++                    name.as_ptr(),
++                    -2,
++                    ptr::null_mut(),
++                    Some(test_add_callback),
++                    None,
++                ),
++                linkrs_error_code_t::LINKRS_MISUSE as c_int
++            );
++            linkrs_session_close(session);
++            linkrs_close(db);
++        }
++    }
+ }
+diff --git a/crates/linkrs-api/src/embedded/c_api/session.rs b/crates/linkrs-api/src/embedded/c_api/session.rs
+index 2f92a0f..17f9280 100644
+--- a/crates/linkrs-api/src/embedded/c_api/session.rs
++++ b/crates/linkrs-api/src/embedded/c_api/session.rs
+@@ -44,6 +44,9 @@ pub struct LinkrsSessionHandle {
+     pub(crate) update_hook: linkrs_update_hook_callback,
+     /// Update the user data for the hook.
+     pub(crate) update_hook_user_data: *mut c_void,
++    /// Names of custom functions registered through this session, removed on
++    /// session close. Stored upper-cased to match registry keys.
++    pub(crate) registered_functions: Vec<String>,
+ }
+ 
+ // The Send and Sync functions need to be implemented manually, because the type *mut c_void is not thread-safe.
+@@ -72,9 +75,24 @@ impl LinkrsSessionHandle {
+             rollback_hook_user_data: ptr::null_mut(),
+             update_hook: None,
+             update_hook_user_data: ptr::null_mut(),
++            registered_functions: Vec::new(),
+         }
+     }
+ 
++    /// Track a custom function name registered by this session.
++    pub(crate) fn track_function(&mut self, name: &str) {
++        let upper = name.to_uppercase();
++        if !self.registered_functions.iter().any(|item| item == &upper) {
++            self.registered_functions.push(upper);
++        }
++    }
++
++    /// Stop tracking a custom function name after explicit deletion.
++    pub(crate) fn untrack_function(&mut self, name: &str) {
++        let upper = name.to_uppercase();
++        self.registered_functions.retain(|item| item != &upper);
++    }
++
+     /// Whether an update hook is installed.
+     ///
+     /// Fast path so query execution can skip statement classification
+@@ -224,6 +242,9 @@ pub unsafe extern "C" fn linkrs_session_close(session: *mut linkrs_session_t) ->
+     if let Some(id) = handle.commit_veto_id {
+         handle.inner.txn_manager().unregister_commit_veto(id);
+     }
++    for name in &handle.registered_functions {
++        handle.inner.unregister_custom_function(name);
++    }
+     drop(handle);
+ 
+     linkrs_error_code_t::LINKRS_OK as c_int
+diff --git a/crates/linkrs-api/src/embedded/session/extension.rs b/crates/linkrs-api/src/embedded/session/extension.rs
+index 3c8e8a2..e921bce 100644
+--- a/crates/linkrs-api/src/embedded/session/extension.rs
++++ b/crates/linkrs-api/src/embedded/session/extension.rs
+@@ -18,11 +18,29 @@ use std::path::Path;
+ impl<S: StorageClient + Clone + Send + Sync + 'static + linkrs_storage::UndoTarget> Session<S> {
+     /// Register a custom function
+     pub fn register_custom_function(&self, function: CustomFunction) -> CoreResult<()> {
+-        let mut registry = global_registry_ref().write();
+-        registry.register_custom_full(function);
++        let previous = {
++            let mut registry = global_registry_ref().write();
++            registry.register_custom_full(function)
++        };
++        drop(previous);
+         Ok(())
+     }
+ 
++    /// Unregister a non-dynamic custom function by name.
++    ///
++    /// Returns true when a definition was removed. The removed definition is
++    /// dropped after the registry lock is released so a C destruction
++    /// callback can safely re-enter the API.
++    pub fn unregister_custom_function(&self, name: &str) -> bool {
++        let removed = {
++            let mut registry = global_registry_ref().write();
++            registry.unregister_custom(name)
++        };
++        let found = removed.is_some();
++        drop(removed);
++        found
++    }
++
+     /// Load a UDF dynamic library and register the exported function.
+     ///
+     /// Returns the registered function name.
+diff --git a/crates/linkrs-core/src/value_conversion.rs b/crates/linkrs-core/src/value_conversion.rs
+index fa0a891..5dcd23f 100644
+--- a/crates/linkrs-core/src/value_conversion.rs
++++ b/crates/linkrs-core/src/value_conversion.rs
+@@ -5,7 +5,7 @@
+ use crate::Value;
+ 
+ use crate::types::c_api::{
+-    linkrs_string_t, linkrs_value_data_t, linkrs_value_t, linkrs_value_type_t,
++    linkrs_blob_t, linkrs_string_t, linkrs_value_data_t, linkrs_value_t, linkrs_value_type_t,
+ };
+ 
+ /// Converting Core Value to C API Value Types
+@@ -21,16 +21,30 @@ pub fn core_value_to_linkrs(value: &Value) -> linkrs_value_t {
+             type_: linkrs_value_type_t::LINKRS_BOOL,
+             data: linkrs_value_data_t { boolean: *b },
+         },
++        Value::SmallInt(i) => linkrs_value_t {
++            type_: linkrs_value_type_t::LINKRS_INT,
++            data: linkrs_value_data_t {
++                integer: *i as i64,
++            },
++        },
+         Value::Int(i) => linkrs_value_t {
+             type_: linkrs_value_type_t::LINKRS_INT,
+             data: linkrs_value_data_t { integer: *i as i64 },
+         },
++        Value::BigInt(i) => linkrs_value_t {
++            type_: linkrs_value_type_t::LINKRS_INT,
++            data: linkrs_value_data_t { integer: *i },
++        },
+         Value::Float(f) => linkrs_value_t {
+             type_: linkrs_value_type_t::LINKRS_FLOAT,
+             data: linkrs_value_data_t {
+                 floating: *f as f64,
+             },
+         },
++        Value::Double(f) => linkrs_value_t {
++            type_: linkrs_value_type_t::LINKRS_FLOAT,
++            data: linkrs_value_data_t { floating: *f },
++        },
+         Value::String(s) => {
+             let string_t = linkrs_string_t {
+                 data: s.as_ptr() as *const i8,
+@@ -41,6 +55,15 @@ pub fn core_value_to_linkrs(value: &Value) -> linkrs_value_t {
+                 data: linkrs_value_data_t { string: string_t },
+             }
+         }
++        Value::Blob(bytes) => linkrs_value_t {
++            type_: linkrs_value_type_t::LINKRS_BLOB,
++            data: linkrs_value_data_t {
++                blob: linkrs_blob_t {
++                    data: bytes.as_ptr(),
++                    len: bytes.len(),
++                },
++            },
++        },
+         _ => linkrs_value_t {
+             type_: linkrs_value_type_t::LINKRS_NULL,
+             data: linkrs_value_data_t {
+@@ -55,9 +78,10 @@ pub fn core_value_to_linkrs_type(value: &Value) -> linkrs_value_type_t {
+     match value {
+         Value::Null(_) => linkrs_value_type_t::LINKRS_NULL,
+         Value::Bool(_) => linkrs_value_type_t::LINKRS_BOOL,
+-        Value::Int(_) => linkrs_value_type_t::LINKRS_INT,
+-        Value::Float(_) => linkrs_value_type_t::LINKRS_FLOAT,
++        Value::SmallInt(_) | Value::Int(_) | Value::BigInt(_) => linkrs_value_type_t::LINKRS_INT,
++        Value::Float(_) | Value::Double(_) => linkrs_value_type_t::LINKRS_FLOAT,
+         Value::String(_) => linkrs_value_type_t::LINKRS_STRING,
++        Value::Blob(_) => linkrs_value_type_t::LINKRS_BLOB,
+         Value::List(_) => linkrs_value_type_t::LINKRS_LIST,
+         Value::Map(_) => linkrs_value_type_t::LINKRS_MAP,
+         Value::Vertex(_) => linkrs_value_type_t::LINKRS_VERTEX,
+diff --git a/crates/linkrs-query/src/executor/expression/functions/custom.rs b/crates/linkrs-query/src/executor/expression/functions/custom.rs
+index 2ffc496..013c9ca 100644
+--- a/crates/linkrs-query/src/executor/expression/functions/custom.rs
++++ b/crates/linkrs-query/src/executor/expression/functions/custom.rs
+@@ -7,10 +7,43 @@ use linkrs_core::value_conversion::core_value_to_linkrs;
+ use linkrs_core::Value;
+ 
+ use std::ffi::c_void;
++use std::sync::Arc;
+ 
+ use super::udf::{execute_isolated, SharedPlugin};
+ use super::ExpressionFunction;
+ 
++/// Shared owner of a C-side destruction callback.
++///
++/// `CustomFunction` is cloneable; sharing the owner guarantees `x_destroy`
++/// runs exactly once, when the last clone leaves the registry.
++struct FunctionDestroy {
++    callback: extern "C" fn(*mut c_void),
++    user_data: usize,
++}
++
++impl std::fmt::Debug for FunctionDestroy {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        f.debug_struct("FunctionDestroy")
++            .field("user_data", &self.user_data)
++            .finish()
++    }
++}
++
++// The C side guarantees that the destructor and user_data are thread-safe for
++// the function's lifetime.
++unsafe impl Send for FunctionDestroy {}
++unsafe impl Sync for FunctionDestroy {}
++
++impl Drop for FunctionDestroy {
++    fn drop(&mut self) {
++        let callback = self.callback;
++        let user_data = self.user_data as *mut c_void;
++        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
++            callback(user_data);
++        }));
++    }
++}
++
+ /// C Function Context Structure (Opaque Pointers)
+ pub struct CFunctionContext {
+     /// Result value
+@@ -145,6 +178,8 @@ pub struct CustomFunction {
+     pub description: String,
+     /// Function implementation
+     pub implementation: CustomFunctionImpl,
++    /// Optional C destructor shared by all clones of this definition.
++    destructor: Option<Arc<FunctionDestroy>>,
+ }
+ 
+ impl CustomFunction {
+@@ -162,6 +197,7 @@ impl CustomFunction {
+             is_variadic,
+             description: description.into(),
+             implementation: CustomFunctionImpl::Rust(implementation),
++            destructor: None,
+         }
+     }
+ 
+@@ -183,9 +219,23 @@ impl CustomFunction {
+                 scalar_callback: scalar_callback as usize,
+                 user_data: user_data as usize,
+             },
++            destructor: None,
+         }
+     }
+ 
++    /// Attach a C destruction callback invoked when the definition is dropped.
++    pub fn with_c_destructor(
++        mut self,
++        callback: extern "C" fn(*mut c_void),
++        user_data: *mut c_void,
++    ) -> Self {
++        self.destructor = Some(Arc::new(FunctionDestroy {
++            callback,
++            user_data: user_data as usize,
++        }));
++        self
++    }
++
+     /// Create a new C callback aggregation function
+     pub fn new_c_aggregate(
+         name: impl Into<String>,
+@@ -206,6 +256,7 @@ impl CustomFunction {
+                 final_callback: final_callback as usize,
+                 user_data: user_data as usize,
+             },
++            destructor: None,
+         }
+     }
+ 
+@@ -221,6 +272,7 @@ impl CustomFunction {
+             is_variadic: min_arity != max_arity,
+             description: plugin.description().to_string(),
+             implementation: CustomFunctionImpl::Dynamic { plugin },
++            destructor: None,
+         }
+     }
+ 
+@@ -240,10 +292,10 @@ impl CustomFunction {
+             CustomFunctionImpl::Rust(func) => func(args),
+             CustomFunctionImpl::C {
+                 scalar_callback,
+-                user_data: _,
++                user_data,
+             } => {
+                 // Creating a C function context
+-                let mut ctx = CFunctionContext::new();
++                let mut ctx = CFunctionContext::with_user_data(*user_data);
+                 ctx.argc = args.len();
+                 ctx.argv = args.iter().map(core_value_to_linkrs).collect();
+                 let ctx_ptr = &mut ctx as *mut CFunctionContext;
+@@ -258,7 +310,15 @@ impl CustomFunction {
+                 } else {
+                     ctx.argv.as_mut_ptr()
+                 };
+-                callback(ctx_ptr, args.len() as i32, argv_ptr);
++                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
++                    callback(ctx_ptr, args.len() as i32, argv_ptr);
++                }));
++                if outcome.is_err() {
++                    return Err(ExpressionError::new(
++                        ExpressionErrorType::FunctionExecutionError,
++                        format!("The function '{}' callback panicked", self.name),
++                    ));
++                }
+ 
+                 // Check for errors.
+                 if let Some(error) = ctx.error {
+diff --git a/crates/linkrs-query/src/executor/expression/functions/registry/custom.rs b/crates/linkrs-query/src/executor/expression/functions/registry/custom.rs
+index 7d2414a..c865151 100644
+--- a/crates/linkrs-query/src/executor/expression/functions/registry/custom.rs
++++ b/crates/linkrs-query/src/executor/expression/functions/registry/custom.rs
+@@ -2,25 +2,28 @@ use super::super::CustomFunction;
+ use super::FunctionRegistry;
+ 
+ impl FunctionRegistry {
+-    /// Registering a custom function (full form)
+-    pub fn register_custom_full(&mut self, function: CustomFunction) {
++    /// Registering a custom function (full form), returning any previous
++    /// definition with the same name.
++    pub fn register_custom_full(&mut self, function: CustomFunction) -> Option<CustomFunction> {
+         let upper_name = function.name.to_uppercase();
+-        self.custom_functions.insert(upper_name, function);
++        self.custom_functions.insert(upper_name, function)
+     }
+ 
+     /// Remove a non-dynamic custom function by name.
+     ///
+     /// Dynamic UDFs must go through `unload_dynamic_udf` so the library
+     /// handle is dropped exactly once; builtins are never removed here.
+-    /// Returns true when an entry was removed.
+-    pub fn unregister_custom(&mut self, name: &str) -> bool {
++    /// Returns the removed definition so callers can release it outside the
++    /// registry write lock, which keeps C destructor callbacks from running
++    /// while the registry is locked.
++    pub fn unregister_custom(&mut self, name: &str) -> Option<CustomFunction> {
+         let upper = name.to_uppercase();
+         if self.dynamic_libraries.contains_key(&upper)
+             || self.builtin_functions.contains_key(&upper)
+         {
+-            return false;
++            return None;
+         }
+-        self.custom_functions.remove(&upper).is_some()
++        self.custom_functions.remove(&upper)
+     }
+     /// Obtaining a custom function
+     pub fn get_custom(&self, name: &str) -> Option<&CustomFunction> {
+diff --git a/crates/linkrs-query/src/executor/expression/functions/registry/udf.rs b/crates/linkrs-query/src/executor/expression/functions/registry/udf.rs
+index 0eafc80..74ae8b7 100644
+--- a/crates/linkrs-query/src/executor/expression/functions/registry/udf.rs
++++ b/crates/linkrs-query/src/executor/expression/functions/registry/udf.rs
+@@ -85,7 +85,7 @@ impl FunctionRegistry {
+             }
+         }
+         let func = CustomFunction::new_dynamic(Arc::clone(&loaded.plugin));
+-        self.register_custom_full(func);
++        let _ = self.register_custom_full(func);
+         self.dynamic_libraries.insert(
+             upper,
+             LoadedExtension {
+@@ -118,7 +118,7 @@ impl FunctionRegistry {
+             ));
+         }
+         let func = CustomFunction::new_dynamic(Arc::clone(&plugin));
+-        self.register_custom_full(func);
++        let _ = self.register_custom_full(func);
+         self.dynamic_libraries.insert(
+             upper,
+             LoadedExtension {
+@@ -177,7 +177,7 @@ impl FunctionRegistry {
+         let loaded = UdfLoader::load(&path)?;
+         let func = CustomFunction::new_dynamic(Arc::clone(&loaded.plugin));
+         let registered_name = loaded.plugin.name().to_string();
+-        self.register_custom_full(func);
++        let _ = self.register_custom_full(func);
+         self.dynamic_libraries.insert(
+             upper,
+             LoadedExtension {
+diff --git a/crates/linkrs-server/src/http/handlers/function.rs b/crates/linkrs-server/src/http/handlers/function.rs
+index 17b1f71..90f4aab 100644
+--- a/crates/linkrs-server/src/http/handlers/function.rs
++++ b/crates/linkrs-server/src/http/handlers/function.rs
+@@ -98,12 +98,18 @@ pub(crate) fn unregister_udf_by_name(
+     let mut guard = registry.write();
+     if guard.is_dynamic(name) {
+         guard.unload_dynamic_udf(name).map_err(udf_error_to_op)
+-    } else if guard.unregister_custom(name) {
+-        Ok(())
+     } else {
+-        Err(FunctionOpError::NotFound(format!(
+-            "function '{name}' does not exist"
+-        )))
++        let removed = guard.unregister_custom(name);
++        drop(guard);
++        let found = removed.is_some();
++        drop(removed);
++        if found {
++            Ok(())
++        } else {
++            Err(FunctionOpError::NotFound(format!(
++                "function '{name}' does not exist"
++            )))
++        }
+     }
+ }
+ 
+diff --git a/docs/api/README.md b/docs/api/README.md
+index 024bace..5e2057a 100644
+--- a/docs/api/README.md
++++ b/docs/api/README.md
+@@ -16,7 +16,7 @@
+ ## 层级说明
+ 
+ - **嵌入式 Rust API**：进程内数据库访问，适合单机/桌面/测试。
+-- **C API（FFI）**：嵌入式 API 的 C 投影（`c_api` 特性，172 个导出函数），多语言绑定的底层。
++- **C API（FFI）**：嵌入式 API 的 C 投影（`c_api` 特性，173 个导出函数），多语言绑定的底层。
+ - **多语言绑定**：Python/JS/Go/Java/R 五端薄封装，直调动态库。
+ - **服务端 HTTP/gRPC API**：网络服务，支持多客户端与管理能力。
+ - **Web 管理 API**：挂载于 `/api` 的管理与浏览接口。
+diff --git a/docs/api/bindings/README.md b/docs/api/bindings/README.md
+index b736219..4d390c7 100644
+--- a/docs/api/bindings/README.md
++++ b/docs/api/bindings/README.md
+@@ -41,8 +41,8 @@
+ ## 能力矩阵口径
+ 
+ 以 `include/linkrs.h` 与 `crates/linkrs-api/src/embedded/c_api` 对照为准，
+-两侧一致由 `tests/c_api_header_consistency.rs` 保证。头文件共 172 个导出函数，
+-五端各自覆盖 158–160 个能力符号（差异仅为 `linkrs_free`、`linkrs_errstr` 等通用辅助函数），剩余 12 个回调类符号暂不支持（见末节）。
++两侧一致由 `tests/c_api_header_consistency.rs` 保证。头文件共 173 个导出函数，
++五端覆盖全部业务能力与回调类符号（通用辅助函数由各语言等价机制承担）。
+ 符号说明：有表示该层已封装可用，缺表示未封装。
+ 
+ ### 生命周期与配置
+@@ -129,13 +129,16 @@
+ | 扩展列举/安装 | `list/install_extension` | 有 | 有 | 有 | 有 | 有 |
+ | 繁忙处理器 | `linkrs_busy_handler_*`（7 个） | 有 | 有 | 有 | 有 | 有 |
+ 
+-### 暂不支持（回调类，12 个符号）
++### 回调、UDF 与钩子
+ 
+-`linkrs_create_function`、`linkrs_create_aggregate`、`linkrs_delete_function`、
+-`linkrs_context_arg_count`、`linkrs_context_get_arg`、`linkrs_context_result_type`、
+-`linkrs_context_set_result`、`linkrs_context_set_error`，以及
+-`linkrs_trace`、`linkrs_commit_hook`、`linkrs_rollback_hook`、`linkrs_update_hook`。
+-原因与分语言桥接约束见 `docs/plan/linkrs-bindings-design.md` 第四节。
++| 能力 | C API | Python | JS | Go | Java | R |
++|---|---|---|---|---|---|---|
++| 标量 UDF 注册/删除/析构 | `linkrs_create_function/delete_function` | 有 | 有 | 有 | 有 | 有 |
++| 聚合 UDF 注册 | `linkrs_create_aggregate` | 有 | 有 | 有 | 有 | 有 |
++| 执行上下文 | `linkrs_context_*` | 有 | 有 | 有 | 有 | 通过返回值约定 |
++| SQL 跟踪与提交/回滚/更新钩子 | `linkrs_trace/commit_hook/rollback_hook/update_hook` | 有 | 有 | 有 | 有 | 有 |
++
++回调按会话注册，绑定负责保存回调引用、异常转错误文本和关闭清理。标量 UDF 与钩子已端到端可用；聚合回调完成注册、销毁与绑定 API，查询引擎的自定义聚合求值分发仍待后续补充。JavaScript 回调依赖运行时的函数指针能力，缺失时抛出明确的 `LinkrsError`；R 仅支持同线程同步回调。详见 `docs/plan/linkrs-bindings-callbacks-and-parity.md`。
+ 
+ ## 构建与测试
+ 
+diff --git a/docs/api/bindings/go.md b/docs/api/bindings/go.md
+index d713e33..9632f66 100644
+--- a/docs/api/bindings/go.md
++++ b/docs/api/bindings/go.md
+@@ -74,8 +74,8 @@ defer result.Close()
+ 
+ 参数打包 `packValues` 支持空、布尔、整数、浮点、字符串，以及 `[]byte`（BLOB）；
+ 复杂值走 JSON。错误见 `errors.go`（七组具名 + 基类保留数字码，另有 `IsNotFound`
+-系列与 `CodeOf`、`ExtendedOf`）。回调类符号（UDF/聚合/钩子/跟踪）暂不支持，
+-见 `docs/plan/linkrs-bindings-design.md`。
++系列与 `CodeOf`、`ExtendedOf`）。支持 `CreateFunction`、`CreateAggregate`、`DeleteFunction` 与 `SetTrace/SetCommitHook/SetRollbackHook/SetUpdateHook`，通过 `FunctionContext` 读写上下文；回调 panic 会转为错误文本。聚合求值分发待引擎后续补充，
++见 `docs/plan/linkrs-bindings-callbacks-and-parity.md`。
+ 
+ ## 测试
+ 
+diff --git a/docs/api/bindings/java.md b/docs/api/bindings/java.md
+index aa57e04..c481f71 100644
+--- a/docs/api/bindings/java.md
++++ b/docs/api/bindings/java.md
+@@ -78,8 +78,8 @@ try (Database db = Database.openMemory()) {
+ ## 查询参数
+ 
+ 参数支持空、布尔、整数、浮点、字符串与 `byte[]`（BLOB，`types=10`）；
+-文本统一以 UTF-8 `byte[]` 穿越 JNI。回调类符号（UDF/聚合/钩子/跟踪）暂不支持，
+-见 `docs/plan/linkrs-bindings-design.md`。
++文本统一以 UTF-8 `byte[]` 穿越 JNI。支持 `createFunction`、`createAggregate`、`deleteFunction` 与 `setTrace/setCommitHook/setRollbackHook/setUpdateHook`，通过 `FunctionContext` 访问参数与结果。聚合求值分发待引擎后续补充，
++见 `docs/plan/linkrs-bindings-callbacks-and-parity.md`。
+ 
+ ## 测试
+ 
+diff --git a/docs/api/bindings/javascript.md b/docs/api/bindings/javascript.md
+index 425b241..ed8decf 100644
+--- a/docs/api/bindings/javascript.md
++++ b/docs/api/bindings/javascript.md
+@@ -69,7 +69,7 @@ txn.commit();
+ 
+ 参数支持空、布尔、整数、浮点、字符串、BigInt，以及 `Buffer`/`Uint8Array`（BLOB）；
+ 复杂值走 JSON 文本。错误类位于 `src/errors.js`，与 Python 同样的七组具名加基类划分。
+-回调类符号（UDF/聚合/钩子/跟踪）暂不支持，见 `docs/plan/linkrs-bindings-design.md`。
++支持 `createFunction`、`createAggregate`、`deleteFunction`、`setTrace/setCommitHook/setRollbackHook/setUpdateHook` 与 `FunctionContext`；回调依赖 `node:ffi` 运行时函数指针能力，缺失时抛出明确的 `LinkrsError`。聚合求值分发待引擎后续补充，详见 `docs/plan/linkrs-bindings-callbacks-and-parity.md`。
+ 
+ ## 测试
+ 
+diff --git a/docs/api/bindings/python.md b/docs/api/bindings/python.md
+index b0536c2..3e60028 100644
+--- a/docs/api/bindings/python.md
++++ b/docs/api/bindings/python.md
+@@ -75,7 +75,7 @@ with Database.open_memory() as db:
+ `LinkrsError` 基类（保留数字码）与
+ `BusyError/ReadonlyError/NotFoundError/SchemaError/ConstraintError/TypeMismatchError/MisuseError`
+ 七组具名，扩展码与错误位置为异常属性。
+-回调类符号（UDF/聚合/钩子/跟踪）暂不支持，见 `docs/plan/linkrs-bindings-design.md`。
++支持标量 UDF、聚合注册、执行上下文 `FunctionContext` 与 `set_trace/set_commit_hook/set_rollback_hook/set_update_hook`；会话关闭或显式删除时清理回调并触发 `destroy`。聚合求值分发待引擎后续补充，详见 `docs/plan/linkrs-bindings-callbacks-and-parity.md`。
+ 
+ ## 测试
+ 
+diff --git a/docs/api/bindings/r.md b/docs/api/bindings/r.md
+index b37c9bc..524c2ad 100644
+--- a/docs/api/bindings/r.md
++++ b/docs/api/bindings/r.md
+@@ -68,8 +68,7 @@ linkrs_txn_free(txn)
+ ## 查询参数
+ 
+ 参数支持 `NULL`、逻辑、整数、双精度、字符串与 `raw`（BLOB，任意长度）；
+-双精度即使为整数仍按浮点传递；计数以双精度返回。回调类符号（UDF/聚合/钩子/跟踪）
+-暂不支持，见 `docs/plan/linkrs-bindings-design.md`。
++双精度即使为整数仍按浮点传递；计数以双精度返回。支持同线程同步回调：标量/聚合注册、删除与 `linkrs_set_trace/commit_hook/rollback_hook/update_hook`；回调通过返回值与 R 条件错误交互，聚合求值分发待引擎后续补充，详见 `docs/plan/linkrs-bindings-callbacks-and-parity.md`。
+ 
+ ## 测试
+ 
+diff --git a/docs/api/c_api/README.md b/docs/api/c_api/README.md
+index debfb9b..832ae7d 100644
+--- a/docs/api/c_api/README.md
++++ b/docs/api/c_api/README.md
+@@ -15,7 +15,7 @@ cargo test --test c_api_header_consistency
+ - `include/linkrs.h` 由 cbindgen 从源码生成（见 `cbindgen.toml` 与 `build.rs`），
+   提交库内的头文件副本；无 cbindgen 的离线构建保留已有头文件，
+   漂移由头文件一致性测试拦截。
+-- 符号总数当前为 172 个导出函数，另有错误码枚举、不透明句柄、
++- 符号总数当前为 173 个导出函数，另有错误码枚举、不透明句柄、
+   值类型与回调类型定义。
+ 
+ ## 通用约定
+diff --git a/docs/api/c_api/function.md b/docs/api/c_api/function.md
+index 8a0c8ab..b372f92 100644
+--- a/docs/api/c_api/function.md
++++ b/docs/api/c_api/function.md
+@@ -9,7 +9,7 @@
+ |---|---|
+ | `linkrs_create_function(session, name, argc, user_data, x_func, x_destroy)` | 注册标量函数；`argc` 为参数个数，-1 表变参；`user_data` 透传回调并须在函数存续期有效 |
+ | `linkrs_create_aggregate(session, name, argc, user_data, x_step, x_final, x_destroy)` | 注册聚合函数（step + final 两回调） |
+-| `linkrs_delete_function(session, name)` | 注销自定义函数 |
++| `linkrs_delete_function(session, name)` | 注销自定义函数；不存在时返回 `LINKRS_NOTFOUND` 并触发已注册的 `x_destroy` |
+ 
+ ## 函数执行上下文
+ 
+@@ -22,6 +22,7 @@
+ | `linkrs_context_set_error(context, error_msg)` | 执行失败时设置错误信息 |
+ | `linkrs_context_get_arg(context, index)` | 取第 `index` 个入参借用指针，越界返回 NULL，指针仅回调期间有效 |
+ | `linkrs_context_arg_count(context)` | 入参数 |
++| `linkrs_context_user_data(context)` | 注册时传入的 `user_data` 指针，供语言绑定按回调句柄分发 |
+ 
+ ## 动态扩展
+ 
+diff --git a/docs/api/embedded/README.md b/docs/api/embedded/README.md
+index a779f7a..006c96f 100644
+--- a/docs/api/embedded/README.md
++++ b/docs/api/embedded/README.md
+@@ -4,7 +4,7 @@
+ 
+ Linkrs 的嵌入式 API 允许开发者把数据库直接嵌入到应用程序中使用，适合单机应用、桌面工具和测试环境。
+ 
+-嵌入式 API 有两层：Rust 原生 API（`GraphDatabase/Session/Transaction`）与其 FFI 投影 C API（172 个导出函数，见 [C API 文档](../c_api/README.md)），后者是全部多语言绑定的底层（见[绑定文档](../bindings/README.md)）。
++嵌入式 API 有两层：Rust 原生 API（`GraphDatabase/Session/Transaction`）与其 FFI 投影 C API（173 个导出函数，见 [C API 文档](../c_api/README.md)），后者是全部多语言绑定的底层（见[绑定文档](../bindings/README.md)）。
+ 
+ ## 启用方式
+ 
+diff --git a/docs/api/feature_matrix.md b/docs/api/feature_matrix.md
+index 37b6170..96e3f0e 100644
+--- a/docs/api/feature_matrix.md
++++ b/docs/api/feature_matrix.md
+@@ -33,7 +33,7 @@
+ | 同步/Outbox | — | ✅ `/sync/*`（status/outbox/diagnostics/dead/requeue/degraded/retention） | ✅ `GetSyncStatus`, `RetryOutbox`, degraded/retention 系列 | — | ✅ 同步方法集（outbox/diagnostics/dead/requeue/degraded/retention） | ✅ `\sync` |
+ | 导入/导出 | ⚠️ `export_query_to_file` + `BatchInserter`（文件导入走服务端） | ✅ `/import`, `/export` | ✅ `ImportData`, `ExportData`, `GetImportStatus` | — | ✅ `server_import_file`, `server_export_*` | ✅ `\import --server`, `\export --server` |
+ | Web 管理 | — | —（`/api` 挂载 Web 后端，见说明） | — | ✅ `/api/v1/queries|schema|data|graph`（历史/收藏/数据浏览/图查询；执行经 `/v1`） | — | — |
+-| C API（FFI） | ⚠️ 嵌入式 API 的 FFI 投影（`c_api` 特性门控，隐含 `embedded`，172 个导出函数）：库/会话/结果句柄生命周期（含内存库一键开启）、查询（含位置/命名带参、参数加会话变量联合执行、`validate`/`explain`）、结果（含按名 `bool/float`、行与结果集 JSON 导出）、事务（含配置化开启、事务信息、保存点枚举与按名查找、会话与事务两侧的命名/联合执行、`kill`/`list`/`metrics`）、预编译（含批量绑定、原文回读、参数元信息、批量执行）、会话变量、批量（含多条添加、结果汇总 JSON）、UDF（含聚合、扩展加载/列表/安装）、配置（构造期向量开关 setter 与内存/路径查询 + 运行期 `get/update/reset/bulk`）、迁移（`plan`/`execute`/`rollback`）、版本历史读、结构化 Schema（空间/标签/边类型 `create/drop/list/get`，属性定义走 JSON）、统计（`changes`/`last-id`/`statistics`/`overview`）、hooks（`trace`/`commit`/`rollback`/`update`）/中断（含中断状态查询）、向量/全文/混合搜索（运行时门控，见说明）、结果空值判断、结果句柄直接导出、错误槽（`errcode/errmsg/errstr/offset/extended`）、调用方自驱动的 `busy_handler` + 建议式 `busy_timeout` | — | — | — | — | — |
++| C API（FFI） | ⚠️ 嵌入式 API 的 FFI 投影（`c_api` 特性门控，隐含 `embedded`，173 个导出函数）：库/会话/结果句柄生命周期（含内存库一键开启）、查询（含位置/命名带参、参数加会话变量联合执行、`validate`/`explain`）、结果（含按名 `bool/float`、行与结果集 JSON 导出）、事务（含配置化开启、事务信息、保存点枚举与按名查找、会话与事务两侧的命名/联合执行、`kill`/`list`/`metrics`）、预编译（含批量绑定、原文回读、参数元信息、批量执行）、会话变量、批量（含多条添加、结果汇总 JSON）、UDF（含聚合、扩展加载/列表/安装）、配置（构造期向量开关 setter 与内存/路径查询 + 运行期 `get/update/reset/bulk`）、迁移（`plan`/`execute`/`rollback`）、版本历史读、结构化 Schema（空间/标签/边类型 `create/drop/list/get`，属性定义走 JSON）、统计（`changes`/`last-id`/`statistics`/`overview`）、hooks（`trace`/`commit`/`rollback`/`update`）/中断（含中断状态查询）、向量/全文/混合搜索（运行时门控，见说明）、结果空值判断、结果句柄直接导出、错误槽（`errcode/errmsg/errstr/offset/extended`）、调用方自驱动的 `busy_handler` + 建议式 `busy_timeout` | — | — | — | — | — |
+ | 输出/脚本/分页 | — | — | — | — | — | ✅ CLI 本地能力（脚本/变量/pager/输出重定向） |
+ 
+ ## GPUI 桌面客户端
+@@ -113,7 +113,7 @@ Schema 级 ER 只读视图（见 `docs/plan/gpui-schema-er-design.md`）、中
+ - 向量（`vector`）与全文（`fulltext`）路由受特性门控编译；未启用特性时对应 HTTP/gRPC/嵌入式能力不可用。
+ - Web 列指 Web 后端 `/api/*`（历史/收藏/数据浏览/图数据/Schema 扩展只读查询）；实际查询执行仍经 `/v1`，
+   版本/迁移历史在 Web 侧只读。
+-- C API（`crates/linkrs-api/src/embedded/c_api/`，`c_api` 特性门控并隐含 `embedded`，172 个导出函数）
++- C API（`crates/linkrs-api/src/embedded/c_api/`，`c_api` 特性门控并隐含 `embedded`，173 个导出函数）
+   是嵌入式 Rust API 的 FFI 投影，按模块盘点如下：
+   库生命周期 `open/open_memory/open_with_config/close/libversion/free[_string]`；
+   会话 `session_create/close`、`use_space/current_space`、`set/get_autocommit`、
+diff --git a/docs/plan/linkrs-bindings-callbacks-and-parity.md b/docs/plan/linkrs-bindings-callbacks-and-parity.md
+new file mode 100644
+index 0000000..576de57
+--- /dev/null
++++ b/docs/plan/linkrs-bindings-callbacks-and-parity.md
+@@ -0,0 +1,110 @@
++# Linkrs 多语言绑定回调与能力补齐设计方案
++
++日期：2027-01-02。基线提交：`e997391`（`update binding 2`）。
++范围：`crates/linkrs-query`、`crates/linkrs-core`、`crates/linkrs-api`、`include/linkrs.h`，以及 `bindings/python`、`bindings/go`、`bindings/java`、`bindings/js`、`bindings/r` 的配套修改、测试和文档。
++
++## 一、现状结论
++
++五个绑定（Python、JavaScript、Go、Java、R）都是对 C API 的嵌入式薄封装。`include/linkrs.h` 当前声明 172 个导出函数，五端各自覆盖 159–160 个符号；唯一系统性缺口是 12 个回调类符号：
++
++- UDF/聚合/上下文 8 个：`linkrs_create_function`、`linkrs_create_aggregate`、`linkrs_delete_function`、`linkrs_context_arg_count`、`linkrs_context_get_arg`、`linkrs_context_result_type`、`linkrs_context_set_result`、`linkrs_context_set_error`
++- 跟踪与钩子 4 个：`linkrs_trace`、`linkrs_commit_hook`、`linkrs_rollback_hook`、`linkrs_update_hook`
++
++分析发现，问题不只是“绑定未封装”：
++
++1. `x_destroy` 在 C API 实现中被忽略。
++2. `linkrs_delete_function` 是空实现，没有注销函数。
++3. 自定义函数实际注册到全局函数注册表，会话关闭时不清理，存在跨会话残留。
++4. 聚合回调只能注册，查询引擎没有自定义聚合的求值分发路径。
++5. 回调值转换不完整：`core_value_to_linkrs` 未覆盖 `Value::Blob` 及复杂值；`convert_c_value_to_rust` 只支持标量 + BLOB，复杂值回落为 `NULL`。
++6. 标量/聚合回调没有获取 `user_data` 的 C 入口，Go/Java/R 这类需要静态 C 入口分发的语言无法定位到具体回调。
++7. 五端绑定没有统一关闭状态 API；Go 参数打包不支持常见整数/浮点宽度；五端都没有类型化的复杂参数通道。
++8. 绑定测试停留在冒烟级别，且仓库没有绑定构建/测试 CI。
++
++## 二、目标与边界
++
++目标：
++
++- 在 C API 层补齐 UDF 回调生命周期、注销语义、`x_destroy`、`user_data` 读取和回调值转换。
++- 五端绑定补齐标量 UDF、聚合注册、执行上下文、trace 与三类会话钩子。
++- 统一关闭状态查询接口，补齐可实际使用的参数类型覆盖，并在无法使用复杂参数时给出明确错误。
++- 补充五端测试、类型声明、文档和本地验证脚本。
++
++边界：
++
++- 复杂值（`LIST/MAP/VERTEX/EDGE/PATH`）的 C ABI 仍无跨语言内存布局，本次保持“标量 + BLOB 可跨回调；复杂值走 JSON 接口”的口径，不新增 C ABI 结构。
++- 自定义聚合的计算仍依赖查询引擎后续为聚合节点增加按名分发；本次完成注册、销毁、绑定 API 与错误信息，不扩展聚合执行计划。
++- 跨线程回调仍受语言运行时限制，R 仅支持同线程同步回调。
++
++## 三、阶段一：C API 回调基础设施
++
++### 3.1 `user_data` 读取与值转换
++
++- 在 `crates/linkrs-api/src/embedded/c_api/function.rs` 新增导出函数 `linkrs_context_user_data(context)`，返回回调注册时的 `user_data` 指针。
++- 同步补充 `include/linkrs.h` 与 `docs/api/c_api/function.md`。
++- `core_value_to_linkrs` 增加 `Value::Blob`，回调参数可收到二进制借用视图；`core_value_to_linkrs_type` 同步返回 `LINKRS_BLOB`。
++- C 回调调用点增加 `catch_unwind` 隔离，回调 panic 转为函数执行错误。
++
++### 3.2 注销与析构
++
++- `CustomFunction` 持有共享析构句柄；`x_destroy` 在函数被删除、被同名覆盖或会话关闭时执行一次。
++- `FunctionRegistry::unregister_custom` 返回被移除的函数，使调用方可以在释放注册表写锁后再触发析构回调，避免在锁内调用宿主代码。
++- `LinkrsSessionHandle` 记录本会话注册的函数名，`linkrs_session_close` 逐个注销；`linkrs_delete_function` 真正注销并在不存在时返回 `LINKRS_NOTFOUND`。
++- 修正 `argc = -1` 变参函数的元数据：`arity` 记为 0，`is_variadic` 为真，避免把 `-1 as usize` 当成最大参数个数。
++
++### 3.3 钩子与跟踪
++
++- `linkrs_trace`、`linkrs_commit_hook`、`linkrs_rollback_hook`、`linkrs_update_hook` 的既有 C 语义保持不变，绑定侧负责保存回调引用、分发与异常转错误文本。
++
++## 四、阶段二：Python 绑定
++
++- 新增 `FunctionContext`：`arg_count`、`arg(index)`、`args()`、`result_type()`、`set_result(value)`、`set_error(message)`。
++- `Session` 新增 `create_function`、`create_aggregate`、`delete_function`、`set_trace`、`set_commit_hook`、`set_rollback_hook`、`set_update_hook`。
++- 会话内部保存 `CFUNCTYPE` 引用和 `user_data` 令牌表，回调返回后由绑定写回结果；回调异常捕获后经 `context_set_error` 回传。
++- 关闭会话或显式传入 `None` 卸载钩子时清理注册表引用。
++- 补齐 `closed` 属性。
++
++## 五、阶段三：Go 绑定
++
++- `Session` 增加 `CreateFunction`、`CreateAggregate`、`DeleteFunction`、`SetTrace`、`SetCommitHook`、`SetRollbackHook`、`SetUpdateHook`。
++- 使用 cgo `//export` C 入口 + 全局 `sync.Map` 句柄表；`user_data` 存放 C 分配的回调句柄，C 侧 `x_destroy` 回调清理句柄和映射。
++- `FunctionContext` 提供 `ArgCount`、`Arg`、`Args`、`ResultType`、`SetResult`、`SetError`。
++- 回调内发生 panic 时恢复并转为 `SetError`，不向 C 传播。
++- 参数打包补充 `int8/int16/int32/int64/uint8/uint16/uint32/uint64/float32/float64` 等常见数值类型。
++
++## 六、阶段四：Java 绑定
++
++- 新增 `CallbackRegistry`（id → 回调对象）与 `FunctionContext`。
++- `Session` 增加 `createFunction`、`createAggregate`、`deleteFunction`、`setTrace`、`setCommitHook`、`setRollbackHook`、`setUpdateHook`。
++- JNI 桥接增加 `JNI_OnLoad` 保存 `JavaVM`、回调分发入口与上下文读写 native 方法；回调异常在 Java 侧捕获并写入 `context_set_error`。
++- 保持所有句柄 `AutoCloseable` 与重复关闭语义。
++
++## 七、阶段五：JavaScript 与 R 绑定
++
++### 7.1 JavaScript
++
++- 在不假设 `node:ffi` 回调 API 具体形态的前提下，提供与其余绑定同名的会话方法；通过运行时可用的回调构造器创建函数指针，回调注册表保存引用并在关闭时释放。
++- 运行时缺少回调能力时抛出明确的 `LinkrsError`，不静默失败。
++
++### 7.2 R
++
++- 仅在 C 桥接内提供“同线程同步回调”：注册时保存 R 函数与销毁函数，回调期间用 `R_tryEval` 执行并转换错误；标量回调接收参数列表并返回值，聚合 step 接收参数列表、final 无参返回聚合值（闭包环境共享状态）。
++- 提供 `linkrs_create_function`、`linkrs_create_aggregate`、`linkrs_delete_function`、`linkrs_set_trace`、`linkrs_set_commit_hook`、`linkrs_set_rollback_hook`、`linkrs_set_update_hook`；跨线程回调明确不支持。
++
++## 八、阶段六：一致性与文档
++
++- 五端句柄统一提供关闭状态查询：Python `closed` 属性、Go `Closed()`、Java `isClosed()`、R `linkrs_*_closed`、JS `closed` 属性。
++- 统一参数校验：不支持的参数类型明确报误用错误；Go 扩展数值类型覆盖。
++- 更新五端 README、`docs/api/bindings/*`、能力矩阵和 `docs/api/c_api/function.md`。
++- 新增本地验证脚本 `scripts/ci/bindings-smoke.sh`，按可用工具链依次运行五端测试。
++
++## 九、验证
++
++- `cargo test --test c_api_header_consistency`
++- `cargo test -p linkrs-api --features c_api function`（新增 UDF/删除/析构/context 测试）
++- `cargo build --features c_api`
++- `cd bindings/python && python -m unittest discover -s tests`
++- `cd bindings/go && go test ./...`
++- `cd bindings/java && sh scripts/build-native.sh && mvn -o test`
++- `cd bindings/js && node --check ...`
++- R 环境若不可用，静态核对 `NAMESPACE`、`init.c` 注册表与 `man/linkrs.Rd`。
+diff --git a/include/linkrs.h b/include/linkrs.h
+index bfb7b92..314a131 100644
+--- a/include/linkrs.h
++++ b/include/linkrs.h
+@@ -1507,7 +1507,7 @@ int linkrs_create_function(struct linkrs_session_t *session,
+                            int argc,
+                            void *user_data,
+                            linkrs_scalar_function_callback x_func,
+-                           linkrs_function_destroy_callback _x_destroy);
++                           linkrs_function_destroy_callback x_destroy);
+ 
+ /**
+  * Creating custom aggregate functions
+@@ -1537,7 +1537,7 @@ int linkrs_create_aggregate(struct linkrs_session_t *session,
+                             void *user_data,
+                             linkrs_aggregate_step_callback x_step,
+                             linkrs_aggregate_final_callback x_final,
+-                            linkrs_function_destroy_callback _x_destroy);
++                            linkrs_function_destroy_callback x_destroy);
+ 
+ /**
+  * Delete the custom function.
+@@ -1639,6 +1639,24 @@ const struct linkrs_value_t *linkrs_context_get_arg(struct linkrs_context_t *con
+  */
+ int linkrs_context_arg_count(struct linkrs_context_t *context);
+ 
++/**
++ * Get the opaque `user_data` pointer supplied at function registration.
++ *
++ * # Arguments
++ * - `context`: Function execution context
++ *
++ * # Returns
++ * - The registered `user_data` pointer (NULL when none was supplied, or when
++ *   the context pointer is NULL)
++ *
++ * # Safety
++ * - `context` must be a valid function context pointer passed to the callback
++ * - This function should only be called from within a registered function callback
++ * - The returned pointer must not be dereferenced by the library; its
++ *   lifetime and meaning belong entirely to the registrant
++ */
++void *linkrs_context_user_data(struct linkrs_context_t *context);
++
+ /**
+  * Load a UDF dynamic library and register the exported function.
+  *
+diff --git a/scripts/ci/bindings-smoke.sh b/scripts/ci/bindings-smoke.sh
+new file mode 100755
+index 0000000..bf6eb28
+--- /dev/null
++++ b/scripts/ci/bindings-smoke.sh
+@@ -0,0 +1,37 @@
++#!/usr/bin/env bash
++set -euo pipefail
++
++# Run binding smoke tests with whichever language toolchains are installed.
++# Native callbacks and C API tests require a built liblinkrs with the c_api
++# feature; the library location may be overridden with LINKRS_LIB.
++
++ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
++cd "$ROOT"
++
++if command -v cargo >/dev/null 2>&1; then
++  cargo build --features c_api
++  cargo test -p linkrs-api --features c_api --lib function::tests
++  cargo test --test c_api_header_consistency
++fi
++
++if command -v python3 >/dev/null 2>&1; then
++  (cd bindings/python && python3 -m unittest discover -s tests)
++fi
++
++if command -v go >/dev/null 2>&1; then
++  (cd bindings/go && go test ./...)
++fi
++
++if command -v javac >/dev/null 2>&1 && command -v mvn >/dev/null 2>&1; then
++  (cd bindings/java && sh scripts/build-native.sh && mvn -o test)
++fi
++
++if command -v node >/dev/null 2>&1; then
++  node --check bindings/js/src/native.js
++  node --check bindings/js/src/database.js
++  node --check bindings/js/src/errors.js
++fi
++
++if command -v Rscript >/dev/null 2>&1; then
++  (cd bindings/r && Rscript tests/smoke.R)
++fi

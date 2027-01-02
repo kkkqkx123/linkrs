@@ -69,7 +69,7 @@ txn.commit();
 
 参数支持空、布尔、整数、浮点、字符串、BigInt，以及 `Buffer`/`Uint8Array`（BLOB）；
 复杂值走 JSON 文本。错误类位于 `src/errors.js`，与 Python 同样的七组具名加基类划分。
-回调类符号（UDF/聚合/钩子/跟踪）暂不支持，见 `docs/plan/linkrs-bindings-design.md`。
+支持 `createFunction`、`createAggregate`、`deleteFunction`、`setTrace/setCommitHook/setRollbackHook/setUpdateHook` 与 `FunctionContext`；回调依赖 `node:ffi` 运行时函数指针能力，缺失时抛出明确的 `LinkrsError`。聚合求值分发待引擎后续补充，详见 `docs/plan/linkrs-bindings-callbacks-and-parity.md`。
 
 ## 测试
 

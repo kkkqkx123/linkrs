@@ -172,11 +172,52 @@ export class BusyHandler {
   reset(): void;
 }
 
+export class FunctionContext {
+  argCount(): number;
+  resultType(): number;
+  userData(): bigint;
+  arg(index: number): Value;
+  args(): Value[];
+  setResult(value: Value): void;
+  setError(message: string): void;
+}
+
+export type ScalarCallback = (context: FunctionContext, args: Value[]) => Value;
+export type AggregateStepCallback = (context: FunctionContext, args: Value[]) => unknown;
+export type AggregateFinalCallback = (context: FunctionContext) => Value;
+export type TraceCallback = (sql: string) => void;
+export type CommitHook = () => boolean;
+export type RollbackHook = () => void;
+export type UpdateHook = (
+  operation: number,
+  database: string | null,
+  table: string | null,
+  rowid: bigint,
+) => void;
+
 export class Session {
   private constructor(handle: unknown, database: Database);
   get closed(): boolean;
   close(): void;
   [Symbol.dispose](): void;
+  createFunction(
+    name: string,
+    argc: number,
+    callback: ScalarCallback,
+    destroy?: (() => void) | null,
+  ): void;
+  createAggregate(
+    name: string,
+    argc: number,
+    step: AggregateStepCallback,
+    final: AggregateFinalCallback,
+    destroy?: (() => void) | null,
+  ): void;
+  deleteFunction(name: string): void;
+  setTrace(callback: TraceCallback | null): void;
+  setCommitHook(callback: CommitHook | null): void;
+  setRollbackHook(callback: RollbackHook | null): void;
+  setUpdateHook(callback: UpdateHook | null): void;
   useSpace(name: string): void;
   currentSpace(): string | null;
   execute(query: string): Result;

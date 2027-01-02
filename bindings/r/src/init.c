@@ -170,6 +170,15 @@ SEXP C_linkrs_busy_handler_is_timeout(SEXP r_handler);
 SEXP C_linkrs_busy_handler_retry_count(SEXP r_handler);
 SEXP C_linkrs_busy_handler_elapsed_ms(SEXP r_handler);
 SEXP C_linkrs_busy_handler_reset(SEXP r_handler);
+SEXP C_linkrs_create_function(SEXP r_sess, SEXP r_name, SEXP r_argc,
+                              SEXP r_callback, SEXP r_destroy);
+SEXP C_linkrs_create_aggregate(SEXP r_sess, SEXP r_name, SEXP r_argc,
+                               SEXP r_step, SEXP r_final, SEXP r_destroy);
+SEXP C_linkrs_delete_function(SEXP r_sess, SEXP r_name);
+SEXP C_linkrs_set_trace(SEXP r_sess, SEXP r_callback);
+SEXP C_linkrs_set_commit_hook(SEXP r_sess, SEXP r_callback);
+SEXP C_linkrs_set_rollback_hook(SEXP r_sess, SEXP r_callback);
+SEXP C_linkrs_set_update_hook(SEXP r_sess, SEXP r_callback);
 
 static const R_CallMethodDef call_methods[] = {
     {"C_linkrs_open", (DL_FUNC) &C_linkrs_open, 1},
@@ -330,6 +339,13 @@ static const R_CallMethodDef call_methods[] = {
     {"C_linkrs_busy_handler_retry_count", (DL_FUNC) &C_linkrs_busy_handler_retry_count, 1},
     {"C_linkrs_busy_handler_elapsed_ms", (DL_FUNC) &C_linkrs_busy_handler_elapsed_ms, 1},
     {"C_linkrs_busy_handler_reset", (DL_FUNC) &C_linkrs_busy_handler_reset, 1},
+    {"C_linkrs_create_function", (DL_FUNC) &C_linkrs_create_function, 5},
+    {"C_linkrs_create_aggregate", (DL_FUNC) &C_linkrs_create_aggregate, 6},
+    {"C_linkrs_delete_function", (DL_FUNC) &C_linkrs_delete_function, 2},
+    {"C_linkrs_set_trace", (DL_FUNC) &C_linkrs_set_trace, 2},
+    {"C_linkrs_set_commit_hook", (DL_FUNC) &C_linkrs_set_commit_hook, 2},
+    {"C_linkrs_set_rollback_hook", (DL_FUNC) &C_linkrs_set_rollback_hook, 2},
+    {"C_linkrs_set_update_hook", (DL_FUNC) &C_linkrs_set_update_hook, 2},
     {NULL, NULL, 0}
 };
 

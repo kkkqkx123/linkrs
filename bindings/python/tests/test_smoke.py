@@ -156,6 +156,52 @@ class BindingSmokeTest(unittest.TestCase):
                 with self.assertRaises(MisuseError):
                     handler.handle()
 
+    def test_callbacks(self):
+        from linkrs import FunctionContext, NotFoundError
+
+        with Database.open_memory() as db:
+            with db.session() as session:
+                seen_sql = []
+                update_events = []
+                destroyed = []
+
+                session.set_trace(lambda sql: seen_sql.append(sql))
+                session.set_update_hook(
+                    lambda op, database, table, rowid: update_events.append(
+                        (op, database, table, rowid)
+                    )
+                )
+
+                def add(context: FunctionContext, args):
+                    return args[0] + args[1]
+
+                session.create_function("py_add", 2, add, destroy=lambda: destroyed.append(True))
+                with session.execute("RETURN py_add(2, 3) AS value") as result:
+                    self.assertEqual(result.get_int(0, "value"), 5)
+
+                def fail(context: FunctionContext, _args):
+                    context.set_error("denied by python")
+
+                session.create_function("py_fail", 0, fail)
+                with self.assertRaises(LinkrsError):
+                    session.execute("RETURN py_fail() AS value")
+
+                session.delete_function("py_add")
+                self.assertTrue(destroyed)
+                with self.assertRaises(NotFoundError):
+                    session.delete_function("py_add")
+                with self.assertRaises(LinkrsError):
+                    session.execute("RETURN py_add(1, 2) AS value")
+
+                with session.begin() as txn:
+                    txn.execute("RETURN 1 AS n").close()
+                    txn.commit()
+
+                self.assertTrue(seen_sql)
+                session.set_trace(None)
+                session.set_update_hook(None)
+                self.assertFalse(session.closed)
+
 
 if __name__ == "__main__":
     unittest.main()

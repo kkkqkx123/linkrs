@@ -2074,3 +2074,508 @@ JNIEXPORT jint JNICALL Java_io_linkrs_NativeLib_nBusyHandlerReset(JNIEnv *env, j
     (void)cls;
     return (jint)linkrs_busy_handler_reset((busy_handler_t *)(intptr_t)handler);
 }
+
+/* -- callbacks and hooks -- */
+
+static JavaVM *g_jvm = NULL;
+static jclass g_callback_registry = NULL;
+static jmethodID g_handle_scalar = NULL;
+static jmethodID g_handle_aggregate_step = NULL;
+static jmethodID g_handle_aggregate_final = NULL;
+static jmethodID g_handle_trace = NULL;
+static jmethodID g_handle_commit = NULL;
+static jmethodID g_handle_rollback = NULL;
+static jmethodID g_handle_update = NULL;
+static jclass g_boolean_cls = NULL;
+static jmethodID g_boolean_value_of = NULL;
+static jmethodID g_boolean_value = NULL;
+static jclass g_long_cls = NULL;
+static jmethodID g_long_value_of = NULL;
+static jmethodID g_number_cls_long_value = NULL;
+static jclass g_double_cls = NULL;
+static jmethodID g_double_value_of = NULL;
+static jmethodID g_number_cls_double_value = NULL;
+static jclass g_float_cls = NULL;
+static jclass g_string_cls = NULL;
+static jmethodID g_string_ctor = NULL;
+static jmethodID g_string_get_bytes = NULL;
+static jobject g_utf8_charset = NULL;
+static int g_callback_classes_ready = 0;
+
+JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
+    (void)reserved;
+    g_jvm = vm;
+    return JNI_VERSION_1_8;
+}
+
+static void clear_pending_exception(JNIEnv *env) {
+    if ((*env)->ExceptionCheck(env)) {
+        (*env)->ExceptionClear(env);
+    }
+}
+
+static int ensure_callback_classes(JNIEnv *env) {
+    if (g_callback_classes_ready) {
+        return 0;
+    }
+    jclass registry = (*env)->FindClass(env, "io/linkrs/CallbackRegistry");
+    if (registry == NULL) {
+        return -1;
+    }
+    g_callback_registry = (jclass)(*env)->NewGlobalRef(env, registry);
+    (*env)->DeleteLocalRef(env, registry);
+    if (g_callback_registry == NULL) {
+        return -1;
+    }
+    g_handle_scalar = (*env)->GetStaticMethodID(env, g_callback_registry,
+            "handleScalar", "(JJ)V");
+    g_handle_aggregate_step = (*env)->GetStaticMethodID(env, g_callback_registry,
+            "handleAggregateStep", "(JJ)V");
+    g_handle_aggregate_final = (*env)->GetStaticMethodID(env, g_callback_registry,
+            "handleAggregateFinal", "(JJ)V");
+    g_handle_trace = (*env)->GetStaticMethodID(env, g_callback_registry,
+            "handleTrace", "(J[B)V");
+    g_handle_commit = (*env)->GetStaticMethodID(env, g_callback_registry,
+            "handleCommit", "(J)Z");
+    g_handle_rollback = (*env)->GetStaticMethodID(env, g_callback_registry,
+            "handleRollback", "(J)V");
+    g_handle_update = (*env)->GetStaticMethodID(env, g_callback_registry,
+            "handleUpdate", "(JI[B[BJ)V");
+
+    jclass boolean_cls = (*env)->FindClass(env, "java/lang/Boolean");
+    jclass long_cls = (*env)->FindClass(env, "java/lang/Long");
+    jclass double_cls = (*env)->FindClass(env, "java/lang/Double");
+    jclass float_cls = (*env)->FindClass(env, "java/lang/Float");
+    jclass number_cls = (*env)->FindClass(env, "java/lang/Number");
+    jclass string_cls = (*env)->FindClass(env, "java/lang/String");
+    jclass charset_cls = (*env)->FindClass(env, "java/nio/charset/StandardCharsets");
+    if (boolean_cls == NULL || long_cls == NULL || double_cls == NULL
+            || float_cls == NULL || number_cls == NULL || string_cls == NULL
+            || charset_cls == NULL) {
+        clear_pending_exception(env);
+        return -1;
+    }
+    g_boolean_cls = (jclass)(*env)->NewGlobalRef(env, boolean_cls);
+    g_long_cls = (jclass)(*env)->NewGlobalRef(env, long_cls);
+    g_double_cls = (jclass)(*env)->NewGlobalRef(env, double_cls);
+    g_float_cls = (jclass)(*env)->NewGlobalRef(env, float_cls);
+    jclass number_global = (jclass)(*env)->NewGlobalRef(env, number_cls);
+    g_string_cls = (jclass)(*env)->NewGlobalRef(env, string_cls);
+
+    g_boolean_value_of = (*env)->GetStaticMethodID(env, g_boolean_cls,
+            "valueOf", "(Z)Ljava/lang/Boolean;");
+    g_boolean_value = (*env)->GetMethodID(env, g_boolean_cls, "booleanValue", "()Z");
+    g_long_value_of = (*env)->GetStaticMethodID(env, g_long_cls,
+            "valueOf", "(J)Ljava/lang/Long;");
+    g_double_value_of = (*env)->GetStaticMethodID(env, g_double_cls,
+            "valueOf", "(D)Ljava/lang/Double;");
+    g_number_cls_long_value = (*env)->GetMethodID(env, number_global, "longValue", "()J");
+    g_number_cls_double_value = (*env)->GetMethodID(env, number_global, "doubleValue", "()D");
+    g_string_ctor = (*env)->GetMethodID(env, g_string_cls, "<init>",
+            "([BLjava/lang/String;)V");
+    g_string_get_bytes = (*env)->GetMethodID(env, g_string_cls, "getBytes",
+            "(Ljava/nio/charset/Charset;)[B");
+
+    jfieldID utf8_field = (*env)->GetStaticFieldID(env, charset_cls,
+            "UTF_8", "Ljava/nio/charset/Charset;");
+    jobject utf8 = NULL;
+    if (utf8_field != NULL) {
+        utf8 = (*env)->GetStaticObjectField(env, charset_cls, utf8_field);
+        if (utf8 != NULL) {
+            g_utf8_charset = (*env)->NewGlobalRef(env, utf8);
+        }
+    }
+    (*env)->DeleteLocalRef(env, boolean_cls);
+    (*env)->DeleteLocalRef(env, long_cls);
+    (*env)->DeleteLocalRef(env, double_cls);
+    (*env)->DeleteLocalRef(env, float_cls);
+    (*env)->DeleteLocalRef(env, number_cls);
+    (*env)->DeleteLocalRef(env, string_cls);
+    (*env)->DeleteLocalRef(env, charset_cls);
+    if (g_handle_scalar == NULL || g_handle_aggregate_step == NULL
+            || g_handle_aggregate_final == NULL || g_handle_trace == NULL
+            || g_handle_commit == NULL || g_handle_rollback == NULL
+            || g_handle_update == NULL || g_boolean_value_of == NULL
+            || g_boolean_value == NULL || g_long_value_of == NULL
+            || g_double_value_of == NULL || g_number_cls_long_value == NULL
+            || g_number_cls_double_value == NULL || g_string_ctor == NULL
+            || g_string_get_bytes == NULL || g_utf8_charset == NULL) {
+        clear_pending_exception(env);
+        return -1;
+    }
+    g_callback_classes_ready = 1;
+    return 0;
+}
+
+static JNIEnv *callback_env(void) {
+    if (g_jvm == NULL) {
+        return NULL;
+    }
+    JNIEnv *env = NULL;
+    jint rc = (*g_jvm)->GetEnv(g_jvm, (void **)&env, JNI_VERSION_1_8);
+    if (rc == JNI_EDETACHED) {
+        if ((*g_jvm)->AttachCurrentThread(g_jvm, (void **)&env, NULL) != JNI_OK) {
+            return NULL;
+        }
+    }
+    if (rc != JNI_OK && rc != JNI_EDETACHED) {
+        return NULL;
+    }
+    return env;
+}
+
+static jbyteArray bytes_to_java(JNIEnv *env, const char *data, size_t len) {
+    jbyteArray arr = (*env)->NewByteArray(env, (jsize)len);
+    if (arr == NULL) {
+        return NULL;
+    }
+    if (len > 0 && data != NULL) {
+        (*env)->SetByteArrayRegion(env, arr, 0, (jsize)len, (const jbyte *)data);
+    }
+    return arr;
+}
+
+static jstring string_to_java(JNIEnv *env, const char *data, size_t len) {
+    jbyteArray arr = bytes_to_java(env, data, len);
+    if (arr == NULL) {
+        return NULL;
+    }
+    jstring result = (jstring)(*env)->NewObject(env, g_string_cls, g_string_ctor,
+            arr, g_utf8_charset);
+    (*env)->DeleteLocalRef(env, arr);
+    return result;
+}
+
+static jobject value_to_java(JNIEnv *env, const linkrs_value_t *value) {
+    if (value == NULL) {
+        return NULL;
+    }
+    switch ((int)value->type_) {
+        case LINKRS_NULL:
+            return NULL;
+        case LINKRS_BOOL:
+            return (*env)->CallStaticObjectMethod(env, g_boolean_cls,
+                    g_boolean_value_of,
+                    value->data.boolean ? JNI_TRUE : JNI_FALSE);
+        case LINKRS_INT:
+            return (*env)->CallStaticObjectMethod(env, g_long_cls,
+                    g_long_value_of, (jlong)value->data.integer);
+        case LINKRS_FLOAT:
+            return (*env)->CallStaticObjectMethod(env, g_double_cls,
+                    g_double_value_of, (jdouble)value->data.floating);
+        case LINKRS_STRING:
+            return string_to_java(env, value->data.string.data,
+                    value->data.string.len);
+        case LINKRS_BLOB:
+            return bytes_to_java(env, (const char *)value->data.blob.data,
+                    value->data.blob.len);
+        default:
+            return NULL;
+    }
+}
+
+static void java_scalar_trampoline(linkrs_context_t *context, int argc,
+        linkrs_value_t *argv) {
+    (void)argc;
+    (void)argv;
+    JNIEnv *env = callback_env();
+    if (env == NULL || !g_callback_classes_ready) {
+        return;
+    }
+    jlong id = (jlong)(intptr_t)linkrs_context_user_data(context);
+    (*env)->CallStaticVoidMethod(env, g_callback_registry, g_handle_scalar,
+            id, (jlong)(intptr_t)context);
+    clear_pending_exception(env);
+}
+
+static void java_aggregate_step_trampoline(linkrs_context_t *context, int argc,
+        linkrs_value_t *argv) {
+    (void)argc;
+    (void)argv;
+    JNIEnv *env = callback_env();
+    if (env == NULL || !g_callback_classes_ready) {
+        return;
+    }
+    jlong id = (jlong)(intptr_t)linkrs_context_user_data(context);
+    (*env)->CallStaticVoidMethod(env, g_callback_registry, g_handle_aggregate_step,
+            id, (jlong)(intptr_t)context);
+    clear_pending_exception(env);
+}
+
+static void java_aggregate_final_trampoline(linkrs_context_t *context) {
+    JNIEnv *env = callback_env();
+    if (env == NULL || !g_callback_classes_ready) {
+        return;
+    }
+    jlong id = (jlong)(intptr_t)linkrs_context_user_data(context);
+    (*env)->CallStaticVoidMethod(env, g_callback_registry, g_handle_aggregate_final,
+            id, (jlong)(intptr_t)context);
+    clear_pending_exception(env);
+}
+
+static void java_trace_trampoline(const char *sql, void *user_data) {
+    JNIEnv *env = callback_env();
+    if (env == NULL || !g_callback_classes_ready) {
+        return;
+    }
+    jlong id = (jlong)(intptr_t)user_data;
+    jbyteArray bytes = bytes_to_java(env, sql == NULL ? "" : sql,
+            sql == NULL ? 0 : strlen(sql));
+    (*env)->CallStaticVoidMethod(env, g_callback_registry, g_handle_trace, id, bytes);
+    clear_pending_exception(env);
+    if (bytes != NULL) {
+        (*env)->DeleteLocalRef(env, bytes);
+    }
+}
+
+static int java_commit_trampoline(void *user_data) {
+    JNIEnv *env = callback_env();
+    if (env == NULL || !g_callback_classes_ready) {
+        return 0;
+    }
+    jlong id = (jlong)(intptr_t)user_data;
+    jboolean veto = (*env)->CallStaticBooleanMethod(env, g_callback_registry,
+            g_handle_commit, id);
+    clear_pending_exception(env);
+    return veto == JNI_TRUE ? 1 : 0;
+}
+
+static void java_rollback_trampoline(void *user_data) {
+    JNIEnv *env = callback_env();
+    if (env == NULL || !g_callback_classes_ready) {
+        return;
+    }
+    jlong id = (jlong)(intptr_t)user_data;
+    (*env)->CallStaticVoidMethod(env, g_callback_registry, g_handle_rollback, id);
+    clear_pending_exception(env);
+}
+
+static void java_update_trampoline(void *user_data, int operation,
+        const char *database, const char *table, int64_t rowid) {
+    JNIEnv *env = callback_env();
+    if (env == NULL || !g_callback_classes_ready) {
+        return;
+    }
+    jlong id = (jlong)(intptr_t)user_data;
+    jbyteArray db_bytes = bytes_to_java(env, database == NULL ? "" : database,
+            database == NULL ? 0 : strlen(database));
+    jbyteArray table_bytes = bytes_to_java(env, table == NULL ? "" : table,
+            table == NULL ? 0 : strlen(table));
+    (*env)->CallStaticVoidMethod(env, g_callback_registry, g_handle_update,
+            id, (jint)operation, db_bytes, table_bytes, (jlong)rowid);
+    clear_pending_exception(env);
+    if (db_bytes != NULL) {
+        (*env)->DeleteLocalRef(env, db_bytes);
+    }
+    if (table_bytes != NULL) {
+        (*env)->DeleteLocalRef(env, table_bytes);
+    }
+}
+
+JNIEXPORT jint JNICALL Java_io_linkrs_NativeLib_nCreateFunction(JNIEnv *env, jclass cls,
+        jlong session, jbyteArray name, jint argc, jlong callback_id) {
+    (void)cls;
+    if (ensure_callback_classes(env) != 0) {
+        return 7;
+    }
+    ACQUIRE(cname, name);
+    jint code = (jint)linkrs_create_function((session_t *)(intptr_t)session, cname,
+            (int)argc, (void *)(intptr_t)callback_id, java_scalar_trampoline, NULL);
+    RELEASE(cname);
+    return code;
+}
+
+JNIEXPORT jint JNICALL Java_io_linkrs_NativeLib_nCreateAggregate(JNIEnv *env, jclass cls,
+        jlong session, jbyteArray name, jint argc, jlong callback_id) {
+    (void)cls;
+    if (ensure_callback_classes(env) != 0) {
+        return 7;
+    }
+    ACQUIRE(cname, name);
+    jint code = (jint)linkrs_create_aggregate((session_t *)(intptr_t)session, cname,
+            (int)argc, (void *)(intptr_t)callback_id,
+            java_aggregate_step_trampoline, java_aggregate_final_trampoline, NULL);
+    RELEASE(cname);
+    return code;
+}
+
+JNIEXPORT jint JNICALL Java_io_linkrs_NativeLib_nDeleteFunction(JNIEnv *env, jclass cls,
+        jlong session, jbyteArray name) {
+    (void)cls;
+    ACQUIRE(cname, name);
+    jint code = (jint)linkrs_delete_function((session_t *)(intptr_t)session, cname);
+    RELEASE(cname);
+    return code;
+}
+
+JNIEXPORT jint JNICALL Java_io_linkrs_NativeLib_nSetTrace(JNIEnv *env, jclass cls,
+        jlong session, jlong callback_id) {
+    (void)env;
+    (void)cls;
+    if (callback_id == 0) {
+        return (jint)linkrs_trace((session_t *)(intptr_t)session, NULL, NULL);
+    }
+    if (ensure_callback_classes(env) != 0) {
+        return 7;
+    }
+    return (jint)linkrs_trace((session_t *)(intptr_t)session,
+            java_trace_trampoline, (void *)(intptr_t)callback_id);
+}
+
+JNIEXPORT jlong JNICALL Java_io_linkrs_NativeLib_nSetCommitHook(JNIEnv *env, jclass cls,
+        jlong session, jlong callback_id) {
+    (void)cls;
+    if (callback_id != 0 && ensure_callback_classes(env) != 0) {
+        return 0;
+    }
+    void *old = linkrs_commit_hook((session_t *)(intptr_t)session,
+            callback_id == 0 ? NULL : java_commit_trampoline,
+            (void *)(intptr_t)callback_id);
+    return (jlong)(intptr_t)old;
+}
+
+JNIEXPORT jlong JNICALL Java_io_linkrs_NativeLib_nSetRollbackHook(JNIEnv *env, jclass cls,
+        jlong session, jlong callback_id) {
+    (void)cls;
+    if (callback_id != 0 && ensure_callback_classes(env) != 0) {
+        return 0;
+    }
+    void *old = linkrs_rollback_hook((session_t *)(intptr_t)session,
+            callback_id == 0 ? NULL : java_rollback_trampoline,
+            (void *)(intptr_t)callback_id);
+    return (jlong)(intptr_t)old;
+}
+
+JNIEXPORT jlong JNICALL Java_io_linkrs_NativeLib_nSetUpdateHook(JNIEnv *env, jclass cls,
+        jlong session, jlong callback_id) {
+    (void)cls;
+    if (callback_id != 0 && ensure_callback_classes(env) != 0) {
+        return 0;
+    }
+    void *old = linkrs_update_hook((session_t *)(intptr_t)session,
+            callback_id == 0 ? NULL : java_update_trampoline,
+            (void *)(intptr_t)callback_id);
+    return (jlong)(intptr_t)old;
+}
+
+JNIEXPORT jint JNICALL Java_io_linkrs_NativeLib_nContextArgCount(JNIEnv *env, jclass cls,
+        jlong context) {
+    (void)env;
+    (void)cls;
+    return (jint)linkrs_context_arg_count((linkrs_context_t *)(intptr_t)context);
+}
+
+JNIEXPORT jint JNICALL Java_io_linkrs_NativeLib_nContextResultType(JNIEnv *env, jclass cls,
+        jlong context) {
+    (void)env;
+    (void)cls;
+    return (jint)linkrs_context_result_type((linkrs_context_t *)(intptr_t)context);
+}
+
+JNIEXPORT jlong JNICALL Java_io_linkrs_NativeLib_nContextUserData(JNIEnv *env, jclass cls,
+        jlong context) {
+    (void)env;
+    (void)cls;
+    return (jlong)(intptr_t)linkrs_context_user_data((linkrs_context_t *)(intptr_t)context);
+}
+
+JNIEXPORT jobject JNICALL Java_io_linkrs_NativeLib_nContextGetArg(JNIEnv *env, jclass cls,
+        jlong context, jint index) {
+    (void)cls;
+    if (ensure_callback_classes(env) != 0) {
+        return NULL;
+    }
+    const linkrs_value_t *value = linkrs_context_get_arg(
+            (linkrs_context_t *)(intptr_t)context, (int)index);
+    return value_to_java(env, value);
+}
+
+JNIEXPORT jint JNICALL Java_io_linkrs_NativeLib_nContextSetResult(JNIEnv *env, jclass cls,
+        jlong context, jobject value) {
+    (void)cls;
+    if (ensure_callback_classes(env) != 0) {
+        return 7;
+    }
+    linkrs_context_t *ctx = (linkrs_context_t *)(intptr_t)context;
+    if (value == NULL) {
+        return (jint)linkrs_context_set_result(ctx, NULL);
+    }
+    linkrs_value_t native;
+    memset(&native, 0, sizeof(native));
+    if ((*env)->IsInstanceOf(env, value, g_boolean_cls)) {
+        jboolean flag = (*env)->CallBooleanMethod(env, value, g_boolean_value);
+        native.type_ = LINKRS_BOOL;
+        native.data.boolean = flag == JNI_TRUE;
+        return (jint)linkrs_context_set_result(ctx, &native);
+    }
+    if ((*env)->IsInstanceOf(env, value, g_double_cls)
+            || (*env)->IsInstanceOf(env, value, g_float_cls)) {
+        jdouble number = (*env)->CallDoubleMethod(env, value,
+                g_number_cls_double_value);
+        native.type_ = LINKRS_FLOAT;
+        native.data.floating = (double)number;
+        return (jint)linkrs_context_set_result(ctx, &native);
+    }
+    jclass number_cls = (*env)->FindClass(env, "java/lang/Number");
+    if (number_cls != NULL && (*env)->IsInstanceOf(env, value, number_cls)) {
+        jlong number = (*env)->CallLongMethod(env, value, g_number_cls_long_value);
+        (*env)->DeleteLocalRef(env, number_cls);
+        native.type_ = LINKRS_INT;
+        native.data.integer = (int64_t)number;
+        return (jint)linkrs_context_set_result(ctx, &native);
+    }
+    if (number_cls != NULL) {
+        (*env)->DeleteLocalRef(env, number_cls);
+    }
+    if ((*env)->IsInstanceOf(env, value, g_string_cls)) {
+        jbyteArray bytes = (jbyteArray)(*env)->CallObjectMethod(env, value,
+                g_string_get_bytes, g_utf8_charset);
+        if (bytes == NULL) {
+            clear_pending_exception(env);
+            return 7;
+        }
+        jsize len = (*env)->GetArrayLength(env, bytes);
+        jbyte *data = (*env)->GetByteArrayElements(env, bytes, NULL);
+        if (data == NULL) {
+            (*env)->DeleteLocalRef(env, bytes);
+            return 7;
+        }
+        native.type_ = LINKRS_STRING;
+        native.data.string.data = (const char *)data;
+        native.data.string.len = (size_t)len;
+        jint code = (jint)linkrs_context_set_result(ctx, &native);
+        (*env)->ReleaseByteArrayElements(env, bytes, data, JNI_ABORT);
+        (*env)->DeleteLocalRef(env, bytes);
+        return code;
+    }
+    jclass byte_array_cls = (*env)->FindClass(env, "[B");
+    if (byte_array_cls != NULL && (*env)->IsInstanceOf(env, value, byte_array_cls)) {
+        (*env)->DeleteLocalRef(env, byte_array_cls);
+        jbyteArray bytes = (jbyteArray)value;
+        jsize len = (*env)->GetArrayLength(env, bytes);
+        jbyte *data = (*env)->GetByteArrayElements(env, bytes, NULL);
+        if (data == NULL) {
+            return 7;
+        }
+        native.type_ = LINKRS_BLOB;
+        native.data.blob.data = (const uint8_t *)data;
+        native.data.blob.len = (size_t)len;
+        jint code = (jint)linkrs_context_set_result(ctx, &native);
+        (*env)->ReleaseByteArrayElements(env, bytes, data, JNI_ABORT);
+        return code;
+    }
+    if (byte_array_cls != NULL) {
+        (*env)->DeleteLocalRef(env, byte_array_cls);
+    }
+    return 20;
+}
+
+JNIEXPORT jint JNICALL Java_io_linkrs_NativeLib_nContextSetError(JNIEnv *env, jclass cls,
+        jlong context, jbyteArray message) {
+    (void)cls;
+    ACQUIRE(cmessage, message);
+    jint code = (jint)linkrs_context_set_error(
+            (linkrs_context_t *)(intptr_t)context, cmessage == NULL ? "" : cmessage);
+    RELEASE(cmessage);
+    return code;
+}

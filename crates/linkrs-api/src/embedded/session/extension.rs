@@ -18,9 +18,27 @@ use std::path::Path;
 impl<S: StorageClient + Clone + Send + Sync + 'static + linkrs_storage::UndoTarget> Session<S> {
     /// Register a custom function
     pub fn register_custom_function(&self, function: CustomFunction) -> CoreResult<()> {
-        let mut registry = global_registry_ref().write();
-        registry.register_custom_full(function);
+        let previous = {
+            let mut registry = global_registry_ref().write();
+            registry.register_custom_full(function)
+        };
+        drop(previous);
         Ok(())
+    }
+
+    /// Unregister a non-dynamic custom function by name.
+    ///
+    /// Returns true when a definition was removed. The removed definition is
+    /// dropped after the registry lock is released so a C destruction
+    /// callback can safely re-enter the API.
+    pub fn unregister_custom_function(&self, name: &str) -> bool {
+        let removed = {
+            let mut registry = global_registry_ref().write();
+            registry.unregister_custom(name)
+        };
+        let found = removed.is_some();
+        drop(removed);
+        found
     }
 
     /// Load a UDF dynamic library and register the exported function.
