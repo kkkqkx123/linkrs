@@ -2,6 +2,7 @@ package io.linkrs;
 
 import java.lang.ref.Cleaner;
 import java.nio.charset.StandardCharsets;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -20,24 +21,15 @@ public final class Session implements AutoCloseable {
     private final Database database;
     private boolean closed;
     private final Cleaner.Cleanable cleanable;
+    private final CallbackScope callbackScope;
+    private final Map<String, Long> functionCallbacks = new HashMap<>();
+    private final Map<String, Long> hookCallbacks = new HashMap<>();
 
     Session(long handle, Database database) {
         this.handle = handle;
         this.database = database;
-        this.cleanable = CLEANER.register(this, new Releaser(handle));
-    }
-
-    private static final class Releaser implements Runnable {
-        private final long handle;
-
-        Releaser(long handle) {
-            this.handle = handle;
-        }
-
-        @Override
-        public void run() {
-            NativeLib.nSessionClose(handle);
-        }
+        this.callbackScope = new CallbackScope(handle);
+        this.cleanable = CLEANER.register(this, callbackScope);
     }
 
     /** Repeating close is safe. */
@@ -58,6 +50,124 @@ public final class Session implements AutoCloseable {
     public boolean isClosed() {
         synchronized (lock) {
             return closed;
+        }
+    }
+
+    /** Register a scalar UDF for this session. */
+    public void createFunction(String name, int argc, ScalarFunction function) {
+        if (function == null) {
+            throw new MisuseError("callback must not be null", 20, 0, null);
+        }
+        synchronized (lock) {
+            long handle = requireOpen();
+            long callbackId = callbackScope.register(function);
+            int code = NativeLib.nCreateFunction(handle, NativeLib.utf8(name), argc, callbackId);
+            if (code != 0) {
+                callbackScope.remove(callbackId);
+                Json.check(code, handle);
+            }
+            Long previous = functionCallbacks.put(name, callbackId);
+            if (previous != null) {
+                callbackScope.remove(previous);
+            }
+        }
+    }
+
+    /** Register an aggregate UDF for this session. */
+    public void createAggregate(String name, int argc, AggregateStepFunction step,
+            AggregateFinalFunction finish) {
+        if (step == null || finish == null) {
+            throw new MisuseError("step and finish callbacks must not be null", 20, 0, null);
+        }
+        synchronized (lock) {
+            long handle = requireOpen();
+            long callbackId = callbackScope.registerAggregate(step, finish);
+            int code = NativeLib.nCreateAggregate(handle, NativeLib.utf8(name), argc, callbackId);
+            if (code != 0) {
+                callbackScope.remove(callbackId);
+                Json.check(code, handle);
+            }
+            Long previous = functionCallbacks.put(name, callbackId);
+            if (previous != null) {
+                callbackScope.remove(previous);
+            }
+        }
+    }
+
+    /** Unregister a custom function and release its Java callback. */
+    public void deleteFunction(String name) {
+        synchronized (lock) {
+            long handle = requireOpen();
+            Json.check(NativeLib.nDeleteFunction(handle, NativeLib.utf8(name)), handle);
+            Long previous = functionCallbacks.remove(name);
+            if (previous != null) {
+                callbackScope.remove(previous);
+            }
+        }
+    }
+
+    /** Install or clear (null) the SQL trace callback. */
+    public void setTrace(TraceHook hook) {
+        synchronized (lock) {
+            long handle = requireOpen();
+            long newId = hook == null ? 0 : callbackScope.register(hook);
+            int code = NativeLib.nSetTrace(handle, newId);
+            if (code != 0) {
+                if (newId != 0) {
+                    callbackScope.remove(newId);
+                }
+                Json.check(code, handle);
+            }
+            replaceHook("trace", newId);
+        }
+    }
+
+    /** Install or clear (null) the commit hook; returning true vetoes commit. */
+    public void setCommitHook(CommitHook hook) {
+        synchronized (lock) {
+            long handle = requireOpen();
+            long newId = hook == null ? 0 : callbackScope.register(hook);
+            long oldId = NativeLib.nSetCommitHook(handle, newId);
+            if (oldId != 0) {
+                callbackScope.remove(oldId);
+            }
+            replaceHook("commit", newId);
+        }
+    }
+
+    /** Install or clear (null) the rollback hook. */
+    public void setRollbackHook(RollbackHook hook) {
+        synchronized (lock) {
+            long handle = requireOpen();
+            long newId = hook == null ? 0 : callbackScope.register(hook);
+            long oldId = NativeLib.nSetRollbackHook(handle, newId);
+            if (oldId != 0) {
+                callbackScope.remove(oldId);
+            }
+            replaceHook("rollback", newId);
+        }
+    }
+
+    /** Install or clear (null) the update hook. */
+    public void setUpdateHook(UpdateHook hook) {
+        synchronized (lock) {
+            long handle = requireOpen();
+            long newId = hook == null ? 0 : callbackScope.register(hook);
+            long oldId = NativeLib.nSetUpdateHook(handle, newId);
+            if (oldId != 0) {
+                callbackScope.remove(oldId);
+            }
+            replaceHook("update", newId);
+        }
+    }
+
+    private void replaceHook(String kind, long newId) {
+        Long previous = hookCallbacks.put(kind, newId);
+        if (previous != null && previous != newId) {
+            callbackScope.remove(previous);
+        }
+        if (newId == 0) {
+            hookCallbacks.remove(kind);
         }
     }
 

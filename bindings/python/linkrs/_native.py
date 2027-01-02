@@ -13,9 +13,9 @@ def _candidate_paths():
         yield Path(explicit)
     here = Path(__file__).resolve()
     for profile in ("debug", "release"):
-        yield here.parents[2] / "target" / profile / "liblinkrs.so"
-        yield here.parents[2] / "target" / profile / "liblinkrs.dylib"
-        yield here.parents[2] / "target" / profile / "linkrs.dll"
+        yield here.parents[3] / "target" / profile / "liblinkrs.so"
+        yield here.parents[3] / "target" / profile / "liblinkrs.dylib"
+        yield here.parents[3] / "target" / profile / "linkrs.dll"
 
 
 def load_library():
@@ -470,6 +470,72 @@ _sig(
 _sig("linkrs_migration_execute", [_db_p, _c_str], _report_p)
 _sig("linkrs_migration_rollback", [_db_p, _c_str], _report_p)
 _sig("linkrs_migration_report_free", [_report_p], None)
+
+
+_scalar_callback_t = ctypes.CFUNCTYPE(
+    None, ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(LinkrsValue)
+)
+_aggregate_step_callback_t = ctypes.CFUNCTYPE(
+    None, ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(LinkrsValue)
+)
+_aggregate_final_callback_t = ctypes.CFUNCTYPE(None, ctypes.c_void_p)
+_function_destroy_callback_t = ctypes.CFUNCTYPE(None, ctypes.c_void_p)
+_trace_callback_t = ctypes.CFUNCTYPE(None, ctypes.c_char_p, ctypes.c_void_p)
+_commit_hook_callback_t = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p)
+_rollback_hook_callback_t = ctypes.CFUNCTYPE(None, ctypes.c_void_p)
+_update_hook_callback_t = ctypes.CFUNCTYPE(
+    None, ctypes.c_void_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int64
+)
+
+_sig(
+    "linkrs_create_function",
+    [
+        _session_p, _c_str, ctypes.c_int, ctypes.c_void_p, _scalar_callback_t,
+        _function_destroy_callback_t,
+    ],
+    ctypes.c_int,
+)
+_sig(
+    "linkrs_create_aggregate",
+    [
+        _session_p, _c_str, ctypes.c_int, ctypes.c_void_p,
+        _aggregate_step_callback_t, _aggregate_final_callback_t,
+        _function_destroy_callback_t,
+    ],
+    ctypes.c_int,
+)
+_sig("linkrs_delete_function", [_session_p, _c_str], ctypes.c_int)
+_sig(
+    "linkrs_context_set_result",
+    [ctypes.c_void_p, ctypes.POINTER(LinkrsValue)],
+    ctypes.c_int,
+)
+_sig("linkrs_context_result_type", [ctypes.c_void_p], ctypes.c_int)
+_sig("linkrs_context_set_error", [ctypes.c_void_p, _c_str], ctypes.c_int)
+_sig(
+    "linkrs_context_get_arg",
+    [ctypes.c_void_p, ctypes.c_int],
+    ctypes.POINTER(LinkrsValue),
+)
+_sig("linkrs_context_arg_count", [ctypes.c_void_p], ctypes.c_int)
+_sig("linkrs_context_user_data", [ctypes.c_void_p], ctypes.c_void_p)
+
+_sig("linkrs_trace", [_session_p, _trace_callback_t, ctypes.c_void_p], ctypes.c_int)
+_sig(
+    "linkrs_commit_hook",
+    [_session_p, _commit_hook_callback_t, ctypes.c_void_p],
+    ctypes.c_void_p,
+)
+_sig(
+    "linkrs_rollback_hook",
+    [_session_p, _rollback_hook_callback_t, ctypes.c_void_p],
+    ctypes.c_void_p,
+)
+_sig(
+    "linkrs_update_hook",
+    [_session_p, _update_hook_callback_t, ctypes.c_void_p],
+    ctypes.c_void_p,
+)
 
 
 def lib():

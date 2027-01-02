@@ -74,8 +74,8 @@ defer result.Close()
 
 参数打包 `packValues` 支持空、布尔、整数、浮点、字符串，以及 `[]byte`（BLOB）；
 复杂值走 JSON。错误见 `errors.go`（七组具名 + 基类保留数字码，另有 `IsNotFound`
-系列与 `CodeOf`、`ExtendedOf`）。回调类符号（UDF/聚合/钩子/跟踪）暂不支持，
-见 `docs/plan/linkrs-bindings-design.md`。
+系列与 `CodeOf`、`ExtendedOf`）。支持 `CreateFunction`、`CreateAggregate`、`DeleteFunction` 与 `SetTrace/SetCommitHook/SetRollbackHook/SetUpdateHook`，通过 `FunctionContext` 读写上下文；回调 panic 会转为错误文本。聚合求值分发待引擎后续补充，
+见 `docs/plan/linkrs-bindings-callbacks-and-parity.md`。
 
 ## 测试
 

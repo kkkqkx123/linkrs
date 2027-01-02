@@ -15,7 +15,7 @@ cargo test --test c_api_header_consistency
 - `include/linkrs.h` 由 cbindgen 从源码生成（见 `cbindgen.toml` 与 `build.rs`），
   提交库内的头文件副本；无 cbindgen 的离线构建保留已有头文件，
   漂移由头文件一致性测试拦截。
-- 符号总数当前为 172 个导出函数，另有错误码枚举、不透明句柄、
+- 符号总数当前为 173 个导出函数，另有错误码枚举、不透明句柄、
   值类型与回调类型定义。
 
 ## 通用约定

@@ -78,8 +78,8 @@ try (Database db = Database.openMemory()) {
 ## 查询参数
 
 参数支持空、布尔、整数、浮点、字符串与 `byte[]`（BLOB，`types=10`）；
-文本统一以 UTF-8 `byte[]` 穿越 JNI。回调类符号（UDF/聚合/钩子/跟踪）暂不支持，
-见 `docs/plan/linkrs-bindings-design.md`。
+文本统一以 UTF-8 `byte[]` 穿越 JNI。支持 `createFunction`、`createAggregate`、`deleteFunction` 与 `setTrace/setCommitHook/setRollbackHook/setUpdateHook`，通过 `FunctionContext` 访问参数与结果。聚合求值分发待引擎后续补充，
+见 `docs/plan/linkrs-bindings-callbacks-and-parity.md`。
 
 ## 测试
 

@@ -9,7 +9,7 @@
 |---|---|
 | `linkrs_create_function(session, name, argc, user_data, x_func, x_destroy)` | 注册标量函数；`argc` 为参数个数，-1 表变参；`user_data` 透传回调并须在函数存续期有效 |
 | `linkrs_create_aggregate(session, name, argc, user_data, x_step, x_final, x_destroy)` | 注册聚合函数（step + final 两回调） |
-| `linkrs_delete_function(session, name)` | 注销自定义函数 |
+| `linkrs_delete_function(session, name)` | 注销自定义函数；不存在时返回 `LINKRS_NOTFOUND` 并触发已注册的 `x_destroy` |
 
 ## 函数执行上下文
 
@@ -22,6 +22,7 @@
 | `linkrs_context_set_error(context, error_msg)` | 执行失败时设置错误信息 |
 | `linkrs_context_get_arg(context, index)` | 取第 `index` 个入参借用指针，越界返回 NULL，指针仅回调期间有效 |
 | `linkrs_context_arg_count(context)` | 入参数 |
+| `linkrs_context_user_data(context)` | 注册时传入的 `user_data` 指针，供语言绑定按回调句柄分发 |
 
 ## 动态扩展
 

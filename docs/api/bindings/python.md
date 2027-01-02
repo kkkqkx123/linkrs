@@ -75,7 +75,7 @@ with Database.open_memory() as db:
 `LinkrsError` 基类（保留数字码）与
 `BusyError/ReadonlyError/NotFoundError/SchemaError/ConstraintError/TypeMismatchError/MisuseError`
 七组具名，扩展码与错误位置为异常属性。
-回调类符号（UDF/聚合/钩子/跟踪）暂不支持，见 `docs/plan/linkrs-bindings-design.md`。
+支持标量 UDF、聚合注册、执行上下文 `FunctionContext` 与 `set_trace/set_commit_hook/set_rollback_hook/set_update_hook`；会话关闭或显式删除时清理回调并触发 `destroy`。聚合求值分发待引擎后续补充，详见 `docs/plan/linkrs-bindings-callbacks-and-parity.md`。
 
 ## 测试
 

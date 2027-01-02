@@ -7,9 +7,42 @@ use linkrs_core::value_conversion::core_value_to_linkrs;
 use linkrs_core::Value;
 
 use std::ffi::c_void;
+use std::sync::Arc;
 
 use super::udf::{execute_isolated, SharedPlugin};
 use super::ExpressionFunction;
+
+/// Shared owner of a C-side destruction callback.
+///
+/// `CustomFunction` is cloneable; sharing the owner guarantees `x_destroy`
+/// runs exactly once, when the last clone leaves the registry.
+struct FunctionDestroy {
+    callback: extern "C" fn(*mut c_void),
+    user_data: usize,
+}
+
+impl std::fmt::Debug for FunctionDestroy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FunctionDestroy")
+            .field("user_data", &self.user_data)
+            .finish()
+    }
+}
+
+// The C side guarantees that the destructor and user_data are thread-safe for
+// the function's lifetime.
+unsafe impl Send for FunctionDestroy {}
+unsafe impl Sync for FunctionDestroy {}
+
+impl Drop for FunctionDestroy {
+    fn drop(&mut self) {
+        let callback = self.callback;
+        let user_data = self.user_data as *mut c_void;
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            callback(user_data);
+        }));
+    }
+}
 
 /// C Function Context Structure (Opaque Pointers)
 pub struct CFunctionContext {
@@ -145,6 +178,8 @@ pub struct CustomFunction {
     pub description: String,
     /// Function implementation
     pub implementation: CustomFunctionImpl,
+    /// Optional C destructor shared by all clones of this definition.
+    destructor: Option<Arc<FunctionDestroy>>,
 }
 
 impl CustomFunction {
@@ -162,6 +197,7 @@ impl CustomFunction {
             is_variadic,
             description: description.into(),
             implementation: CustomFunctionImpl::Rust(implementation),
+            destructor: None,
         }
     }
 
@@ -183,7 +219,21 @@ impl CustomFunction {
                 scalar_callback: scalar_callback as usize,
                 user_data: user_data as usize,
             },
+            destructor: None,
         }
+    }
+
+    /// Attach a C destruction callback invoked when the definition is dropped.
+    pub fn with_c_destructor(
+        mut self,
+        callback: extern "C" fn(*mut c_void),
+        user_data: *mut c_void,
+    ) -> Self {
+        self.destructor = Some(Arc::new(FunctionDestroy {
+            callback,
+            user_data: user_data as usize,
+        }));
+        self
     }
 
     /// Create a new C callback aggregation function
@@ -206,6 +256,7 @@ impl CustomFunction {
                 final_callback: final_callback as usize,
                 user_data: user_data as usize,
             },
+            destructor: None,
         }
     }
 
@@ -221,6 +272,7 @@ impl CustomFunction {
             is_variadic: min_arity != max_arity,
             description: plugin.description().to_string(),
             implementation: CustomFunctionImpl::Dynamic { plugin },
+            destructor: None,
         }
     }
 
@@ -240,10 +292,10 @@ impl CustomFunction {
             CustomFunctionImpl::Rust(func) => func(args),
             CustomFunctionImpl::C {
                 scalar_callback,
-                user_data: _,
+                user_data,
             } => {
                 // Creating a C function context
-                let mut ctx = CFunctionContext::new();
+                let mut ctx = CFunctionContext::with_user_data(*user_data);
                 ctx.argc = args.len();
                 ctx.argv = args.iter().map(core_value_to_linkrs).collect();
                 let ctx_ptr = &mut ctx as *mut CFunctionContext;
@@ -258,7 +310,15 @@ impl CustomFunction {
                 } else {
                     ctx.argv.as_mut_ptr()
                 };
-                callback(ctx_ptr, args.len() as i32, argv_ptr);
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    callback(ctx_ptr, args.len() as i32, argv_ptr);
+                }));
+                if outcome.is_err() {
+                    return Err(ExpressionError::new(
+                        ExpressionErrorType::FunctionExecutionError,
+                        format!("The function '{}' callback panicked", self.name),
+                    ));
+                }
 
                 // Check for errors.
                 if let Some(error) = ctx.error {

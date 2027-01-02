@@ -171,6 +171,13 @@
 \alias{linkrs_busy_handler_retry_count}
 \alias{linkrs_busy_handler_elapsed_ms}
 \alias{linkrs_busy_handler_reset}
+\alias{linkrs_create_function}
+\alias{linkrs_create_aggregate}
+\alias{linkrs_delete_function}
+\alias{linkrs_set_trace}
+\alias{linkrs_set_commit_hook}
+\alias{linkrs_set_rollback_hook}
+\alias{linkrs_set_update_hook}
 \title{R bindings for the linkrs embedded graph database}
 \description{
 The linkrs R package wraps the linkrs C ABI. Handles are external pointers

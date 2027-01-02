@@ -41,7 +41,7 @@ txn.commit();
 
 覆盖 C API 除回调类外的全部能力：数据库/配置/运行时配置、会话与查询（含命名参数、会话变量、自动提交、繁忙超时、中断与统计）、事务与保存点、结果集 JSON 与逐格访问器、模式、批量写入器、预处理语句、全文/混合/向量检索、迁移与版本历史、扩展管理以及繁忙处理器（`BusyHandler`）。查询参数支持空、布尔、整数、浮点、字符串、BigInt 以及 `Buffer`/`Uint8Array`（BLOB）；复杂值走 JSON。包内附 `src/index.d.ts` 类型声明。
 
-函数/聚合注册与钩子/跟踪回调共 12 个符号暂不支持，设计边界见 `docs/plan/linkrs-bindings-design.md`。
+支持标量 UDF、聚合注册、执行上下文与 trace/commit/rollback/update 钩子；聚合求值分发待引擎后续补充，详见 `docs/plan/linkrs-bindings-callbacks-and-parity.md`。
 
 错误为两级：主码决定异常大类（`BusyError`、`ReadonlyError`、`NotFoundError`、`SchemaError`、`ConstraintError`、`TypeMismatchError`、`MisuseError`，其余归入 `LinkrsError`），扩展码与错误位置作为异常属性保留。
 

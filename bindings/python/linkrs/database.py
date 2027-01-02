@@ -157,6 +157,10 @@ class Config:
     def __init__(self, handle):
         self._handle = handle
 
+    @property
+    def closed(self):
+        return self._handle is None
+
     @classmethod
     def new(cls):
         handle = _lib.linkrs_config_new()
@@ -273,6 +277,10 @@ class Result:
     def __init__(self, handle, session):
         self._handle = handle
         self._session = session
+
+    @property
+    def closed(self):
+        return self._handle is None
 
     def close(self):
         if self._handle is not None:
@@ -523,6 +531,10 @@ class Transaction:
         self._readonly = readonly
         self._completed = False
 
+    @property
+    def closed(self):
+        return self._handle is None
+
     def close(self):
         if self._handle is not None:
             _lib.linkrs_txn_free(self._handle)
@@ -678,6 +690,10 @@ class Batch:
         self._handle = handle
         self._session = session
 
+    @property
+    def closed(self):
+        return self._handle is None
+
     def close(self):
         if self._handle is not None:
             _lib.linkrs_batch_free(self._handle)
@@ -813,6 +829,10 @@ class Statement:
         self._handle = handle
         self._session = session
 
+    @property
+    def closed(self):
+        return self._handle is None
+
     def close(self):
         if self._handle is not None:
             _lib.linkrs_stmt_free(self._handle)
@@ -930,6 +950,10 @@ class BusyHandler:
             )
         self._handle = handle
 
+    @property
+    def closed(self):
+        return self._handle is None
+
     def _require_open(self):
         if self._handle is None:
             raise errors.MisuseError(
@@ -985,17 +1009,103 @@ class BusyHandler:
             )
 
 
+def _decode_c_value(value):
+    """Convert a ``linkrs_value_t`` copy into a Python scalar."""
+    kind = int(value.type_)
+    if kind == _VALUE_NULL:
+        return None
+    if kind == _VALUE_BOOL:
+        return bool(value.data.boolean)
+    if kind == _VALUE_INT:
+        return int(value.data.integer)
+    if kind == _VALUE_FLOAT:
+        return float(value.data.floating)
+    if kind == _VALUE_STRING:
+        raw = value.data.string
+        if not raw.data or raw.len == 0:
+            return ""
+        return ctypes.string_at(raw.data, raw.len).decode("utf-8", "replace")
+    if kind == _VALUE_BLOB:
+        raw = value.data.blob
+        if not raw.data or raw.len == 0:
+            return b""
+        return ctypes.string_at(raw.data, raw.len)
+    raise errors.MisuseError(
+        f"unsupported callback value type: {kind}", code=errors.LINKRS_MISUSE
+    )
+
+
+class FunctionContext:
+    """Execution context passed to Python UDF callbacks.
+
+    Only valid during the callback invocation. Arguments are copied out of the
+    native buffer on demand; ``set_result(result)`` or the callback return value
+    supplies the function result.
+    """
+
+    def __init__(self, handle):
+        self._handle = handle
+        self._result_set = False
+        self._error_set = False
+
+    def arg_count(self):
+        return int(_lib.linkrs_context_arg_count(self._handle))
+
+    def result_type(self):
+        return int(_lib.linkrs_context_result_type(self._handle))
+
+    def user_data(self):
+        return int(_lib.linkrs_context_user_data(self._handle) or 0)
+
+    def arg(self, index):
+        ptr = _lib.linkrs_context_get_arg(self._handle, int(index))
+        if not ptr:
+            return None
+        return _decode_c_value(ptr.contents)
+
+    def args(self):
+        return [self.arg(index) for index in range(self.arg_count())]
+
+    def set_result(self, value):
+        values, _keepalive = _pack_values([value])
+        code = _lib.linkrs_context_set_result(self._handle, values)
+        if code != errors.LINKRS_OK:
+            raise errors.MisuseError(
+                _last_message() or "failed to set function result", code=code
+            )
+        self._result_set = True
+
+    def set_error(self, message):
+        code = _lib.linkrs_context_set_error(
+            self._handle, _encode_str(str(message))
+        )
+        if code != errors.LINKRS_OK:
+            raise errors.MisuseError(
+                _last_message() or "failed to set function error", code=code
+            )
+        self._error_set = True
+
+
 class Session:
     """Owner of one linkrs_session_t handle; keeps its database alive."""
 
     def __init__(self, handle, database):
         self._handle = handle
         self._database = database
+        self._callbacks = {}
+        self._hook_callbacks = {}
+        self._next_token = 1
+
+    @property
+    def closed(self):
+        return self._handle is None
 
     def close(self):
         if self._handle is not None:
             _lib.linkrs_session_close(self._handle)
             self._handle = None
+        self._callbacks.clear()
+        self._hook_callbacks.clear()
 
     def __enter__(self):
         return self
@@ -1405,6 +1515,225 @@ class Session:
         )
         return _take_json(out.value)
 
+    def _new_callback_token(self):
+        token = self._next_token
+        self._next_token += 1
+        return token
+
+    def _make_destroy_thunk(self):
+        def thunk(user_data):
+            token = int(user_data or 0)
+            entry = self._callbacks.pop(token, None)
+            if entry is None:
+                return
+            destroy = entry.get("destroy")
+            if destroy is not None:
+                try:
+                    destroy()
+                except Exception:
+                    pass
+
+        return _native._function_destroy_callback_t(thunk)
+
+    def _make_scalar_callback(self, token, function):
+        def thunk(ctx, _argc, _argv):
+            context = FunctionContext(ctx)
+            try:
+                args = context.args()
+                result = function(context, args)
+                if not context._result_set and not context._error_set:
+                    context.set_result(result)
+            except BaseException as exc:
+                try:
+                    context.set_error(f"{type(exc).__name__}: {exc}")
+                except Exception:
+                    pass
+
+        return _native._scalar_callback_t(thunk)
+
+    def _make_aggregate_step_callback(self, token, function):
+        def thunk(ctx, _argc, _argv):
+            context = FunctionContext(ctx)
+            try:
+                args = context.args()
+                function(context, args)
+            except BaseException as exc:
+                try:
+                    context.set_error(f"{type(exc).__name__}: {exc}")
+                except Exception:
+                    pass
+
+        return _native._aggregate_step_callback_t(thunk)
+
+    def _make_aggregate_final_callback(self, function):
+        def thunk(ctx):
+            context = FunctionContext(ctx)
+            try:
+                result = function(context)
+                if not context._result_set and not context._error_set:
+                    context.set_result(result)
+            except BaseException as exc:
+                try:
+                    context.set_error(f"{type(exc).__name__}: {exc}")
+                except Exception:
+                    pass
+
+        return _native._aggregate_final_callback_t(thunk)
+
+    def create_function(self, name, argc, callback, destroy=None):
+        """Register a scalar UDF; ``callback(context, args)`` returns a value."""
+        self._check_open()
+        if not callable(callback):
+            raise errors.MisuseError(
+                "callback must be callable", code=errors.LINKRS_MISUSE
+            )
+        if destroy is not None and not callable(destroy):
+            raise errors.MisuseError(
+                "destroy must be callable", code=errors.LINKRS_MISUSE
+            )
+        token = self._new_callback_token()
+        scalar_cb = self._make_scalar_callback(token, callback)
+        destroy_cb = self._make_destroy_thunk()
+        self._callbacks[token] = {
+            "scalar": scalar_cb,
+            "destroy_cb": destroy_cb,
+            "destroy": destroy,
+        }
+        code = _lib.linkrs_create_function(
+            self._handle, _encode_str(str(name)), int(argc),
+            ctypes.c_void_p(token), scalar_cb, destroy_cb,
+        )
+        if code != errors.LINKRS_OK:
+            self._callbacks.pop(token, None)
+            self._check(code)
+
+    def create_aggregate(self, name, argc, step, final, destroy=None):
+        """Register an aggregate UDF; execution is pending engine dispatch."""
+        self._check_open()
+        if not callable(step) or not callable(final):
+            raise errors.MisuseError(
+                "step and final must be callable", code=errors.LINKRS_MISUSE
+            )
+        if destroy is not None and not callable(destroy):
+            raise errors.MisuseError(
+                "destroy must be callable", code=errors.LINKRS_MISUSE
+            )
+        token = self._new_callback_token()
+        step_cb = self._make_aggregate_step_callback(token, step)
+        final_cb = self._make_aggregate_final_callback(final)
+        destroy_cb = self._make_destroy_thunk()
+        self._callbacks[token] = {
+            "step": step_cb,
+            "final": final_cb,
+            "destroy_cb": destroy_cb,
+            "destroy": destroy,
+        }
+        code = _lib.linkrs_create_aggregate(
+            self._handle, _encode_str(str(name)), int(argc),
+            ctypes.c_void_p(token), step_cb, final_cb, destroy_cb,
+        )
+        if code != errors.LINKRS_OK:
+            self._callbacks.pop(token, None)
+            self._check(code)
+
+    def delete_function(self, name):
+        """Unregister a UDF; runs its destroy callback when present."""
+        self._check_open()
+        self._check(_lib.linkrs_delete_function(self._handle, _encode_str(str(name))))
+
+    def set_trace(self, callback):
+        """Install or clear (``None``) the SQL trace callback."""
+        self._check_open()
+        if callback is None:
+            cb = _native._trace_callback_t()
+        else:
+            def thunk(sql, _user_data, _fn=callback):
+                try:
+                    _fn(
+                        sql.decode("utf-8", "replace")
+                        if isinstance(sql, (bytes, bytearray))
+                        else (sql or "")
+                    )
+                except Exception:
+                    pass
+
+            cb = _native._trace_callback_t(thunk)
+        code = _lib.linkrs_trace(self._handle, cb, None)
+        if code != errors.LINKRS_OK:
+            self._check(code)
+        if callback is None:
+            self._hook_callbacks.pop("trace", None)
+        else:
+            self._hook_callbacks["trace"] = cb
+
+    def set_commit_hook(self, callback):
+        """Install or clear (``None``) the commit hook.
+
+        The callback returns a truthy value to veto the commit.
+        """
+        self._check_open()
+        if callback is None:
+            cb = _native._commit_hook_callback_t()
+        else:
+            def thunk(_user_data, _fn=callback):
+                try:
+                    return 1 if _fn() else 0
+                except Exception:
+                    return 1
+
+            cb = _native._commit_hook_callback_t(thunk)
+        _lib.linkrs_commit_hook(self._handle, cb, None)
+        if callback is None:
+            self._hook_callbacks.pop("commit", None)
+        else:
+            self._hook_callbacks["commit"] = cb
+
+    def set_rollback_hook(self, callback):
+        """Install or clear (``None``) the rollback hook."""
+        self._check_open()
+        if callback is None:
+            cb = _native._rollback_hook_callback_t()
+        else:
+            def thunk(_user_data, _fn=callback):
+                try:
+                    _fn()
+                except Exception:
+                    pass
+
+            cb = _native._rollback_hook_callback_t(thunk)
+        _lib.linkrs_rollback_hook(self._handle, cb, None)
+        if callback is None:
+            self._hook_callbacks.pop("rollback", None)
+        else:
+            self._hook_callbacks["rollback"] = cb
+
+    def set_update_hook(self, callback):
+        """Install or clear (``None``) the update hook.
+
+        The callback receives ``(operation, database, table, rowid)``.
+        """
+        self._check_open()
+        if callback is None:
+            cb = _native._update_hook_callback_t()
+        else:
+            def thunk(_user_data, operation, database, table, rowid, _fn=callback):
+                try:
+                    _fn(
+                        int(operation),
+                        database.decode("utf-8", "replace") if database else None,
+                        table.decode("utf-8", "replace") if table else None,
+                        int(rowid),
+                    )
+                except Exception:
+                    pass
+
+            cb = _native._update_hook_callback_t(thunk)
+        _lib.linkrs_update_hook(self._handle, cb, None)
+        if callback is None:
+            self._hook_callbacks.pop("update", None)
+        else:
+            self._hook_callbacks["update"] = cb
+
     def export_result_to_file(self, result, path, format=0):
         """Write an executed result to CSV (0) or JSONL (1); returns row count."""
         self._check_open()
@@ -1424,6 +1753,10 @@ class Database:
 
     def __init__(self, handle):
         self._handle = handle
+
+    @property
+    def closed(self):
+        return self._handle is None
 
     @classmethod
     def open(cls, path):

@@ -145,6 +145,25 @@ err <- tryCatch({ linkrs_validate_query(session, "!!! not a query !!!"); NULL },
 expect_true(!is.null(err) && linkrs_code(err) == 1L && linkrs_extended(err) == 1000L,
   "garbage query maps to general error with syntax extended code")
 
+traced <- character()
+linkrs_set_trace(session, function(sql) {
+  traced <<- c(traced, sql)
+})
+linkrs_create_function(session, "r_add", 2L, function(args) {
+  args[[1]] + args[[2]]
+}, destroy = function() NULL)
+callback_result <- linkrs_execute(session, "RETURN r_add(2, 3) AS value")
+expect_equal(linkrs_get_int(callback_result, 1, "value"), 5, "r callback result")
+linkrs_result_free(callback_result)
+linkrs_delete_function(session, "r_add")
+err <- tryCatch({ linkrs_execute(session, "RETURN r_add(1, 2) AS value"); NULL },
+  error = function(e) e)
+expect_true(!is.null(err) && is_linkrs_error(err), "deleted r callback fails")
+linkrs_set_trace(session, NULL)
+linkrs_set_update_hook(session, function(operation, database, table, rowid) NULL)
+linkrs_set_update_hook(session, NULL)
+expect_true(length(traced) > 0L, "trace captured sql")
+
 linkrs_session_close(session)
 linkrs_close(db)
 

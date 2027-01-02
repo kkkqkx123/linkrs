@@ -435,4 +435,30 @@ final class NativeLib {
     static native long nBusyHandlerElapsedMs(long handler);
 
     static native int nBusyHandlerReset(long handler);
+
+    static native int nCreateFunction(long session, byte[] name, int argc, long callbackId);
+
+    static native int nCreateAggregate(long session, byte[] name, int argc, long callbackId);
+
+    static native int nDeleteFunction(long session, byte[] name);
+
+    static native int nSetTrace(long session, long callbackId);
+
+    static native long nSetCommitHook(long session, long callbackId);
+
+    static native long nSetRollbackHook(long session, long callbackId);
+
+    static native long nSetUpdateHook(long session, long callbackId);
+
+    static native int nContextArgCount(long context);
+
+    static native int nContextResultType(long context);
+
+    static native long nContextUserData(long context);
+
+    static native Object nContextGetArg(long context, int index);
+
+    static native int nContextSetResult(long context, Object value);
+
+    static native int nContextSetError(long context, byte[] messageUtf8);
 }

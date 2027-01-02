@@ -41,8 +41,8 @@
 ## 能力矩阵口径
 
 以 `include/linkrs.h` 与 `crates/linkrs-api/src/embedded/c_api` 对照为准，
-两侧一致由 `tests/c_api_header_consistency.rs` 保证。头文件共 172 个导出函数，
-五端各自覆盖 158–160 个能力符号（差异仅为 `linkrs_free`、`linkrs_errstr` 等通用辅助函数），剩余 12 个回调类符号暂不支持（见末节）。
+两侧一致由 `tests/c_api_header_consistency.rs` 保证。头文件共 173 个导出函数，
+五端覆盖全部业务能力与回调类符号（通用辅助函数由各语言等价机制承担）。
 符号说明：有表示该层已封装可用，缺表示未封装。
 
 ### 生命周期与配置
@@ -129,13 +129,16 @@
 | 扩展列举/安装 | `list/install_extension` | 有 | 有 | 有 | 有 | 有 |
 | 繁忙处理器 | `linkrs_busy_handler_*`（7 个） | 有 | 有 | 有 | 有 | 有 |
 
-### 暂不支持（回调类，12 个符号）
+### 回调、UDF 与钩子
 
-`linkrs_create_function`、`linkrs_create_aggregate`、`linkrs_delete_function`、
-`linkrs_context_arg_count`、`linkrs_context_get_arg`、`linkrs_context_result_type`、
-`linkrs_context_set_result`、`linkrs_context_set_error`，以及
-`linkrs_trace`、`linkrs_commit_hook`、`linkrs_rollback_hook`、`linkrs_update_hook`。
-原因与分语言桥接约束见 `docs/plan/linkrs-bindings-design.md` 第四节。
+| 能力 | C API | Python | JS | Go | Java | R |
+|---|---|---|---|---|---|---|
+| 标量 UDF 注册/删除/析构 | `linkrs_create_function/delete_function` | 有 | 有 | 有 | 有 | 有 |
+| 聚合 UDF 注册 | `linkrs_create_aggregate` | 有 | 有 | 有 | 有 | 有 |
+| 执行上下文 | `linkrs_context_*` | 有 | 有 | 有 | 有 | 通过返回值约定 |
+| SQL 跟踪与提交/回滚/更新钩子 | `linkrs_trace/commit_hook/rollback_hook/update_hook` | 有 | 有 | 有 | 有 | 有 |
+
+回调按会话注册，绑定负责保存回调引用、异常转错误文本和关闭清理。标量 UDF 与钩子已端到端可用；聚合回调完成注册、销毁与绑定 API，查询引擎的自定义聚合求值分发仍待后续补充。JavaScript 回调依赖运行时的函数指针能力，缺失时抛出明确的 `LinkrsError`；R 仅支持同线程同步回调。详见 `docs/plan/linkrs-bindings-callbacks-and-parity.md`。
 
 ## 构建与测试
 

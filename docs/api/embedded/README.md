@@ -4,7 +4,7 @@
 
 Linkrs 的嵌入式 API 允许开发者把数据库直接嵌入到应用程序中使用，适合单机应用、桌面工具和测试环境。
 
-嵌入式 API 有两层：Rust 原生 API（`GraphDatabase/Session/Transaction`）与其 FFI 投影 C API（172 个导出函数，见 [C API 文档](../c_api/README.md)），后者是全部多语言绑定的底层（见[绑定文档](../bindings/README.md)）。
+嵌入式 API 有两层：Rust 原生 API（`GraphDatabase/Session/Transaction`）与其 FFI 投影 C API（173 个导出函数，见 [C API 文档](../c_api/README.md)），后者是全部多语言绑定的底层（见[绑定文档](../bindings/README.md)）。
 
 ## 启用方式
 

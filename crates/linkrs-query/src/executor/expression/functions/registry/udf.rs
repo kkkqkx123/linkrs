@@ -85,7 +85,7 @@ impl FunctionRegistry {
             }
         }
         let func = CustomFunction::new_dynamic(Arc::clone(&loaded.plugin));
-        self.register_custom_full(func);
+        let _ = self.register_custom_full(func);
         self.dynamic_libraries.insert(
             upper,
             LoadedExtension {
@@ -118,7 +118,7 @@ impl FunctionRegistry {
             ));
         }
         let func = CustomFunction::new_dynamic(Arc::clone(&plugin));
-        self.register_custom_full(func);
+        let _ = self.register_custom_full(func);
         self.dynamic_libraries.insert(
             upper,
             LoadedExtension {
@@ -177,7 +177,7 @@ impl FunctionRegistry {
         let loaded = UdfLoader::load(&path)?;
         let func = CustomFunction::new_dynamic(Arc::clone(&loaded.plugin));
         let registered_name = loaded.plugin.name().to_string();
-        self.register_custom_full(func);
+        let _ = self.register_custom_full(func);
         self.dynamic_libraries.insert(
             upper,
             LoadedExtension {

@@ -98,12 +98,18 @@ pub(crate) fn unregister_udf_by_name(
     let mut guard = registry.write();
     if guard.is_dynamic(name) {
         guard.unload_dynamic_udf(name).map_err(udf_error_to_op)
-    } else if guard.unregister_custom(name) {
-        Ok(())
     } else {
-        Err(FunctionOpError::NotFound(format!(
-            "function '{name}' does not exist"
-        )))
+        let removed = guard.unregister_custom(name);
+        drop(guard);
+        let found = removed.is_some();
+        drop(removed);
+        if found {
+            Ok(())
+        } else {
+            Err(FunctionOpError::NotFound(format!(
+                "function '{name}' does not exist"
+            )))
+        }
     }
 }
 

@@ -325,6 +325,25 @@ const DEFINITIONS = {
     return: "pointer",
   },
   linkrs_migration_report_free: { arguments: ["pointer"], return: "void" },
+  linkrs_create_function: {
+    arguments: ["pointer", "string", "int32", "pointer", "pointer", "pointer"],
+    return: "int32",
+  },
+  linkrs_create_aggregate: {
+    arguments: ["pointer", "string", "int32", "pointer", "pointer", "pointer", "pointer"],
+    return: "int32",
+  },
+  linkrs_delete_function: { arguments: ["pointer", "string"], return: "int32" },
+  linkrs_context_set_result: { arguments: ["pointer", "pointer"], return: "int32" },
+  linkrs_context_result_type: { arguments: ["pointer"], return: "int32" },
+  linkrs_context_set_error: { arguments: ["pointer", "string"], return: "int32" },
+  linkrs_context_get_arg: { arguments: ["pointer", "int32"], return: "pointer" },
+  linkrs_context_arg_count: { arguments: ["pointer"], return: "int32" },
+  linkrs_context_user_data: { arguments: ["pointer"], return: "pointer" },
+  linkrs_trace: { arguments: ["pointer", "pointer", "pointer"], return: "int32" },
+  linkrs_commit_hook: { arguments: ["pointer", "pointer", "pointer"], return: "pointer" },
+  linkrs_rollback_hook: { arguments: ["pointer", "pointer", "pointer"], return: "pointer" },
+  linkrs_update_hook: { arguments: ["pointer", "pointer", "pointer"], return: "pointer" },
 };
 
 function loadLibrary() {
@@ -346,3 +365,30 @@ const handle = loadLibrary();
 export const lib = handle.lib;
 export const functions = handle.functions;
 export { ffi };
+
+/**
+ * Create a native function pointer for a callback.
+ *
+ * node:ffi runtimes differ in how they expose callback construction; the
+ * binding accepts either `new ffi.Callback` or `ffi.createCallback`. The
+ * returned object keeps both the callback and its raw pointer so callers can
+ * retain the callback for as long as the native side holds the pointer.
+ */
+export function createNativeCallback(signature, fn) {
+  let callback;
+  if (typeof ffi.Callback === "function") {
+    callback = new ffi.Callback(signature.return, signature.arguments, fn);
+  } else if (typeof ffi.createCallback === "function") {
+    callback = ffi.createCallback(signature.return, signature.arguments, fn);
+  } else {
+    throw new LinkrsError(
+      "node:ffi runtime does not expose callback creation; "
+        + "callbacks require a node:ffi build with Callback/createCallback support",
+      0,
+    );
+  }
+  const pointer = typeof ffi.getRawPointer === "function"
+    ? ffi.getRawPointer(callback)
+    : callback;
+  return { callback, pointer };
+}

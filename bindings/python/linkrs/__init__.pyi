@@ -3,6 +3,7 @@ from .database import (
     BusyHandler,
     Config,
     Database,
+    FunctionContext,
     Result,
     Session,
     Statement,

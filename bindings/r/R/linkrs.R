@@ -236,6 +236,105 @@ linkrs_current_space <- function(session) {
   payload_or_raise(res, session)
 }
 
+#' Register a scalar R callback as a custom function.
+#'
+#' The callback receives a list of scalar arguments and returns one scalar
+#' (NULL, logical, numeric, single string or raw vector). Callbacks run on
+#' the calling R thread only.
+#' @export
+linkrs_create_function <- function(session, name, argc, callback, destroy = NULL) {
+  check_session(session)
+  if (!is.function(callback)) {
+    stop_linkrs(20L, "callback must be an R function")
+  }
+  if (!is.null(destroy) && !is.function(destroy)) {
+    stop_linkrs(20L, "destroy must be NULL or an R function")
+  }
+  res <- .Call(C_linkrs_create_function, session$ptr, tostring(name, "name"),
+    as.integer(argc), callback, destroy)
+  raise_if_failed(res, session)
+  invisible(NULL)
+}
+
+#' Register an aggregate R callback as a custom function.
+#'
+#' `step` receives a list of scalar arguments per row; `final` takes no
+#' arguments and returns the aggregate value. Both share their R closure
+#' environment for accumulated state.
+#' @export
+linkrs_create_aggregate <- function(session, name, argc, step, final, destroy = NULL) {
+  check_session(session)
+  if (!is.function(step) || !is.function(final)) {
+    stop_linkrs(20L, "step and final must be R functions")
+  }
+  if (!is.null(destroy) && !is.function(destroy)) {
+    stop_linkrs(20L, "destroy must be NULL or an R function")
+  }
+  res <- .Call(C_linkrs_create_aggregate, session$ptr, tostring(name, "name"),
+    as.integer(argc), step, final, destroy)
+  raise_if_failed(res, session)
+  invisible(NULL)
+}
+
+#' Unregister a custom function; runs its destroy callback when present.
+#' @export
+linkrs_delete_function <- function(session, name) {
+  check_session(session)
+  res <- .Call(C_linkrs_delete_function, session$ptr, tostring(name, "name"))
+  raise_if_failed(res, session)
+  invisible(NULL)
+}
+
+#' Install or clear (NULL) the SQL trace callback.
+#' @export
+linkrs_set_trace <- function(session, callback) {
+  check_session(session)
+  if (!is.null(callback) && !is.function(callback)) {
+    stop_linkrs(20L, "callback must be NULL or an R function")
+  }
+  res <- .Call(C_linkrs_set_trace, session$ptr, callback)
+  raise_if_failed(res, session)
+  invisible(NULL)
+}
+
+#' Install or clear (NULL) the commit hook; returning TRUE vetoes commit.
+#' @export
+linkrs_set_commit_hook <- function(session, callback) {
+  check_session(session)
+  if (!is.null(callback) && !is.function(callback)) {
+    stop_linkrs(20L, "callback must be NULL or an R function")
+  }
+  res <- .Call(C_linkrs_set_commit_hook, session$ptr, callback)
+  raise_if_failed(res, session)
+  invisible(NULL)
+}
+
+#' Install or clear (NULL) the rollback hook.
+#' @export
+linkrs_set_rollback_hook <- function(session, callback) {
+  check_session(session)
+  if (!is.null(callback) && !is.function(callback)) {
+    stop_linkrs(20L, "callback must be NULL or an R function")
+  }
+  res <- .Call(C_linkrs_set_rollback_hook, session$ptr, callback)
+  raise_if_failed(res, session)
+  invisible(NULL)
+}
+
+#' Install or clear (NULL) the update hook.
+#'
+#' Callback signature: `function(operation, database, table, rowid)`.
+#' @export
+linkrs_set_update_hook <- function(session, callback) {
+  check_session(session)
+  if (!is.null(callback) && !is.function(callback)) {
+    stop_linkrs(20L, "callback must be NULL or an R function")
+  }
+  res <- .Call(C_linkrs_set_update_hook, session$ptr, callback)
+  raise_if_failed(res, session)
+  invisible(NULL)
+}
+
 #' Execute a query and return its result object.
 #' @export
 linkrs_execute <- function(session, query) {
