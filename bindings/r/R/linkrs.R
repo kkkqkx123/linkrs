@@ -175,6 +175,15 @@ linkrs_config_memory <- function() {
   new_handle("linkrs_config", payload_or_raise(res))
 }
 
+#' Whether a configuration object handle has been closed.
+#' @export
+linkrs_config_closed <- function(config) {
+  if (!inherits(config, "linkrs_config") || is.null(config$ptr)) {
+    return(TRUE)
+  }
+  FALSE
+}
+
 #' Close a configuration object; safe to call more than once.
 #' @export
 linkrs_config_free <- function(config) {
@@ -395,6 +404,15 @@ linkrs_statistics <- function(session) {
   as.list(payload_or_raise(res, session))
 }
 
+#' Whether a result handle has been closed.
+#' @export
+linkrs_result_closed <- function(result) {
+  if (!inherits(result, "linkrs_result") || is.null(result$ptr)) {
+    return(TRUE)
+  }
+  FALSE
+}
+
 #' Free a result object; safe to call more than once.
 #' @export
 linkrs_result_free <- function(result) {
@@ -521,6 +539,15 @@ linkrs_txn_rollback <- function(txn) {
   check_txn(txn)
   res <- .Call(C_linkrs_txn_rollback, txn$ptr)
   raise_if_failed(res, txn$parent)
+}
+
+#' Whether a transaction handle has been closed.
+#' @export
+linkrs_txn_closed <- function(txn) {
+  if (!inherits(txn, "linkrs_txn") || is.null(txn$ptr)) {
+    return(TRUE)
+  }
+  FALSE
 }
 
 #' Free a transaction handle; safe to call more than once.

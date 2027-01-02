@@ -1,6 +1,7 @@
 # JavaScript 绑定
 
-目录 `bindings/js`，包名 `linkrs`，基于 `node:ffi`（Node 22+ 实验特性），
+目录 `bindings/js`，包名 `linkrs`，基于实验性 `node:ffi`（需使用提供该模块的
+Node.js 构建并以 `--experimental-ffi` 启动；标准 Node.js 发行版不包含此模块），
 零依赖，只发布纯 JavaScript 代码，并提供 `src/index.d.ts` 类型声明。
 
 ## 前置要求
@@ -69,7 +70,7 @@ txn.commit();
 
 参数支持空、布尔、整数、浮点、字符串、BigInt，以及 `Buffer`/`Uint8Array`（BLOB）；
 复杂值走 JSON 文本。错误类位于 `src/errors.js`，与 Python 同样的七组具名加基类划分。
-支持 `createFunction`、`createAggregate`、`deleteFunction`、`setTrace/setCommitHook/setRollbackHook/setUpdateHook` 与 `FunctionContext`；回调依赖 `node:ffi` 运行时函数指针能力，缺失时抛出明确的 `LinkrsError`。聚合求值分发待引擎后续补充，详见 `docs/plan/linkrs-bindings-callbacks-and-parity.md`。
+支持 `createFunction`、`createAggregate`、`deleteFunction`、`setTrace/setCommitHook/setRollbackHook/setUpdateHook` 与 `FunctionContext`（`FunctionContext` 同时从包入口与 `src/database.js` 导出）；回调依赖 `node:ffi` 运行时函数指针能力，缺失时抛出明确的 `LinkrsError`。回调参数仅支持标量（空/布尔/整数/浮点/字符串）与 BLOB，复杂值会抛出 `MisuseError`。聚合求值分发待引擎后续补充，详见 `docs/plan/linkrs-bindings-callbacks-and-parity.md`。
 
 ## 测试
 

@@ -321,8 +321,10 @@ func TestCallbacks(t *testing.T) {
 
 	traced := 0
 	destroyed := false
+	var userData uintptr
 	must(t, session.SetTrace(func(_ string) { traced++ }))
-	must(t, session.CreateFunction("go_add", 2, func(_ *FunctionContext, args []any) (any, error) {
+	must(t, session.CreateFunction("go_add", 2, func(ctx *FunctionContext, args []any) (any, error) {
+		userData = ctx.UserData()
 		return args[0].(int64) + args[1].(int64), nil
 	}, func() { destroyed = true }))
 
@@ -332,6 +334,9 @@ func TestCallbacks(t *testing.T) {
 	must(t, err)
 	if value != 5 {
 		t.Fatalf("unexpected callback result: %d", value)
+	}
+	if userData == 0 {
+		t.Fatal("expected non-zero callback user data handle")
 	}
 	must(t, result.Close())
 

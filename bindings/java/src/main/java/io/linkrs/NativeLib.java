@@ -456,6 +456,8 @@ final class NativeLib {
 
     static native long nContextUserData(long context);
 
+    static native int nContextArgType(long context, int index);
+
     static native Object nContextGetArg(long context, int index);
 
     static native int nContextSetResult(long context, Object value);

@@ -42,9 +42,9 @@ linkrs_txn_free(txn)
 
 ## 范围
 
-覆盖 C API 除回调类外的全部能力：数据库/配置/运行时配置、会话与查询（含命名参数、会话变量、自动提交、繁忙超时、中断与统计）、事务与保存点、结果集 JSON 与逐格访问器、模式、批量写入器、预处理语句、全文/混合/向量检索、迁移与版本历史、扩展管理以及繁忙处理器函数族。查询参数支持 `NULL`、逻辑、整数、双精度、字符串与 `raw`（BLOB）；双精度即使为整数仍按浮点传递；计数以双精度返回。逐格访问器以 1-based 行列定位，字符串为 UTF-8 字符标量，BLOB 返回 `raw` 向量。
+覆盖 C API 全部业务能力（含回调类）：数据库/配置/运行时配置、会话与查询（含命名参数、会话变量、自动提交、繁忙超时、中断与统计）、事务与保存点、结果集 JSON 与逐格访问器、模式、批量写入器、预处理语句、全文/混合/向量检索、迁移与版本历史、扩展管理以及繁忙处理器函数族。查询参数支持 `NULL`、逻辑、整数、双精度、字符串与 `raw`（BLOB）；双精度即使为整数仍按浮点传递；计数以双精度返回。逐格访问器以 1-based 行列定位，字符串为 UTF-8 字符标量，BLOB 返回 `raw` 向量。
 
-支持同线程同步回调：标量/聚合注册、删除与 trace/commit/rollback/update 钩子，回调以 R 参数列表与返回值/条件错误交互；聚合求值分发待引擎后续补充，详见 `docs/plan/linkrs-bindings-callbacks-and-parity.md`。
+支持同线程同步回调：标量/聚合注册、删除与 trace/commit/rollback/update 钩子，回调以 R 参数列表与返回值/条件错误交互；聚合求值分发待引擎后续补充，详见 `docs/plan/linkrs-bindings-callbacks-and-parity.md`。回调参数仅支持标量（空/逻辑/整数/双精度/字符串）与 `raw`，复杂值会转为回调错误。`linkrs_config_closed`、`linkrs_result_closed`、`linkrs_txn_closed` 补齐所有句柄的关闭状态查询。
 
 错误映射与其它绑定一致：高频主码发出具名条件（`linkrs_busy`、`linkrs_readonly`、`linkrs_not_found`、`linkrs_schema`、`linkrs_constraint`、`linkrs_mismatch`、`linkrs_misuse`），其余降级为 `linkrs_error` 基类条件并保留数字码，另提供 `linkrs_code()`、`linkrs_extended()` 与 `is_not_found()` 系列辅助判断。
 

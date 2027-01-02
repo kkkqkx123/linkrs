@@ -3,6 +3,7 @@ export {
   BusyHandler,
   Config,
   Database,
+  FunctionContext,
   Result,
   Session,
   Statement,

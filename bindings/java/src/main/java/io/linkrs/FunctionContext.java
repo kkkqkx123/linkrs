@@ -28,6 +28,11 @@ public final class FunctionContext {
 
     /** Read one argument: null, Boolean, Long, Double, String or byte[]. */
     public Object arg(int index) {
+        int type = NativeLib.nContextArgType(handle, index);
+        if (type == 5 || type == 6 || type == 7 || type == 8 || type == 9) {
+            throw new MisuseError(
+                    "unsupported callback argument value type: " + type, 20, 0, null);
+        }
         return NativeLib.nContextGetArg(handle, index);
     }
 

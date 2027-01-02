@@ -65,7 +65,7 @@ pub fn core_value_to_linkrs(value: &Value) -> linkrs_value_t {
             },
         },
         _ => linkrs_value_t {
-            type_: linkrs_value_type_t::LINKRS_NULL,
+            type_: core_value_to_linkrs_type(value),
             data: linkrs_value_data_t {
                 ptr: std::ptr::null_mut(),
             },

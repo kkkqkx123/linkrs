@@ -7,7 +7,7 @@
 | 语言 | 目录 | 形态 |
 |---|---|---|
 | Python | `bindings/python` | 标准库 `ctypes` 直调，无需编译器 |
-| JavaScript | `bindings/js` | `node:ffi`（Node 22+），零依赖 |
+| JavaScript | `bindings/js` | `node:ffi`（需提供该实验模块的 Node 构建），零依赖 |
 | Go | `bindings/go` | cgo，需 C 工具链 |
 | Java | `bindings/java` | JNI 薄桥接，需 C 工具链与 JDK |
 | R | `bindings/r` | C 桥接返回码三元组，需 C 工具链 |
@@ -111,7 +111,7 @@ WASM 不在范围内：存储引擎无法装入浏览器，见设计文档。
 | 执行上下文 | `linkrs_context_*` | 有 | 有 | 有 | 有 | 通过返回值约定 |
 | SQL 跟踪与提交/回滚/更新钩子 | `linkrs_trace/commit_hook/rollback_hook/update_hook` | 有 | 有 | 有 | 有 | 有 |
 
-回调按会话注册，绑定负责保存回调引用、异常转错误文本和关闭清理。标量 UDF 与钩子已端到端可用；聚合回调完成注册、销毁与绑定 API，查询引擎的自定义聚合求值分发仍待后续补充。JavaScript 回调依赖运行时的函数指针能力，缺失时抛出明确的 `LinkrsError`；R 仅支持同线程同步回调。
+回调按会话注册，绑定负责保存回调引用、异常转错误文本和关闭清理。标量 UDF 与钩子已端到端可用；聚合回调完成注册、销毁与绑定 API，查询引擎的自定义聚合求值分发仍待后续补充。回调参数仅支持标量（空/布尔/整数/浮点/字符串）与 BLOB；复杂值不会静默转换，Python/JS/Go/Java/R 均显式报错。JavaScript 回调依赖运行时的 `node:ffi` 函数指针能力，标准 Node.js 发行版缺少 `node:ffi` 时会在导入阶段抛出明确的 `LinkrsError`；R 仅支持同线程同步回调。
 
 ## 行数据形态
 

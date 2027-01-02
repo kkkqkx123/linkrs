@@ -41,7 +41,7 @@ linkrs_txn_free(txn)
 
 ## API 一览（`R/linkrs.R`）
 
-- 库与配置：`linkrs_open/open_memory/open_with_config/close/closed`、
+- 库与配置：`linkrs_open/open_memory/open_with_config/close/closed`、`linkrs_config_closed`、
   `linkrs_errcode/last_message/libversion`、`linkrs_config_*` 全套构造与设置、
   运行时配置读写重置与批量更新、`linkrs_overview/export_to_file`。
 - 会话：`linkrs_session/session_close/session_closed`、`linkrs_use_space/current_space`、
@@ -49,11 +49,11 @@ linkrs_txn_free(txn)
   `linkrs_validate_query/explain_query/statistics`、`linkrs_begin/begin_readonly/
   begin_with_config`、自动提交、繁忙超时、中断、变更计数与最近插入 ID、
   会话变量、结果导出。
-- 结果：`linkrs_result_free`、`linkrs_column_count/row_count/column_names/column_type/
+- 结果：`linkrs_result_free/result_closed`、`linkrs_column_count/row_count/column_names/column_type/
   column_types`、`linkrs_execution_time_ms/rows_scanned`、`linkrs_rows/linkrs_row`、
   `linkrs_cell_is_null`、`linkrs_get_int/get_float/get_bool/get_string/get_blob`
   及 `_by_index` 变体（行与列下标均为 1-based）。
-- 事务：`linkrs_begin*`、`linkrs_txn_execute*`、`linkrs_txn_commit/rollback/free`、
+- 事务：`linkrs_begin*`、`linkrs_txn_execute*`、`linkrs_txn_commit/rollback/free/txn_closed`、
   保存点与事务信息查询。
 - 模式、批量写入器、预处理语句：与 C API 一一对应的 `linkrs_*` 函数。
 - 检索与扩展：全文/混合/向量检索、`linkrs_load_extension/unload_extension/
@@ -68,7 +68,7 @@ linkrs_txn_free(txn)
 ## 查询参数
 
 参数支持 `NULL`、逻辑、整数、双精度、字符串与 `raw`（BLOB，任意长度）；
-双精度即使为整数仍按浮点传递；计数以双精度返回。支持同线程同步回调：标量/聚合注册、删除与 `linkrs_set_trace/commit_hook/rollback_hook/update_hook`；回调通过返回值与 R 条件错误交互，聚合求值分发待引擎后续补充，详见 `docs/plan/linkrs-bindings-callbacks-and-parity.md`。
+双精度即使为整数仍按浮点传递；计数以双精度返回。支持同线程同步回调：标量/聚合注册、删除与 `linkrs_set_trace/commit_hook/rollback_hook/update_hook`；回调通过返回值与 R 条件错误交互，回调参数仅支持标量（空/逻辑/整数/双精度/字符串）与 `raw`，复杂值会转为回调错误；聚合求值分发待引擎后续补充，详见 `docs/plan/linkrs-bindings-callbacks-and-parity.md`。
 
 ## 测试
 

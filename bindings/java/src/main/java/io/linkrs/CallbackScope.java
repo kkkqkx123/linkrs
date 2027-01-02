@@ -13,13 +13,22 @@ final class CallbackScope implements Runnable {
     }
 
     long register(Object callback) {
-        long id = CallbackRegistry.register(callback);
+        return register(callback, null);
+    }
+
+    long register(Object callback, Runnable destroy) {
+        long id = CallbackRegistry.register(callback, destroy);
         ids.add(id);
         return id;
     }
 
     long registerAggregate(AggregateStepFunction step, AggregateFinalFunction finish) {
-        long id = CallbackRegistry.registerAggregate(step, finish);
+        return registerAggregate(step, finish, null);
+    }
+
+    long registerAggregate(AggregateStepFunction step, AggregateFinalFunction finish,
+            Runnable destroy) {
+        long id = CallbackRegistry.registerAggregate(step, finish, destroy);
         ids.add(id);
         return id;
     }

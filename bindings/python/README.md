@@ -38,9 +38,9 @@ with Database.open_memory() as db:
 
 ## 范围
 
-覆盖 C API 除回调类外的全部能力：数据库/配置/运行时配置、会话与查询（含命名参数、会话变量、自动提交、繁忙超时、中断与统计）、事务与保存点、结果集 JSON 与逐格访问器、模式、批量写入器、预处理语句、全文/混合/向量检索、迁移与版本历史、扩展管理以及繁忙处理器（`BusyHandler`）。查询参数支持空、布尔、整数、浮点、字符串以及 `bytes`/`bytearray`/`memoryview`（BLOB）；复杂值走 JSON。包内附 `py.typed` 与 `.pyi` 类型存根。
+覆盖 C API 全部业务能力（含回调类）：数据库/配置/运行时配置、会话与查询（含命名参数、会话变量、自动提交、繁忙超时、中断与统计）、事务与保存点、结果集 JSON 与逐格访问器、模式、批量写入器、预处理语句、全文/混合/向量检索、迁移与版本历史、扩展管理以及繁忙处理器（`BusyHandler`）。查询参数支持空、布尔、整数、浮点、字符串以及 `bytes`/`bytearray`/`memoryview`（BLOB）；复杂值走 JSON。包内附 `py.typed` 与 `.pyi` 类型存根。
 
-支持标量 UDF、聚合注册、执行上下文与 trace/commit/rollback/update 钩子；聚合求值分发待引擎后续补充，详见 `docs/plan/linkrs-bindings-callbacks-and-parity.md`。
+支持标量 UDF、聚合注册、执行上下文与 trace/commit/rollback/update 钩子；聚合求值分发待引擎后续补充，详见 `docs/plan/linkrs-bindings-callbacks-and-parity.md`。回调参数仅支持标量（空/布尔/整数/浮点/字符串）与 BLOB，复杂值会抛出 `MisuseError`。
 
 错误为两级：主码决定异常大类（`BusyError`、`ReadonlyError`、`NotFoundError`、`SchemaError`、`ConstraintError`、`TypeMismatchError`、`MisuseError`，其余归入 `LinkrsError`），扩展码与错误位置作为异常属性保留。
 

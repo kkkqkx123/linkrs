@@ -55,12 +55,21 @@ public final class Session implements AutoCloseable {
 
     /** Register a scalar UDF for this session. */
     public void createFunction(String name, int argc, ScalarFunction function) {
+        createFunction(name, argc, function, null);
+    }
+
+    /**
+     * Register a scalar UDF with a destructor invoked when the function is
+     * deleted, overwritten, or the session closes.
+     */
+    public void createFunction(String name, int argc, ScalarFunction function,
+            Runnable destroy) {
         if (function == null) {
             throw new MisuseError("callback must not be null", 20, 0, null);
         }
         synchronized (lock) {
             long handle = requireOpen();
-            long callbackId = callbackScope.register(function);
+            long callbackId = callbackScope.register(function, destroy);
             int code = NativeLib.nCreateFunction(handle, NativeLib.utf8(name), argc, callbackId);
             if (code != 0) {
                 callbackScope.remove(callbackId);
@@ -76,12 +85,21 @@ public final class Session implements AutoCloseable {
     /** Register an aggregate UDF for this session. */
     public void createAggregate(String name, int argc, AggregateStepFunction step,
             AggregateFinalFunction finish) {
+        createAggregate(name, argc, step, finish, null);
+    }
+
+    /**
+     * Register an aggregate UDF with a destructor invoked when the function is
+     * deleted, overwritten, or the session closes.
+     */
+    public void createAggregate(String name, int argc, AggregateStepFunction step,
+            AggregateFinalFunction finish, Runnable destroy) {
         if (step == null || finish == null) {
             throw new MisuseError("step and finish callbacks must not be null", 20, 0, null);
         }
         synchronized (lock) {
             long handle = requireOpen();
-            long callbackId = callbackScope.registerAggregate(step, finish);
+            long callbackId = callbackScope.registerAggregate(step, finish, destroy);
             int code = NativeLib.nCreateAggregate(handle, NativeLib.utf8(name), argc, callbackId);
             if (code != 0) {
                 callbackScope.remove(callbackId);

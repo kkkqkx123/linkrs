@@ -1,9 +1,24 @@
-import ffi, { dlopen } from "node:ffi";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { LinkrsError } from "./errors.js";
+
+let ffi;
+let dlopen;
+try {
+  const nodeFfi = await import("node:ffi");
+  ffi = nodeFfi.default ?? nodeFfi;
+  dlopen = nodeFfi.dlopen ?? ffi.dlopen;
+  if (typeof dlopen !== "function") {
+    throw new Error("node:ffi does not export dlopen");
+  }
+} catch (error) {
+  throw new LinkrsError(
+    `node:ffi is unavailable (${error?.message ?? error}); this binding requires a Node.js runtime with the experimental node:ffi module and callback pointer support`,
+    0,
+  );
+}
 
 function* candidatePaths() {
   const explicit = process.env.LINKRS_LIB;

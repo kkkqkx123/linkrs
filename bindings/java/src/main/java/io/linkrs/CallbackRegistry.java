@@ -11,19 +11,41 @@ import java.util.concurrent.atomic.AtomicLong;
 final class CallbackRegistry {
     private static final AtomicLong NEXT_ID = new AtomicLong(1);
     private static final ConcurrentHashMap<Long, Object> CALLBACKS = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<Long, Runnable> DESTROYERS = new ConcurrentHashMap<>();
 
     private CallbackRegistry() {
     }
 
     static long register(Object callback) {
+        return register(callback, null);
+    }
+
+    static long register(Object callback, Runnable destroy) {
         long id = NEXT_ID.getAndIncrement();
         CALLBACKS.put(id, callback);
+        if (destroy != null) {
+            DESTROYERS.put(id, destroy);
+        }
         return id;
     }
 
     static void unregister(long id) {
         if (id > 0) {
             CALLBACKS.remove(id);
+            DESTROYERS.remove(id);
+        }
+    }
+
+    /** Invoked by the native destructor: releases the callback and runs destroy once. */
+    public static void handleDestroy(long id) {
+        CALLBACKS.remove(id);
+        Runnable destroy = DESTROYERS.remove(id);
+        if (destroy != null) {
+            try {
+                destroy.run();
+            } catch (Throwable ignored) {
+                // Destructors must not throw across the native boundary.
+            }
         }
     }
 
@@ -38,7 +60,12 @@ final class CallbackRegistry {
     }
 
     static long registerAggregate(AggregateStepFunction step, AggregateFinalFunction finish) {
-        return register(new AggregateCallbacks(step, finish));
+        return registerAggregate(step, finish, null);
+    }
+
+    static long registerAggregate(AggregateStepFunction step, AggregateFinalFunction finish,
+            Runnable destroy) {
+        return register(new AggregateCallbacks(step, finish), destroy);
     }
 
     public static void handleScalar(long id, long contextHandle) {

@@ -122,6 +122,15 @@ func (c *FunctionContext) ResultType() int {
 	return int(C.linkrs_context_result_type((*C.struct_linkrs_context_t)(c.handle)))
 }
 
+// UserData returns the opaque callback user data pointer. Go callbacks use an
+// internal handle here, so callers should treat the value as opaque.
+func (c *FunctionContext) UserData() uintptr {
+	if c == nil || c.handle == nil {
+		return 0
+	}
+	return uintptr(C.linkrs_context_user_data((*C.struct_linkrs_context_t)(c.handle)))
+}
+
 func (c *FunctionContext) Arg(index int) (any, error) {
 	if c == nil || c.handle == nil {
 		return nil, newError(CodeMisuse, ExtendedNone, -1, "function context is closed")

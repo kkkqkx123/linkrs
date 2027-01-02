@@ -3,8 +3,10 @@ import assert from "node:assert/strict";
 import {
   BusyHandler,
   Database,
+  FunctionContext,
   LinkrsError,
   MisuseError,
+  NotFoundError,
   TypeMismatchError,
 } from "../src/index.js";
 
@@ -159,6 +161,35 @@ describe("linkrs js binding smoke", () => {
       }
       assert.equal(handler.closed, true);
       assert.throws(() => handler.handle(), MisuseError);
+    } finally {
+      session.close();
+    }
+  });
+
+  it("supports scalar UDF callbacks, destroy and hooks", () => {
+    assert.equal(typeof FunctionContext, "function");
+    const session = db.session();
+    try {
+      const destroyed = [];
+      const seenSql = [];
+      session.setTrace((sql) => seenSql.push(sql));
+      session.createFunction(
+        "js_add",
+        2,
+        (_context, args) => args[0] + args[1],
+        () => destroyed.push(true),
+      );
+      const result = session.execute("RETURN js_add(2, 3) AS value");
+      try {
+        assert.equal(result.getInt(0, "value"), 5n);
+      } finally {
+        result.close();
+      }
+      session.deleteFunction("js_add");
+      assert.deepEqual(destroyed, [true]);
+      assert.throws(() => session.deleteFunction("js_add"), NotFoundError);
+      session.setTrace(null);
+      assert.ok(seenSql.length >= 1);
     } finally {
       session.close();
     }

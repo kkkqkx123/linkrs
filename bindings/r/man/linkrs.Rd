@@ -11,6 +11,7 @@
 \alias{linkrs_config_file}
 \alias{linkrs_config_memory}
 \alias{linkrs_config_free}
+\alias{linkrs_config_closed}
 \alias{linkrs_session}
 \alias{linkrs_session_close}
 \alias{linkrs_session_closed}
@@ -22,6 +23,7 @@
 \alias{linkrs_explain_query}
 \alias{linkrs_statistics}
 \alias{linkrs_result_free}
+\alias{linkrs_result_closed}
 \alias{linkrs_column_count}
 \alias{linkrs_row_count}
 \alias{linkrs_column_names}
@@ -34,6 +36,7 @@
 \alias{linkrs_txn_commit}
 \alias{linkrs_txn_rollback}
 \alias{linkrs_txn_free}
+\alias{linkrs_txn_closed}
 \alias{linkrs_savepoint}
 \alias{linkrs_release_savepoint}
 \alias{linkrs_rollback_to_savepoint}
@@ -213,6 +216,9 @@ linkrs_busy_handler_is_timeout(handler)
 linkrs_busy_handler_retry_count(handler)
 linkrs_busy_handler_elapsed_ms(handler)
 linkrs_busy_handler_reset(handler)
+linkrs_config_closed(config)
+linkrs_result_closed(result)
+linkrs_txn_closed(txn)
 }
 \arguments{
   \item{result}{A result handle returned by \code{linkrs_execute()} or a query helper.}
@@ -224,6 +230,8 @@ linkrs_busy_handler_reset(handler)
   \item{source}{Extension source location accepted by the C API.}
   \item{timeout_ms}{Busy timeout in milliseconds; zero means no wait.}
   \item{handler}{A busy handler handle returned by \code{linkrs_busy_handler()}.}
+  \item{config}{A configuration handle returned by \code{linkrs_config_new()}.}
+  \item{txn}{A transaction handle returned by \code{linkrs_begin()}.}
 }
 \value{
 \code{linkrs_libversion()} returns the library version string.

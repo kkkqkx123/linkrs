@@ -170,12 +170,14 @@ class DatabaseSmokeTest {
         try (Session session = db.session()) {
             java.util.List<String> traced = new java.util.ArrayList<>();
             java.util.concurrent.atomic.AtomicInteger updates = new java.util.concurrent.atomic.AtomicInteger();
+            java.util.concurrent.atomic.AtomicBoolean destroyed =
+                    new java.util.concurrent.atomic.AtomicBoolean();
             session.setTrace(traced::add);
             session.setUpdateHook((operation, database, table, rowid) -> updates.incrementAndGet());
             session.createFunction("java_add", 2, context -> {
                 List<Object> args = context.args();
                 return ((Number) args.get(0)).longValue() + ((Number) args.get(1)).longValue();
-            });
+            }, () -> destroyed.set(true));
 
             try (Result result = session.execute("RETURN java_add(2, 3) AS value")) {
                 assertEquals(5L, result.getInt(0, "value"));
@@ -189,6 +191,7 @@ class DatabaseSmokeTest {
                     () -> session.execute("RETURN java_fail() AS value"));
 
             session.deleteFunction("java_add");
+            assertTrue(destroyed.get());
             assertThrows(NotFoundError.class, () -> session.deleteFunction("java_add"));
             assertThrows(LinkrsError.class,
                     () -> session.execute("RETURN java_add(1, 2) AS value"));

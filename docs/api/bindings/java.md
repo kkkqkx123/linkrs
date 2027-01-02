@@ -78,7 +78,7 @@ try (Database db = Database.openMemory()) {
 ## 查询参数
 
 参数支持空、布尔、整数、浮点、字符串与 `byte[]`（BLOB，`types=10`）；
-文本统一以 UTF-8 `byte[]` 穿越 JNI。支持 `createFunction`、`createAggregate`、`deleteFunction` 与 `setTrace/setCommitHook/setRollbackHook/setUpdateHook`，通过 `FunctionContext` 访问参数与结果。聚合求值分发待引擎后续补充，
+文本统一以 UTF-8 `byte[]` 穿越 JNI。支持 `createFunction`、`createAggregate`（均提供带 `Runnable destroy` 的重载，删除/覆盖/会话关闭时触发）、`deleteFunction` 与 `setTrace/setCommitHook/setRollbackHook/setUpdateHook`，通过 `FunctionContext` 访问参数与结果；回调参数仅支持标量（空/布尔/整数/浮点/字符串）与 `byte[]`，复杂值会在 `FunctionContext.arg/args` 抛出 `MisuseError`。聚合求值分发待引擎后续补充，
 见 `docs/plan/linkrs-bindings-callbacks-and-parity.md`。
 
 ## 测试

@@ -2086,6 +2086,7 @@ static jmethodID g_handle_trace = NULL;
 static jmethodID g_handle_commit = NULL;
 static jmethodID g_handle_rollback = NULL;
 static jmethodID g_handle_update = NULL;
+static jmethodID g_handle_destroy = NULL;
 static jclass g_boolean_cls = NULL;
 static jmethodID g_boolean_value_of = NULL;
 static jmethodID g_boolean_value = NULL;
@@ -2141,6 +2142,8 @@ static int ensure_callback_classes(JNIEnv *env) {
             "handleRollback", "(J)V");
     g_handle_update = (*env)->GetStaticMethodID(env, g_callback_registry,
             "handleUpdate", "(JI[B[BJ)V");
+    g_handle_destroy = (*env)->GetStaticMethodID(env, g_callback_registry,
+            "handleDestroy", "(J)V");
 
     jclass boolean_cls = (*env)->FindClass(env, "java/lang/Boolean");
     jclass long_cls = (*env)->FindClass(env, "java/lang/Long");
@@ -2274,6 +2277,16 @@ static jobject value_to_java(JNIEnv *env, const linkrs_value_t *value) {
     }
 }
 
+static void java_destroy_trampoline(void *user_data) {
+    JNIEnv *env = callback_env();
+    if (env == NULL || !g_callback_classes_ready) {
+        return;
+    }
+    jlong id = (jlong)(intptr_t)user_data;
+    (*env)->CallStaticVoidMethod(env, g_callback_registry, g_handle_destroy, id);
+    clear_pending_exception(env);
+}
+
 static void java_scalar_trampoline(linkrs_context_t *context, int argc,
         linkrs_value_t *argv) {
     (void)argc;
@@ -2380,7 +2393,8 @@ JNIEXPORT jint JNICALL Java_io_linkrs_NativeLib_nCreateFunction(JNIEnv *env, jcl
     }
     ACQUIRE(cname, name);
     jint code = (jint)linkrs_create_function((session_t *)(intptr_t)session, cname,
-            (int)argc, (void *)(intptr_t)callback_id, java_scalar_trampoline, NULL);
+            (int)argc, (void *)(intptr_t)callback_id, java_scalar_trampoline,
+            java_destroy_trampoline);
     RELEASE(cname);
     return code;
 }
@@ -2394,7 +2408,8 @@ JNIEXPORT jint JNICALL Java_io_linkrs_NativeLib_nCreateAggregate(JNIEnv *env, jc
     ACQUIRE(cname, name);
     jint code = (jint)linkrs_create_aggregate((session_t *)(intptr_t)session, cname,
             (int)argc, (void *)(intptr_t)callback_id,
-            java_aggregate_step_trampoline, java_aggregate_final_trampoline, NULL);
+            java_aggregate_step_trampoline, java_aggregate_final_trampoline,
+            java_destroy_trampoline);
     RELEASE(cname);
     return code;
 }
@@ -2477,6 +2492,18 @@ JNIEXPORT jlong JNICALL Java_io_linkrs_NativeLib_nContextUserData(JNIEnv *env, j
     (void)env;
     (void)cls;
     return (jlong)(intptr_t)linkrs_context_user_data((linkrs_context_t *)(intptr_t)context);
+}
+
+JNIEXPORT jint JNICALL Java_io_linkrs_NativeLib_nContextArgType(JNIEnv *env, jclass cls,
+        jlong context, jint index) {
+    (void)env;
+    (void)cls;
+    const linkrs_value_t *value = linkrs_context_get_arg(
+            (linkrs_context_t *)(intptr_t)context, (int)index);
+    if (value == NULL) {
+        return -1;
+    }
+    return (jint)value->type_;
 }
 
 JNIEXPORT jobject JNICALL Java_io_linkrs_NativeLib_nContextGetArg(JNIEnv *env, jclass cls,

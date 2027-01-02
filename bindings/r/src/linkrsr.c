@@ -18,6 +18,7 @@
 #include <R_ext/Rdynload.h>
 
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -2703,6 +2704,11 @@ static void r_destroy_trampoline(void *user_data) {
     r_callback_release(cb, 1);
 }
 
+static int r_value_type_supported(int type) {
+    return type == LINKRS_NULL || type == LINKRS_BOOL || type == LINKRS_INT
+        || type == LINKRS_FLOAT || type == LINKRS_STRING || type == LINKRS_BLOB;
+}
+
 static SEXP r_value_from_c(const linkrs_value_t *value) {
     if (value == NULL) {
         return R_NilValue;
@@ -2779,11 +2785,23 @@ static int r_set_result_from_c(linkrs_context_t *ctx, SEXP value) {
     }
 }
 
-static SEXP r_args_from_c(linkrs_context_t *ctx) {
+static SEXP r_args_from_c(linkrs_context_t *ctx, int *ok) {
     int count = linkrs_context_arg_count(ctx);
     SEXP args = PROTECT(allocVector(VECSXP, count));
+    *ok = 1;
     for (int i = 0; i < count; i++) {
-        SEXP item = PROTECT(r_value_from_c(linkrs_context_get_arg(ctx, i)));
+        const linkrs_value_t *value = linkrs_context_get_arg(ctx, i);
+        if (value != NULL && !r_value_type_supported((int)value->type_)) {
+            char message[96];
+            snprintf(message, sizeof(message),
+                     "unsupported callback argument value type: %d",
+                     (int)value->type_);
+            linkrs_context_set_error(ctx, message);
+            *ok = 0;
+            UNPROTECT(1);
+            return R_NilValue;
+        }
+        SEXP item = PROTECT(r_value_from_c(value));
         SET_VECTOR_ELT(args, i, item);
         UNPROTECT(1);
     }
@@ -2799,7 +2817,12 @@ static void r_scalar_trampoline(linkrs_context_t *ctx, int argc,
         linkrs_context_set_error(ctx, "R callback is not available");
         return;
     }
-    SEXP args = PROTECT(r_args_from_c(ctx));
+    int ok = 0;
+    SEXP args = PROTECT(r_args_from_c(ctx, &ok));
+    if (!ok) {
+        UNPROTECT(1);
+        return;
+    }
     SEXP call = PROTECT(Rf_lang2(cb->fn, args));
     int err = 0;
     SEXP result = R_tryEval(call, R_GlobalEnv, &err);
@@ -2822,7 +2845,12 @@ static void r_aggregate_step_trampoline(linkrs_context_t *ctx, int argc,
         linkrs_context_set_error(ctx, "R aggregate callback is not available");
         return;
     }
-    SEXP args = PROTECT(r_args_from_c(ctx));
+    int ok = 0;
+    SEXP args = PROTECT(r_args_from_c(ctx, &ok));
+    if (!ok) {
+        UNPROTECT(1);
+        return;
+    }
     SEXP call = PROTECT(Rf_lang2(cb->fn, args));
     int err = 0;
     R_tryEval(call, R_GlobalEnv, &err);
