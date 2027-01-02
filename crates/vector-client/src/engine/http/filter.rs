@@ -59,16 +59,18 @@ impl ConditionHandler for JsonConditionHandler {
 
     fn handle_range(&self, field: &str, range: &RangeCondition) -> Value {
         let mut range_obj = serde_json::Map::new();
-        if let Some(v) = range.gt {
+        // Only numeric bounds map onto Qdrant's `range` filter; datetime
+        // and UUID bounds are surfaced by the gRPC transport the same way.
+        if let Some(simvec::RangeBound::Num(v)) = range.gt.as_ref() {
             range_obj.insert("gt".to_string(), json!(v));
         }
-        if let Some(v) = range.gte {
+        if let Some(simvec::RangeBound::Num(v)) = range.gte.as_ref() {
             range_obj.insert("gte".to_string(), json!(v));
         }
-        if let Some(v) = range.lt {
+        if let Some(simvec::RangeBound::Num(v)) = range.lt.as_ref() {
             range_obj.insert("lt".to_string(), json!(v));
         }
-        if let Some(v) = range.lte {
+        if let Some(simvec::RangeBound::Num(v)) = range.lte.as_ref() {
             range_obj.insert("lte".to_string(), json!(v));
         }
         json!({

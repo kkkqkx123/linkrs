@@ -101,6 +101,61 @@ class BindingSmokeTest(unittest.TestCase):
                 db.drop_space("tmp")
                 self.assertEqual(db.errcode, 0)
 
+    def test_cell_accessors_blob_extensions_and_busy_handler(self):
+        from linkrs import BusyHandler, TypeMismatchError
+
+        with Database.open_memory() as db:
+            with db.session() as session:
+                query = "RETURN 1 AS n, 1.5 AS f, true AS b, 'hi' AS s"
+                with session.execute(query) as result:
+                    self.assertFalse(result.cell_is_null(0, 0))
+                    self.assertEqual(result.get_int(0, "n"), 1)
+                    self.assertEqual(result.get_int_by_index(0, 0), 1)
+                    self.assertAlmostEqual(result.get_float(0, "f"), 1.5)
+                    self.assertAlmostEqual(result.get_float_by_index(0, 1), 1.5)
+                    self.assertTrue(result.get_bool(0, "b"))
+                    self.assertTrue(result.get_bool_by_index(0, 2))
+                    self.assertEqual(result.get_string(0, "s"), "hi")
+                    self.assertEqual(result.get_string_by_index(0, 3), "hi")
+                    with self.assertRaises(TypeMismatchError):
+                        result.get_int(0, "s")
+                    with self.assertRaises(TypeMismatchError):
+                        result.get_string(0, "n")
+                    with self.assertRaises(LinkrsError):
+                        result.cell_is_null(9, 0)
+
+                with session.execute_params("RETURN @param_0 AS v", [None]) as result:
+                    self.assertTrue(result.cell_is_null(0, 0))
+
+                payload = b"\x00\x01\xffbinary"
+                with session.execute_params("RETURN @param_0 AS blob", [payload]) as result:
+                    self.assertFalse(result.cell_is_null(0, 0))
+                    self.assertEqual(result.get_blob(0, "blob"), payload)
+                    self.assertEqual(result.get_blob_by_index(0, 0), payload)
+                    with self.assertRaises(TypeMismatchError):
+                        result.get_string(0, "blob")
+
+                self.assertEqual(session.list_extensions(), [])
+                with self.assertRaises(LinkrsError):
+                    session.unload_extension("missing_extension")
+                with self.assertRaises(LinkrsError):
+                    session.reload_extension("missing_extension")
+                with self.assertRaises(LinkrsError):
+                    session.load_extension("/nonexistent/linkrs_extension.so")
+                with self.assertRaises(LinkrsError):
+                    session.install_extension("/nonexistent/linkrs_extension.so")
+
+                with BusyHandler(50) as handler:
+                    self.assertTrue(handler.handle())
+                    self.assertGreaterEqual(handler.retry_count(), 1)
+                    self.assertGreaterEqual(handler.elapsed_ms(), 0)
+                    self.assertFalse(handler.is_timeout())
+                    handler.reset()
+                    self.assertEqual(handler.retry_count(), 0)
+                self.assertIsNone(handler._handle)
+                with self.assertRaises(MisuseError):
+                    handler.handle()
+
 
 if __name__ == "__main__":
     unittest.main()

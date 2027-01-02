@@ -368,8 +368,9 @@ pub unsafe extern "C" fn linkrs_config_set_vector_local_dir(
 /// Select the remote Qdrant engine with a JSON client configuration.
 ///
 /// Mirrors `DatabaseConfig::with_vector_qdrant`: `client_json` parses as
-/// the engine `VectorClientConfig` serde document. Only compiled with the
-/// `vector-qdrant` feature; without it the symbol is absent.
+/// the engine `VectorClientConfig` serde document. The symbol stays
+/// exported in every build; without the `vector-qdrant` feature it fails
+/// with `LINKRS_NOT_IMPLEMENTED` so bindings resolve it unconditionally.
 ///
 /// # Arguments
 /// - `config`: Configuration handle
@@ -395,17 +396,38 @@ pub unsafe extern "C" fn linkrs_config_set_vector_qdrant(
         Ok(s) => s,
         Err(_) => return linkrs_error_code_t::LINKRS_MISUSE as c_int,
     };
-    let client_config: vector_client::VectorClientConfig = match serde_json::from_str(raw) {
+    let qdrant_config: linkrs_config::QdrantConfig = match serde_json::from_str(raw) {
         Ok(config) => config,
         Err(e) => {
-            set_last_error_message(format!("invalid qdrant client config: {e}"));
+            set_last_error_message(format!("invalid qdrant config: {e}"));
             return linkrs_error_code_t::LINKRS_MISUSE as c_int;
         }
     };
 
     let handle = &mut *(config as *mut LinkrsConfigHandle);
-    handle.inner = handle.inner.clone().with_vector_qdrant(client_config);
+    handle.inner = handle.inner.clone().with_vector_qdrant(qdrant_config);
     linkrs_error_code_t::LINKRS_OK as c_int
+}
+
+/// Select the remote Qdrant engine with a JSON client configuration.
+///
+/// Stub exported when the `vector-qdrant` feature is disabled so the
+/// symbol table stays stable across binding builds.
+///
+/// # Safety
+/// - `config` must be a valid configuration handle
+/// - `client_json` must be a valid pointer to a null-terminated UTF-8 string
+#[cfg(not(feature = "vector-qdrant"))]
+#[no_mangle]
+pub unsafe extern "C" fn linkrs_config_set_vector_qdrant(
+    config: *mut linkrs_config_t,
+    client_json: *const c_char,
+) -> c_int {
+    if config.is_null() || client_json.is_null() {
+        return linkrs_error_code_t::LINKRS_MISUSE as c_int;
+    }
+    set_last_error_message("qdrant vector support is not compiled in".to_string());
+    linkrs_error_code_t::LINKRS_NOT_IMPLEMENTED as c_int
 }
 
 /// Query whether a configuration handle describes an in-memory database.
@@ -729,6 +751,29 @@ mod tests {
             );
             assert_eq!(
                 linkrs_config_set_vector_qdrant(config, std::ptr::null()),
+                linkrs_error_code_t::LINKRS_MISUSE as c_int
+            );
+            assert_eq!(linkrs_config_free(config), 0);
+        }
+    }
+
+    #[cfg(not(feature = "vector-qdrant"))]
+    #[test]
+    fn test_config_set_vector_qdrant_stub_reports_not_implemented() {
+        unsafe {
+            let config = linkrs_config_memory();
+            assert!(!config.is_null());
+            let client = CString::new(r#"{"url":"http://127.0.0.1:6333"}"#).unwrap();
+            assert_eq!(
+                linkrs_config_set_vector_qdrant(config, client.as_ptr()),
+                linkrs_error_code_t::LINKRS_NOT_IMPLEMENTED as c_int
+            );
+            assert_eq!(
+                linkrs_config_set_vector_qdrant(config, std::ptr::null()),
+                linkrs_error_code_t::LINKRS_MISUSE as c_int
+            );
+            assert_eq!(
+                linkrs_config_set_vector_qdrant(std::ptr::null_mut(), client.as_ptr()),
                 linkrs_error_code_t::LINKRS_MISUSE as c_int
             );
             assert_eq!(linkrs_config_free(config), 0);

@@ -1,5 +1,16 @@
 import { ffi, functions } from "./native.js";
-import { LinkrsError, LINKRS_MISUSE, LINKRS_OK, MisuseError, raiseForCode } from "./errors.js";
+import {
+  LinkrsError,
+  LINKRS_MISMATCH,
+  LINKRS_MISUSE,
+  LINKRS_NOMEM,
+  LINKRS_NOTFOUND,
+  LINKRS_OK,
+  MisuseError,
+  NotFoundError,
+  TypeMismatchError,
+  raiseForCode,
+} from "./errors.js";
 
 function encodeJson(value) {
   if (value === undefined || value === null) {
@@ -103,6 +114,7 @@ const VALUE_BOOL = 1;
 const VALUE_INT = 2;
 const VALUE_FLOAT = 3;
 const VALUE_STRING = 4;
+const VALUE_BLOB = 10;
 const VALUE_SIZE = 24;
 
 function packValues(params) {
@@ -130,6 +142,12 @@ function packValues(params) {
     } else if (typeof item === "bigint") {
       buf.writeInt32LE(VALUE_INT, base);
       buf.writeBigInt64LE(item, base + 8);
+    } else if (Buffer.isBuffer(item) || item instanceof Uint8Array) {
+      const raw = Buffer.from(item);
+      keepalive.push(raw);
+      buf.writeInt32LE(VALUE_BLOB, base);
+      buf.writeBigUInt64LE(ffi.getRawPointer(raw), base + 8);
+      buf.writeBigUInt64LE(BigInt(raw.length), base + 16);
     } else {
       throw new MisuseError(`unsupported query parameter type: ${typeof item}`, LINKRS_MISUSE);
     }
@@ -400,6 +418,126 @@ export class Result {
     const out = outPointer();
     this._session._check(functions.linkrs_row_to_json(this._requireOpen(), index, out));
     return takeJson(readPointer(out));
+  }
+
+  _requireRow(row) {
+    const r = Number(row);
+    const count = this.rowCount();
+    if (!Number.isInteger(r) || r < 0 || r >= count) {
+      throw new NotFoundError(`row index out of range: ${row}`, LINKRS_NOTFOUND);
+    }
+    return r;
+  }
+
+  _requireColumnName(row, col) {
+    const r = this._requireRow(row);
+    const name = String(col);
+    if (!this.columnNames().includes(name)) {
+      throw new NotFoundError(`unknown column: ${name}`, LINKRS_NOTFOUND);
+    }
+    return [r, name];
+  }
+
+  _requireColumnIndex(row, index) {
+    const r = this._requireRow(row);
+    const i = Number(index);
+    if (!Number.isInteger(i) || i < 0 || i >= this.columnCount()) {
+      throw new NotFoundError(`column index out of range: ${index}`, LINKRS_NOTFOUND);
+    }
+    return [r, i];
+  }
+
+  cellIsNull(row, col) {
+    const [r, c] = this._requireColumnIndex(row, col);
+    const flag = functions.linkrs_cell_is_null(this._requireOpen(), r, c);
+    if (flag < 0) {
+      throw new MisuseError("cell index out of range", LINKRS_MISUSE);
+    }
+    return flag === 1;
+  }
+
+  getInt(row, col) {
+    const [r, name] = this._requireColumnName(row, col);
+    const out = Buffer.alloc(8);
+    this._session._check(functions.linkrs_get_int(this._requireOpen(), r, name, out));
+    return out.readBigInt64LE(0);
+  }
+
+  getIntByIndex(row, index) {
+    const [r, i] = this._requireColumnIndex(row, index);
+    const out = Buffer.alloc(8);
+    this._session._check(functions.linkrs_get_int_by_index(this._requireOpen(), r, i, out));
+    return out.readBigInt64LE(0);
+  }
+
+  getFloat(row, col) {
+    const [r, name] = this._requireColumnName(row, col);
+    const out = Buffer.alloc(8);
+    this._session._check(functions.linkrs_get_float(this._requireOpen(), r, name, out));
+    return out.readDoubleLE(0);
+  }
+
+  getFloatByIndex(row, index) {
+    const [r, i] = this._requireColumnIndex(row, index);
+    const out = Buffer.alloc(8);
+    this._session._check(functions.linkrs_get_float_by_index(this._requireOpen(), r, i, out));
+    return out.readDoubleLE(0);
+  }
+
+  getBool(row, col) {
+    const [r, name] = this._requireColumnName(row, col);
+    const out = Buffer.alloc(1);
+    this._session._check(functions.linkrs_get_bool(this._requireOpen(), r, name, out));
+    return out.readUInt8(0) !== 0;
+  }
+
+  getBoolByIndex(row, index) {
+    const [r, i] = this._requireColumnIndex(row, index);
+    const out = Buffer.alloc(1);
+    this._session._check(functions.linkrs_get_bool_by_index(this._requireOpen(), r, i, out));
+    return out.readUInt8(0) !== 0;
+  }
+
+  getString(row, col) {
+    const [r, name] = this._requireColumnName(row, col);
+    const len = Buffer.alloc(4);
+    const ptr = functions.linkrs_get_string(this._requireOpen(), r, name, len);
+    if (ptr === 0n || ptr === null || ptr === undefined) {
+      throw new TypeMismatchError("cell is not a string", LINKRS_MISMATCH);
+    }
+    return takeString(ptr);
+  }
+
+  getStringByIndex(row, index) {
+    const [r, i] = this._requireColumnIndex(row, index);
+    const len = Buffer.alloc(4);
+    const ptr = functions.linkrs_get_string_by_index(this._requireOpen(), r, i, len);
+    if (ptr === 0n || ptr === null || ptr === undefined) {
+      throw new TypeMismatchError("cell is not a string", LINKRS_MISMATCH);
+    }
+    return takeString(ptr);
+  }
+
+  getBlob(row, col) {
+    const [r, name] = this._requireColumnName(row, col);
+    const len = Buffer.alloc(4);
+    const ptr = functions.linkrs_get_blob(this._requireOpen(), r, name, len);
+    const size = len.readInt32LE(0);
+    if (size < 0 || ptr === 0n || ptr === null || ptr === undefined) {
+      throw new TypeMismatchError("cell is not a blob", LINKRS_MISMATCH);
+    }
+    return size === 0 ? Buffer.alloc(0) : readRawBytes(ptr, size);
+  }
+
+  getBlobByIndex(row, index) {
+    const [r, i] = this._requireColumnIndex(row, index);
+    const len = Buffer.alloc(4);
+    const ptr = functions.linkrs_get_blob_by_index(this._requireOpen(), r, i, len);
+    const size = len.readInt32LE(0);
+    if (size < 0 || ptr === 0n || ptr === null || ptr === undefined) {
+      throw new TypeMismatchError("cell is not a blob", LINKRS_MISMATCH);
+    }
+    return size === 0 ? Buffer.alloc(0) : readRawBytes(ptr, size);
   }
 }
 
@@ -786,6 +924,64 @@ export class Statement {
   }
 }
 
+export class BusyHandler {
+  constructor(timeoutMs) {
+    const handle = functions.linkrs_busy_handler_create(Number(timeoutMs));
+    if (handle === 0n || handle === null || handle === undefined) {
+      raiseForCode(LINKRS_NOMEM, lastMessage());
+    }
+    this._handle = handle;
+    this._closed = false;
+  }
+
+  get closed() {
+    return this._closed;
+  }
+
+  _requireOpen() {
+    if (this._closed || this._handle === null) {
+      throw new MisuseError("busy handler is closed", LINKRS_MISUSE);
+    }
+    return this._handle;
+  }
+
+  close() {
+    if (this._closed || this._handle === null) {
+      return;
+    }
+    functions.linkrs_busy_handler_free(this._handle);
+    this._handle = null;
+    this._closed = true;
+  }
+
+  [Symbol.dispose]() {
+    this.close();
+  }
+
+  handle() {
+    return functions.linkrs_busy_handler_handle(this._requireOpen()) !== 0;
+  }
+
+  isTimeout() {
+    return functions.linkrs_busy_handler_is_timeout(this._requireOpen()) !== 0;
+  }
+
+  retryCount() {
+    return Number(functions.linkrs_busy_handler_retry_count(this._requireOpen()));
+  }
+
+  elapsedMs() {
+    return functions.linkrs_busy_handler_elapsed_ms(this._requireOpen());
+  }
+
+  reset() {
+    const code = functions.linkrs_busy_handler_reset(this._requireOpen());
+    if (code !== LINKRS_OK) {
+      raiseForCode(code, lastMessage());
+    }
+  }
+}
+
 export class Session {
   constructor(handle, database) {
     this._handle = handle;
@@ -1005,6 +1201,44 @@ export class Session {
     const out = outPointer();
     this._check(functions.linkrs_prepare(this._requireOpen(), String(sql), out));
     return new Statement(readPointer(out), this);
+  }
+
+  loadExtension(path) {
+    this._check(functions.linkrs_load_extension(this._requireOpen(), String(path)));
+  }
+
+  unloadExtension(name) {
+    this._check(functions.linkrs_unload_extension(this._requireOpen(), String(name)));
+  }
+
+  reloadExtension(name) {
+    const out = Buffer.alloc(4);
+    this._check(
+      functions.linkrs_reload_extension(this._requireOpen(), String(name), out),
+    );
+    return out.readInt32LE(0) !== 0;
+  }
+
+  listExtensions() {
+    const out = outPointer();
+    this._check(functions.linkrs_list_extensions(this._requireOpen(), out));
+    const ptr = readPointer(out);
+    if (ptr === 0n) {
+      return [];
+    }
+    return takeJson(ptr);
+  }
+
+  installExtension(source) {
+    const out = outPointer();
+    this._check(
+      functions.linkrs_install_extension(this._requireOpen(), String(source), out),
+    );
+    const ptr = readPointer(out);
+    if (ptr === 0n) {
+      return null;
+    }
+    return takeString(ptr);
   }
 
   setVariable(name, value) {

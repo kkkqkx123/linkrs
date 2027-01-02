@@ -1,6 +1,6 @@
 """Python binding for the Linkrs graph database (embedded, bring your own liblinkrs)."""
 
-from .database import Batch, Config, Database, Result, Session, Statement, Transaction
+from .database import Batch, BusyHandler, Config, Database, Result, Session, Statement, Transaction
 from .errors import (
     BusyError,
     ConstraintError,
@@ -14,6 +14,7 @@ from .errors import (
 
 __all__ = [
     "Batch",
+    "BusyHandler",
     "Config",
     "Database",
     "Result",

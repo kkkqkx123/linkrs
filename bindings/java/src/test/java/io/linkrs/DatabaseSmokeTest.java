@@ -6,7 +6,9 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -94,6 +96,60 @@ class DatabaseSmokeTest {
         db.dropTag("g", "user");
         db.dropSpace("g");
         assertEquals(List.of(), db.listSpaces());
+    }
+
+    @Test
+    void cellAccessorsBlobExtensionsAndBusyHandler() {
+        try (Session session = db.session()) {
+            try (Result result = session.execute(
+                    "RETURN 1 AS n, 1.5 AS f, true AS b, 'hi' AS s")) {
+                assertFalse(result.cellIsNull(0, 0));
+                assertEquals(1L, result.getInt(0, "n"));
+                assertEquals(1L, result.getIntByIndex(0, 0));
+                assertEquals(1.5, result.getFloat(0, "f"));
+                assertEquals(1.5, result.getFloatByIndex(0, 1));
+                assertTrue(result.getBool(0, "b"));
+                assertTrue(result.getBoolByIndex(0, 2));
+                assertEquals("hi", result.getString(0, "s"));
+                assertEquals("hi", result.getStringByIndex(0, 3));
+                assertThrows(TypeMismatchError.class, () -> result.getInt(0, "s"));
+                assertThrows(TypeMismatchError.class, () -> result.getString(0, "n"));
+                assertThrows(MisuseError.class, () -> result.cellIsNull(9, 0));
+            }
+
+            try (Result nullResult = session.executeParams(
+                    "RETURN @param_0 AS v", java.util.Arrays.asList((Object) null))) {
+                assertTrue(nullResult.cellIsNull(0, 0));
+            }
+
+            byte[] payload = new byte[]{0x00, 0x01, (byte) 0xff, 0x62, 0x69, 0x6e};
+            try (Result blobResult = session.executeParams(
+                    "RETURN @param_0 AS blob", List.of(payload))) {
+                assertArrayEquals(payload, blobResult.getBlob(0, "blob"));
+                assertArrayEquals(payload, blobResult.getBlobByIndex(0, 0));
+                assertThrows(TypeMismatchError.class, () -> blobResult.getString(0, "blob"));
+            }
+
+            assertEquals(0, session.listExtensions().size());
+            assertThrows(LinkrsError.class, () -> session.unloadExtension("missing_extension"));
+            assertThrows(LinkrsError.class, () -> session.reloadExtension("missing_extension"));
+            assertThrows(LinkrsError.class,
+                    () -> session.loadExtension("/nonexistent/linkrs_extension.so"));
+            assertThrows(LinkrsError.class,
+                    () -> session.installExtension("/nonexistent/linkrs_extension.so"));
+
+            try (BusyHandler handler = new BusyHandler(50)) {
+                assertTrue(handler.handle());
+                assertTrue(handler.retryCount() >= 1);
+                assertTrue(handler.elapsedMs() >= 0);
+                assertFalse(handler.isTimeout());
+                handler.reset();
+                assertEquals(0, handler.retryCount());
+            }
+            BusyHandler closed = new BusyHandler(50);
+            closed.close();
+            assertThrows(MisuseError.class, closed::handle);
+        }
     }
 
     @Test

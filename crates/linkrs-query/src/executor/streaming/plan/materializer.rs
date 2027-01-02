@@ -493,6 +493,7 @@ impl PhysicalPlanMaterializer {
                 | (Value::Float(_), DataType::Float | DataType::Double)
                 | (Value::Double(_), DataType::Double | DataType::Float)
                 | (Value::String(_), DataType::String)
+                | (Value::Blob(_), DataType::Blob)
                 | (Value::Date(_), DataType::Date)
                 | (Value::Time(_), DataType::Time)
                 | (Value::DateTime(_), DataType::DateTime)
@@ -894,5 +895,21 @@ mod tests {
         let (sub_root, _runtime) = PhysicalPlanMaterializer::materialize(&apply_spec, &stripped)
             .expect("nested sub-plan should materialize without Unknown parameter");
         assert!(sub_root.operator_name() == "Filter" || sub_root.operator_name() == "CrossJoin");
+    }
+
+    #[test]
+    fn blob_values_are_compatible_with_blob_parameters() {
+        assert!(PhysicalPlanMaterializer::type_compatible(
+            &linkrs_core::Value::Blob(vec![0, 1, 255]),
+            &linkrs_core::DataType::Blob,
+        ));
+        assert!(!PhysicalPlanMaterializer::type_compatible(
+            &linkrs_core::Value::Blob(vec![0, 1, 255]),
+            &linkrs_core::DataType::String,
+        ));
+        assert!(!PhysicalPlanMaterializer::type_compatible(
+            &linkrs_core::Value::string("text"),
+            &linkrs_core::DataType::Blob,
+        ));
     }
 }

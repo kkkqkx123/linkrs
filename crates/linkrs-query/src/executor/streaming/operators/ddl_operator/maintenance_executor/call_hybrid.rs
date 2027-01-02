@@ -16,6 +16,16 @@ use linkrs_core::error::QueryError;
 use linkrs_core::value::list::List;
 use linkrs_core::Value;
 
+// Module-level imports keep the option-parsing helpers below compilable;
+// a function-local import would not cover their signatures.
+#[cfg(all(feature = "fulltext", feature = "vector"))]
+use crate::fusion::{
+    search_hybrid_with_graph, FreshnessParams, FusionStrategy, HybridFusionRequest,
+    NormalizeStrategy,
+};
+#[cfg(all(feature = "fulltext", feature = "vector"))]
+use crate::ppr::PprParams;
+
 const DEFAULT_COLUMNS: [&str; 4] = ["id", "score", "highlights", "reasons"];
 
 /// Execute `hybrid.search(query, vector, options)` and project requested
@@ -48,12 +58,6 @@ fn execute_hybrid_call_enabled(
     args_json: &str,
     yield_items: &[(String, String)],
 ) -> Result<DataChunk, QueryError> {
-    use crate::fusion::{
-        search_hybrid_with_graph, FreshnessParams, FusionStrategy, HybridFusionRequest,
-        NormalizeStrategy,
-    };
-    use crate::ppr::PprParams;
-
     let args: Vec<serde_json::Value> = serde_json::from_str(args_json).map_err(|e| {
         QueryError::execution(format!("CALL hybrid.search arguments are invalid: {e}"))
     })?;

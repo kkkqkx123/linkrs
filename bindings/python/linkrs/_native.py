@@ -42,6 +42,7 @@ _result_p = ctypes.c_void_p
 _config_p = ctypes.c_void_p
 _batch_p = ctypes.c_void_p
 _stmt_p = ctypes.c_void_p
+_busy_handler_p = ctypes.c_void_p
 
 
 class LinkrsMigrationReport(ctypes.Structure):
@@ -60,12 +61,17 @@ class LinkrsString(ctypes.Structure):
     _fields_ = [("data", _c_str), ("len", ctypes.c_size_t)]
 
 
+class LinkrsBlob(ctypes.Structure):
+    _fields_ = [("data", ctypes.c_void_p), ("len", ctypes.c_size_t)]
+
+
 class LinkrsValueData(ctypes.Union):
     _fields_ = [
         ("boolean", ctypes.c_bool),
         ("integer", ctypes.c_int64),
         ("floating", ctypes.c_double),
         ("string", LinkrsString),
+        ("blob", LinkrsBlob),
         ("ptr", ctypes.c_void_p),
     ]
 
@@ -191,6 +197,57 @@ _sig("linkrs_result_execution_time_ms", [_result_p, ctypes.POINTER(ctypes.c_uint
 _sig("linkrs_result_rows_scanned", [_result_p, ctypes.POINTER(ctypes.c_uint64)], ctypes.c_int)
 _sig("linkrs_row_to_json", [_result_p, ctypes.c_int, _c_out_str], ctypes.c_int)
 _sig("linkrs_result_to_json", [_result_p, _c_out_str], ctypes.c_int)
+_sig("linkrs_cell_is_null", [_result_p, ctypes.c_int, ctypes.c_int], ctypes.c_int)
+_sig(
+    "linkrs_get_int",
+    [_result_p, ctypes.c_int, _c_str, ctypes.POINTER(ctypes.c_int64)],
+    ctypes.c_int,
+)
+_sig(
+    "linkrs_get_int_by_index",
+    [_result_p, ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_int64)],
+    ctypes.c_int,
+)
+_sig(
+    "linkrs_get_float",
+    [_result_p, ctypes.c_int, _c_str, ctypes.POINTER(ctypes.c_double)],
+    ctypes.c_int,
+)
+_sig(
+    "linkrs_get_float_by_index",
+    [_result_p, ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_double)],
+    ctypes.c_int,
+)
+_sig(
+    "linkrs_get_bool",
+    [_result_p, ctypes.c_int, _c_str, ctypes.POINTER(ctypes.c_bool)],
+    ctypes.c_int,
+)
+_sig(
+    "linkrs_get_bool_by_index",
+    [_result_p, ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_bool)],
+    ctypes.c_int,
+)
+_sig(
+    "linkrs_get_string",
+    [_result_p, ctypes.c_int, _c_str, ctypes.POINTER(ctypes.c_int)],
+    ctypes.c_void_p,
+)
+_sig(
+    "linkrs_get_string_by_index",
+    [_result_p, ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_int)],
+    ctypes.c_void_p,
+)
+_sig(
+    "linkrs_get_blob",
+    [_result_p, ctypes.c_int, _c_str, ctypes.POINTER(ctypes.c_int)],
+    ctypes.c_void_p,
+)
+_sig(
+    "linkrs_get_blob_by_index",
+    [_result_p, ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_int)],
+    ctypes.c_void_p,
+)
 
 _sig("linkrs_txn_begin", [_session_p, ctypes.POINTER(_txn_p)], ctypes.c_int)
 _sig("linkrs_txn_begin_readonly", [_session_p, ctypes.POINTER(_txn_p)], ctypes.c_int)
@@ -338,6 +395,24 @@ _sig(
 )
 _sig("linkrs_stmt_query", [_stmt_p], ctypes.c_void_p)
 _sig("linkrs_stmt_free", [_stmt_p], None)
+
+_sig("linkrs_load_extension", [_session_p, _c_str], ctypes.c_int)
+_sig("linkrs_unload_extension", [_session_p, _c_str], ctypes.c_int)
+_sig(
+    "linkrs_reload_extension",
+    [_session_p, _c_str, ctypes.POINTER(ctypes.c_int)],
+    ctypes.c_int,
+)
+_sig("linkrs_list_extensions", [_session_p, _c_out_str], ctypes.c_int)
+_sig("linkrs_install_extension", [_session_p, _c_str, _c_out_str], ctypes.c_int)
+
+_sig("linkrs_busy_handler_create", [ctypes.c_int], _busy_handler_p)
+_sig("linkrs_busy_handler_free", [_busy_handler_p], ctypes.c_int)
+_sig("linkrs_busy_handler_handle", [_busy_handler_p], ctypes.c_int)
+_sig("linkrs_busy_handler_is_timeout", [_busy_handler_p], ctypes.c_int)
+_sig("linkrs_busy_handler_retry_count", [_busy_handler_p], ctypes.c_uint32)
+_sig("linkrs_busy_handler_elapsed_ms", [_busy_handler_p], ctypes.c_uint64)
+_sig("linkrs_busy_handler_reset", [_busy_handler_p], ctypes.c_int)
 
 _sig(
     "linkrs_session_set_variable",

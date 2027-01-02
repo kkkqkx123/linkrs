@@ -295,8 +295,6 @@ impl QdrantEngine {
                                     max_indexing_threads: h
                                         .max_indexing_threads
                                         .map(|x| x as usize),
-                                    on_disk: h.on_disk,
-                                    payload_m: h.payload_m.map(|x| x as usize),
                                     ..Default::default()
                                 })
                             })
@@ -320,7 +318,7 @@ fn parse_quantization_json(qc: &Value) -> Option<QuantizationConfig> {
                 .get("quantile")
                 .and_then(Value::as_f64)
                 .map(|q| q as f32),
-            always_ram: scalar.get("always_ram").and_then(Value::as_bool),
+            memory: always_ram_to_memory(scalar.get("always_ram").and_then(Value::as_bool)),
         })
         .or_else(|| {
             qc.get("product").map(|product| {
@@ -337,17 +335,30 @@ fn parse_quantization_json(qc: &Value) -> Option<QuantizationConfig> {
                     .unwrap_or(CompressionRatio::X4);
                 QuantizationType::Product {
                     compression,
-                    always_ram: product.get("always_ram").and_then(Value::as_bool),
+                    memory: always_ram_to_memory(product.get("always_ram").and_then(Value::as_bool)),
                 }
             })
         })
         .or_else(|| {
             qc.get("binary").map(|binary| QuantizationType::Binary {
-                always_ram: binary.get("always_ram").and_then(Value::as_bool),
+                memory: always_ram_to_memory(binary.get("always_ram").and_then(Value::as_bool)),
             })
         });
 
     quant_type.map(|quant_type| QuantizationConfig { quant_type })
+}
+
+/// Inverse of [`memory_to_always_ram`] in `config`; mirrors the gRPC
+/// transport's mapping of Qdrant's boolean `always_ram` flag onto the
+/// engine's three-state memory placement (`Cold` is unset server-side).
+fn always_ram_to_memory(always_ram: Option<bool>) -> Option<simvec::Memory> {
+    always_ram.map(|always_ram| {
+        if always_ram {
+            simvec::Memory::Pinned
+        } else {
+            simvec::Memory::Cached
+        }
+    })
 }
 
 impl QdrantEngine {

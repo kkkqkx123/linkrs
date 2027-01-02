@@ -389,4 +389,50 @@ final class NativeLib {
     static native int nMigrationExecute(long db, byte[] planJson, byte[][] out);
 
     static native int nMigrationRollback(long db, byte[] planJson, byte[][] out);
+
+    static native int nCellIsNull(long result, int row, int col);
+
+    static native int nGetInt(long result, int row, byte[] col, long[] out);
+
+    static native int nGetIntByIndex(long result, int row, int col, long[] out);
+
+    static native int nGetFloat(long result, int row, byte[] col, double[] out);
+
+    static native int nGetFloatByIndex(long result, int row, int col, double[] out);
+
+    static native int nGetBool(long result, int row, byte[] col, int[] out);
+
+    static native int nGetBoolByIndex(long result, int row, int col, int[] out);
+
+    static native byte[] nGetString(long result, int row, byte[] col);
+
+    static native byte[] nGetStringByIndex(long result, int row, int col);
+
+    static native byte[] nGetBlob(long result, int row, byte[] col);
+
+    static native byte[] nGetBlobByIndex(long result, int row, int col);
+
+    static native int nLoadExtension(long session, byte[] path);
+
+    static native int nUnloadExtension(long session, byte[] name);
+
+    static native int nReloadExtension(long session, byte[] name, int[] reloadedOut);
+
+    static native int nListExtensions(long session, byte[][] out);
+
+    static native int nInstallExtension(long session, byte[] source, byte[][] out);
+
+    static native long nBusyHandlerCreate(int timeoutMs);
+
+    static native int nBusyHandlerFree(long handler);
+
+    static native int nBusyHandlerHandle(long handler);
+
+    static native int nBusyHandlerIsTimeout(long handler);
+
+    static native long nBusyHandlerRetryCount(long handler);
+
+    static native long nBusyHandlerElapsedMs(long handler);
+
+    static native int nBusyHandlerReset(long handler);
 }

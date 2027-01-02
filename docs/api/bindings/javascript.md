@@ -1,7 +1,7 @@
 # JavaScript 绑定
 
 目录 `bindings/js`，包名 `linkrs`，基于 `node:ffi`（Node 22+ 实验特性），
-零依赖，只发布纯 JavaScript 代码。
+零依赖，只发布纯 JavaScript 代码，并提供 `src/index.d.ts` 类型声明。
 
 ## 前置要求
 
@@ -11,6 +11,7 @@ export LINKRS_LIB=/path/to/liblinkrs.so   # 可选，默认搜 target/debug|rele
 node --experimental-ffi ...
 ```
 
+完整能力使用 `cargo build --features c_api,fulltext,migration,vector-qdrant`（需 `protoc`）。
 `src/native.js` 定位规则与 Python 一致；找不到抛 `LinkrsError` 并列出尝试过的路径。
 
 ## 用法
@@ -34,18 +35,41 @@ txn.commit();
 
 ## API 一览（`src/database.js`）
 
-- `Config`：`create/forFile/memory/close`。
-- `Database`：`open/openMemory/openWithConfig/close`、错误码/文本/版本、
-  `session`、空间/标签/边类型增删查（`createSpace/dropSpace/listSpaces/getSpace` 等，
-  属性定义走 JSON）。
-- `Session`：`useSpace/currentSpace`、`execute/executeParams`、
-  `validateQuery/explainQuery`、`statistics`、`begin/beginReadonly`。
-- `Transaction`：`execute/executeParams`、`commit/rollback`、
-  `savepoint/releaseSavepoint/rollbackToSavepoint`。
-- `Result`：`columnCount/rowCount/columnNames`、`rows/row(index)`。
+- `Config`：`create/forFile/memory`、`setCacheSize/setTimeout/setReadOnly/
+  setCreateIfMissing/setEnableWal/setCheckpointOnClose/setSyncMode/
+  setVectorEnabled/setVectorLocalDir/setVectorQdrant`、`isMemory/getPath/close`。
+- `Database`：`open/openMemory/openWithConfig/libversion/close`、错误码/文本、
+  `session`、空间/标签/边类型增删查、`getConfigValue/updateConfigValue/
+  resetConfigValue/bulkUpdateConfig`、`overview/exportToFile`、`killTransaction`、
+  `transactionCount/transactionList/transactionMetrics`、
+  `labelVersionHistory/appliedVersions`、`migrationPlan/migrationExecute/migrationRollback`。
+- `Session`：`useSpace/currentSpace`、`execute/executeParams/executeNamedParams/
+  executeWithVariables`、`validateQuery/explainQuery`、`statistics`、
+  `begin/beginReadonly/beginWithConfig`、`setAutocommit/getAutocommit`、
+  `busyTimeout/busyTimeoutGet`、`interrupt/clearInterrupt/isInterrupted`、
+  `changes/totalChanges/lastInsertVertexId/lastInsertEdgeId`、`batch/prepare`、
+  `setVariable/getVariable/removeVariable/variables`、
+  `fulltextSearch/hybridSearch/vectorCreateIndex/vectorDropIndex/vectorSearch`、
+  `exportResultToFile`、`loadExtension/unloadExtension/reloadExtension/
+  listExtensions/installExtension`。
+- `Transaction`：`execute/executeParams/executeNamedParams/executeWithVariables`、
+  `commit/rollback`、`savepoint/releaseSavepoint/rollbackToSavepoint`、
+  `info/listSavepoints/findSavepoint`。
+- `Result`：`columnCount/rowCount/columnNames/columnType/columnTypes`、
+  `executionTimeMs/rowsScanned`、`rows/row(index)`、`cellIsNull`、
+  `getInt/getFloat/getBool/getString/getBlob` 及 `*ByIndex` 变体。
+- `Batch`：`addVertex/addVertices/addEdge/addEdges/execute`、
+  `verticesInserted/edgesInserted/bufferedVertices/bufferedEdges/result`。
+- `Statement`：`bind/bindMany/clearBindings/reset/execute/executeUpdate/
+  paramCount/paramName/paramNames/executeRepeated/query`。
+- `BusyHandler`：`handle/isTimeout/retryCount/elapsedMs/reset/close`，
+  支持 `using`。
 
-查询参数支持空、布尔、整数、浮点、字符串、BigInt（`src/errors.js` 同 Python 的
-七组具名划分）。
+## 查询参数与错误
+
+参数支持空、布尔、整数、浮点、字符串、BigInt，以及 `Buffer`/`Uint8Array`（BLOB）；
+复杂值走 JSON 文本。错误类位于 `src/errors.js`，与 Python 同样的七组具名加基类划分。
+回调类符号（UDF/聚合/钩子/跟踪）暂不支持，见 `docs/plan/linkrs-bindings-design.md`。
 
 ## 测试
 

@@ -83,7 +83,7 @@ public final class Transaction implements AutoCloseable {
 
     /**
      * Execute a parameterized query. Params accept null, Boolean, integer
-     * numbers, floating numbers, String and raw UTF-8 byte arrays.
+     * numbers, floating numbers, String and binary byte arrays (blobs).
      */
     public Result executeParams(String query, List<Object> params) {
         if (params == null || params.isEmpty()) {
@@ -267,7 +267,7 @@ public final class Transaction implements AutoCloseable {
                     types[i] = 4;
                     strings[i] = s.getBytes(StandardCharsets.UTF_8);
                 } else if (item instanceof byte[] raw) {
-                    types[i] = 4;
+                    types[i] = 10;
                     strings[i] = raw;
                 } else {
                     throw new MisuseError(

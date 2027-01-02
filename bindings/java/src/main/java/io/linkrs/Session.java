@@ -104,7 +104,7 @@ public final class Session implements AutoCloseable {
 
     /**
      * Execute a parameterized query. Params accept null, Boolean, integer
-     * numbers, floating numbers, String and raw UTF-8 byte arrays.
+     * numbers, floating numbers, String and binary byte arrays (blobs).
      */
     public Result executeParams(String query, List<Object> params) {
         if (params == null || params.isEmpty()) {
@@ -459,6 +459,55 @@ public final class Session implements AutoCloseable {
             Json.check(NativeLib.nVectorSearch(handle, NativeLib.utf8(tag),
                     NativeLib.utf8(field), vectorJson, limit, threshold, out), handle);
             return Json.rowList(out[0]);
+        }
+    }
+
+    /** Load a dynamic UDF extension library from path. */
+    public void loadExtension(String path) {
+        synchronized (lock) {
+            long handle = requireOpen();
+            Json.check(NativeLib.nLoadExtension(handle, NativeLib.utf8(path)), handle);
+        }
+    }
+
+    /** Unload a previously loaded dynamic UDF extension by name. */
+    public void unloadExtension(String name) {
+        synchronized (lock) {
+            long handle = requireOpen();
+            Json.check(NativeLib.nUnloadExtension(handle, NativeLib.utf8(name)), handle);
+        }
+    }
+
+    /** Reload a loaded extension; reports whether the library reloaded. */
+    public boolean reloadExtension(String name) {
+        synchronized (lock) {
+            long handle = requireOpen();
+            int[] reloaded = new int[1];
+            Json.check(NativeLib.nReloadExtension(handle, NativeLib.utf8(name), reloaded), handle);
+            return reloaded[0] != 0;
+        }
+    }
+
+    /** All loaded extensions as decoded JSON entries. */
+    public List<Map<String, Object>> listExtensions() {
+        synchronized (lock) {
+            long handle = requireOpen();
+            byte[][] out = new byte[1][];
+            Json.check(NativeLib.nListExtensions(handle, out), handle);
+            if (out[0] == null) {
+                return List.of();
+            }
+            return Json.rowList(out[0]);
+        }
+    }
+
+    /** Install an extension from source; returns its registered name or null. */
+    public String installExtension(String source) {
+        synchronized (lock) {
+            long handle = requireOpen();
+            byte[][] out = new byte[1][];
+            Json.check(NativeLib.nInstallExtension(handle, NativeLib.utf8(source), out), handle);
+            return Json.text(out[0]);
         }
     }
 }

@@ -22,7 +22,7 @@
 | `linkrs_config_set_sync_mode(config, mode)` | 0=Full、1=Normal（默认）、2=Off；越界 `LINKRS_MISUSE` |
 | `linkrs_config_set_vector_enabled(config, enable)` | 向量子系统开关；无显式本地目录的内存库保持关闭 |
 | `linkrs_config_set_vector_local_dir(config, dir)` | 本地向量引擎数据目录；未设时由库路径派生 |
-| `linkrs_config_set_vector_qdrant(config, client_json)` | 远端 Qdrant 引擎（`vector-qdrant` 特性编译时才有该符号），`client_json` 为引擎配置 serde 文档 |
+| `linkrs_config_set_vector_qdrant(config, client_json)` | 远端 Qdrant 引擎，`client_json` 为 `[vector.qdrant]` 段（`QdrantConfig`）的 serde 文档，引擎开关随选择强制开启；符号始终导出，未启用 `vector-qdrant` 特性时返回 `LINKRS_NOT_IMPLEMENTED` |
 | `linkrs_config_is_memory(config)` | 是否内存配置：1 内存、0 文件、-1 空句柄 |
 | `linkrs_config_get_path(config)` | 读回库路径堆字符串，内存配置返回 NULL；`linkrs_free_string` 释放 |
 

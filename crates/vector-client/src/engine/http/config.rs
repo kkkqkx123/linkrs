@@ -39,6 +39,7 @@ pub fn field_type_to_qdrant(schema: PayloadSchemaType) -> &'static str {
         PayloadSchemaType::Bool => "bool",
         PayloadSchemaType::Geo => "geo",
         PayloadSchemaType::Datetime => "datetime",
+        PayloadSchemaType::Uuid => "uuid",
     }
 }
 
@@ -83,12 +84,6 @@ fn build_hnsw_json(hnsw: &HnswConfig) -> Value {
     if let Some(v) = hnsw.max_indexing_threads {
         obj.insert("max_indexing_threads".to_string(), json!(v));
     }
-    if let Some(v) = hnsw.on_disk {
-        obj.insert("on_disk".to_string(), json!(v));
-    }
-    if let Some(v) = hnsw.payload_m {
-        obj.insert("payload_m".to_string(), json!(v));
-    }
     Value::Object(obj)
 }
 
@@ -113,13 +108,16 @@ fn build_quantization_json(qt: &QuantizationType) -> Value {
         inner.insert("compression".to_string(), json!(ratio));
     }
 
-    let always_ram = match qt {
-        QuantizationType::Scalar { always_ram, .. }
-        | QuantizationType::Product { always_ram, .. }
-        | QuantizationType::Binary { always_ram } => always_ram,
+    // Qdrant only exposes a boolean `always_ram` flag; the engine's
+    // three-state placement maps onto it the same way the gRPC transport
+    // does (Pinned = true, Cached = false, Cold = leave unset).
+    let memory = match qt {
+        QuantizationType::Scalar { memory, .. }
+        | QuantizationType::Product { memory, .. }
+        | QuantizationType::Binary { memory } => memory,
     };
-    if let Some(v) = always_ram {
-        inner.insert("always_ram".to_string(), json!(v));
+    if let Some(always_ram) = memory.and_then(memory_to_always_ram) {
+        inner.insert("always_ram".to_string(), json!(always_ram));
     }
 
     if let QuantizationType::Scalar {
@@ -136,23 +134,17 @@ fn build_quantization_json(qt: &QuantizationType) -> Value {
 
 /// Build the REST body for `PUT /collections/{name}`.
 ///
-/// Every storage knob the shared [`CollectionConfig`] can express is emitted
-/// here; `None` leaves the server default untouched.
+/// The shared [`CollectionConfig`] no longer carries Qdrant-specific
+/// deployment knobs (sharding, replication, WAL and optimizer hints);
+/// the request body therefore only expresses vector parameters,
+/// quantization and the sparse-collection shape.
 pub fn build_create_collection_body(cfg: &CollectionConfig) -> Result<Value, VectorClientError> {
-    let mut vectors = build_vectors_json(
+    let vectors = build_vectors_json(
         cfg.vector_size,
         cfg.distance,
         &cfg.index,
         &cfg.quantization_config,
     )?;
-
-    // `vectors.on_disk` lives next to size/distance rather than at the
-    // collection level.
-    if let Some(on_disk) = cfg.vectors_on_disk {
-        if let Value::Object(ref mut map) = vectors {
-            map.insert("on_disk".to_string(), json!(on_disk));
-        }
-    }
 
     let mut body = serde_json::Map::new();
     if cfg.kind == simvec::VectorKind::Sparse {
@@ -160,69 +152,6 @@ pub fn build_create_collection_body(cfg: &CollectionConfig) -> Result<Value, Vec
         body.insert("sparse_vectors".to_string(), json!({ "sparse": {} }));
     } else {
         body.insert("vectors".to_string(), vectors);
-    }
-
-    if let Some(on_disk) = cfg.on_disk_payload {
-        body.insert("on_disk_payload".to_string(), json!(on_disk));
-    }
-
-    if let Some(shards) = cfg.shard_number {
-        body.insert("shard_number".to_string(), json!(shards));
-    }
-
-    if let Some(rf) = cfg.replication_factor {
-        body.insert("replication_factor".to_string(), json!(rf));
-    }
-
-    if let Some(wcf) = cfg.write_consistency_factor {
-        body.insert("write_consistency_factor".to_string(), json!(wcf));
-    }
-
-    if let Some(hints) = cfg.storage_hints.as_ref() {
-        if let Some(optimizers) = hints.optimizers.as_ref() {
-            let mut obj = serde_json::Map::new();
-            if let Some(v) = optimizers.deleted_threshold {
-                obj.insert("deleted_threshold".to_string(), json!(v));
-            }
-            if let Some(v) = optimizers.vacuum_min_vector_number {
-                obj.insert("vacuum_min_vector_number".to_string(), json!(v));
-            }
-            if let Some(v) = optimizers.default_segment_number {
-                obj.insert("default_segment_number".to_string(), json!(v));
-            }
-            if let Some(v) = optimizers.max_segment_size {
-                obj.insert("max_segment_size".to_string(), json!(v));
-            }
-            if let Some(v) = optimizers.memmap_threshold {
-                obj.insert("memmap_threshold".to_string(), json!(v));
-            }
-            if let Some(v) = optimizers.indexing_threshold {
-                obj.insert("indexing_threshold".to_string(), json!(v));
-            }
-            if let Some(v) = optimizers.flush_interval_sec {
-                obj.insert("flush_interval_sec".to_string(), json!(v));
-            }
-            if let Some(v) = optimizers.max_optimization_threads {
-                obj.insert("max_optimization_threads".to_string(), json!(v));
-            }
-            body.insert("optimizers_config".to_string(), Value::Object(obj));
-        }
-        if let Some(wal) = hints.wal.as_ref() {
-            let mut obj = serde_json::Map::new();
-            if let Some(v) = wal.wal_capacity_mb {
-                obj.insert("wal_capacity_mb".to_string(), json!(v));
-            }
-            if let Some(v) = wal.wal_segments_ahead {
-                obj.insert("wal_segments_ahead".to_string(), json!(v));
-            }
-            body.insert("wal_config".to_string(), Value::Object(obj));
-        }
-        if let Some(enabled) = hints.strict_mode_enabled {
-            body.insert(
-                "strict_mode_config".to_string(),
-                json!({ "enabled": enabled }),
-            );
-        }
     }
 
     Ok(Value::Object(body))
@@ -369,10 +298,22 @@ pub fn build_search_batch_body(searches: Vec<Value>) -> Value {
     })
 }
 
+/// Qdrant's `always_ram` flag next to the engine's three-state placement.
+///
+/// Same mapping as the gRPC transport: the two agree on the two states a
+/// boolean can express; `Cold` (never resident) has no Qdrant equivalent,
+/// so it is sent as "unset" and the server applies its own default.
+fn memory_to_always_ram(memory: simvec::Memory) -> Option<bool> {
+    match memory {
+        simvec::Memory::Pinned => Some(true),
+        simvec::Memory::Cached => Some(false),
+        simvec::Memory::Cold => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{OptimizersHints, StorageHints, WalHints};
 
     #[test]
     fn test_distance_to_qdrant() {
@@ -414,6 +355,7 @@ mod tests {
             field_type_to_qdrant(PayloadSchemaType::Datetime),
             "datetime"
         );
+        assert_eq!(field_type_to_qdrant(PayloadSchemaType::Uuid), "uuid");
     }
 
     #[test]
@@ -436,90 +378,13 @@ mod tests {
 
     #[test]
     fn test_build_create_collection_body_with_hnsw() {
-        let hnsw = HnswConfig::new(32, 200).with_on_disk(true);
+        let hnsw = HnswConfig::new(32, 200);
         let cfg = CollectionConfig::new(128, DistanceMetric::Dot).with_hnsw(hnsw);
         let body = build_create_collection_body(&cfg).unwrap();
         let vectors = body.get("vectors").unwrap();
         let hnsw_json = vectors.get("hnsw_config").unwrap();
         assert_eq!(hnsw_json.get("m").unwrap().as_u64(), Some(32));
         assert_eq!(hnsw_json.get("ef_construct").unwrap().as_u64(), Some(200));
-        assert_eq!(hnsw_json.get("on_disk").unwrap().as_bool(), Some(true));
-    }
-
-    #[test]
-    fn test_build_create_collection_body_with_shards() {
-        let cfg = CollectionConfig::new(384, DistanceMetric::Cosine).with_shard_number(3);
-        let body = build_create_collection_body(&cfg).unwrap();
-        assert_eq!(body.get("shard_number").unwrap().as_u64(), Some(3));
-    }
-
-    #[test]
-    fn test_build_create_collection_body_on_disk_payload() {
-        let cfg = CollectionConfig::new(384, DistanceMetric::Cosine).with_on_disk_payload(true);
-        let body = build_create_collection_body(&cfg).unwrap();
-        assert_eq!(body.get("on_disk_payload").unwrap().as_bool(), Some(true));
-    }
-
-    #[test]
-    fn test_build_create_collection_body_with_replication() {
-        let mut cfg = CollectionConfig::new(384, DistanceMetric::Cosine);
-        cfg.replication_factor = Some(2);
-        cfg.write_consistency_factor = Some(1);
-        let body = build_create_collection_body(&cfg).unwrap();
-        assert_eq!(body.get("replication_factor").unwrap().as_u64(), Some(2));
-        assert_eq!(
-            body.get("write_consistency_factor").unwrap().as_u64(),
-            Some(1)
-        );
-    }
-
-    #[test]
-    fn test_build_create_collection_body_vectors_on_disk() {
-        let cfg = CollectionConfig::new(384, DistanceMetric::Cosine).with_vectors_on_disk(true);
-        let body = build_create_collection_body(&cfg).unwrap();
-        assert_eq!(
-            body.get("vectors")
-                .and_then(|vectors| vectors.get("on_disk"))
-                .and_then(|value| value.as_bool()),
-            Some(true)
-        );
-    }
-
-    #[test]
-    fn test_build_create_collection_body_storage_hints() {
-        let hints = StorageHints {
-            optimizers: Some(OptimizersHints {
-                deleted_threshold: Some(0.3),
-                memmap_threshold: Some(20_000),
-                indexing_threshold: Some(10_000),
-                ..OptimizersHints::default()
-            }),
-            wal: Some(WalHints {
-                wal_capacity_mb: Some(64),
-                wal_segments_ahead: Some(1),
-            }),
-            strict_mode_enabled: Some(true),
-        };
-        let cfg = CollectionConfig::new(384, DistanceMetric::Cosine).with_storage_hints(hints);
-        let body = build_create_collection_body(&cfg).unwrap();
-        let optimizers = body.get("optimizers_config").unwrap();
-        assert_eq!(
-            optimizers.get("deleted_threshold").unwrap().as_f64(),
-            Some(0.3)
-        );
-        assert_eq!(
-            optimizers.get("memmap_threshold").unwrap().as_u64(),
-            Some(20_000)
-        );
-        let wal = body.get("wal_config").unwrap();
-        assert_eq!(wal.get("wal_capacity_mb").unwrap().as_u64(), Some(64));
-        assert_eq!(wal.get("wal_segments_ahead").unwrap().as_u64(), Some(1));
-        assert_eq!(
-            body.get("strict_mode_config")
-                .and_then(|value| value.get("enabled"))
-                .and_then(|value| value.as_bool()),
-            Some(true)
-        );
     }
 
     #[test]
@@ -644,8 +509,7 @@ mod tests {
         let hnsw = HnswConfig::new(16, 100)
             .with_full_scan_threshold(5000)
             .with_max_indexing_threads(4)
-            .with_on_disk(false)
-            .with_payload_m(8);
+            .with_ef_search(64);
         let json = super::super::config::build_hnsw_json(&hnsw);
         assert_eq!(json.get("m").unwrap().as_u64(), Some(16));
         assert_eq!(json.get("ef_construct").unwrap().as_u64(), Some(100));
@@ -654,8 +518,8 @@ mod tests {
             Some(5000)
         );
         assert_eq!(json.get("max_indexing_threads").unwrap().as_u64(), Some(4));
-        assert_eq!(json.get("on_disk").unwrap().as_bool(), Some(false));
-        assert_eq!(json.get("payload_m").unwrap().as_u64(), Some(8));
+        assert!(json.get("on_disk").is_none());
+        assert!(json.get("payload_m").is_none());
     }
 
     #[test]
@@ -663,7 +527,7 @@ mod tests {
         use crate::types::QuantizationType;
         let qt = QuantizationType::Scalar {
             quantile: Some(0.99),
-            always_ram: Some(true),
+            memory: Some(simvec::Memory::Pinned),
         };
         let json = super::super::config::build_quantization_json(&qt);
         let scalar = json.get("scalar").expect("scalar key should exist");

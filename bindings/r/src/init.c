@@ -146,6 +146,31 @@ SEXP C_linkrs_migration_plan_json(SEXP r_db, SEXP r_space, SEXP r_label, SEXP r_
 SEXP C_linkrs_migration_execute(SEXP r_db, SEXP r_plan);
 SEXP C_linkrs_migration_rollback(SEXP r_db, SEXP r_plan);
 
+SEXP C_linkrs_libversion(void);
+SEXP C_linkrs_cell_is_null(SEXP r_res, SEXP r_row, SEXP r_col);
+SEXP C_linkrs_get_int(SEXP r_res, SEXP r_row, SEXP r_col);
+SEXP C_linkrs_get_int_by_index(SEXP r_res, SEXP r_row, SEXP r_col);
+SEXP C_linkrs_get_float(SEXP r_res, SEXP r_row, SEXP r_col);
+SEXP C_linkrs_get_float_by_index(SEXP r_res, SEXP r_row, SEXP r_col);
+SEXP C_linkrs_get_bool(SEXP r_res, SEXP r_row, SEXP r_col);
+SEXP C_linkrs_get_bool_by_index(SEXP r_res, SEXP r_row, SEXP r_col);
+SEXP C_linkrs_get_string(SEXP r_res, SEXP r_row, SEXP r_col);
+SEXP C_linkrs_get_string_by_index(SEXP r_res, SEXP r_row, SEXP r_col);
+SEXP C_linkrs_get_blob(SEXP r_res, SEXP r_row, SEXP r_col);
+SEXP C_linkrs_get_blob_by_index(SEXP r_res, SEXP r_row, SEXP r_col);
+SEXP C_linkrs_load_extension(SEXP r_sess, SEXP r_path);
+SEXP C_linkrs_unload_extension(SEXP r_sess, SEXP r_name);
+SEXP C_linkrs_reload_extension(SEXP r_sess, SEXP r_name);
+SEXP C_linkrs_list_extensions(SEXP r_sess);
+SEXP C_linkrs_install_extension(SEXP r_sess, SEXP r_source);
+SEXP C_linkrs_busy_handler_create(SEXP r_timeout_ms);
+SEXP C_linkrs_busy_handler_free(SEXP r_handler);
+SEXP C_linkrs_busy_handler_handle(SEXP r_handler);
+SEXP C_linkrs_busy_handler_is_timeout(SEXP r_handler);
+SEXP C_linkrs_busy_handler_retry_count(SEXP r_handler);
+SEXP C_linkrs_busy_handler_elapsed_ms(SEXP r_handler);
+SEXP C_linkrs_busy_handler_reset(SEXP r_handler);
+
 static const R_CallMethodDef call_methods[] = {
     {"C_linkrs_open", (DL_FUNC) &C_linkrs_open, 1},
     {"C_linkrs_open_memory", (DL_FUNC) &C_linkrs_open_memory, 0},
@@ -281,6 +306,30 @@ static const R_CallMethodDef call_methods[] = {
     {"C_linkrs_migration_plan_json", (DL_FUNC) &C_linkrs_migration_plan_json, 7},
     {"C_linkrs_migration_execute", (DL_FUNC) &C_linkrs_migration_execute, 2},
     {"C_linkrs_migration_rollback", (DL_FUNC) &C_linkrs_migration_rollback, 2},
+    {"C_linkrs_libversion", (DL_FUNC) &C_linkrs_libversion, 0},
+    {"C_linkrs_cell_is_null", (DL_FUNC) &C_linkrs_cell_is_null, 3},
+    {"C_linkrs_get_int", (DL_FUNC) &C_linkrs_get_int, 3},
+    {"C_linkrs_get_int_by_index", (DL_FUNC) &C_linkrs_get_int_by_index, 3},
+    {"C_linkrs_get_float", (DL_FUNC) &C_linkrs_get_float, 3},
+    {"C_linkrs_get_float_by_index", (DL_FUNC) &C_linkrs_get_float_by_index, 3},
+    {"C_linkrs_get_bool", (DL_FUNC) &C_linkrs_get_bool, 3},
+    {"C_linkrs_get_bool_by_index", (DL_FUNC) &C_linkrs_get_bool_by_index, 3},
+    {"C_linkrs_get_string", (DL_FUNC) &C_linkrs_get_string, 3},
+    {"C_linkrs_get_string_by_index", (DL_FUNC) &C_linkrs_get_string_by_index, 3},
+    {"C_linkrs_get_blob", (DL_FUNC) &C_linkrs_get_blob, 3},
+    {"C_linkrs_get_blob_by_index", (DL_FUNC) &C_linkrs_get_blob_by_index, 3},
+    {"C_linkrs_load_extension", (DL_FUNC) &C_linkrs_load_extension, 2},
+    {"C_linkrs_unload_extension", (DL_FUNC) &C_linkrs_unload_extension, 2},
+    {"C_linkrs_reload_extension", (DL_FUNC) &C_linkrs_reload_extension, 2},
+    {"C_linkrs_list_extensions", (DL_FUNC) &C_linkrs_list_extensions, 1},
+    {"C_linkrs_install_extension", (DL_FUNC) &C_linkrs_install_extension, 2},
+    {"C_linkrs_busy_handler_create", (DL_FUNC) &C_linkrs_busy_handler_create, 1},
+    {"C_linkrs_busy_handler_free", (DL_FUNC) &C_linkrs_busy_handler_free, 1},
+    {"C_linkrs_busy_handler_handle", (DL_FUNC) &C_linkrs_busy_handler_handle, 1},
+    {"C_linkrs_busy_handler_is_timeout", (DL_FUNC) &C_linkrs_busy_handler_is_timeout, 1},
+    {"C_linkrs_busy_handler_retry_count", (DL_FUNC) &C_linkrs_busy_handler_retry_count, 1},
+    {"C_linkrs_busy_handler_elapsed_ms", (DL_FUNC) &C_linkrs_busy_handler_elapsed_ms, 1},
+    {"C_linkrs_busy_handler_reset", (DL_FUNC) &C_linkrs_busy_handler_reset, 1},
     {NULL, NULL, 0}
 };
 

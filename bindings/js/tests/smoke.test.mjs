@@ -1,6 +1,12 @@
 import { describe, it, before, after } from "node:test";
 import assert from "node:assert/strict";
-import { Database, LinkrsError, MisuseError } from "../src/index.js";
+import {
+  BusyHandler,
+  Database,
+  LinkrsError,
+  MisuseError,
+  TypeMismatchError,
+} from "../src/index.js";
 
 describe("linkrs js binding smoke", () => {
   let db;
@@ -91,6 +97,71 @@ describe("linkrs js binding smoke", () => {
     db.dropTag("g", "user");
     db.dropSpace("g");
     assert.deepEqual(db.listSpaces(), []);
+  });
+
+  it("reads typed cells, blobs, extensions and busy handlers", () => {
+    const session = db.session();
+    try {
+      const result = session.execute("RETURN 1 AS n, 1.5 AS f, true AS b, 'hi' AS s");
+      try {
+        assert.equal(result.cellIsNull(0, 0), false);
+        assert.equal(result.getInt(0, "n"), 1n);
+        assert.equal(result.getIntByIndex(0, 0), 1n);
+        assert.equal(result.getFloat(0, "f"), 1.5);
+        assert.equal(result.getFloatByIndex(0, 1), 1.5);
+        assert.equal(result.getBool(0, "b"), true);
+        assert.equal(result.getBoolByIndex(0, 2), true);
+        assert.equal(result.getString(0, "s"), "hi");
+        assert.equal(result.getStringByIndex(0, 3), "hi");
+        assert.throws(() => result.getInt(0, "s"), TypeMismatchError);
+        assert.throws(() => result.getString(0, "n"), TypeMismatchError);
+        assert.throws(() => result.cellIsNull(9, 0), MisuseError);
+      } finally {
+        result.close();
+      }
+
+      const nullResult = session.executeParams("RETURN @param_0 AS v", [null]);
+      try {
+        assert.equal(nullResult.cellIsNull(0, 0), true);
+      } finally {
+        nullResult.close();
+      }
+
+      const payload = Buffer.from([0x00, 0x01, 0xff, 0x62, 0x69, 0x6e]);
+      const blobResult = session.executeParams("RETURN @param_0 AS blob", [payload]);
+      try {
+        assert.deepEqual(blobResult.getBlob(0, "blob"), payload);
+        assert.deepEqual(blobResult.getBlobByIndex(0, 0), payload);
+        assert.throws(() => blobResult.getString(0, "blob"), TypeMismatchError);
+      } finally {
+        blobResult.close();
+      }
+
+      assert.deepEqual(session.listExtensions(), []);
+      assert.throws(() => session.unloadExtension("missing_extension"), LinkrsError);
+      assert.throws(() => session.reloadExtension("missing_extension"), LinkrsError);
+      assert.throws(() => session.loadExtension("/nonexistent/linkrs_extension.so"), LinkrsError);
+      assert.throws(
+        () => session.installExtension("/nonexistent/linkrs_extension.so"),
+        LinkrsError,
+      );
+
+      const handler = new BusyHandler(50);
+      try {
+        assert.equal(handler.handle(), true);
+        assert.ok(handler.retryCount() >= 1);
+        assert.ok(handler.elapsedMs() >= 0n);
+        assert.equal(handler.isTimeout(), false);
+        handler.reset();
+        assert.equal(handler.retryCount(), 0);
+      } finally {
+        handler.close();
+      }
+      assert.equal(handler.closed, true);
+      assert.throws(() => handler.handle(), MisuseError);
+    } finally {
+      session.close();
+    }
   });
 
   it("maps errors to typed exceptions", () => {

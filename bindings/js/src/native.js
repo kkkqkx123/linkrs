@@ -103,6 +103,35 @@ const DEFINITIONS = {
   linkrs_result_rows_scanned: { arguments: ["pointer", "pointer"], return: "int32" },
   linkrs_row_to_json: { arguments: ["pointer", "int32", "pointer"], return: "int32" },
   linkrs_result_to_json: { arguments: ["pointer", "pointer"], return: "int32" },
+  linkrs_cell_is_null: { arguments: ["pointer", "int32", "int32"], return: "int32" },
+  linkrs_get_int: { arguments: ["pointer", "int32", "string", "pointer"], return: "int32" },
+  linkrs_get_int_by_index: {
+    arguments: ["pointer", "int32", "int32", "pointer"],
+    return: "int32",
+  },
+  linkrs_get_float: { arguments: ["pointer", "int32", "string", "pointer"], return: "int32" },
+  linkrs_get_float_by_index: {
+    arguments: ["pointer", "int32", "int32", "pointer"],
+    return: "int32",
+  },
+  linkrs_get_bool: { arguments: ["pointer", "int32", "string", "pointer"], return: "int32" },
+  linkrs_get_bool_by_index: {
+    arguments: ["pointer", "int32", "int32", "pointer"],
+    return: "int32",
+  },
+  linkrs_get_string: {
+    arguments: ["pointer", "int32", "string", "pointer"],
+    return: "pointer",
+  },
+  linkrs_get_string_by_index: {
+    arguments: ["pointer", "int32", "int32", "pointer"],
+    return: "pointer",
+  },
+  linkrs_get_blob: { arguments: ["pointer", "int32", "string", "pointer"], return: "pointer" },
+  linkrs_get_blob_by_index: {
+    arguments: ["pointer", "int32", "int32", "pointer"],
+    return: "pointer",
+  },
   linkrs_txn_begin: { arguments: ["pointer", "pointer"], return: "int32" },
   linkrs_txn_begin_readonly: { arguments: ["pointer", "pointer"], return: "int32" },
   linkrs_txn_begin_with_config: {
@@ -227,6 +256,24 @@ const DEFINITIONS = {
   },
   linkrs_stmt_query: { arguments: ["pointer"], return: "pointer" },
   linkrs_stmt_free: { arguments: ["pointer"], return: "void" },
+  linkrs_load_extension: { arguments: ["pointer", "string"], return: "int32" },
+  linkrs_unload_extension: { arguments: ["pointer", "string"], return: "int32" },
+  linkrs_reload_extension: {
+    arguments: ["pointer", "string", "pointer"],
+    return: "int32",
+  },
+  linkrs_list_extensions: { arguments: ["pointer", "pointer"], return: "int32" },
+  linkrs_install_extension: {
+    arguments: ["pointer", "string", "pointer"],
+    return: "int32",
+  },
+  linkrs_busy_handler_create: { arguments: ["int32"], return: "pointer" },
+  linkrs_busy_handler_free: { arguments: ["pointer"], return: "int32" },
+  linkrs_busy_handler_handle: { arguments: ["pointer"], return: "int32" },
+  linkrs_busy_handler_is_timeout: { arguments: ["pointer"], return: "int32" },
+  linkrs_busy_handler_retry_count: { arguments: ["pointer"], return: "uint32" },
+  linkrs_busy_handler_elapsed_ms: { arguments: ["pointer"], return: "uint64" },
+  linkrs_busy_handler_reset: { arguments: ["pointer"], return: "int32" },
   linkrs_session_set_variable: {
     arguments: ["pointer", "string", "pointer"],
     return: "int32",

@@ -836,13 +836,13 @@ impl VectorEngineHandle for QdrantEngineHandle {
         distance: simvec::DistanceMetric,
     ) -> CollectionConfig {
         let mut config = CollectionConfig::new(vector_size, distance);
-        // Qdrant's own defaults are m=16, ef_construct=100 with a payload
-        // graph of the same width; keep them when configuration stays silent.
+        // Qdrant's own defaults are m=16, ef_construct=100; keep them when
+        // configuration stays silent.
         config.index = simvec::IndexConfig::Hnsw(
             self.defaults
                 .hnsw
                 .clone()
-                .unwrap_or_else(|| simvec::HnswConfig::new(16, 100).with_payload_m(16)),
+                .unwrap_or_else(|| simvec::HnswConfig::new(16, 100)),
         );
         self.defaults.apply(&mut config);
         config

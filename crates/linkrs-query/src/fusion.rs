@@ -549,8 +549,8 @@ pub fn fuse_hybrid_branches(
     vid_type: &linkrs_core::DataType,
     fulltext: Vec<SearchHit>,
     vector: Vec<SearchHit>,
-    fetch_edges: Option<&dyn Fn(&VertexId) -> Result<Vec<Edge>, String>>,
-    property_of: Option<&dyn Fn(&VertexId, &str) -> Option<Value>>,
+    fetch_edges: Option<&(dyn Fn(&VertexId) -> Result<Vec<Edge>, String> + Send + Sync)>,
+    property_of: Option<&(dyn Fn(&VertexId, &str) -> Option<Value> + Send + Sync)>,
 ) -> Result<Vec<SearchHit>, String> {
     request.validate()?;
     let mut executed = request.clone();
@@ -736,8 +736,8 @@ pub async fn search_hybrid_with_graph(
     request: &HybridFusionRequest,
     query_text: &str,
     query_vector: Vec<f32>,
-    fetch_edges: Option<&dyn Fn(&VertexId) -> Result<Vec<Edge>, String>>,
-    property_of: Option<&dyn Fn(&VertexId, &str) -> Option<Value>>,
+    fetch_edges: Option<&(dyn Fn(&VertexId) -> Result<Vec<Edge>, String> + Send + Sync)>,
+    property_of: Option<&(dyn Fn(&VertexId, &str) -> Option<Value> + Send + Sync)>,
 ) -> Result<Vec<SearchHit>, String> {
     request.validate()?;
     let (fulltext_hits, vector_hits) = fetch_branch_hits(

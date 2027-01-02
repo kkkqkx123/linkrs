@@ -1,6 +1,7 @@
 package linkrs
 
 import (
+	"bytes"
 	"testing"
 )
 
@@ -160,5 +161,152 @@ func TestErrorMapping(t *testing.T) {
 	}
 	if _, err := session.Execute("SHOW SPACES"); err != nil {
 		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+func TestCellsBlobExtensionsAndBusyHandler(t *testing.T) {
+	db, err := OpenMemory()
+	must(t, err)
+	defer func() { must(t, db.Close()) }()
+
+	session, err := db.Session()
+	must(t, err)
+	defer func() { must(t, session.Close()) }()
+
+	result, err := session.Execute("RETURN 1 AS n, 1.5 AS f, true AS b, 'hi' AS s")
+	must(t, err)
+	defer func() { must(t, result.Close()) }()
+
+	flag, err := result.CellIsNull(0, 0)
+	must(t, err)
+	if flag {
+		t.Fatal("expected non-null cell")
+	}
+	n, err := result.GetInt(0, "n")
+	must(t, err)
+	if n != 1 {
+		t.Fatalf("unexpected int cell: %d", n)
+	}
+	ni, err := result.GetIntByIndex(0, 0)
+	must(t, err)
+	if ni != 1 {
+		t.Fatalf("unexpected indexed int cell: %d", ni)
+	}
+	f, err := result.GetFloat(0, "f")
+	must(t, err)
+	if f != 1.5 {
+		t.Fatalf("unexpected float cell: %v", f)
+	}
+	fi, err := result.GetFloatByIndex(0, 1)
+	must(t, err)
+	if fi != 1.5 {
+		t.Fatalf("unexpected indexed float cell: %v", fi)
+	}
+	b, err := result.GetBool(0, "b")
+	must(t, err)
+	if !b {
+		t.Fatal("expected true boolean cell")
+	}
+	bi, err := result.GetBoolByIndex(0, 2)
+	must(t, err)
+	if !bi {
+		t.Fatal("expected indexed true boolean cell")
+	}
+	s, err := result.GetString(0, "s")
+	must(t, err)
+	if s != "hi" {
+		t.Fatalf("unexpected string cell: %q", s)
+	}
+	si, err := result.GetStringByIndex(0, 3)
+	must(t, err)
+	if si != "hi" {
+		t.Fatalf("unexpected indexed string cell: %q", si)
+	}
+	if _, err := result.GetInt(0, "s"); !IsMismatch(err) {
+		t.Fatalf("expected mismatch for string cell as int, got %v", err)
+	}
+	if _, err := result.GetString(0, "n"); !IsMismatch(err) {
+		t.Fatalf("expected mismatch for int cell as string, got %v", err)
+	}
+	if _, err := result.CellIsNull(9, 0); !IsMisuse(err) {
+		t.Fatalf("expected misuse for out-of-range cell, got %v", err)
+	}
+
+	nullResult, err := session.ExecuteParams("RETURN @param_0 AS v", []any{nil})
+	must(t, err)
+	isNull, err := nullResult.CellIsNull(0, 0)
+	must(t, err)
+	if !isNull {
+		t.Fatal("expected null cell")
+	}
+	must(t, nullResult.Close())
+
+	payload := []byte{0x00, 0x01, 0xff, 0x62, 0x69, 0x6e}
+	blobResult, err := session.ExecuteParams("RETURN @param_0 AS blob", []any{payload})
+	must(t, err)
+	blob, err := blobResult.GetBlob(0, "blob")
+	must(t, err)
+	if !bytes.Equal(blob, payload) {
+		t.Fatalf("unexpected blob: %v", blob)
+	}
+	blobIndex, err := blobResult.GetBlobByIndex(0, 0)
+	must(t, err)
+	if !bytes.Equal(blobIndex, payload) {
+		t.Fatalf("unexpected indexed blob: %v", blobIndex)
+	}
+	if _, err := blobResult.GetString(0, "blob"); !IsMismatch(err) {
+		t.Fatalf("expected mismatch for blob cell as string, got %v", err)
+	}
+	must(t, blobResult.Close())
+
+	extensions, err := session.ListExtensions()
+	must(t, err)
+	if len(extensions) != 0 {
+		t.Fatalf("expected no extensions, got %v", extensions)
+	}
+	if err := session.UnloadExtension("missing_extension"); err == nil {
+		t.Fatal("expected error unloading missing extension")
+	}
+	if _, err := session.ReloadExtension("missing_extension"); err == nil {
+		t.Fatal("expected error reloading missing extension")
+	}
+	if err := session.LoadExtension("/nonexistent/linkrs_extension.so"); err == nil {
+		t.Fatal("expected error loading missing extension")
+	}
+	if _, err := session.InstallExtension("/nonexistent/linkrs_extension.so"); err == nil {
+		t.Fatal("expected error installing missing extension")
+	}
+
+	handler, err := NewBusyHandler(50)
+	must(t, err)
+	keepWaiting, err := handler.Handle()
+	must(t, err)
+	if !keepWaiting {
+		t.Fatal("expected busy handler to keep waiting")
+	}
+	retries, err := handler.RetryCount()
+	must(t, err)
+	if retries < 1 {
+		t.Fatalf("unexpected retry count: %d", retries)
+	}
+	elapsed, err := handler.ElapsedMs()
+	must(t, err)
+	if elapsed < 0 {
+		t.Fatalf("unexpected elapsed time: %d", elapsed)
+	}
+	timeout, err := handler.IsTimeout()
+	must(t, err)
+	if timeout {
+		t.Fatal("expected timeout not to have expired yet")
+	}
+	must(t, handler.Reset())
+	retries, err = handler.RetryCount()
+	must(t, err)
+	if retries != 0 {
+		t.Fatalf("expected retry count reset to zero, got %d", retries)
+	}
+	must(t, handler.Close())
+	if _, err := handler.Handle(); !IsMisuse(err) {
+		t.Fatalf("expected misuse on closed busy handler, got %v", err)
 	}
 }

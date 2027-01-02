@@ -76,8 +76,9 @@ func nullableString(text *string) *C.char {
 func strPtr(text string) *string { return &text }
 
 // packValues builds a C array of linkrs_value_t scalars. Only nil, bool,
-// int64, float64 and string are accepted. Returned free functions release
-// the CString copies; call them after the FFI call returns.
+// int/int64, float64, string and []byte are accepted. []byte copies its
+// bytes into a C allocation and tags the value as a binary blob. Returned
+// free functions release the C copies; call them after the FFI call returns.
 func packValues(params []any) ([]C.struct_linkrs_value_t, []func(), error) {
 	values := make([]C.struct_linkrs_value_t, len(params))
 	var frees []func()
@@ -106,6 +107,13 @@ func packValues(params []any) ([]C.struct_linkrs_value_t, []func(), error) {
 			str := (*C.struct_linkrs_string_t)(unsafe.Pointer(&values[i].data))
 			str.data = raw
 			str.len = C.uintptr_t(len(v))
+		case []byte:
+			raw := C.CBytes(v)
+			frees = append(frees, func() { C.free(raw) })
+			values[i].type_ = C.LINKRS_BLOB
+			blob := (*C.struct_linkrs_blob_t)(unsafe.Pointer(&values[i].data))
+			blob.data = (*C.uint8_t)(raw)
+			blob.len = C.uintptr_t(len(v))
 		default:
 			for _, free := range frees {
 				free()
@@ -1581,6 +1589,91 @@ func (s *Session) Variables() (map[string]any, error) {
 	return snapshot, nil
 }
 
+// LoadExtension loads a dynamic UDF library from path.
+func (s *Session) LoadExtension(path string) error {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed || s.handle == nil {
+		return newError(CodeMisuse, ExtendedNone, -1, "session is closed")
+	}
+	cPath := cString(path)
+	defer C.free(unsafe.Pointer(cPath))
+	return s.fail(C.linkrs_load_extension(s.handle, cPath))
+}
+
+// UnloadExtension unloads a previously loaded dynamic UDF by function name.
+func (s *Session) UnloadExtension(name string) error {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed || s.handle == nil {
+		return newError(CodeMisuse, ExtendedNone, -1, "session is closed")
+	}
+	cName := cString(name)
+	defer C.free(unsafe.Pointer(cName))
+	return s.fail(C.linkrs_unload_extension(s.handle, cName))
+}
+
+// ReloadExtension reloads a loaded extension and reports whether the
+// library was actually reloaded.
+func (s *Session) ReloadExtension(name string) (bool, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed || s.handle == nil {
+		return false, newError(CodeMisuse, ExtendedNone, -1, "session is closed")
+	}
+	cName := cString(name)
+	defer C.free(unsafe.Pointer(cName))
+	var reloaded C.int
+	if err := s.fail(C.linkrs_reload_extension(s.handle, cName, &reloaded)); err != nil {
+		return false, err
+	}
+	return reloaded != 0, nil
+}
+
+// ListExtensions returns all loaded extensions as decoded JSON entries.
+func (s *Session) ListExtensions() ([]map[string]any, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed || s.handle == nil {
+		return nil, newError(CodeMisuse, ExtendedNone, -1, "session is closed")
+	}
+	var out *C.char
+	if err := s.fail(C.linkrs_list_extensions(s.handle, &out)); err != nil {
+		return nil, err
+	}
+	if out == nil {
+		return []map[string]any{}, nil
+	}
+	var entries []map[string]any
+	if err := decodeText(out, &entries); err != nil {
+		return nil, err
+	}
+	if entries == nil {
+		entries = []map[string]any{}
+	}
+	return entries, nil
+}
+
+// InstallExtension installs an extension from source and returns its
+// registered name, or nil when the engine reported none.
+func (s *Session) InstallExtension(source string) (*string, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed || s.handle == nil {
+		return nil, newError(CodeMisuse, ExtendedNone, -1, "session is closed")
+	}
+	cSource := cString(source)
+	defer C.free(unsafe.Pointer(cSource))
+	var out *C.char
+	if err := s.fail(C.linkrs_install_extension(s.handle, cSource, &out)); err != nil {
+		return nil, err
+	}
+	if out == nil {
+		return nil, nil
+	}
+	return strPtr(takeString(out)), nil
+}
+
 // FulltextSearch searches the fulltext index over (tag, field).
 func (s *Session) FulltextSearch(tag, field, query string, limit uint64) ([]map[string]any, error) {
 	s.mu.RLock()
@@ -1934,6 +2027,191 @@ func (r *Result) RowsScanned() (uint64, error) {
 		return 0, err
 	}
 	return uint64(out), nil
+}
+
+// CellIsNull reports whether the cell at (row, column index) is an explicit
+// NULL. Out-of-range indexes report misuse.
+func (r *Result) CellIsNull(row int, col int) (bool, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if r.closed || r.handle == nil {
+		return false, newError(CodeMisuse, ExtendedNone, -1, "result is closed")
+	}
+	flag := int(C.linkrs_cell_is_null(r.handle, C.int(row), C.int(col)))
+	if flag < 0 {
+		return false, newError(CodeMisuse, ExtendedNone, -1, "cell index out of range")
+	}
+	return flag == 1, nil
+}
+
+// GetInt reads an integer cell by column name.
+func (r *Result) GetInt(row int, col string) (int64, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if r.closed || r.handle == nil {
+		return 0, newError(CodeMisuse, ExtendedNone, -1, "result is closed")
+	}
+	cCol := cString(col)
+	defer C.free(unsafe.Pointer(cCol))
+	var out C.int64_t
+	if err := r.session.fail(C.linkrs_get_int(r.handle, C.int(row), cCol, &out)); err != nil {
+		return 0, err
+	}
+	return int64(out), nil
+}
+
+// GetIntByIndex reads an integer cell by column index.
+func (r *Result) GetIntByIndex(row int, col int) (int64, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if r.closed || r.handle == nil {
+		return 0, newError(CodeMisuse, ExtendedNone, -1, "result is closed")
+	}
+	var out C.int64_t
+	if err := r.session.fail(C.linkrs_get_int_by_index(r.handle, C.int(row), C.int(col), &out)); err != nil {
+		return 0, err
+	}
+	return int64(out), nil
+}
+
+// GetFloat reads a floating-point cell by column name.
+func (r *Result) GetFloat(row int, col string) (float64, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if r.closed || r.handle == nil {
+		return 0, newError(CodeMisuse, ExtendedNone, -1, "result is closed")
+	}
+	cCol := cString(col)
+	defer C.free(unsafe.Pointer(cCol))
+	var out C.double
+	if err := r.session.fail(C.linkrs_get_float(r.handle, C.int(row), cCol, &out)); err != nil {
+		return 0, err
+	}
+	return float64(out), nil
+}
+
+// GetFloatByIndex reads a floating-point cell by column index.
+func (r *Result) GetFloatByIndex(row int, col int) (float64, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if r.closed || r.handle == nil {
+		return 0, newError(CodeMisuse, ExtendedNone, -1, "result is closed")
+	}
+	var out C.double
+	if err := r.session.fail(C.linkrs_get_float_by_index(r.handle, C.int(row), C.int(col), &out)); err != nil {
+		return 0, err
+	}
+	return float64(out), nil
+}
+
+// GetBool reads a boolean cell by column name.
+func (r *Result) GetBool(row int, col string) (bool, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if r.closed || r.handle == nil {
+		return false, newError(CodeMisuse, ExtendedNone, -1, "result is closed")
+	}
+	cCol := cString(col)
+	defer C.free(unsafe.Pointer(cCol))
+	var out C.bool
+	if err := r.session.fail(C.linkrs_get_bool(r.handle, C.int(row), cCol, &out)); err != nil {
+		return false, err
+	}
+	return bool(out), nil
+}
+
+// GetBoolByIndex reads a boolean cell by column index.
+func (r *Result) GetBoolByIndex(row int, col int) (bool, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if r.closed || r.handle == nil {
+		return false, newError(CodeMisuse, ExtendedNone, -1, "result is closed")
+	}
+	var out C.bool
+	if err := r.session.fail(C.linkrs_get_bool_by_index(r.handle, C.int(row), C.int(col), &out)); err != nil {
+		return false, err
+	}
+	return bool(out), nil
+}
+
+// GetString reads a string cell by column name.
+func (r *Result) GetString(row int, col string) (string, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if r.closed || r.handle == nil {
+		return "", newError(CodeMisuse, ExtendedNone, -1, "result is closed")
+	}
+	cCol := cString(col)
+	defer C.free(unsafe.Pointer(cCol))
+	size := C.int(-1)
+	ptr := C.linkrs_get_string(r.handle, C.int(row), cCol, &size)
+	if ptr == nil {
+		return "", newError(CodeMismatch, ExtendedNone, -1, "cell is not a string")
+	}
+	text := C.GoStringN(ptr, size)
+	C.linkrs_free_string(ptr)
+	return text, nil
+}
+
+// GetStringByIndex reads a string cell by column index.
+func (r *Result) GetStringByIndex(row int, col int) (string, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if r.closed || r.handle == nil {
+		return "", newError(CodeMisuse, ExtendedNone, -1, "result is closed")
+	}
+	size := C.int(-1)
+	ptr := C.linkrs_get_string_by_index(r.handle, C.int(row), C.int(col), &size)
+	if ptr == nil {
+		return "", newError(CodeMismatch, ExtendedNone, -1, "cell is not a string")
+	}
+	text := C.GoStringN(ptr, size)
+	C.linkrs_free_string(ptr)
+	return text, nil
+}
+
+// GetBlob reads a binary cell by column name as a copied byte slice.
+func (r *Result) GetBlob(row int, col string) ([]byte, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if r.closed || r.handle == nil {
+		return nil, newError(CodeMisuse, ExtendedNone, -1, "result is closed")
+	}
+	cCol := cString(col)
+	defer C.free(unsafe.Pointer(cCol))
+	size := C.int(-1)
+	ptr := C.linkrs_get_blob(r.handle, C.int(row), cCol, &size)
+	if size < 0 || (size > 0 && ptr == nil) {
+		return nil, newError(CodeMismatch, ExtendedNone, -1, "cell is not a blob")
+	}
+	if size == 0 {
+		return []byte{}, nil
+	}
+	if ptr == nil {
+		return nil, newError(CodeMismatch, ExtendedNone, -1, "cell is not a blob")
+	}
+	return C.GoBytes(unsafe.Pointer(ptr), size), nil
+}
+
+// GetBlobByIndex reads a binary cell by column index as a copied byte slice.
+func (r *Result) GetBlobByIndex(row int, col int) ([]byte, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if r.closed || r.handle == nil {
+		return nil, newError(CodeMisuse, ExtendedNone, -1, "result is closed")
+	}
+	size := C.int(-1)
+	ptr := C.linkrs_get_blob_by_index(r.handle, C.int(row), C.int(col), &size)
+	if size < 0 || (size > 0 && ptr == nil) {
+		return nil, newError(CodeMismatch, ExtendedNone, -1, "cell is not a blob")
+	}
+	if size == 0 {
+		return []byte{}, nil
+	}
+	if ptr == nil {
+		return nil, newError(CodeMismatch, ExtendedNone, -1, "cell is not a blob")
+	}
+	return C.GoBytes(unsafe.Pointer(ptr), size), nil
 }
 
 // Transaction owns one native transaction handle and keeps its session alive.
@@ -2618,4 +2896,104 @@ func (s *Statement) Query() (*string, error) {
 		return nil, nil
 	}
 	return strPtr(takeString(out)), nil
+}
+
+// BusyHandler owns one native busy-handler handle. The caller drives the
+// retry accounting explicitly; the engine never invokes it.
+type BusyHandler struct {
+	mu     sync.RWMutex
+	handle *C.struct_linkrs_busy_handler_t
+	closed bool
+}
+
+// NewBusyHandler creates a busy handler with timeoutMs milliseconds; zero
+// means no wait.
+func NewBusyHandler(timeoutMs int) (*BusyHandler, error) {
+	handle := C.linkrs_busy_handler_create(C.int(timeoutMs))
+	if handle == nil {
+		return nil, newError(CodeNoMem, ExtendedNone, -1, "failed to allocate busy handler")
+	}
+	handler := &BusyHandler{handle: handle}
+	runtime.SetFinalizer(handler, func(target *BusyHandler) { _ = target.Close() })
+	return handler, nil
+}
+
+// Close releases the busy handler. Safe to call more than once.
+func (b *BusyHandler) Close() error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed {
+		return nil
+	}
+	b.closed = true
+	handle := b.handle
+	b.handle = nil
+	if handle != nil {
+		if code := C.linkrs_busy_handler_free(handle); code != C.int(CodeOK) {
+			return newError(int(code), ExtendedNone, -1, lastMessage())
+		}
+	}
+	return nil
+}
+
+// Closed reports whether the busy handler has been closed.
+func (b *BusyHandler) Closed() bool {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return b.closed
+}
+
+// Handle records one busy wait step; true means keep waiting, false means
+// the timeout expired.
+func (b *BusyHandler) Handle() (bool, error) {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	if b.closed || b.handle == nil {
+		return false, newError(CodeMisuse, ExtendedNone, -1, "busy handler is closed")
+	}
+	return C.linkrs_busy_handler_handle(b.handle) != 0, nil
+}
+
+// IsTimeout reports whether the busy timeout has expired.
+func (b *BusyHandler) IsTimeout() (bool, error) {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	if b.closed || b.handle == nil {
+		return false, newError(CodeMisuse, ExtendedNone, -1, "busy handler is closed")
+	}
+	return C.linkrs_busy_handler_is_timeout(b.handle) != 0, nil
+}
+
+// RetryCount returns the number of retry steps recorded so far.
+func (b *BusyHandler) RetryCount() (uint32, error) {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	if b.closed || b.handle == nil {
+		return 0, newError(CodeMisuse, ExtendedNone, -1, "busy handler is closed")
+	}
+	return uint32(C.linkrs_busy_handler_retry_count(b.handle)), nil
+}
+
+// ElapsedMs returns elapsed milliseconds since creation or the last reset.
+func (b *BusyHandler) ElapsedMs() (uint64, error) {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	if b.closed || b.handle == nil {
+		return 0, newError(CodeMisuse, ExtendedNone, -1, "busy handler is closed")
+	}
+	return uint64(C.linkrs_busy_handler_elapsed_ms(b.handle)), nil
+}
+
+// Reset resets the retry count and elapsed timer.
+func (b *BusyHandler) Reset() error {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	if b.closed || b.handle == nil {
+		return newError(CodeMisuse, ExtendedNone, -1, "busy handler is closed")
+	}
+	code := C.linkrs_busy_handler_reset(b.handle)
+	if code != C.int(CodeOK) {
+		return newError(int(code), ExtendedNone, -1, lastMessage())
+	}
+	return nil
 }

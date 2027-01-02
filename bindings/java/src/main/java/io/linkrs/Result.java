@@ -176,4 +176,122 @@ public final class Result implements AutoCloseable {
             return out[0];
         }
     }
+
+    /** Whether the cell at (row, column index) is an explicit NULL. */
+    public boolean cellIsNull(int row, int col) {
+        synchronized (lock) {
+            int flag = NativeLib.nCellIsNull(requireOpen(), row, col);
+            if (flag < 0) {
+                throw new MisuseError("cell index out of range", 20, 0, null);
+            }
+            return flag == 1;
+        }
+    }
+
+    /** Integer cell by column name. */
+    public long getInt(int row, String col) {
+        synchronized (lock) {
+            long handle = requireOpen();
+            long[] out = new long[1];
+            Json.check(NativeLib.nGetInt(handle, row, NativeLib.utf8(col), out),
+                    session.nativeHandle());
+            return out[0];
+        }
+    }
+
+    /** Integer cell by column index. */
+    public long getIntByIndex(int row, int col) {
+        synchronized (lock) {
+            long handle = requireOpen();
+            long[] out = new long[1];
+            Json.check(NativeLib.nGetIntByIndex(handle, row, col, out), session.nativeHandle());
+            return out[0];
+        }
+    }
+
+    /** Floating-point cell by column name. */
+    public double getFloat(int row, String col) {
+        synchronized (lock) {
+            long handle = requireOpen();
+            double[] out = new double[1];
+            Json.check(NativeLib.nGetFloat(handle, row, NativeLib.utf8(col), out),
+                    session.nativeHandle());
+            return out[0];
+        }
+    }
+
+    /** Floating-point cell by column index. */
+    public double getFloatByIndex(int row, int col) {
+        synchronized (lock) {
+            long handle = requireOpen();
+            double[] out = new double[1];
+            Json.check(NativeLib.nGetFloatByIndex(handle, row, col, out), session.nativeHandle());
+            return out[0];
+        }
+    }
+
+    /** Boolean cell by column name. */
+    public boolean getBool(int row, String col) {
+        synchronized (lock) {
+            long handle = requireOpen();
+            int[] out = new int[1];
+            Json.check(NativeLib.nGetBool(handle, row, NativeLib.utf8(col), out),
+                    session.nativeHandle());
+            return out[0] != 0;
+        }
+    }
+
+    /** Boolean cell by column index. */
+    public boolean getBoolByIndex(int row, int col) {
+        synchronized (lock) {
+            long handle = requireOpen();
+            int[] out = new int[1];
+            Json.check(NativeLib.nGetBoolByIndex(handle, row, col, out), session.nativeHandle());
+            return out[0] != 0;
+        }
+    }
+
+    /** String cell by column name. */
+    public String getString(int row, String col) {
+        synchronized (lock) {
+            byte[] raw = NativeLib.nGetString(requireOpen(), row, NativeLib.utf8(col));
+            if (raw == null) {
+                throw new TypeMismatchError("cell is not a string", 19, 0, null);
+            }
+            return new String(raw, StandardCharsets.UTF_8);
+        }
+    }
+
+    /** String cell by column index. */
+    public String getStringByIndex(int row, int col) {
+        synchronized (lock) {
+            byte[] raw = NativeLib.nGetStringByIndex(requireOpen(), row, col);
+            if (raw == null) {
+                throw new TypeMismatchError("cell is not a string", 19, 0, null);
+            }
+            return new String(raw, StandardCharsets.UTF_8);
+        }
+    }
+
+    /** Binary cell by column name as a byte array copy. */
+    public byte[] getBlob(int row, String col) {
+        synchronized (lock) {
+            byte[] raw = NativeLib.nGetBlob(requireOpen(), row, NativeLib.utf8(col));
+            if (raw == null) {
+                throw new TypeMismatchError("cell is not a blob", 19, 0, null);
+            }
+            return raw;
+        }
+    }
+
+    /** Binary cell by column index as a byte array copy. */
+    public byte[] getBlobByIndex(int row, int col) {
+        synchronized (lock) {
+            byte[] raw = NativeLib.nGetBlobByIndex(requireOpen(), row, col);
+            if (raw == null) {
+                throw new TypeMismatchError("cell is not a blob", 19, 0, null);
+            }
+            return raw;
+        }
+    }
 }

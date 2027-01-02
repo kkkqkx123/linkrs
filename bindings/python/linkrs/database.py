@@ -18,6 +18,7 @@ _VALUE_BOOL = 1
 _VALUE_INT = 2
 _VALUE_FLOAT = 3
 _VALUE_STRING = 4
+_VALUE_BLOB = 10
 
 
 def _encode_str(text):
@@ -56,8 +57,9 @@ def _last_message():
 def _pack_values(params):
     """Build a linkrs_value_t array for scalar params.
 
-    Only null, bool, int, float and str are accepted; anything else
-    raises MisuseError. String bytes are kept alive by the caller.
+    Accepts null, bool, int, float, str and bytes-like values; anything
+    else raises MisuseError. Buffers backing strings and blobs are kept
+    alive by the caller until the native call returns.
     """
     values = (_native.LinkrsValue * len(params))()
     keepalive = []
@@ -80,6 +82,12 @@ def _pack_values(params):
             slot.type_ = _VALUE_STRING
             slot.data.string.data = raw
             slot.data.string.len = len(raw)
+        elif isinstance(item, (bytes, bytearray, memoryview)):
+            raw = bytes(item)
+            keepalive.append(raw)
+            slot.type_ = _VALUE_BLOB
+            slot.data.blob.data = ctypes.cast(ctypes.c_char_p(raw), ctypes.c_void_p)
+            slot.data.blob.len = len(raw)
         else:
             raise errors.MisuseError(
                 f"unsupported query parameter type: {type(item).__name__}",
@@ -359,6 +367,151 @@ class Result:
             _lib.linkrs_row_to_json(self._handle, index, ctypes.byref(out))
         )
         return _take_json(out.value)
+
+    def _require_row(self, row):
+        self._check_open()
+        if row < 0 or row >= self.row_count():
+            raise errors.NotFoundError(
+                f"row index out of range: {row}", code=errors.LINKRS_NOTFOUND
+            )
+
+    def _require_column_name(self, row, col):
+        self._require_row(row)
+        name = str(col)
+        if name not in self.column_names():
+            raise errors.NotFoundError(
+                f"unknown column: {col}", code=errors.LINKRS_NOTFOUND
+            )
+        return _encode_str(name)
+
+    def _require_column_index(self, row, index):
+        self._require_row(row)
+        if index < 0 or index >= self.column_count():
+            raise errors.NotFoundError(
+                f"column index out of range: {index}",
+                code=errors.LINKRS_NOTFOUND,
+            )
+
+    def cell_is_null(self, row, col):
+        """Whether the cell at ``(row, column index)`` is an explicit NULL."""
+        row = int(row)
+        col = int(col)
+        self._require_column_index(row, col)
+        flag = _lib.linkrs_cell_is_null(self._handle, row, col)
+        if flag < 0:
+            raise errors.MisuseError(
+                "cell index out of range", code=errors.LINKRS_MISUSE
+            )
+        return flag == 1
+
+    def get_int(self, row, col):
+        """Get an integer cell by column name."""
+        c_col = self._require_column_name(int(row), col)
+        out = ctypes.c_int64()
+        self._session._check(
+            _lib.linkrs_get_int(self._handle, int(row), c_col, ctypes.byref(out))
+        )
+        return int(out.value)
+
+    def get_int_by_index(self, row, index):
+        """Get an integer cell by column index."""
+        index = int(index)
+        self._require_column_index(int(row), index)
+        out = ctypes.c_int64()
+        self._session._check(
+            _lib.linkrs_get_int_by_index(self._handle, int(row), index, ctypes.byref(out))
+        )
+        return int(out.value)
+
+    def get_float(self, row, col):
+        """Get a floating-point cell by column name."""
+        c_col = self._require_column_name(int(row), col)
+        out = ctypes.c_double()
+        self._session._check(
+            _lib.linkrs_get_float(self._handle, int(row), c_col, ctypes.byref(out))
+        )
+        return float(out.value)
+
+    def get_float_by_index(self, row, index):
+        """Get a floating-point cell by column index."""
+        index = int(index)
+        self._require_column_index(int(row), index)
+        out = ctypes.c_double()
+        self._session._check(
+            _lib.linkrs_get_float_by_index(self._handle, int(row), index, ctypes.byref(out))
+        )
+        return float(out.value)
+
+    def get_bool(self, row, col):
+        """Get a boolean cell by column name."""
+        c_col = self._require_column_name(int(row), col)
+        out = ctypes.c_bool()
+        self._session._check(
+            _lib.linkrs_get_bool(self._handle, int(row), c_col, ctypes.byref(out))
+        )
+        return bool(out.value)
+
+    def get_bool_by_index(self, row, index):
+        """Get a boolean cell by column index."""
+        index = int(index)
+        self._require_column_index(int(row), index)
+        out = ctypes.c_bool()
+        self._session._check(
+            _lib.linkrs_get_bool_by_index(self._handle, int(row), index, ctypes.byref(out))
+        )
+        return bool(out.value)
+
+    def get_string(self, row, col):
+        """Get a string cell by column name."""
+        c_col = self._require_column_name(int(row), col)
+        length = ctypes.c_int(-1)
+        addr = _lib.linkrs_get_string(
+            self._handle, int(row), c_col, ctypes.byref(length)
+        )
+        if not addr:
+            raise errors.TypeMismatchError(
+                "cell is not a string", code=errors.LINKRS_MISMATCH
+            )
+        return _take_string(addr)
+
+    def get_string_by_index(self, row, index):
+        """Get a string cell by column index."""
+        index = int(index)
+        self._require_column_index(int(row), index)
+        length = ctypes.c_int(-1)
+        addr = _lib.linkrs_get_string_by_index(
+            self._handle, int(row), index, ctypes.byref(length)
+        )
+        if not addr:
+            raise errors.TypeMismatchError(
+                "cell is not a string", code=errors.LINKRS_MISMATCH
+            )
+        return _take_string(addr)
+
+    def get_blob(self, row, col):
+        """Get a binary cell by column name as a byte string copy."""
+        c_col = self._require_column_name(int(row), col)
+        length = ctypes.c_int(-1)
+        ptr = _lib.linkrs_get_blob(self._handle, int(row), c_col, ctypes.byref(length))
+        if length.value < 0 or not ptr:
+            raise errors.TypeMismatchError(
+                "cell is not a blob", code=errors.LINKRS_MISMATCH
+            )
+        return ctypes.string_at(ptr, length.value) if length.value else b""
+
+    def get_blob_by_index(self, row, index):
+        """Get a binary cell by column index as a byte string copy."""
+        index = int(index)
+        self._require_column_index(int(row), index)
+        length = ctypes.c_int(-1)
+        ptr = _lib.linkrs_get_blob_by_index(
+            self._handle, int(row), index, ctypes.byref(length)
+        )
+        if length.value < 0 or not ptr:
+            raise errors.TypeMismatchError(
+                "cell is not a blob", code=errors.LINKRS_MISMATCH
+            )
+        return ctypes.string_at(ptr, length.value) if length.value else b""
 
 
 class Transaction:
@@ -766,6 +919,72 @@ class Statement:
         return _take_string(addr)
 
 
+class BusyHandler:
+    """Caller-driven busy retry accounting; the engine never calls it."""
+
+    def __init__(self, timeout_ms):
+        handle = _lib.linkrs_busy_handler_create(int(timeout_ms))
+        if not handle:
+            raise errors.LinkrsError(
+                "failed to allocate busy handler", code=errors.LINKRS_NOMEM
+            )
+        self._handle = handle
+
+    def _require_open(self):
+        if self._handle is None:
+            raise errors.MisuseError(
+                "busy handler is closed", code=errors.LINKRS_MISUSE
+            )
+        return self._handle
+
+    def close(self):
+        """Release the busy handler; safe to call more than once."""
+        if self._handle is not None:
+            _lib.linkrs_busy_handler_free(self._handle)
+            self._handle = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        self.close()
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
+
+    def handle(self):
+        """Record one busy wait step; True means keep waiting."""
+        return bool(_lib.linkrs_busy_handler_handle(self._require_open()))
+
+    def is_timeout(self):
+        """Whether the busy timeout has expired."""
+        return bool(_lib.linkrs_busy_handler_is_timeout(self._require_open()))
+
+    def retry_count(self):
+        """Number of retry steps recorded so far."""
+        return int(_lib.linkrs_busy_handler_retry_count(self._require_open()))
+
+    def elapsed_ms(self):
+        """Elapsed milliseconds since creation or the last reset."""
+        return int(_lib.linkrs_busy_handler_elapsed_ms(self._require_open()))
+
+    def reset(self):
+        """Reset retry count and elapsed timer."""
+        self._handle_check(
+            _lib.linkrs_busy_handler_reset(self._require_open())
+        )
+
+    def _handle_check(self, code):
+        if code != errors.LINKRS_OK:
+            raise errors.MisuseError(
+                _last_message() or "busy handler is closed",
+                code=code,
+            )
+
+
 class Session:
     """Owner of one linkrs_session_t handle; keeps its database alive."""
 
@@ -1024,6 +1243,53 @@ class Session:
         out = ctypes.c_void_p()
         self._check(_lib.linkrs_prepare(self._handle, _encode_str(query), ctypes.byref(out)))
         return Statement(out.value, self)
+
+    def load_extension(self, path):
+        """Load a dynamic UDF extension library."""
+        self._check_open()
+        self._check(
+            _lib.linkrs_load_extension(self._handle, _encode_str(str(path)))
+        )
+
+    def unload_extension(self, name):
+        """Unload a previously loaded dynamic UDF extension."""
+        self._check_open()
+        self._check(
+            _lib.linkrs_unload_extension(self._handle, _encode_str(str(name)))
+        )
+
+    def reload_extension(self, name):
+        """Reload a loaded extension; returns whether it was actually reloaded."""
+        self._check_open()
+        reloaded = ctypes.c_int(0)
+        self._check(
+            _lib.linkrs_reload_extension(
+                self._handle, _encode_str(str(name)), ctypes.byref(reloaded)
+            )
+        )
+        return bool(reloaded.value)
+
+    def list_extensions(self):
+        """List loaded extensions as parsed JSON entries."""
+        self._check_open()
+        out = ctypes.c_void_p()
+        self._check(_lib.linkrs_list_extensions(self._handle, ctypes.byref(out)))
+        if not out.value:
+            return []
+        return _take_json(out.value)
+
+    def install_extension(self, source):
+        """Install an extension from a source string; returns its name."""
+        self._check_open()
+        out = ctypes.c_void_p()
+        self._check(
+            _lib.linkrs_install_extension(
+                self._handle, _encode_str(str(source)), ctypes.byref(out)
+            )
+        )
+        if not out.value:
+            return None
+        return _take_string(out.value)
 
     def set_variable(self, name, value):
         """Assign a ``$name`` session variable (transaction-aware)."""

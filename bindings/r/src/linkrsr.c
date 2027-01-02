@@ -10,8 +10,8 @@
  * C finalizer that releases whatever the R layer forgot to close. Text
  * arrives as UTF-8 strings and JSON outputs leave marked CE_UTF8.
  * Query parameters arrive as an R list of scalars: NULL, logical,
- * integer, double and single strings map to the value scalars; doubles
- * stay floats even when whole.
+ * integer, double, single strings and raw vectors map to the value scalars
+ * (raw becomes a binary blob); doubles stay floats even when whole.
  */
 #include <R.h>
 #include <Rinternals.h>
@@ -30,6 +30,7 @@ typedef struct linkrs_result_t result_t;
 typedef struct linkrs_txn_t txn_t;
 typedef struct linkrs_batch_t batch_t;
 typedef struct linkrs_stmt_t stmt_t;
+typedef struct linkrs_busy_handler_t busy_handler_t;
 
 static SEXP tag_db = NULL;
 static SEXP tag_config = NULL;
@@ -38,6 +39,7 @@ static SEXP tag_result = NULL;
 static SEXP tag_txn = NULL;
 static SEXP tag_batch = NULL;
 static SEXP tag_stmt = NULL;
+static SEXP tag_busy = NULL;
 
 /* Called once from R_init_linkrs (see init.c). Symbols are permanent. */
 void linkrs_init_tags(void) {
@@ -48,6 +50,7 @@ void linkrs_init_tags(void) {
     tag_txn = install("linkrs_txn");
     tag_batch = install("linkrs_batch");
     tag_stmt = install("linkrs_stmt");
+    tag_busy = install("linkrs_busy");
 }
 
 static void free_db(SEXP ext) {
@@ -102,6 +105,14 @@ static void free_stmt(SEXP ext) {
     stmt_t *stmt = (stmt_t *)R_ExternalPtrAddr(ext);
     if (stmt != NULL) {
         linkrs_stmt_free(stmt);
+        R_ClearExternalPtr(ext);
+    }
+}
+
+static void free_busy(SEXP ext) {
+    busy_handler_t *handler = (busy_handler_t *)R_ExternalPtrAddr(ext);
+    if (handler != NULL) {
+        linkrs_busy_handler_free(handler);
         R_ClearExternalPtr(ext);
     }
 }
@@ -433,6 +444,21 @@ static int pack_values(SEXP r_params, linkrs_value_t **values_out, char ***owned
             values[i].type_ = LINKRS_FLOAT;
             values[i].data.floating = REAL(elt)[0];
             break;
+        case RAWSXP: {
+            R_xlen_t len = XLENGTH(elt);
+            unsigned char *copy = (unsigned char *)malloc(len > 0 ? (size_t)len : 1);
+            if (!copy) {
+                goto bad;
+            }
+            if (len > 0) {
+                memcpy(copy, RAW(elt), (size_t)len);
+            }
+            owned[i] = (char *)copy;
+            values[i].type_ = LINKRS_BLOB;
+            values[i].data.blob.data = copy;
+            values[i].data.blob.len = (uintptr_t)len;
+            break;
+        }
         case STRSXP: {
             if (XLENGTH(elt) != 1 || STRING_ELT(elt, 0) == NA_STRING) {
                 goto bad;
@@ -575,7 +601,7 @@ SEXP C_linkrs_execute_params(SEXP r_sess, SEXP r_query, SEXP r_params) {
             RETURN3(7, R_NilValue, "out of memory packing parameters");
         }
         RETURN3(20, R_NilValue,
-                "params must be NULL, logical, integer, double or single strings");
+                "params must be NULL, logical, integer, double, single strings or raw");
     }
     result_t *r = NULL;
     int code;
@@ -743,7 +769,7 @@ SEXP C_linkrs_txn_execute_params(SEXP r_txn, SEXP r_query, SEXP r_params) {
             RETURN3(7, R_NilValue, "out of memory packing parameters");
         }
         RETURN3(20, R_NilValue,
-                "params must be NULL, logical, integer, double or single strings");
+                "params must be NULL, logical, integer, double, single strings or raw");
     }
     result_t *r = NULL;
     int code;
@@ -1569,7 +1595,7 @@ SEXP C_linkrs_batch_add_vertex(SEXP r_batch, SEXP r_vid, SEXP r_tag) {
             RETURN3(7, R_NilValue, "out of memory packing parameters");
         }
         RETURN3(20, R_NilValue,
-                "value must be NULL, logical, integer, double or a single string");
+                "value must be NULL, logical, integer, double, a single string or raw");
     }
     int code = linkrs_batch_add_vertex(batch, values, tag);
     drop_values(values, owned, 1);
@@ -1596,7 +1622,7 @@ SEXP C_linkrs_batch_add_vertices(SEXP r_batch, SEXP r_vids, SEXP r_tag) {
             RETURN3(7, R_NilValue, "out of memory packing parameters");
         }
         RETURN3(20, R_NilValue,
-                "vids must contain NULL, logical, integer, double or single strings");
+                "vids must contain NULL, logical, integer, double, single strings or raw");
     }
     R_xlen_t n = XLENGTH(r_vids);
     int code = linkrs_batch_add_vertices(batch, values, (uintptr_t)n, tag);
@@ -1621,7 +1647,7 @@ SEXP C_linkrs_batch_add_edge(SEXP r_batch, SEXP r_src, SEXP r_dst, SEXP r_type) 
             RETURN3(7, R_NilValue, "out of memory packing parameters");
         }
         RETURN3(20, R_NilValue,
-                "source vid must be NULL, logical, integer, double or a single string");
+                "source vid must be NULL, logical, integer, double, a single string or raw");
     }
     linkrs_value_t *dst_values = NULL;
     char **dst_owned = NULL;
@@ -1632,7 +1658,7 @@ SEXP C_linkrs_batch_add_edge(SEXP r_batch, SEXP r_src, SEXP r_dst, SEXP r_type) 
             RETURN3(7, R_NilValue, "out of memory packing parameters");
         }
         RETURN3(20, R_NilValue,
-                "destination vid must be NULL, logical, integer, double or a single string");
+                "destination vid must be NULL, logical, integer, double, a single string or raw");
     }
     int code = linkrs_batch_add_edge(batch, src_values, dst_values, edge_type);
     drop_values(src_values, src_owned, 1);
@@ -1665,7 +1691,7 @@ SEXP C_linkrs_batch_add_edges(SEXP r_batch, SEXP r_srcs, SEXP r_dsts, SEXP r_typ
             RETURN3(7, R_NilValue, "out of memory packing parameters");
         }
         RETURN3(20, R_NilValue,
-                "srcs must contain NULL, logical, integer, double or single strings");
+                "srcs must contain NULL, logical, integer, double, single strings or raw");
     }
     linkrs_value_t *dst_values = NULL;
     char **dst_owned = NULL;
@@ -1676,7 +1702,7 @@ SEXP C_linkrs_batch_add_edges(SEXP r_batch, SEXP r_srcs, SEXP r_dsts, SEXP r_typ
             RETURN3(7, R_NilValue, "out of memory packing parameters");
         }
         RETURN3(20, R_NilValue,
-                "dsts must contain NULL, logical, integer, double or single strings");
+                "dsts must contain NULL, logical, integer, double, single strings or raw");
     }
     int code = linkrs_batch_add_edges(batch, src_values, dst_values, (uintptr_t)src_n,
             edge_type);
@@ -1778,7 +1804,7 @@ SEXP C_linkrs_stmt_bind(SEXP r_stmt, SEXP r_name, SEXP r_value) {
             RETURN3(7, R_NilValue, "out of memory packing parameters");
         }
         RETURN3(20, R_NilValue,
-                "value must be NULL, logical, integer, double or a single string");
+                "value must be NULL, logical, integer, double, a single string or raw");
     }
     int code = linkrs_stmt_bind(stmt, name, values);
     drop_values(values, owned, 1);
@@ -1937,7 +1963,7 @@ SEXP C_linkrs_set_variable(SEXP r_sess, SEXP r_name, SEXP r_value) {
             RETURN3(7, R_NilValue, "out of memory packing parameters");
         }
         RETURN3(20, R_NilValue,
-                "value must be NULL, logical, integer, double or a single string");
+                "value must be NULL, logical, integer, double, a single string or raw");
     }
     int code = linkrs_session_set_variable(s, name, values);
     drop_values(values, owned, 1);
@@ -2157,4 +2183,437 @@ SEXP C_linkrs_migration_rollback(SEXP r_db, SEXP r_plan) {
     SEXP payload = make_migration_report(report);
     linkrs_migration_report_free(report);
     RETURN3(0, payload, NULL);
+}
+
+/* -- libversion -- */
+
+SEXP C_linkrs_libversion(void) {
+    const char *version = linkrs_libversion();
+    if (version == NULL) {
+        RETURN3(0, R_NilValue, NULL);
+    }
+    RETURN3(0, ScalarString(mkCharCE(version, CE_UTF8)), NULL);
+}
+
+/* -- typed cell accessors -- */
+
+static int read_index(SEXP value, int *out) {
+    if (TYPEOF(value) == INTSXP && XLENGTH(value) >= 1) {
+        if (INTEGER(value)[0] == NA_INTEGER) {
+            return 0;
+        }
+        *out = INTEGER(value)[0];
+        return 1;
+    }
+    if (TYPEOF(value) == REALSXP && XLENGTH(value) >= 1) {
+        if (ISNA(REAL(value)[0])) {
+            return 0;
+        }
+        *out = (int)REAL(value)[0];
+        return 1;
+    }
+    return 0;
+}
+
+static int valid_row(result_t *r, int row) {
+    int rows = linkrs_row_count(r);
+    return rows >= 0 && row >= 0 && row < rows;
+}
+
+static int valid_column_index(result_t *r, int col) {
+    int count = linkrs_column_count(r);
+    return count >= 0 && col >= 0 && col < count;
+}
+
+static int has_column_name(result_t *r, const char *name) {
+    int count = linkrs_column_count(r);
+    if (count < 0) {
+        return 0;
+    }
+    for (int i = 0; i < count; i++) {
+        char *col = linkrs_column_name(r, i);
+        if (col == NULL) {
+            continue;
+        }
+        int same = strcmp(col, name) == 0;
+        linkrs_free_string(col);
+        if (same) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+#define FAIL_TYPED(code)                                                        \
+    do {                                                                        \
+        int typed_code_ = (code);                                               \
+        if (typed_code_ == 19) {                                                \
+            RETURN3(19, R_NilValue, "cell value does not match the requested type"); \
+        }                                                                       \
+        if (typed_code_ == 12) {                                                \
+            RETURN3(12, R_NilValue, "row or column not found");                 \
+        }                                                                       \
+        FAIL(typed_code_);                                                      \
+    } while (0)
+
+SEXP C_linkrs_cell_is_null(SEXP r_res, SEXP r_row, SEXP r_col) {
+    NEED_HANDLE(r, result_t, r_res, tag_result);
+    int row = 0;
+    int col = 0;
+    if (!read_index(r_row, &row) || !read_index(r_col, &col)) {
+        RETURN3(20, R_NilValue, "row and col must be numbers");
+    }
+    int flag = linkrs_cell_is_null(r, row, col);
+    if (flag < 0) {
+        RETURN3(20, R_NilValue, "cell index out of range");
+    }
+    RETURN3(0, ScalarLogical(flag == 1), NULL);
+}
+
+SEXP C_linkrs_get_int(SEXP r_res, SEXP r_row, SEXP r_col) {
+    NEED_HANDLE(r, result_t, r_res, tag_result);
+    NEED_STR(col, r_col);
+    int row = 0;
+    if (!read_index(r_row, &row)) {
+        RETURN3(20, R_NilValue, "row must be a number");
+    }
+    if (col == NULL) {
+        RETURN3(20, R_NilValue, "column must be a non-missing single string");
+    }
+    if (!valid_row(r, row) || !has_column_name(r, col)) {
+        RETURN3(12, R_NilValue, "row or column not found");
+    }
+    int64_t value = 0;
+    int code = linkrs_get_int(r, row, col, &value);
+    if (code != 0) {
+        FAIL_TYPED(code);
+    }
+    RETURN3(0, ScalarReal((double)value), NULL);
+}
+
+SEXP C_linkrs_get_int_by_index(SEXP r_res, SEXP r_row, SEXP r_col) {
+    NEED_HANDLE(r, result_t, r_res, tag_result);
+    int row = 0;
+    int col = 0;
+    if (!read_index(r_row, &row) || !read_index(r_col, &col)) {
+        RETURN3(20, R_NilValue, "row and col must be numbers");
+    }
+    if (!valid_row(r, row) || !valid_column_index(r, col)) {
+        RETURN3(12, R_NilValue, "row or column not found");
+    }
+    int64_t value = 0;
+    int code = linkrs_get_int_by_index(r, row, col, &value);
+    if (code != 0) {
+        FAIL_TYPED(code);
+    }
+    RETURN3(0, ScalarReal((double)value), NULL);
+}
+
+SEXP C_linkrs_get_float(SEXP r_res, SEXP r_row, SEXP r_col) {
+    NEED_HANDLE(r, result_t, r_res, tag_result);
+    NEED_STR(col, r_col);
+    int row = 0;
+    if (!read_index(r_row, &row)) {
+        RETURN3(20, R_NilValue, "row must be a number");
+    }
+    if (col == NULL) {
+        RETURN3(20, R_NilValue, "column must be a non-missing single string");
+    }
+    if (!valid_row(r, row) || !has_column_name(r, col)) {
+        RETURN3(12, R_NilValue, "row or column not found");
+    }
+    double value = 0.0;
+    int code = linkrs_get_float(r, row, col, &value);
+    if (code != 0) {
+        FAIL_TYPED(code);
+    }
+    RETURN3(0, ScalarReal(value), NULL);
+}
+
+SEXP C_linkrs_get_float_by_index(SEXP r_res, SEXP r_row, SEXP r_col) {
+    NEED_HANDLE(r, result_t, r_res, tag_result);
+    int row = 0;
+    int col = 0;
+    if (!read_index(r_row, &row) || !read_index(r_col, &col)) {
+        RETURN3(20, R_NilValue, "row and col must be numbers");
+    }
+    if (!valid_row(r, row) || !valid_column_index(r, col)) {
+        RETURN3(12, R_NilValue, "row or column not found");
+    }
+    double value = 0.0;
+    int code = linkrs_get_float_by_index(r, row, col, &value);
+    if (code != 0) {
+        FAIL_TYPED(code);
+    }
+    RETURN3(0, ScalarReal(value), NULL);
+}
+
+SEXP C_linkrs_get_bool(SEXP r_res, SEXP r_row, SEXP r_col) {
+    NEED_HANDLE(r, result_t, r_res, tag_result);
+    NEED_STR(col, r_col);
+    int row = 0;
+    if (!read_index(r_row, &row)) {
+        RETURN3(20, R_NilValue, "row must be a number");
+    }
+    if (col == NULL) {
+        RETURN3(20, R_NilValue, "column must be a non-missing single string");
+    }
+    if (!valid_row(r, row) || !has_column_name(r, col)) {
+        RETURN3(12, R_NilValue, "row or column not found");
+    }
+    bool value = false;
+    int code = linkrs_get_bool(r, row, col, &value);
+    if (code != 0) {
+        FAIL_TYPED(code);
+    }
+    RETURN3(0, ScalarLogical(value ? 1 : 0), NULL);
+}
+
+SEXP C_linkrs_get_bool_by_index(SEXP r_res, SEXP r_row, SEXP r_col) {
+    NEED_HANDLE(r, result_t, r_res, tag_result);
+    int row = 0;
+    int col = 0;
+    if (!read_index(r_row, &row) || !read_index(r_col, &col)) {
+        RETURN3(20, R_NilValue, "row and col must be numbers");
+    }
+    if (!valid_row(r, row) || !valid_column_index(r, col)) {
+        RETURN3(12, R_NilValue, "row or column not found");
+    }
+    bool value = false;
+    int code = linkrs_get_bool_by_index(r, row, col, &value);
+    if (code != 0) {
+        FAIL_TYPED(code);
+    }
+    RETURN3(0, ScalarLogical(value ? 1 : 0), NULL);
+}
+
+SEXP C_linkrs_get_string(SEXP r_res, SEXP r_row, SEXP r_col) {
+    NEED_HANDLE(r, result_t, r_res, tag_result);
+    NEED_STR(col, r_col);
+    int row = 0;
+    if (!read_index(r_row, &row)) {
+        RETURN3(20, R_NilValue, "row must be a number");
+    }
+    if (col == NULL) {
+        RETURN3(20, R_NilValue, "column must be a non-missing single string");
+    }
+    if (!valid_row(r, row) || !has_column_name(r, col)) {
+        RETURN3(12, R_NilValue, "row or column not found");
+    }
+    int len = -1;
+    char *text = linkrs_get_string(r, row, col, &len);
+    if (text == NULL || len < 0) {
+        if (text != NULL) {
+            linkrs_free_string(text);
+        }
+        RETURN3(19, R_NilValue, "cell is not a string");
+    }
+    SEXP out = PROTECT(ScalarString(mkCharLenCE(text, len, CE_UTF8)));
+    linkrs_free_string(text);
+    UNPROTECT(1);
+    RETURN3(0, out, NULL);
+}
+
+SEXP C_linkrs_get_string_by_index(SEXP r_res, SEXP r_row, SEXP r_col) {
+    NEED_HANDLE(r, result_t, r_res, tag_result);
+    int row = 0;
+    int col = 0;
+    if (!read_index(r_row, &row) || !read_index(r_col, &col)) {
+        RETURN3(20, R_NilValue, "row and col must be numbers");
+    }
+    if (!valid_row(r, row) || !valid_column_index(r, col)) {
+        RETURN3(12, R_NilValue, "row or column not found");
+    }
+    int len = -1;
+    char *text = linkrs_get_string_by_index(r, row, col, &len);
+    if (text == NULL || len < 0) {
+        if (text != NULL) {
+            linkrs_free_string(text);
+        }
+        RETURN3(19, R_NilValue, "cell is not a string");
+    }
+    SEXP out = PROTECT(ScalarString(mkCharLenCE(text, len, CE_UTF8)));
+    linkrs_free_string(text);
+    UNPROTECT(1);
+    RETURN3(0, out, NULL);
+}
+
+SEXP C_linkrs_get_blob(SEXP r_res, SEXP r_row, SEXP r_col) {
+    NEED_HANDLE(r, result_t, r_res, tag_result);
+    NEED_STR(col, r_col);
+    int row = 0;
+    if (!read_index(r_row, &row)) {
+        RETURN3(20, R_NilValue, "row must be a number");
+    }
+    if (col == NULL) {
+        RETURN3(20, R_NilValue, "column must be a non-missing single string");
+    }
+    if (!valid_row(r, row) || !has_column_name(r, col)) {
+        RETURN3(12, R_NilValue, "row or column not found");
+    }
+    int len = -1;
+    const uint8_t *data = linkrs_get_blob(r, row, col, &len);
+    if (data == NULL || len < 0) {
+        RETURN3(19, R_NilValue, "cell is not a blob");
+    }
+    SEXP out = PROTECT(allocVector(RAWSXP, len));
+    if (len > 0) {
+        memcpy(RAW(out), data, (size_t)len);
+    }
+    UNPROTECT(1);
+    RETURN3(0, out, NULL);
+}
+
+SEXP C_linkrs_get_blob_by_index(SEXP r_res, SEXP r_row, SEXP r_col) {
+    NEED_HANDLE(r, result_t, r_res, tag_result);
+    int row = 0;
+    int col = 0;
+    if (!read_index(r_row, &row) || !read_index(r_col, &col)) {
+        RETURN3(20, R_NilValue, "row and col must be numbers");
+    }
+    if (!valid_row(r, row) || !valid_column_index(r, col)) {
+        RETURN3(12, R_NilValue, "row or column not found");
+    }
+    int len = -1;
+    const uint8_t *data = linkrs_get_blob_by_index(r, row, col, &len);
+    if (data == NULL || len < 0) {
+        RETURN3(19, R_NilValue, "cell is not a blob");
+    }
+    SEXP out = PROTECT(allocVector(RAWSXP, len));
+    if (len > 0) {
+        memcpy(RAW(out), data, (size_t)len);
+    }
+    UNPROTECT(1);
+    RETURN3(0, out, NULL);
+}
+
+/* -- extensions -- */
+
+SEXP C_linkrs_load_extension(SEXP r_sess, SEXP r_path) {
+    NEED_HANDLE(s, session_t, r_sess, tag_session);
+    NEED_STR(path, r_path);
+    if (path == NULL) {
+        RETURN3(20, R_NilValue, "path must be a non-missing single string");
+    }
+    int code = linkrs_load_extension(s, path);
+    if (code != 0) {
+        FAIL(code);
+    }
+    RETURN3(0, R_NilValue, NULL);
+}
+
+SEXP C_linkrs_unload_extension(SEXP r_sess, SEXP r_name) {
+    NEED_HANDLE(s, session_t, r_sess, tag_session);
+    NEED_STR(name, r_name);
+    if (name == NULL) {
+        RETURN3(20, R_NilValue, "name must be a non-missing single string");
+    }
+    int code = linkrs_unload_extension(s, name);
+    if (code != 0) {
+        FAIL(code);
+    }
+    RETURN3(0, R_NilValue, NULL);
+}
+
+SEXP C_linkrs_reload_extension(SEXP r_sess, SEXP r_name) {
+    NEED_HANDLE(s, session_t, r_sess, tag_session);
+    NEED_STR(name, r_name);
+    if (name == NULL) {
+        RETURN3(20, R_NilValue, "name must be a non-missing single string");
+    }
+    int reloaded = 0;
+    int code = linkrs_reload_extension(s, name, &reloaded);
+    if (code != 0) {
+        FAIL(code);
+    }
+    RETURN3(0, ScalarLogical(reloaded != 0), NULL);
+}
+
+SEXP C_linkrs_list_extensions(SEXP r_sess) {
+    NEED_HANDLE(s, session_t, r_sess, tag_session);
+    char *text = NULL;
+    int code = linkrs_list_extensions(s, &text);
+    if (code != 0) {
+        if (text != NULL) {
+            linkrs_free_string(text);
+        }
+        FAIL(code);
+    }
+    RETURN3(0, json_payload(text), NULL);
+}
+
+SEXP C_linkrs_install_extension(SEXP r_sess, SEXP r_source) {
+    NEED_HANDLE(s, session_t, r_sess, tag_session);
+    NEED_STR(source, r_source);
+    if (source == NULL) {
+        RETURN3(20, R_NilValue, "source must be a non-missing single string");
+    }
+    char *name = NULL;
+    int code = linkrs_install_extension(s, source, &name);
+    if (code != 0) {
+        if (name != NULL) {
+            linkrs_free_string(name);
+        }
+        FAIL(code);
+    }
+    if (name == NULL) {
+        RETURN3(0, R_NilValue, NULL);
+    }
+    RETURN3(0, json_payload(name), NULL);
+}
+
+/* -- busy handlers -- */
+
+SEXP C_linkrs_busy_handler_create(SEXP r_timeout_ms) {
+    int timeout = 0;
+    if (!read_index(r_timeout_ms, &timeout)) {
+        RETURN3(20, R_NilValue, "timeout_ms must be a number");
+    }
+    busy_handler_t *handler = linkrs_busy_handler_create(timeout);
+    if (handler == NULL) {
+        FAIL(7);
+    }
+    RETURN3(0, make_ptr(handler, tag_busy, free_busy), NULL);
+}
+
+SEXP C_linkrs_busy_handler_free(SEXP r_handler) {
+    busy_handler_t *handler = (busy_handler_t *)checked_ptr(r_handler, tag_busy);
+    if (handler == NULL) {
+        RETURN3(0, R_NilValue, NULL);
+    }
+    int code = linkrs_busy_handler_free(handler);
+    if (code != 0) {
+        FAIL(code);
+    }
+    R_ClearExternalPtr(r_handler);
+    RETURN3(0, R_NilValue, NULL);
+}
+
+SEXP C_linkrs_busy_handler_handle(SEXP r_handler) {
+    NEED_HANDLE(handler, busy_handler_t, r_handler, tag_busy);
+    RETURN3(0, ScalarLogical(linkrs_busy_handler_handle(handler) != 0), NULL);
+}
+
+SEXP C_linkrs_busy_handler_is_timeout(SEXP r_handler) {
+    NEED_HANDLE(handler, busy_handler_t, r_handler, tag_busy);
+    RETURN3(0, ScalarLogical(linkrs_busy_handler_is_timeout(handler) != 0), NULL);
+}
+
+SEXP C_linkrs_busy_handler_retry_count(SEXP r_handler) {
+    NEED_HANDLE(handler, busy_handler_t, r_handler, tag_busy);
+    RETURN3(0, ScalarReal((double)linkrs_busy_handler_retry_count(handler)), NULL);
+}
+
+SEXP C_linkrs_busy_handler_elapsed_ms(SEXP r_handler) {
+    NEED_HANDLE(handler, busy_handler_t, r_handler, tag_busy);
+    RETURN3(0, ScalarReal((double)linkrs_busy_handler_elapsed_ms(handler)), NULL);
+}
+
+SEXP C_linkrs_busy_handler_reset(SEXP r_handler) {
+    NEED_HANDLE(handler, busy_handler_t, r_handler, tag_busy);
+    int code = linkrs_busy_handler_reset(handler);
+    if (code != 0) {
+        FAIL(code);
+    }
+    RETURN3(0, R_NilValue, NULL);
 }

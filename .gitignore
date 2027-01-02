@@ -28,3 +28,9 @@ perf-data/
 docs/archive/perf/parity/**/*.json
 docs/archive/perf/parity/**/*-linkrs/
 docs/archive/perf/parity/**/*-linkrs*/
+
+# R package build artifacts
+bindings/r/src/*.o
+bindings/r/src/*.so
+bindings/r/src/*.dll
+bindings/r/src/Makevars

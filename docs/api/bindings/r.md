@@ -12,8 +12,10 @@ export LINKRS_LIB=/path/to/liblinkrs.so   # 或依赖工作区构建产物
 R CMD INSTALL bindings/r
 ```
 
+完整能力使用 `cargo build --features c_api,fulltext,migration,vector-qdrant`（需 `protoc`）。
 安装期 `configure` 解析 `LINKRS_LIB` 显式路径或工作区构建产物并写入构建变量；
-依赖 `jsonlite` 做信封解析。
+依赖 `jsonlite` 做信封解析。仓库不再提交 `src/*.o`、`src/*.so` 与生成的
+`src/Makevars`；`man/linkrs.Rd` 覆盖全部导出函数。
 
 ## 用法
 
@@ -25,6 +27,8 @@ linkrs_create_space(db, "g")
 session <- linkrs_session(db)
 linkrs_use_space(session, "g")
 result <- linkrs_execute(session, "SHOW SPACES")
+linkrs_cell_is_null(result, 1, 1)
+linkrs_get_string(result, 1, 1)
 linkrs_rows(result)
 linkrs_result_free(result)
 txn <- linkrs_begin(session)
@@ -33,27 +37,39 @@ linkrs_txn_commit(txn)
 linkrs_txn_free(txn)
 ```
 
-文件库 `linkrs_open(path)`，配置打开以 `linkrs_config_new()` /
-`linkrs_config_file(path)` / `linkrs_config_memory()` 配合
-`linkrs_open_with_config(config)`。所有关闭函数可重复调用，终结器兜底。
+所有关闭函数可重复调用，终结器兜底。
 
 ## API 一览（`R/linkrs.R`）
 
-- 库：`linkrs_open/linkrs_open_memory/linkrs_open_with_config/linkrs_close/linkrs_closed`、
-  `linkrs_errcode/linkrs_last_message`（`linkrs_libversion` 未封装）。
-- 配置：`linkrs_config_new/file/memory/free`。
+- 库与配置：`linkrs_open/open_memory/open_with_config/close/closed`、
+  `linkrs_errcode/last_message/libversion`、`linkrs_config_*` 全套构造与设置、
+  运行时配置读写重置与批量更新、`linkrs_overview/export_to_file`。
 - 会话：`linkrs_session/session_close/session_closed`、`linkrs_use_space/current_space`、
-  `linkrs_execute/execute_params`、`linkrs_validate_query/explain_query`、`linkrs_statistics`。
-- 结果：`linkrs_result_free`、`linkrs_column_count/row_count/column_names`、
-  `linkrs_rows/linkrs_row`。
-- 事务：`linkrs_begin/begin_readonly`、`linkrs_txn_execute/execute_params`、
-  `linkrs_txn_commit/rollback/free`、
-  `linkrs_savepoint/release_savepoint/rollback_to_savepoint`。
-- 模式：`linkrs_create_space/drop_space/list_spaces/get_space`、
-  `linkrs_create_tag/drop_tag/list_tags/get_tag`、
-  `linkrs_create_edge_type/drop_edge_type/list_edge_types/get_edge_type`。
+  `linkrs_execute/execute_params/execute_named_params/execute_with_variables`、
+  `linkrs_validate_query/explain_query/statistics`、`linkrs_begin/begin_readonly/
+  begin_with_config`、自动提交、繁忙超时、中断、变更计数与最近插入 ID、
+  会话变量、结果导出。
+- 结果：`linkrs_result_free`、`linkrs_column_count/row_count/column_names/column_type/
+  column_types`、`linkrs_execution_time_ms/rows_scanned`、`linkrs_rows/linkrs_row`、
+  `linkrs_cell_is_null`、`linkrs_get_int/get_float/get_bool/get_string/get_blob`
+  及 `_by_index` 变体（行与列下标均为 1-based）。
+- 事务：`linkrs_begin*`、`linkrs_txn_execute*`、`linkrs_txn_commit/rollback/free`、
+  保存点与事务信息查询。
+- 模式、批量写入器、预处理语句：与 C API 一一对应的 `linkrs_*` 函数。
+- 检索与扩展：全文/混合/向量检索、`linkrs_load_extension/unload_extension/
+  reload_extension/list_extensions/install_extension`。
+- 迁移：`linkrs_applied_versions/label_version_history/migration_plan/
+  migration_execute/migration_rollback`。
+- 繁忙处理器：`linkrs_busy_handler(timeout_ms)` 创建句柄（带 finalizer），
+  `linkrs_busy_handler_free/closed/handle/is_timeout/retry_count/elapsed_ms/reset`。
 - 错误（`R/errors.R`）：返回码三元组（码/扩展码/文本）转条件，
   七组具名与基类划分与其他四端一致。
+
+## 查询参数
+
+参数支持 `NULL`、逻辑、整数、双精度、字符串与 `raw`（BLOB，任意长度）；
+双精度即使为整数仍按浮点传递；计数以双精度返回。回调类符号（UDF/聚合/钩子/跟踪）
+暂不支持，见 `docs/plan/linkrs-bindings-design.md`。
 
 ## 测试
 

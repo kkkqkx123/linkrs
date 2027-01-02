@@ -16,21 +16,24 @@
 
 ## 通用约定
 
-- **自带动态库**：各绑定只发布纯代码包，调用者先 `cargo build --features c_api`
-  产生 `target/{debug,release}/liblinkrs` 并保持绑定与动态库来自同一检出，
+- **自带动态库**：各绑定只发布纯代码包，调用者先
+  `cargo build --features c_api`（完整特性为
+  `--features c_api,fulltext,migration,vector-qdrant`，需 `protoc`）
+  产生 `target/{debug,release}/liblinkrs`，并保持绑定与动态库来自同一检出，
   跨版本混用不受支持。
 - **库定位**：显式路径优先（`LINKRS_LIB` 环境变量，Java 另有
   `-Dlinkrs.jni.lib` 系统属性与 `LINKRS_JNI_LIB`），回落到工作区构建产物；
   找不到时报错并列出尝试过的路径。
-- **句柄**：`Database/Session/Transaction/Result/Config` 五类，
-  均可重复关闭（R 为 `linkrs_*_free/close` 函数形态）；Python/JS/Java 另有
-  上下文管理（`with`/`using`/`try-with-resources`），R 以终结器兜底。
+- **句柄**：`Database/Session/Transaction/Result/Config/Statement/Batch/BusyHandler`
+  等，均可重复关闭（R 为 `linkrs_*_free/close` 函数形态）；Python/JS/Java 另有
+  上下文管理（`with`/`using`/`try-with-resources`），Go/R 以终结器兜底。
 - **行数据形态**：结果集整集导出是 `{columns, rows, metadata}` 信封，
   各绑定的取行接口直接返回其中的行列表；单行导出即单行对象。
   单元格值保持引擎的标签序列化形态（如 `{"String": ...}`、`{"BigInt": ...}`），
-  绑定层不做静默类型擦除。
-- **查询参数**：仅标量（空、布尔、整数、浮点、字符串；JS 另有 BigInt）；
-  复杂值走 JSON。
+  绑定层不做静默类型擦除。类型化取值走逐格访问器。
+- **查询参数**：标量（空、布尔、整数、浮点、字符串、二进制 BLOB；JS 另有 BigInt），
+  复杂值走 JSON。BLOB 在五端的宿主类型分别为 `bytes`/`bytearray`/`memoryview`、
+  `Buffer`/`Uint8Array`、`[]byte`、`byte[]`、`raw`。
 - **错误映射**：主码决定异常大类（忙、只读、未找到、模式、约束、类型失配、
   误用七组具名，其余归入基类并保留数字码），扩展码与错误位置作为属性保留，
   五端划分一致。
@@ -38,52 +41,69 @@
 ## 能力矩阵口径
 
 以 `include/linkrs.h` 与 `crates/linkrs-api/src/embedded/c_api` 对照为准，
-两侧一致由 `tests/c_api_header_consistency.rs` 保证。
+两侧一致由 `tests/c_api_header_consistency.rs` 保证。头文件共 172 个导出函数，
+五端各自覆盖 158–160 个能力符号（差异仅为 `linkrs_free`、`linkrs_errstr` 等通用辅助函数），剩余 12 个回调类符号暂不支持（见末节）。
 符号说明：有表示该层已封装可用，缺表示未封装。
 
 ### 生命周期与配置
 
 | 能力 | C API | Python | JS | Go | Java | R |
 |---|---|---|---|---|---|---|
-| 打开文件库 | `linkrs_open` | 有 | 有 | 有 | 有 | 有 |
-| 打开内存库 | `linkrs_open_memory` | 有 | 有 | 有 | 有 | 有 |
-| 配置打开 | `linkrs_open_with_config` | 有 | 有 | 有 | 有 | 有 |
-| 关闭 | `linkrs_close` | 有 | 有 | 有 | 有 | 有 |
-| 配置构造 | `linkrs_config_new/file/memory/free` | 有 | 有 | 有 | 有 | 有 |
-| 错误码/文本 | `linkrs_errcode/errmsg/errstr` | 有 | 有 | 有 | 有 | 有 |
-| 版本 | `linkrs_libversion` | 有 | 有 | 有 | 有 | 缺 |
+| 打开文件库/内存库 | `linkrs_open/open_memory` | 有 | 有 | 有 | 有 | 有 |
+| 配置打开/关闭 | `linkrs_open_with_config/close` | 有 | 有 | 有 | 有 | 有 |
+| 配置构造与释放 | `linkrs_config_new/file/memory/free` | 有 | 有 | 有 | 有 | 有 |
+| 配置项设置 | `linkrs_config_set_*` | 有 | 有 | 有 | 有 | 有 |
+| 配置查询 | `linkrs_config_get_path/is_memory` | 有 | 有 | 有 | 有 | 有 |
+| 错误码/文本 | `linkrs_errcode/errmsg` | 有 | 有 | 有 | 有 | 有 |
+| 版本 | `linkrs_libversion` | 有 | 有 | 有 | 有 | 有 |
+| 运行时配置 | `config_get/update/reset/bulk_update` | 有 | 有 | 有 | 有 | 有 |
+| 数据库概览/导出 | `database_overview/export_to_file` | 有 | 有 | 有 | 有 | 有 |
+| 事务监控 | `transaction_count/list/metrics` | 有 | 有 | 有 | 有 | 有 |
+| 中断事务 | `linkrs_kill_transaction` | 有 | 有 | 有 | 有 | 有 |
+| 版本与迁移历史 | `applied_versions/label_version_history` | 有 | 有 | 有 | 有 | 有 |
+| 迁移 | `migration_plan/execute/rollback` | 有 | 有 | 有 | 有 | 有 |
 
 ### 会话与查询
 
 | 能力 | C API | Python | JS | Go | Java | R |
 |---|---|---|---|---|---|---|
 | 会话创建关闭 | `linkrs_session_create/close` | 有 | 有 | 有 | 有 | 有 |
-| 空间切换与查询 | `use_space/current_space` | 有 | 有 | 有 | 有 | 有 |
+| 空间切换与查询 | `session_use_space/current_space` | 有 | 有 | 有 | 有 | 有 |
 | 直接执行 | `linkrs_execute` | 有 | 有 | 有 | 有 | 有 |
 | 参数化执行 | `linkrs_execute_params` | 有 | 有 | 有 | 有 | 有 |
-| 查询校验/解释 | `validate/explain_query` | 有 | 有 | 有 | 有 | 有 |
+| 命名参数/变量执行 | `execute_named_params/execute_with_variables` | 有 | 有 | 有 | 有 | 有 |
+| 查询校验/解释 | `validate_query/explain_query` | 有 | 有 | 有 | 有 | 有 |
 | 会话统计 | `session_get_statistics` | 有 | 有 | 有 | 有 | 有 |
-| 会话变量 | `session_set/get_variable` | 缺 | 缺 | 缺 | 缺 | 缺 |
+| 自动提交 | `session_set/get_autocommit` | 有 | 有 | 有 | 有 | 有 |
+| 繁忙超时 | `session_busy_timeout/get` | 有 | 有 | 有 | 有 | 有 |
+| 中断控制 | `interrupt/clear_interrupt/is_interrupted` | 有 | 有 | 有 | 有 | 有 |
+| 变更计数 | `session_changes/total_changes` | 有 | 有 | 有 | 有 | 有 |
+| 最近插入 ID | `session_last_insert_vertex/edge_id` | 有 | 有 | 有 | 有 | 有 |
+| 会话变量 | `session_set/get/remove_variable/snapshot` | 有 | 有 | 有 | 有 | 有 |
+| 结果导出 | `linkrs_export_result_to_file` | 有 | 有 | 有 | 有 | 有 |
 
 ### 结果集
 
 | 能力 | C API | Python | JS | Go | Java | R |
 |---|---|---|---|---|---|---|
 | 释放 | `linkrs_result_free` | 有 | 有 | 有 | 有 | 有 |
-| 行列计数 | `column/row_count` | 有 | 有 | 有 | 有 | 有 |
-| 列名 | `linkrs_column_name` | 有 | 有 | 有 | 有 | 有 |
-| 整集导出 | `linkrs_result_to_json` | 有 | 有 | 有 | 有 | 有 |
-| 单行导出 | `linkrs_row_to_json` | 有 | 有 | 有 | 有 | 有 |
-| 逐格访问器 | `linkrs_get_*` 系列 | 缺 | 缺 | 缺 | 缺 | 缺 |
+| 行列计数/列名 | `column/row_count/column_name` | 有 | 有 | 有 | 有 | 有 |
+| 列类型 | `linkrs_column_type/types` | 有 | 有 | 有 | 有 | 有 |
+| 执行统计 | `result_execution_time_ms/rows_scanned` | 有 | 有 | 有 | 有 | 有 |
+| 整集/单行导出 | `result_to_json/row_to_json` | 有 | 有 | 有 | 有 | 有 |
+| 空值判断 | `linkrs_cell_is_null` | 有 | 有 | 有 | 有 | 有 |
+| 逐格标量访问器 | `linkrs_get_int/float/bool/string/blob` | 有 | 有 | 有 | 有 | 有 |
+| BLOB 参数 | `LINKRS_BLOB` | 有 | 有 | 有 | 有 | 有 |
 
 ### 事务
 
 | 能力 | C API | Python | JS | Go | Java | R |
 |---|---|---|---|---|---|---|
-| 开始/只读开始 | `txn_begin/begin_readonly` | 有 | 有 | 有 | 有 | 有 |
-| 事务内执行 | `txn_execute/execute_params` | 有 | 有 | 有 | 有 | 有 |
+| 开始/只读/带配置开始 | `txn_begin/begin_readonly/begin_with_config` | 有 | 有 | 有 | 有 | 有 |
+| 事务内执行（含参数变体） | `txn_execute/execute_params/...` | 有 | 有 | 有 | 有 | 有 |
 | 提交/回滚/释放 | `commit/rollback/free` | 有 | 有 | 有 | 有 | 有 |
 | 保存点 | `savepoint/release/rollback_to` | 有 | 有 | 有 | 有 | 有 |
+| 事务信息与保存点查询 | `txn_info/list/find_savepoint` | 有 | 有 | 有 | 有 | 有 |
 
 ### 模式
 
@@ -93,23 +113,46 @@
 | 标签增删查 | `create/drop/list/get_tag` | 有 | 有 | 有 | 有 | 有 |
 | 边类型增删查 | `create/drop/list/get_edge_type` | 有 | 有 | 有 | 有 | 有 |
 
-### 明确排除（首版）
+### 批处理与预处理
 
-函数注册与聚合、扩展装载卸载、提交/回滚/更新钩子、跟踪回调、繁忙处理器、
-预处理语句、批量写入器、全文/向量检索、迁移、会话变量、逐格访问器：
-均不在首版绑定范围内。
+| 能力 | C API | Python | JS | Go | Java | R |
+|---|---|---|---|---|---|---|
+| 批量写入器 | `linkrs_batch_*` | 有 | 有 | 有 | 有 | 有 |
+| 预处理语句 | `linkrs_prepare/stmt_*` | 有 | 有 | 有 | 有 | 有 |
+
+### 检索、扩展与繁忙处理器
+
+| 能力 | C API | Python | JS | Go | Java | R |
+|---|---|---|---|---|---|---|
+| 全文/混合/向量检索 | `fulltext/hybrid/vector_*` | 有 | 有 | 有 | 有 | 有 |
+| 扩展装载卸载/重载 | `load/unload/reload_extension` | 有 | 有 | 有 | 有 | 有 |
+| 扩展列举/安装 | `list/install_extension` | 有 | 有 | 有 | 有 | 有 |
+| 繁忙处理器 | `linkrs_busy_handler_*`（7 个） | 有 | 有 | 有 | 有 | 有 |
+
+### 暂不支持（回调类，12 个符号）
+
+`linkrs_create_function`、`linkrs_create_aggregate`、`linkrs_delete_function`、
+`linkrs_context_arg_count`、`linkrs_context_get_arg`、`linkrs_context_result_type`、
+`linkrs_context_set_result`、`linkrs_context_set_error`，以及
+`linkrs_trace`、`linkrs_commit_hook`、`linkrs_rollback_hook`、`linkrs_update_hook`。
+原因与分语言桥接约束见 `docs/plan/linkrs-bindings-design.md` 第四节。
 
 ## 构建与测试
 
 ```shell
-cargo build --features c_api          # 产生 target/{debug,release}/liblinkrs
+# 基础能力（核心 C ABI）
+cargo build --features c_api
+# 完整能力（全文、迁移、Qdrant 向量后端；需要 protoc）
+cargo build --features c_api,fulltext,migration,vector-qdrant
 cargo test --test c_api_header_consistency
 cd bindings/python && python -m unittest discover -s tests
 cd bindings/js && npm test
 cd bindings/go && go test ./...
-cd bindings/java && mvn -o test       # 需先 sh scripts/build-native.sh
+cd bindings/java && sh scripts/build-native.sh && mvn -o test
 R CMD INSTALL bindings/r              # 需先设 LINKRS_LIB
 ```
 
+未启用 `fulltext` / `migration` / `vector-qdrant` 时对应符号仍存在，调用返回
+`LINKRS_NOT_IMPLEMENTED`，由绑定按普通库错误抛出。
 C API 自身的 C 集成测试见 `tests/c_api`（CMake/MSVC），Rust 侧覆盖见
 `tests/integration_c_api.rs`。

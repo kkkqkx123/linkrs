@@ -8,6 +8,9 @@
 cargo build --features c_api
 ```
 
+完整能力（全文、迁移、Qdrant 向量后端）使用 `cargo build --features c_api,fulltext,migration,vector-qdrant`，需要 `protoc`；未启用对应特性时符号仍可调用但返回 `LINKRS_NOT_IMPLEMENTED`。
+
+
 默认在仓库 `target/debug` 或 `target/release` 下查找 `liblinkrs`；也可用环境变量显式指定：
 
 ```shell
@@ -36,7 +39,9 @@ txn.commit();
 
 ## 范围
 
-首版覆盖数据库、会话、事务、结果集、空间、标签、边类型、查询执行、参数化执行、查询校验与解释、会话统计。查询参数仅支持空、布尔、整数、浮点、字符串、BigInt；函数注册、扩展装载、各类钩子回调、繁忙处理器不在首版范围内。
+覆盖 C API 除回调类外的全部能力：数据库/配置/运行时配置、会话与查询（含命名参数、会话变量、自动提交、繁忙超时、中断与统计）、事务与保存点、结果集 JSON 与逐格访问器、模式、批量写入器、预处理语句、全文/混合/向量检索、迁移与版本历史、扩展管理以及繁忙处理器（`BusyHandler`）。查询参数支持空、布尔、整数、浮点、字符串、BigInt 以及 `Buffer`/`Uint8Array`（BLOB）；复杂值走 JSON。包内附 `src/index.d.ts` 类型声明。
+
+函数/聚合注册与钩子/跟踪回调共 12 个符号暂不支持，设计边界见 `docs/plan/linkrs-bindings-design.md`。
 
 错误为两级：主码决定异常大类（`BusyError`、`ReadonlyError`、`NotFoundError`、`SchemaError`、`ConstraintError`、`TypeMismatchError`、`MisuseError`，其余归入 `LinkrsError`），扩展码与错误位置作为异常属性保留。
 

@@ -10,6 +10,7 @@ cargo build --features c_api
 sh bindings/java/scripts/build-native.sh
 ```
 
+完整能力使用 `cargo build --features c_api,fulltext,migration,vector-qdrant`（需 `protoc`）。
 桥接加载器（`NativeLib`）按系统属性（`-Dlinkrs.jni.lib=<path>`）、
 环境变量（`LINKRS_JNI_LIB`）、工作区构建产物、系统库路径的顺序定位桥接库，
 并预加载 `LINKRS_LIB` 指定的 Rust 动态库；
@@ -38,26 +39,47 @@ try (Database db = Database.openMemory()) {
 }
 ```
 
-文件库 `Database.open(path)`，配置打开以 `Config.create()` /
-`Config.forFile(path)` / `Config.memory()` 配合 `Database.openWithConfig(config)`。
 所有句柄类实现 `AutoCloseable`，支持 try-with-resources 与可重复关闭。
 
 ## API 一览
 
-- `Config`：`create/forFile/memory/close`。
-- `Database`：`open/openMemory/openWithConfig/close`、错误码/文本/版本、
-  `session`、空间/标签/边类型增删查。
-- `Session`：`useSpace/currentSpace`、`execute/executeParams`、
-  `validateQuery/explainQuery`、`statistics`、`begin/beginReadonly`。
-- `Transaction`：`execute/executeParams`、`commit/rollback`、
-  `savepoint/releaseSavepoint/rollbackToSavepoint`。
-- `Result`（`Result.java`）：`columnCount/rowCount/columnNames`、`rows/row`。
+- `Config`：`create/forFile/memory/close`，`setCacheSize/setTimeout/setReadOnly/
+  setCreateIfMissing/setEnableWal/setCheckpointOnClose/setSyncMode/
+  setVectorEnabled/setVectorLocalDir/setVectorQdrant/isMemory/getPath`。
+- `Database`：`open/openMemory/openWithConfig/libversion/close`、错误码/文本、
+  `session`、空间/标签/边类型增删查、`getConfigValue/updateConfigValue/
+  resetConfigValue/bulkUpdateConfig`、`overview/exportToFile`、`killTransaction`、
+  `transactionCount/transactionList/transactionMetrics`、
+  `labelVersionHistory/appliedVersions`、`migrationPlan/migrationExecute/migrationRollback`。
+- `Session`：`useSpace/currentSpace`、`execute/executeParams/executeNamedParams/
+  executeWithVariables`、`validateQuery/explainQuery`、`statistics`、
+  `begin/beginReadonly/beginWithConfig`、`setAutocommit/getAutocommit`、
+  `busyTimeout/busyTimeoutGet`、`interrupt/clearInterrupt/isInterrupted`、
+  `changes/totalChanges/lastInsertVertexId/lastInsertEdgeId`、`batch/prepare`、
+  `setVariable/getVariable/removeVariable/variables`、
+  `fulltextSearch/hybridSearch/vectorCreateIndex/vectorDropIndex/vectorSearch`、
+  `exportResultToFile`、`loadExtension/unloadExtension/reloadExtension/
+  listExtensions/installExtension`。
+- `Transaction`：`execute/executeParams/executeNamedParams/executeWithVariables`、
+  `commit/rollback`、`savepoint/releaseSavepoint/rollbackToSavepoint`、
+  `info/listSavepoints/findSavepoint`。
+- `Result`：`columnCount/rowCount/columnNames/columnType/columnTypes`、
+  `executionTimeMs/rowsScanned`、`rows/row`、`cellIsNull`、
+  `getInt/getFloat/getBool/getString/getBlob` 及 `*ByIndex` 变体。
+- `Batch`、`Statement`：批量写入与预处理语句全套方法。
+- `BusyHandler`（`BusyHandler.java`）：实现 `AutoCloseable`，提供
+  `handle/isTimeout/retryCount/elapsedMs/reset/close/isClosed`，由 `Cleaner` 兜底。
 - 错误：`LinkrsError` 基类与
   `BusyError/ReadonlyError/NotFoundError/SchemaError/ConstraintError/TypeMismatchError/MisuseError`
- （`Json` 工具类负责信封解析）。
-- JNI 桥接（`src/main/c/linkrs_jni.c`）：`nOpen/nOpenMemory/nOpenWithConfig/nClose`、
-  配置、会话/空间/统计/错误偏移与扩展码、
-  执行与参数化执行、结果释放与行列/JSON、`Txn*` 全套、模式增删查。
+  （`Json` 工具类负责信封解析）。
+- JNI 桥接（`src/main/c/linkrs_jni.c`）：覆盖上述全部能力，
+  含参数打包（`byte[]` 作为 BLOB）、逐格访问器、扩展管理与繁忙处理器入口。
+
+## 查询参数
+
+参数支持空、布尔、整数、浮点、字符串与 `byte[]`（BLOB，`types=10`）；
+文本统一以 UTF-8 `byte[]` 穿越 JNI。回调类符号（UDF/聚合/钩子/跟踪）暂不支持，
+见 `docs/plan/linkrs-bindings-design.md`。
 
 ## 测试
 

@@ -8,6 +8,9 @@
 cargo build --features c_api
 ```
 
+完整能力（全文、迁移、Qdrant 向量后端）使用 `cargo build --features c_api,fulltext,migration,vector-qdrant`，需要 `protoc`；未启用对应特性时符号仍可调用但返回 `LINKRS_NOT_IMPLEMENTED`。
+
+
 安装期由 `configure` 解析 `LINKRS_LIB` 显式路径或工作区构建产物，并写入构建变量：
 
 ```shell
@@ -39,7 +42,9 @@ linkrs_txn_free(txn)
 
 ## 范围
 
-首版覆盖数据库、会话、事务、结果集、空间、标签、边类型、查询执行、参数化执行、查询校验与解释、会话统计。查询参数仅支持空、逻辑、整数、双精度、单字符串；双精度即使为整数仍按浮点传递；计数以双精度返回。函数注册、扩展装载、各类钩子回调、繁忙处理器不在首版范围内。
+覆盖 C API 除回调类外的全部能力：数据库/配置/运行时配置、会话与查询（含命名参数、会话变量、自动提交、繁忙超时、中断与统计）、事务与保存点、结果集 JSON 与逐格访问器、模式、批量写入器、预处理语句、全文/混合/向量检索、迁移与版本历史、扩展管理以及繁忙处理器函数族。查询参数支持 `NULL`、逻辑、整数、双精度、字符串与 `raw`（BLOB）；双精度即使为整数仍按浮点传递；计数以双精度返回。逐格访问器以 1-based 行列定位，字符串为 UTF-8 字符标量，BLOB 返回 `raw` 向量。
+
+函数/聚合注册与钩子/跟踪回调共 12 个符号暂不支持，设计边界见 `docs/plan/linkrs-bindings-design.md`。
 
 错误映射与其它绑定一致：高频主码发出具名条件（`linkrs_busy`、`linkrs_readonly`、`linkrs_not_found`、`linkrs_schema`、`linkrs_constraint`、`linkrs_mismatch`、`linkrs_misuse`），其余降级为 `linkrs_error` 基类条件并保留数字码，另提供 `linkrs_code()`、`linkrs_extended()` 与 `is_not_found()` 系列辅助判断。
 

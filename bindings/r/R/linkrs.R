@@ -59,6 +59,7 @@ check_txn <- function(txn) check_open(txn, "linkrs_txn", "transaction")
 check_config <- function(config) check_open(config, "linkrs_config", "config")
 check_batch <- function(batch) check_open(batch, "linkrs_batch", "batch")
 check_stmt <- function(stmt) check_open(stmt, "linkrs_stmt", "statement")
+check_busy <- function(handler) check_open(handler, "linkrs_busy", "busy handler")
 
 as_scalar_list <- function(x, what) {
   if (is.null(x)) {
@@ -249,8 +250,9 @@ linkrs_execute <- function(session, query) {
 
 #' Execute a parameterized query.
 #'
-#' Params arrive as a list of scalars: NULL, logical, integer, double and
-#' single strings. Doubles stay floats even when whole.
+#' Params arrive as a list of scalars: NULL, logical, integer, double,
+#' single strings and raw vectors (binary blobs). Doubles stay floats even
+#' when whole.
 #' @export
 linkrs_execute_params <- function(session, query, params = list()) {
   check_session(session)
@@ -1432,4 +1434,230 @@ linkrs_migration_rollback <- function(db, plan) {
   check_db(db)
   res <- .Call(C_linkrs_migration_rollback, db$ptr, to_json_text(plan, "plan"))
   migration_report_from_payload(res)
+}
+
+#' Library version string.
+#' @export
+linkrs_libversion <- function() {
+  res <- .Call(C_linkrs_libversion)
+  payload_or_raise(res)
+}
+
+#' Whether the cell at (row, col) (both 1-based) is an explicit NULL.
+#' @export
+linkrs_cell_is_null <- function(result, row, col) {
+  check_result(result)
+  res <- .Call(C_linkrs_cell_is_null, result$ptr, as.numeric(row) - 1,
+    as.integer(col) - 1L)
+  payload_or_raise(res)
+}
+
+#' Integer cell by column name.
+#' @export
+linkrs_get_int <- function(result, row, col) {
+  check_result(result)
+  res <- .Call(C_linkrs_get_int, result$ptr, as.numeric(row) - 1,
+    tostring(col, "col"))
+  payload_or_raise(res)
+}
+
+#' Integer cell by column index.
+#' @export
+linkrs_get_int_by_index <- function(result, row, index) {
+  check_result(result)
+  res <- .Call(C_linkrs_get_int_by_index, result$ptr, as.numeric(row) - 1,
+    as.integer(index) - 1L)
+  payload_or_raise(res)
+}
+
+#' Floating-point cell by column name.
+#' @export
+linkrs_get_float <- function(result, row, col) {
+  check_result(result)
+  res <- .Call(C_linkrs_get_float, result$ptr, as.numeric(row) - 1,
+    tostring(col, "col"))
+  payload_or_raise(res)
+}
+
+#' Floating-point cell by column index.
+#' @export
+linkrs_get_float_by_index <- function(result, row, index) {
+  check_result(result)
+  res <- .Call(C_linkrs_get_float_by_index, result$ptr, as.numeric(row) - 1,
+    as.integer(index) - 1L)
+  payload_or_raise(res)
+}
+
+#' Boolean cell by column name.
+#' @export
+linkrs_get_bool <- function(result, row, col) {
+  check_result(result)
+  res <- .Call(C_linkrs_get_bool, result$ptr, as.numeric(row) - 1,
+    tostring(col, "col"))
+  payload_or_raise(res)
+}
+
+#' Boolean cell by column index.
+#' @export
+linkrs_get_bool_by_index <- function(result, row, index) {
+  check_result(result)
+  res <- .Call(C_linkrs_get_bool_by_index, result$ptr, as.numeric(row) - 1,
+    as.integer(index) - 1L)
+  payload_or_raise(res)
+}
+
+#' String cell by column name.
+#' @export
+linkrs_get_string <- function(result, row, col) {
+  check_result(result)
+  res <- .Call(C_linkrs_get_string, result$ptr, as.numeric(row) - 1,
+    tostring(col, "col"))
+  payload_or_raise(res)
+}
+
+#' String cell by column index.
+#' @export
+linkrs_get_string_by_index <- function(result, row, index) {
+  check_result(result)
+  res <- .Call(C_linkrs_get_string_by_index, result$ptr, as.numeric(row) - 1,
+    as.integer(index) - 1L)
+  payload_or_raise(res)
+}
+
+#' Binary cell by column name as a raw vector.
+#' @export
+linkrs_get_blob <- function(result, row, col) {
+  check_result(result)
+  res <- .Call(C_linkrs_get_blob, result$ptr, as.numeric(row) - 1,
+    tostring(col, "col"))
+  payload_or_raise(res)
+}
+
+#' Binary cell by column index as a raw vector.
+#' @export
+linkrs_get_blob_by_index <- function(result, row, index) {
+  check_result(result)
+  res <- .Call(C_linkrs_get_blob_by_index, result$ptr, as.numeric(row) - 1,
+    as.integer(index) - 1L)
+  payload_or_raise(res)
+}
+
+#' Load a dynamic UDF extension library from a path.
+#' @export
+linkrs_load_extension <- function(session, path) {
+  check_session(session)
+  res <- .Call(C_linkrs_load_extension, session$ptr, tostring(path, "path"))
+  raise_if_failed(res, session)
+  invisible(TRUE)
+}
+
+#' Unload a previously loaded dynamic UDF extension by name.
+#' @export
+linkrs_unload_extension <- function(session, name) {
+  check_session(session)
+  res <- .Call(C_linkrs_unload_extension, session$ptr, tostring(name, "name"))
+  raise_if_failed(res, session)
+  invisible(TRUE)
+}
+
+#' Reload a loaded extension; TRUE when the library was reloaded.
+#' @export
+linkrs_reload_extension <- function(session, name) {
+  check_session(session)
+  res <- .Call(C_linkrs_reload_extension, session$ptr, tostring(name, "name"))
+  as.logical(payload_or_raise(res, session))
+}
+
+#' All loaded extensions as a parsed list.
+#' @export
+linkrs_list_extensions <- function(session) {
+  check_session(session)
+  res <- .Call(C_linkrs_list_extensions, session$ptr)
+  payload <- payload_or_raise(res, session)
+  if (is.null(payload)) {
+    return(list())
+  }
+  from_json(payload)
+}
+
+#' Install an extension from a source string; returns its registered name.
+#' @export
+linkrs_install_extension <- function(session, source) {
+  check_session(session)
+  res <- .Call(C_linkrs_install_extension, session$ptr,
+    tostring(source, "source"))
+  payload_or_raise(res, session)
+}
+
+#' Create a busy handler with timeout_ms milliseconds; 0 means no wait.
+#' @export
+linkrs_busy_handler <- function(timeout_ms = 0L) {
+  res <- .Call(C_linkrs_busy_handler_create, as.numeric(timeout_ms))
+  handler <- new_handle("linkrs_busy", payload_or_raise(res))
+  reg.finalizer(handler,
+    function(e) tryCatch(linkrs_busy_handler_free(e), error = function(unused) NULL),
+    onexit = TRUE)
+  handler
+}
+
+#' Release a busy handler; safe to call more than once.
+#' @export
+linkrs_busy_handler_free <- function(handler) {
+  if (!inherits(handler, "linkrs_busy") || is.null(handler$ptr)) {
+    return(invisible(FALSE))
+  }
+  res <- .Call(C_linkrs_busy_handler_free, handler$ptr)
+  handler$ptr <- NULL
+  raise_if_failed(res)
+  invisible(TRUE)
+}
+
+#' Whether the busy handler has been closed.
+#' @export
+linkrs_busy_handler_closed <- function(handler) {
+  if (!inherits(handler, "linkrs_busy") || is.null(handler$ptr)) {
+    return(TRUE)
+  }
+  FALSE
+}
+
+#' Record one busy wait step; TRUE means keep waiting.
+#' @export
+linkrs_busy_handler_handle <- function(handler) {
+  check_busy(handler)
+  res <- .Call(C_linkrs_busy_handler_handle, handler$ptr)
+  payload_or_raise(res)
+}
+
+#' Whether the busy timeout has expired.
+#' @export
+linkrs_busy_handler_is_timeout <- function(handler) {
+  check_busy(handler)
+  res <- .Call(C_linkrs_busy_handler_is_timeout, handler$ptr)
+  payload_or_raise(res)
+}
+
+#' Number of retry steps recorded so far.
+#' @export
+linkrs_busy_handler_retry_count <- function(handler) {
+  check_busy(handler)
+  res <- .Call(C_linkrs_busy_handler_retry_count, handler$ptr)
+  payload_or_raise(res)
+}
+
+#' Elapsed milliseconds since creation or the last reset.
+#' @export
+linkrs_busy_handler_elapsed_ms <- function(handler) {
+  check_busy(handler)
+  res <- .Call(C_linkrs_busy_handler_elapsed_ms, handler$ptr)
+  payload_or_raise(res)
+}
+
+#' Reset the retry count and elapsed timer.
+#' @export
+linkrs_busy_handler_reset <- function(handler) {
+  check_busy(handler)
+  res <- .Call(C_linkrs_busy_handler_reset, handler$ptr)
+  raise_if_failed(res)
+  invisible(TRUE)
 }

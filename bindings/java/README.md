@@ -6,6 +6,8 @@
 
 ```shell
 cargo build --features c_api
+
+完整能力（全文、迁移、Qdrant 向量后端）使用 `cargo build --features c_api,fulltext,migration,vector-qdrant`，需要 `protoc`；未启用对应特性时符号仍可调用但返回 `LINKRS_NOT_IMPLEMENTED`。
 sh bindings/java/scripts/build-native.sh
 ```
 
@@ -38,7 +40,9 @@ try (Database db = Database.openMemory()) {
 
 ## 范围
 
-首版覆盖数据库、会话、事务、结果集、空间、标签、边类型、查询执行、参数化执行、查询校验与解释、会话统计。查询参数主形态为 `String`，另接受空、布尔、整数、浮点与原始字节数组；文本穿越统一走标准 UTF-8 字节形态。函数注册、扩展装载、各类钩子回调、繁忙处理器不在首版范围内。
+覆盖 C API 除回调类外的全部能力：数据库/配置/运行时配置、会话与查询（含命名参数、会话变量、自动提交、繁忙超时、中断与统计）、事务与保存点、结果集 JSON 与逐格访问器、模式、批量写入器、预处理语句、全文/混合/向量检索、迁移与版本历史、扩展管理以及繁忙处理器（`BusyHandler`）。查询参数支持空、布尔、整数、浮点、字符串与 `byte[]`（BLOB）；文本统一以 UTF-8 字节穿越 JNI，复杂值走 JSON。
+
+函数/聚合注册与钩子/跟踪回调共 12 个符号暂不支持，设计边界见 `docs/plan/linkrs-bindings-design.md`。
 
 错误映射与其它绑定一致：高频主码抛出具名异常（`BusyError`、`ReadonlyError`、`NotFoundError`、`SchemaError`、`ConstraintError`、`TypeMismatchError`、`MisuseError`），其余降级为 `LinkrsError` 基类并保留数字码与 `getCode()` 访问，另提供 `isNotFound` 系列与 `codeOf` 辅助判断。
 
