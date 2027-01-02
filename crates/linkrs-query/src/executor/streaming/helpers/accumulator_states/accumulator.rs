@@ -1,5 +1,7 @@
 use std::collections::HashSet;
 
+use crate::executor::expression::functions::{global_registry_ref, CustomFunction};
+use crate::executor::expression::{ExpressionError, ExpressionErrorType};
 use linkrs_core::types::expr::Expression;
 use linkrs_core::types::operators::AggregateFunction;
 use linkrs_core::value::NullType;
@@ -102,6 +104,11 @@ pub enum AggregateAccumulator {
         sum: Vec<f32>,
         count: u64,
     },
+    Custom {
+        name: &'static str,
+        function: Option<CustomFunction>,
+        error: Option<ExpressionError>,
+    },
 }
 
 impl AggregateAccumulator {
@@ -162,11 +169,67 @@ impl AggregateAccumulator {
                 sum: Vec::new(),
                 count: 0,
             }),
+            AggregateFunction::Custom(id) => {
+                let name = linkrs_core::types::operators::custom_aggregate_name(*id);
+                let function = global_registry_ref()
+                    .read()
+                    .get_custom(name)
+                    .filter(|function| function.is_aggregate())
+                    .cloned();
+                let error = if function.is_none() {
+                    Some(ExpressionError::new(
+                        ExpressionErrorType::UndefinedFunction,
+                        format!("Custom aggregate function '{}' is not registered", name),
+                    ))
+                } else {
+                    None
+                };
+                Some(Self::Custom {
+                    name,
+                    function,
+                    error,
+                })
+            }
         }
     }
 
     /// Accumulate a single value into this state.
     pub fn accumulate(&mut self, value: &Value) {
+        self.accumulate_values(std::slice::from_ref(value));
+    }
+
+    /// Accumulate one row of argument values into this state.
+    ///
+    /// Built-in aggregates consume the first argument (additional arguments
+    /// are literal parameters captured when the accumulator was created);
+    /// custom aggregates forward every argument to their step callback.
+    pub fn accumulate_values(&mut self, values: &[Value]) {
+        if let Self::Custom {
+            function,
+            error,
+            name,
+        } = self
+        {
+            if error.is_some() {
+                return;
+            }
+            match function {
+                Some(function) => {
+                    if let Err(step_error) = function.execute_aggregate_step(values) {
+                        *error = Some(step_error);
+                    }
+                }
+                None => {
+                    *error = Some(ExpressionError::new(
+                        ExpressionErrorType::UndefinedFunction,
+                        format!("Custom aggregate function '{}' is not registered", name),
+                    ));
+                }
+            }
+            return;
+        }
+        let null_value = Value::Null(NullType::Null);
+        let value = values.first().unwrap_or(&null_value);
         match self {
             Self::Count(count) => {
                 if !matches!(value, Value::Null(_)) {
@@ -304,11 +367,22 @@ impl AggregateAccumulator {
                     }
                 }
             }
+            Self::Custom { .. } => unreachable!("custom accumulators are handled before built-ins"),
         }
     }
 
     /// Merge another accumulator of the same kind into this one.
     pub fn merge(&mut self, other: &AggregateAccumulator) {
+        if let Self::Custom { error, .. } = self {
+            if error.is_none() {
+                *error = Some(ExpressionError::new(
+                    ExpressionErrorType::InvalidOperation,
+                    "Custom aggregate functions do not support partial-state merging"
+                        .to_string(),
+                ));
+            }
+            return;
+        }
         match (self, other) {
             (Self::Count(a), Self::Count(b)) => *a += b,
             (Self::Sum(a), Self::Sum(b)) => *a += b,
@@ -459,8 +533,40 @@ impl AggregateAccumulator {
         }
     }
 
+    /// Produce the final aggregate result, propagating callback failures.
+    pub fn finalize_result(&self) -> Result<Value, ExpressionError> {
+        match self {
+            Self::Custom {
+                name,
+                function,
+                error,
+            } => {
+                if let Some(error) = error {
+                    return Err(error.clone());
+                }
+                let function = function.as_ref().ok_or_else(|| {
+                    ExpressionError::new(
+                        ExpressionErrorType::UndefinedFunction,
+                        format!("Custom aggregate function '{}' is not registered", name),
+                    )
+                })?;
+                function.execute_aggregate_final()
+            }
+            _ => Ok(self.finalize_builtin()),
+        }
+    }
+
     /// Produce the final aggregate Value from this accumulator.
     pub fn finalize(&self) -> Value {
+        match self {
+            Self::Custom { .. } => self
+                .finalize_result()
+                .unwrap_or(Value::Null(NullType::Null)),
+            _ => self.finalize_builtin(),
+        }
+    }
+
+    fn finalize_builtin(&self) -> Value {
         match self {
             Self::Count(count) => Value::BigInt(*count as i64),
             Self::Sum(sum) => integral_or_double(*sum),
@@ -537,6 +643,7 @@ impl AggregateAccumulator {
                     Value::vector(sum.iter().map(|x| x / *count as f32).collect())
                 }
             }
+            Self::Custom { .. } => unreachable!("custom accumulators use finalize_result"),
         }
     }
 
@@ -567,6 +674,7 @@ impl AggregateAccumulator {
             Self::GroupConcatWithOrder { .. } => "GroupConcatWithOrder",
             Self::VecSum(_) => "VecSum",
             Self::VecAvg { .. } => "VecAvg",
+            Self::Custom { name, .. } => name,
         }
     }
 }

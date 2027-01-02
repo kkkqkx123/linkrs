@@ -451,8 +451,12 @@ impl Binder {
                         &expr_binder.deduce_aggregate_return_type(func, &arg_type),
                     )
                 };
+                let function_name = match func {
+                    linkrs_core::types::operators::AggregateFunction::Custom(_) => func.name().to_string(),
+                    _ => format!("{:?}", func),
+                };
                 Ok(BoundExpression::Aggregate(BoundAggregateCall {
-                    function_name: format!("{:?}", func),
+                    function_name,
                     arguments: args,
                     distinct: *distinct,
                     alias: None,

@@ -25,7 +25,7 @@ use super::super::helpers::{
 use super::shared::eval_group_key;
 use super::typed_group_count::{deopt, try_accumulate, ACCUMULATOR_OVERHEAD_BYTES};
 
-type BatchEvalResult = Option<(Vec<Vec<Value>>, Vec<Vec<Value>>)>;
+type BatchEvalResult = Option<(Vec<Vec<Value>>, Vec<Vec<Vec<Value>>>)>;
 
 /// Count rows accepted by each global `count` aggregate's `FILTER` in one
 /// batch.
@@ -139,6 +139,9 @@ pub(crate) fn next_aggregate(
     // Any per-aggregate FILTER disables the row-counting shortcuts: the
     // fast paths never evaluate predicates, so they must not run.
     let has_filters = aggregate_filters.iter().any(|f| f.is_some());
+    let has_custom = aggregate_functions
+        .iter()
+        .any(|(function, _)| function.is_custom());
 
     loop {
         // Output phase: serve slices from the result batch.
@@ -208,7 +211,12 @@ pub(crate) fn next_aggregate(
                         Vec::new()
                     };
                     for acc in accs {
-                        result_row.push(acc.finalize());
+                        result_row.push(acc.finalize_result().map_err(|error| {
+                            QueryError::execution(format!(
+                                "Aggregate function failed: {}",
+                                error.message
+                            ))
+                        })?);
                     }
                     partition_results.push(result_row);
                 }
@@ -365,9 +373,10 @@ pub(crate) fn next_aggregate(
                     {
                         match chunk.evaluate_expressions(group_by_expressions, None) {
                             Ok(keys) => {
+                                let row_count = rowless_units.unwrap_or(chunk.rows.len());
                                 let mut args = Vec::with_capacity(aggregate_functions.len());
                                 let mut ok = true;
-                                for (i, (_func, func_args)) in
+                                for (i, (func, func_args)) in
                                     aggregate_functions.iter().enumerate()
                                 {
                                     if count_units[i] {
@@ -376,24 +385,34 @@ pub(crate) fn next_aggregate(
                                         // unit per row without evaluating the argument.
                                         // Rowless chunks contribute one unit per
                                         // typed position.
-                                        args.push(vec![
-                                            Value::Int(1);
-                                            rowless_units.unwrap_or(chunk.rows.len())
-                                        ]);
+                                        args.push(vec![vec![Value::Int(1); row_count]]);
                                         continue;
                                     }
-                                    if let Some(expr) = func_args.first() {
-                                        match chunk.evaluate_expression(expr, None) {
-                                            Ok(col) => args.push(col),
-                                            Err(_) => {
-                                                ok = false;
-                                                break;
-                                            }
-                                        }
+                                    let exprs = if func.is_custom() {
+                                        func_args.iter().collect::<Vec<_>>()
                                     } else {
+                                        func_args.iter().take(1).collect::<Vec<_>>()
+                                    };
+                                    if exprs.is_empty() && !func.is_custom() {
                                         ok = false;
                                         break;
                                     }
+                                    let mut agg_columns = Vec::with_capacity(exprs.len());
+                                    let mut agg_ok = true;
+                                    for expr in exprs {
+                                        match chunk.evaluate_expression(expr, None) {
+                                            Ok(col) => agg_columns.push(col),
+                                            Err(_) => {
+                                                agg_ok = false;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    if !agg_ok {
+                                        ok = false;
+                                        break;
+                                    }
+                                    args.push(agg_columns);
                                 }
                                 if ok {
                                     Some((keys, args))
@@ -424,31 +443,44 @@ pub(crate) fn next_aggregate(
                             Some((keys, _)) => keys.iter().map(|c| c[idx].clone()).collect(),
                             None => eval_group_key(row, &state.col_names, group_by_expressions),
                         };
-                        let arg_values: Vec<Value> = match &batch_eval {
-                            Some((_, args)) => args.iter().map(|c| c[idx].clone()).collect(),
+                        let arg_values: Vec<Vec<Value>> = match &batch_eval {
+                            Some((_, args)) => args
+                                .iter()
+                                .map(|columns| {
+                                    columns.iter().map(|column| column[idx].clone()).collect()
+                                })
+                                .collect(),
                             None => {
                                 let mut values = Vec::with_capacity(aggregate_functions.len());
-                                for (i, (_func, func_args)) in
+                                for (i, (func, func_args)) in
                                     aggregate_functions.iter().enumerate()
                                 {
                                     if count_units[i] {
-                                        values.push(Value::Int(1));
+                                        values.push(vec![Value::Int(1)]);
                                         continue;
                                     }
-                                    let mut ctx = ValueRowContext::from_names(
-                                        row.to_vec(),
-                                        state.col_names.clone(),
-                                    );
-                                    let expr = func_args
-                                        .first()
-                                        .cloned()
-                                        .unwrap_or_else(|| Expression::Literal(Value::Int(1)));
-                                    values.push(
-                                        match ExpressionEvaluator::evaluate(&expr, &mut ctx) {
-                                            Ok(v) => v,
-                                            Err(_) => Value::Null(NullType::Null),
-                                        },
-                                    );
+                                    let exprs = if func.is_custom() {
+                                        func_args.iter().collect::<Vec<_>>()
+                                    } else {
+                                        func_args.iter().take(1).collect::<Vec<_>>()
+                                    };
+                                    let mut agg_values = Vec::with_capacity(exprs.len());
+                                    if exprs.is_empty() && !func.is_custom() {
+                                        agg_values.push(Value::Int(1));
+                                    } else {
+                                        let mut ctx = ValueRowContext::from_names(
+                                            row.to_vec(),
+                                            state.col_names.clone(),
+                                        );
+                                        for expr in exprs {
+                                            match ExpressionEvaluator::evaluate(expr, &mut ctx) {
+                                                Ok(v) => agg_values.push(v),
+                                                Err(_) => agg_values
+                                                    .push(Value::Null(NullType::Null)),
+                                            }
+                                        }
+                                    }
+                                    values.push(agg_values);
                                 }
                                 values
                             }
@@ -469,7 +501,7 @@ pub(crate) fn next_aggregate(
                                 .collect()
                         };
                         let partial_row_of = |group_key: &[Value],
-                                              arg_values: &[Value],
+                                              arg_values: &[Vec<Value>],
                                               keep: &[bool]|
                          -> Vec<Value> {
                             let mut partial_row = group_key.to_vec();
@@ -477,11 +509,11 @@ pub(crate) fn next_aggregate(
                                 let mut acc = AggregateAccumulator::for_function(func, args)
                                     .expect("every aggregate function has an accumulator");
                                 if keep[i] {
-                                    let value = arg_values
+                                    let values = arg_values
                                         .get(i)
-                                        .cloned()
-                                        .unwrap_or_else(|| Value::Null(NullType::Null));
-                                    acc.accumulate(&value);
+                                        .map(Vec::as_slice)
+                                        .unwrap_or(&[]);
+                                    acc.accumulate_values(values);
                                 }
                                 partial_row.push(accumulator_to_value(&acc));
                             }
@@ -504,6 +536,12 @@ pub(crate) fn next_aggregate(
                             if let Err(e) = memory_tracker.try_reserve(
                                 MemoryBudget::estimate_row_memory(&group_key) + group_overhead,
                             ) {
+                                if has_custom {
+                                    return Err(QueryError::execution(
+                                        "Custom aggregate functions do not support spilling"
+                                            .to_string(),
+                                    ));
+                                }
                                 if let Some(sm) =
                                     ctx.runtime.as_ref().and_then(|rt| rt.get_spill_manager())
                                 {
@@ -559,11 +597,11 @@ pub(crate) fn next_aggregate(
                                 continue;
                             }
                             if let Some(acc) = accs.get_mut(i) {
-                                let value = arg_values
+                                let values = arg_values
                                     .get(i)
-                                    .cloned()
-                                    .unwrap_or_else(|| Value::Null(NullType::Null));
-                                acc.accumulate(&value);
+                                    .map(Vec::as_slice)
+                                    .unwrap_or(&[]);
+                                acc.accumulate_values(values);
                             }
                         }
                     }
@@ -610,7 +648,12 @@ pub(crate) fn next_aggregate(
                 for (_group_key, accs) in group_map {
                     let mut result_row = Vec::new();
                     for acc in accs {
-                        result_row.push(acc.finalize());
+                        result_row.push(acc.finalize_result().map_err(|error| {
+                            QueryError::execution(format!(
+                                "Aggregate function failed: {}",
+                                error.message
+                            ))
+                        })?);
                     }
                     state.result_batch.append_row(result_row);
                 }
@@ -623,7 +666,12 @@ pub(crate) fn next_aggregate(
                     Vec::new()
                 };
                 for acc in accs {
-                    result_row.push(acc.finalize());
+                    result_row.push(acc.finalize_result().map_err(|error| {
+                        QueryError::execution(format!(
+                            "Aggregate function failed: {}",
+                            error.message
+                        ))
+                    })?);
                 }
                 state.result_batch.append_row(result_row);
             }
@@ -636,7 +684,12 @@ pub(crate) fn next_aggregate(
             for (func, args) in aggregate_functions.iter() {
                 let acc = AggregateAccumulator::for_function(func, args)
                     .expect("every aggregate function has an accumulator");
-                result_row.push(acc.finalize());
+                result_row.push(acc.finalize_result().map_err(|error| {
+                    QueryError::execution(format!(
+                        "Aggregate function failed: {}",
+                        error.message
+                    ))
+                })?);
             }
             state.result_batch.append_row(result_row);
         }
@@ -668,6 +721,15 @@ pub(crate) fn spill_aggregate(
     sm: &SpillManager,
 ) -> Result<(), QueryError> {
     if state.partition_spiller.is_none() && !state.group_map.is_empty() {
+        if state.group_map.values().any(|accumulators| {
+            accumulators
+                .iter()
+                .any(|acc| matches!(acc, AggregateAccumulator::Custom { .. }))
+        }) {
+            return Err(QueryError::execution(
+                "Custom aggregate functions do not support spilling".to_string(),
+            ));
+        }
         let config = HashPartitionConfig::default();
         let num_partitions = config.num_partitions;
         let mut spiller = HashPartitionSpiller::new(config, sm, 0)?;

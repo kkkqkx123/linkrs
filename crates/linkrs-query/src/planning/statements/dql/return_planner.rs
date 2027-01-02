@@ -78,20 +78,59 @@ impl Planner for ReturnPlanner {
         let mut current_node = PlanNodeEnum::Start(start_node.clone());
         let mut current_logical: LogicalNodeEnum = logical_start_root();
 
-        let project_node = ProjectNode::new(current_node.clone(), yield_columns.clone())
-            .map_err(|e| {
-                PlannerError::PlanGenerationFailed(format!("Failed to create ProjectNode: {}", e))
-            })?
-            .with_subqueries(yield_subqueries.clone());
-        let project_types = project_node.column_types().to_vec();
-        current_node = PlanNodeEnum::Project(project_node);
-        current_logical = wrap_logical_project_with(
-            current_logical,
-            yield_columns,
-            yield_subqueries,
-            false,
-            current_node.col_names().to_vec(),
-        );
+        let has_aggregate = yield_columns.iter().any(|col| {
+            col.expression.expression().is_some_and(|expr| {
+                crate::planning::statements::clauses::return_clause_planner::expression_contains_aggregate(
+                    expr.inner(),
+                )
+            })
+        });
+        let project_types = if has_aggregate {
+            let input_plan = SubPlan::from_dual(
+                Some(current_node),
+                Some(PlanNodeEnum::Start(start_node.clone())),
+                Some(current_logical),
+            );
+            let planned = crate::planning::statements::clauses::ReturnClausePlanner::default()
+                .plan_projection(
+                    qctx.clone(),
+                    yield_columns,
+                    false,
+                    None,
+                    None,
+                    input_plan,
+                )?;
+            current_node = planned.root.ok_or_else(|| {
+                PlannerError::PlanGenerationFailed(
+                    "RETURN aggregate planning produced no root plan".to_string(),
+                )
+            })?;
+            current_logical = planned.logical_root.ok_or_else(|| {
+                PlannerError::PlanGenerationFailed(
+                    "RETURN aggregate planning produced no logical plan".to_string(),
+                )
+            })?;
+            Vec::new()
+        } else {
+            let project_node = ProjectNode::new(current_node.clone(), yield_columns.clone())
+                .map_err(|e| {
+                    PlannerError::PlanGenerationFailed(format!(
+                        "Failed to create ProjectNode: {}",
+                        e
+                    ))
+                })?
+                .with_subqueries(yield_subqueries.clone());
+            let project_types = project_node.column_types().to_vec();
+            current_node = PlanNodeEnum::Project(project_node);
+            current_logical = wrap_logical_project_with(
+                current_logical,
+                yield_columns,
+                yield_subqueries,
+                false,
+                current_node.col_names().to_vec(),
+            );
+            project_types
+        };
 
         if return_stmt.distinct {
             let output_types = project_types.clone();

@@ -1608,7 +1608,7 @@ class Session:
             self._check(code)
 
     def create_aggregate(self, name, argc, step, final, destroy=None):
-        """Register an aggregate UDF; execution is pending engine dispatch."""
+        """Register an aggregate UDF; step/final run in the aggregation engine."""
         self._check_open()
         if not callable(step) or not callable(final):
             raise errors.MisuseError(

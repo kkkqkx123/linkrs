@@ -237,7 +237,7 @@ impl fmt::Display for UnaryOperator {
 /// Parameters (field name, separator, percentile, order-by columns) are
 /// carried by `Expression::Aggregate.args` instead of being embedded in
 /// each variant, so the operator enum stays a pure kind descriptor.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AggregateFunctionKind {
     Count,
     Sum,
@@ -266,6 +266,110 @@ pub enum AggregateFunctionKind {
     VecSum,
     /// Vector average - element-wise average of vectors
     VecAvg,
+    /// Aggregate registered as a custom user-defined function.
+    ///
+    /// The interned id resolves to a canonical upper-case name through
+    /// [`custom_aggregate_name`], keeping the operator enum `Copy` so it can
+    /// flow through plans unchanged.
+    Custom(u32),
+}
+
+#[derive(Serialize, Deserialize)]
+enum AggregateFunctionKindRepr {
+    Count,
+    Sum,
+    Avg,
+    Min,
+    Max,
+    Collect,
+    CollectSet,
+    Percentile,
+    Std,
+    StddevPop,
+    StddevSamp,
+    Variance,
+    Product,
+    PercentileCont,
+    Median,
+    Mode,
+    BitAnd,
+    BitOr,
+    BoolAnd,
+    BoolOr,
+    GroupConcat,
+    GroupConcatWithOrder,
+    VecSum,
+    VecAvg,
+    Custom(String),
+}
+
+impl Serialize for AggregateFunctionKind {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use AggregateFunctionKind as F;
+        let repr = match *self {
+            F::Count => AggregateFunctionKindRepr::Count,
+            F::Sum => AggregateFunctionKindRepr::Sum,
+            F::Avg => AggregateFunctionKindRepr::Avg,
+            F::Min => AggregateFunctionKindRepr::Min,
+            F::Max => AggregateFunctionKindRepr::Max,
+            F::Collect => AggregateFunctionKindRepr::Collect,
+            F::CollectSet => AggregateFunctionKindRepr::CollectSet,
+            F::Percentile => AggregateFunctionKindRepr::Percentile,
+            F::Std => AggregateFunctionKindRepr::Std,
+            F::StddevPop => AggregateFunctionKindRepr::StddevPop,
+            F::StddevSamp => AggregateFunctionKindRepr::StddevSamp,
+            F::Variance => AggregateFunctionKindRepr::Variance,
+            F::Product => AggregateFunctionKindRepr::Product,
+            F::PercentileCont => AggregateFunctionKindRepr::PercentileCont,
+            F::Median => AggregateFunctionKindRepr::Median,
+            F::Mode => AggregateFunctionKindRepr::Mode,
+            F::BitAnd => AggregateFunctionKindRepr::BitAnd,
+            F::BitOr => AggregateFunctionKindRepr::BitOr,
+            F::BoolAnd => AggregateFunctionKindRepr::BoolAnd,
+            F::BoolOr => AggregateFunctionKindRepr::BoolOr,
+            F::GroupConcat => AggregateFunctionKindRepr::GroupConcat,
+            F::GroupConcatWithOrder => AggregateFunctionKindRepr::GroupConcatWithOrder,
+            F::VecSum => AggregateFunctionKindRepr::VecSum,
+            F::VecAvg => AggregateFunctionKindRepr::VecAvg,
+            F::Custom(id) => {
+                AggregateFunctionKindRepr::Custom(custom_aggregate_name(id).to_string())
+            }
+        };
+        repr.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for AggregateFunctionKind {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use AggregateFunctionKind as F;
+        Ok(match AggregateFunctionKindRepr::deserialize(deserializer)? {
+            AggregateFunctionKindRepr::Count => F::Count,
+            AggregateFunctionKindRepr::Sum => F::Sum,
+            AggregateFunctionKindRepr::Avg => F::Avg,
+            AggregateFunctionKindRepr::Min => F::Min,
+            AggregateFunctionKindRepr::Max => F::Max,
+            AggregateFunctionKindRepr::Collect => F::Collect,
+            AggregateFunctionKindRepr::CollectSet => F::CollectSet,
+            AggregateFunctionKindRepr::Percentile => F::Percentile,
+            AggregateFunctionKindRepr::Std => F::Std,
+            AggregateFunctionKindRepr::StddevPop => F::StddevPop,
+            AggregateFunctionKindRepr::StddevSamp => F::StddevSamp,
+            AggregateFunctionKindRepr::Variance => F::Variance,
+            AggregateFunctionKindRepr::Product => F::Product,
+            AggregateFunctionKindRepr::PercentileCont => F::PercentileCont,
+            AggregateFunctionKindRepr::Median => F::Median,
+            AggregateFunctionKindRepr::Mode => F::Mode,
+            AggregateFunctionKindRepr::BitAnd => F::BitAnd,
+            AggregateFunctionKindRepr::BitOr => F::BitOr,
+            AggregateFunctionKindRepr::BoolAnd => F::BoolAnd,
+            AggregateFunctionKindRepr::BoolOr => F::BoolOr,
+            AggregateFunctionKindRepr::GroupConcat => F::GroupConcat,
+            AggregateFunctionKindRepr::GroupConcatWithOrder => F::GroupConcatWithOrder,
+            AggregateFunctionKindRepr::VecSum => F::VecSum,
+            AggregateFunctionKindRepr::VecAvg => F::VecAvg,
+            AggregateFunctionKindRepr::Custom(name) => F::custom(&name),
+        })
+    }
 }
 
 impl fmt::Display for AggregateFunctionKind {
@@ -274,7 +378,64 @@ impl fmt::Display for AggregateFunctionKind {
     }
 }
 
+use parking_lot::Mutex;
+use std::collections::HashMap;
+use std::sync::OnceLock;
+
+struct CustomAggregateNames {
+    by_name: HashMap<String, u32>,
+    by_id: Vec<&'static str>,
+}
+
+fn custom_aggregate_names() -> &'static Mutex<CustomAggregateNames> {
+    static NAMES: OnceLock<Mutex<CustomAggregateNames>> = OnceLock::new();
+    NAMES.get_or_init(|| {
+        Mutex::new(CustomAggregateNames {
+            by_name: HashMap::new(),
+            by_id: Vec::new(),
+        })
+    })
+}
+
+/// Intern a custom aggregate name in canonical upper-case form.
+///
+/// Names are interned because `AggregateFunctionKind` is a `Copy` plan value;
+/// the number of distinct registered aggregate names is bounded by UDF
+/// registrations, not by query volume.
+pub fn intern_custom_aggregate_name(name: &str) -> u32 {
+    let upper = name.to_ascii_uppercase();
+    let mut names = custom_aggregate_names().lock();
+    if let Some(&id) = names.by_name.get(&upper) {
+        return id;
+    }
+    let leaked: &'static str = Box::leak(upper.clone().into_boxed_str());
+    let id = names.by_id.len() as u32;
+    names.by_id.push(leaked);
+    names.by_name.insert(upper, id);
+    id
+}
+
+/// Resolve an interned custom aggregate id back to its canonical name.
+pub fn custom_aggregate_name(id: u32) -> &'static str {
+    custom_aggregate_names()
+        .lock()
+        .by_id
+        .get(id as usize)
+        .copied()
+        .unwrap_or("<unknown>")
+}
+
 impl AggregateFunctionKind {
+    /// Build a custom aggregate descriptor for `name`.
+    pub fn custom(name: &str) -> Self {
+        AggregateFunctionKind::Custom(intern_custom_aggregate_name(name))
+    }
+
+    /// Whether this descriptor refers to a custom aggregate UDF.
+    pub fn is_custom(&self) -> bool {
+        matches!(self, AggregateFunctionKind::Custom(_))
+    }
+
     pub fn name(&self) -> &str {
         match self {
             AggregateFunctionKind::Count => "COUNT",
@@ -301,6 +462,7 @@ impl AggregateFunctionKind {
             AggregateFunctionKind::GroupConcatWithOrder => "GROUP_CONCAT",
             AggregateFunctionKind::VecSum => "VEC_SUM",
             AggregateFunctionKind::VecAvg => "VEC_AVG",
+            AggregateFunctionKind::Custom(id) => custom_aggregate_name(*id),
         }
     }
 
@@ -336,6 +498,7 @@ impl AggregateFunctionKind {
             | AggregateFunctionKind::VecAvg => 1,
             AggregateFunctionKind::Percentile | AggregateFunctionKind::PercentileCont => 2,
             AggregateFunctionKind::GroupConcat | AggregateFunctionKind::GroupConcatWithOrder => 1,
+            AggregateFunctionKind::Custom(_) => 1,
         }
     }
 
@@ -402,6 +565,7 @@ impl AggregateFunctionKind {
             AggregateFunctionKind::VecAvg => {
                 "Calculate the element-by-element average of the vector"
             }
+            AggregateFunctionKind::Custom(_) => "Custom aggregate function",
         }
     }
 }

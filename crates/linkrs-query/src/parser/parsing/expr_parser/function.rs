@@ -55,8 +55,13 @@ pub(crate) fn parse_function_call(
         args
     };
 
-    let is_aggregate = matches!(
-        name_upper.as_str(),
+    let is_custom_aggregate = crate::executor::expression::functions::global_registry_ref()
+        .read()
+        .get_custom(&name_upper)
+        .is_some_and(|function| function.is_aggregate());
+    let is_aggregate = is_custom_aggregate
+        || matches!(
+            name_upper.as_str(),
         "COUNT"
             | "SUM"
             | "AVG"
@@ -79,14 +84,14 @@ pub(crate) fn parse_function_call(
             | "BIT_AND"
             | "BIT_OR"
             | "GROUP_CONCAT"
-            | "VEC_SUM"
-            | "VEC_AVG"
-    );
+                | "VEC_SUM"
+                | "VEC_AVG"
+        );
 
     if is_aggregate {
         let distinct = ctx.match_token(TokenKind::Distinct);
         let mut agg_args: Vec<Expression> = func_args.iter().map(|a| a.as_expr().clone()).collect();
-        if agg_args.is_empty() {
+        if agg_args.is_empty() && !is_custom_aggregate {
             agg_args.push(Expression::Literal(linkrs_core::Value::Null(
                 linkrs_core::NullType::Null,
             )));
@@ -115,6 +120,9 @@ pub(crate) fn parse_function_call(
             "MODE" => linkrs_core::types::operators::AggregateFunction::Mode,
             "BOOL_AND" => linkrs_core::types::operators::AggregateFunction::BoolAnd,
             "BOOL_OR" => linkrs_core::types::operators::AggregateFunction::BoolOr,
+            _ if is_custom_aggregate => {
+                linkrs_core::types::operators::AggregateFunction::custom(&name_upper)
+            }
             _ => linkrs_core::types::operators::AggregateFunction::Count,
         };
 

@@ -292,6 +292,7 @@ impl Expression {
             AggregateFunction::GroupConcatWithOrder => DataType::String,
             AggregateFunction::VecSum => DataType::Vector,
             AggregateFunction::VecAvg => DataType::Vector,
+            AggregateFunction::Custom(_) => DataType::Unknown,
         }
     }
 

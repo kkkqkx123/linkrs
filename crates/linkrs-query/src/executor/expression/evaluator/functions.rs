@@ -18,6 +18,15 @@ impl FunctionEvaluator {
         args: &[Value],
         distinct: bool,
     ) -> Result<Value, ExpressionError> {
+        if let AggregateFunction::Custom(id) = func {
+            return Err(ExpressionError::new(
+                ExpressionErrorType::InvalidOperation,
+                format!(
+                    "Custom aggregate function '{}' needs the aggregation execution context",
+                    linkrs_core::types::operators::custom_aggregate_name(*id)
+                ),
+            ));
+        }
         if args.is_empty() {
             return Err(ExpressionError::argument_count_error(1, 0));
         }
@@ -724,6 +733,13 @@ impl FunctionEvaluator {
                     None => Ok(Value::Null(NullType::NaN)),
                 }
             }
+            AggregateFunction::Custom(id) => Err(ExpressionError::new(
+                ExpressionErrorType::InvalidOperation,
+                format!(
+                    "Custom aggregate function '{}' needs the aggregation execution context",
+                    linkrs_core::types::operators::custom_aggregate_name(*id)
+                ),
+            )),
         }
     }
 }

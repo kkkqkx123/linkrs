@@ -621,7 +621,7 @@ impl ReturnClausePlanner {
     }
 }
 
-fn expression_contains_aggregate(expr: &linkrs_core::Expression) -> bool {
+pub(crate) fn expression_contains_aggregate(expr: &linkrs_core::Expression) -> bool {
     use linkrs_core::Expression;
     match expr {
         Expression::Aggregate { .. } => true,

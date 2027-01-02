@@ -90,7 +90,18 @@ impl Planner for GroupByPlanner {
                 "STDDEV" => AggregateFunction::StddevPop,
                 "VARIANCE" => AggregateFunction::Variance,
                 "PRODUCT" => AggregateFunction::Product,
-                _ => AggregateFunction::Count,
+                _ => {
+                    let name = agg.function_name.to_uppercase();
+                    let is_custom = crate::executor::expression::functions::global_registry_ref()
+                        .read()
+                        .get_custom(&name)
+                        .is_some_and(|function| function.is_aggregate());
+                    if is_custom {
+                        AggregateFunction::custom(&name)
+                    } else {
+                        AggregateFunction::Count
+                    }
+                }
             };
             aggregation_functions.push(func);
 

@@ -165,6 +165,9 @@ impl CompositeValidator {
         let (name, arg_count) = match expr {
             Expression::Function { name, args } => (name.as_str(), args.len()),
             Expression::WindowFunction { name, args, .. } => (name.as_str(), args.len()),
+            Expression::Aggregate { func, args, .. } if func.is_custom() => {
+                (func.name(), args.len())
+            }
             _ => return Ok(()),
         };
 

@@ -92,6 +92,7 @@ pub fn accumulator_to_value(acc: &AggregateAccumulator) -> Value {
                 Value::List(Box::new(list))
             }
         }
+        AggregateAccumulator::Custom { .. } => Value::Null(NullType::Null),
     }
 }
 
@@ -248,6 +249,7 @@ pub fn decode_partial_with_args(
                 }
             }
         }
+        AggregateAccumulator::Custom { .. } => return None,
     }
     Some(acc)
 }

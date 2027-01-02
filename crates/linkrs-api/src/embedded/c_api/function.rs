@@ -832,6 +832,76 @@ mod tests {
         }
     }
 
+    static AGGREGATE_TOTAL: std::sync::atomic::AtomicI64 =
+        std::sync::atomic::AtomicI64::new(0);
+
+    extern "C" fn test_agg_step_callback(
+        context: *mut linkrs_context_t,
+        argc: c_int,
+        argv: *mut linkrs_value_t,
+    ) {
+        assert_eq!(argc, 1);
+        let value = unsafe { (*argv).data.integer };
+        let user_data = unsafe { linkrs_context_user_data(context) };
+        assert_eq!(user_data as usize, 0x5678);
+        AGGREGATE_TOTAL.fetch_add(value, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    extern "C" fn test_agg_final_callback(context: *mut linkrs_context_t) {
+        let total = AGGREGATE_TOTAL.swap(0, std::sync::atomic::Ordering::SeqCst);
+        let value = linkrs_value_t {
+            type_: linkrs_value_type_t::LINKRS_INT,
+            data: linkrs_core::types::c_api::linkrs_value_data_t { integer: total },
+        };
+        assert_eq!(
+            unsafe { linkrs_context_set_result(context, &value) },
+            linkrs_error_code_t::LINKRS_OK as c_int
+        );
+    }
+
+    #[test]
+    fn test_custom_aggregate_udf_execution() {
+        use crate::embedded::c_api::query::linkrs_execute;
+        use crate::embedded::c_api::result::{linkrs_get_int_by_index, linkrs_result_free};
+
+        unsafe {
+            let (db, session) = create_test_session();
+            AGGREGATE_TOTAL.store(0, std::sync::atomic::Ordering::SeqCst);
+            let name = CString::new("test_sum_agg").expect("name");
+            assert_eq!(
+                linkrs_create_aggregate(
+                    session,
+                    name.as_ptr(),
+                    1,
+                    0x5678usize as *mut c_void,
+                    Some(test_agg_step_callback),
+                    Some(test_agg_final_callback),
+                    None,
+                ),
+                linkrs_error_code_t::LINKRS_OK as c_int
+            );
+
+            let query = CString::new("RETURN test_sum_agg(4) AS total").expect("query");
+            let mut result: *mut crate::embedded::c_api::types::linkrs_result_t = ptr::null_mut();
+            let code = linkrs_execute(session, query.as_ptr(), &mut result);
+            assert_eq!(code, linkrs_error_code_t::LINKRS_OK as c_int);
+            let mut value = 0i64;
+            assert_eq!(
+                linkrs_get_int_by_index(result, 0, 0, &mut value),
+                linkrs_error_code_t::LINKRS_OK as c_int
+            );
+            assert_eq!(value, 4);
+            linkrs_result_free(result);
+
+            assert_eq!(
+                linkrs_delete_function(session, name.as_ptr()),
+                linkrs_error_code_t::LINKRS_OK as c_int
+            );
+            linkrs_session_close(session);
+            linkrs_close(db);
+        }
+    }
+
     #[test]
     fn test_scalar_udf_rejects_invalid_arity() {
         unsafe {

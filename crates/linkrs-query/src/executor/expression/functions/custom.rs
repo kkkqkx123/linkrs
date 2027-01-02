@@ -286,6 +286,92 @@ impl CustomFunction {
         matches!(self.implementation, CustomFunctionImpl::Aggregate { .. })
     }
 
+    /// Invoke one row of a C aggregate step callback.
+    ///
+    /// The engine owns the per-group execution order while the callback owns
+    /// its accumulator state through its user data / closure.
+    pub fn execute_aggregate_step(&self, args: &[Value]) -> Result<(), ExpressionError> {
+        let CustomFunctionImpl::Aggregate {
+            step_callback,
+            user_data,
+            ..
+        } = &self.implementation
+        else {
+            return Err(ExpressionError::new(
+                ExpressionErrorType::InvalidOperation,
+                format!("The function '{}' is not an aggregate function", self.name),
+            ));
+        };
+        let mut ctx = CFunctionContext::with_user_data(*user_data);
+        ctx.argc = args.len();
+        ctx.argv = args.iter().map(core_value_to_linkrs).collect();
+        let ctx_ptr = &mut ctx as *mut CFunctionContext;
+        let callback: AggregateStepCallback = unsafe { std::mem::transmute(*step_callback) };
+        let argv_ptr = if ctx.argv.is_empty() {
+            std::ptr::null_mut()
+        } else {
+            ctx.argv.as_mut_ptr()
+        };
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            callback(ctx_ptr, args.len() as i32, argv_ptr);
+        }));
+        if outcome.is_err() {
+            return Err(ExpressionError::new(
+                ExpressionErrorType::FunctionExecutionError,
+                format!("The aggregate function '{}' step callback panicked", self.name),
+            ));
+        }
+        if let Some(error) = ctx.error {
+            return Err(ExpressionError::new(
+                ExpressionErrorType::FunctionExecutionError,
+                error,
+            ));
+        }
+        Ok(())
+    }
+
+    /// Invoke the final callback of a C aggregate function.
+    pub fn execute_aggregate_final(&self) -> Result<Value, ExpressionError> {
+        let CustomFunctionImpl::Aggregate {
+            final_callback,
+            user_data,
+            ..
+        } = &self.implementation
+        else {
+            return Err(ExpressionError::new(
+                ExpressionErrorType::InvalidOperation,
+                format!("The function '{}' is not an aggregate function", self.name),
+            ));
+        };
+        let mut ctx = CFunctionContext::with_user_data(*user_data);
+        let ctx_ptr = &mut ctx as *mut CFunctionContext;
+        let callback: AggregateFinalCallback = unsafe { std::mem::transmute(*final_callback) };
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            callback(ctx_ptr);
+        }));
+        if outcome.is_err() {
+            return Err(ExpressionError::new(
+                ExpressionErrorType::FunctionExecutionError,
+                format!("The aggregate function '{}' final callback panicked", self.name),
+            ));
+        }
+        if let Some(error) = ctx.error {
+            return Err(ExpressionError::new(
+                ExpressionErrorType::FunctionExecutionError,
+                error,
+            ));
+        }
+        ctx.result.ok_or_else(|| {
+            ExpressionError::new(
+                ExpressionErrorType::FunctionExecutionError,
+                format!(
+                    "The aggregate function '{}' final callback does not set a return value",
+                    self.name
+                ),
+            )
+        })
+    }
+
     /// Execute the function
     pub fn execute(&self, args: &[Value]) -> Result<Value, ExpressionError> {
         match &self.implementation {

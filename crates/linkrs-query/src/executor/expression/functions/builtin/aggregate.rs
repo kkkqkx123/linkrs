@@ -276,6 +276,10 @@ impl AggregateExpression {
                     Ok(Value::Null(linkrs_core::value::NullType::NaN))
                 }
             }
+            AggregateFunction::Custom(_) => Err(ExpressionError::new(
+                crate::executor::expression::ExpressionErrorType::InvalidOperation,
+                "Custom aggregate functions need the streaming aggregation context".to_string(),
+            )),
         }
     }
 }

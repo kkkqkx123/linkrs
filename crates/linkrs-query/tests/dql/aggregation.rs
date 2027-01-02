@@ -697,3 +697,68 @@ fn test_global_count_over_empty_scan_returns_one_zero_row() {
         .assert_result_count(1)
         .assert_result_contains(vec![Value::BigInt(0)]);
 }
+
+#[test]
+fn test_custom_aggregate_match_return() {
+    use linkrs_query::executor::expression::functions::{
+        global_registry_ref, AggregateFinalCallback, AggregateStepCallback, CFunctionContext,
+        CustomFunction,
+    };
+    use linkrs_core::types::c_api::linkrs_value_t;
+    use std::sync::atomic::{AtomicI64, Ordering};
+
+    static TOTAL: AtomicI64 = AtomicI64::new(0);
+
+    extern "C" fn step(
+        _context: *mut CFunctionContext,
+        argc: i32,
+        argv: *mut linkrs_value_t,
+    ) {
+        assert_eq!(argc, 1);
+        let value = unsafe { (*argv).data.integer };
+        TOTAL.fetch_add(value, Ordering::SeqCst);
+    }
+
+    extern "C" fn finish(context: *mut CFunctionContext) {
+        let total = TOTAL.swap(0, Ordering::SeqCst);
+        unsafe {
+            (*context).set_result(Value::BigInt(total));
+        }
+    }
+
+    struct Unregister;
+    impl Drop for Unregister {
+        fn drop(&mut self) {
+            global_registry_ref()
+                .write()
+                .unregister_custom("TEST_MATCH_SUM_AGG");
+        }
+    }
+
+    let step_callback: AggregateStepCallback = step;
+    let finish_callback: AggregateFinalCallback = finish;
+    let function = CustomFunction::new_c_aggregate(
+        "test_match_sum_agg",
+        1,
+        false,
+        "test aggregate",
+        step_callback,
+        finish_callback,
+        std::ptr::null_mut(),
+    );
+    global_registry_ref()
+        .write()
+        .register_custom_full(function);
+    let _guard = Unregister;
+
+    TestScenario::new()
+        .expect("Failed to create test scenario")
+        .setup_space("custom_aggregate")
+        .exec_ddl("CREATE TAG Item(id INT, score INT)")
+        .exec_dml("INSERT VERTEX Item(score) VALUES 1:(10), 2:(20), 3:(30)")
+        .assert_success()
+        .query("MATCH (n:Item) RETURN test_match_sum_agg(n.score) AS total")
+        .assert_success()
+        .assert_result_count(1)
+        .assert_result_contains(vec![Value::BigInt(60)]);
+}

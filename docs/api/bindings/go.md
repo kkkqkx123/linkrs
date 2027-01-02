@@ -74,7 +74,7 @@ defer result.Close()
 
 参数打包 `packValues` 支持空、布尔、整数、浮点、字符串，以及 `[]byte`（BLOB）；
 复杂值走 JSON。错误见 `errors.go`（七组具名 + 基类保留数字码，另有 `IsNotFound`
-系列与 `CodeOf`、`ExtendedOf`）。支持 `CreateFunction`、`CreateAggregate`、`DeleteFunction` 与 `SetTrace/SetCommitHook/SetRollbackHook/SetUpdateHook`，通过 `FunctionContext` 读写上下文（含 `UserData()`）；回调 panic 会转为错误文本，复杂回调参数会返回明确错误。聚合求值分发待引擎后续补充，
+系列与 `CodeOf`、`ExtendedOf`）。支持 `CreateFunction`、`CreateAggregate`、`DeleteFunction` 与 `SetTrace/SetCommitHook/SetRollbackHook/SetUpdateHook`，通过 `FunctionContext` 读写上下文（含 `UserData()`）；回调 panic 会转为错误文本，复杂回调参数会返回明确错误。聚合 UDF 可在 SQL 聚合查询中执行（由流式聚合节点按名分发 step/final，不参与部分聚合拆分与溢写），
 见 `docs/plan/linkrs-bindings-callbacks-and-parity.md`。
 
 ## 测试

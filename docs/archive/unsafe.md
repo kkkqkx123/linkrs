@@ -241,3 +241,16 @@ unsafe fn edges_of_avx2(&self, src: VertexId, ts: Timestamp) -> Vec<Nbr> {
 ### 替代方案
 Rust 标准库没有暴露这些 glibc/内核调优接口；若移除，进程将失去释放 arena 空闲页与主动归还只读映射驻留页的能力，内存预算的可预测性会明显下降。
 
+
+## 自定义聚合回调调用
+
+### 位置
+- `crates/linkrs-query/src/executor/expression/functions/custom.rs` 的 `execute_aggregate_step` 与 `execute_aggregate_final`
+
+### 原因
+C ABI 聚合回调以函数指针地址保存在 `CustomFunctionImpl::Aggregate` 中，执行时需要还原为 `extern "C"` 函数指针并传入上下文指针。
+
+### 安全性保证
+- 函数指针只来自 `linkrs_create_aggregate` 注册时保存的有效回调地址。
+- `CFunctionContext` 在调用期间保持栈上存活，`argv` 与非空参数数组指针在回调期间有效。
+- 回调通过 `catch_unwind` 隔离 panic，并将上下文中的错误转换为查询错误。

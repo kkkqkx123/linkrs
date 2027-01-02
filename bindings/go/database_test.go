@@ -347,6 +347,25 @@ func TestCallbacks(t *testing.T) {
 		t.Fatal("expected callback error")
 	}
 
+	aggregateTotal := int64(0)
+	must(t, session.CreateAggregate("go_sum", 1,
+		func(_ *FunctionContext, args []any) error {
+			aggregateTotal += args[0].(int64)
+			return nil
+		},
+		func(_ *FunctionContext) (any, error) {
+			return aggregateTotal, nil
+		}))
+	aggregateResult, err := session.Execute("RETURN go_sum(4) AS total")
+	must(t, err)
+	aggregateValue, err := aggregateResult.GetInt(0, "total")
+	must(t, err)
+	if aggregateValue != 4 {
+		t.Fatalf("unexpected aggregate callback result: %d", aggregateValue)
+	}
+	must(t, aggregateResult.Close())
+	must(t, session.DeleteFunction("go_sum"))
+
 	must(t, session.DeleteFunction("go_add"))
 	if !destroyed {
 		t.Fatal("expected destroy callback")

@@ -186,6 +186,19 @@ class BindingSmokeTest(unittest.TestCase):
                 with self.assertRaises(LinkrsError):
                     session.execute("RETURN py_fail() AS value")
 
+                aggregate_total = [0]
+
+                def agg_step(_context, args):
+                    aggregate_total[0] += args[0]
+
+                def agg_final(_context):
+                    return aggregate_total[0]
+
+                session.create_aggregate("py_sum", 1, agg_step, agg_final)
+                with session.execute("RETURN py_sum(4) AS total") as result:
+                    self.assertEqual(result.get_int(0, "total"), 4)
+                session.delete_function("py_sum")
+
                 session.delete_function("py_add")
                 self.assertTrue(destroyed)
                 with self.assertRaises(NotFoundError):

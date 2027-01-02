@@ -390,7 +390,17 @@ fn function_name_to_aggregate(a: &BoundAggregateCall) -> Result<AggregateFunctio
         "GROUP_CONCAT_WITH_ORDER" => Ok(AggregateFunction::GroupConcatWithOrder),
         "VEC_SUM" => Ok(AggregateFunction::VecSum),
         "VEC_AVG" => Ok(AggregateFunction::VecAvg),
-        _ => Err(format!("Unknown aggregate function: {}", name)),
+        _ => {
+            let registered = crate::executor::expression::functions::global_registry_ref()
+                .read()
+                .get_custom(name)
+                .is_some_and(|function| function.is_aggregate());
+            if registered {
+                Ok(AggregateFunction::custom(name))
+            } else {
+                Err(format!("Unknown aggregate function: {}", name))
+            }
+        }
     }
 }
 
